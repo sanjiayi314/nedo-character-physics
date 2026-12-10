@@ -8,86 +8,41 @@
 [![CI](https://github.com/sanjiayi314/nedo-character-physics/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/sanjiayi314/nedo-character-physics/blob/main/notebooks/nedo_colab_worker.ipynb)
 
-专为 **带骨架动画角色（Rigify / UE / MMD / VRoid / Mixamo / KKBP / FBX）** 打造的 Blender 4.2 LTS – 5.x **角色解剖级软体 + 紧身/飘逸布料统一耦合工作流**，基于上游 [`zhojyu/nedo`](https://github.com/zhojyu/nedo)（Apache-2.0）构建。面向手头只有绑定角色模型、没有手工捏制四面体笼和无穿模服装的创作者，提供**一键自动建笼、无折叠代理体、静息衣襟清穿模、有界 `kPa` 软硬滑块、AI 代理结构化接口**，并在**本机算力不足时支持一键借用 Colab GPU 求解并自动回导**。
+---
 
-![NeDO Character Physics 真实 Colab L4 GPU 四联展示](docs/images/showcase_pipeline.png)
+一个 Blender 插件：让带骨架角色的柔软部位（胸、臀）能晃动、被挤压、再弹回来；紧身或飘逸的衣服会压进去、滑过去。底层物理求解器来自上游 [`zhojyu/nedo`](https://github.com/zhojyu/nedo)（Apache-2.0）。
 
-*上图：真实 **Google Colab NVIDIA L4 GPU** 纯物理四联管线展示（`docs/images/showcase_pipeline.png`，`0` 隐形外力、`soft_external_accel=None`、无后置 `SOLIDIFY`），基于 Blender Studio 官方 **CC0 1.0** `GEO-body_female_realistic` 裁切而成的 100% 静止水密哑光石膏胸像（`0` 骨骼动画，`scripts/build_torso_interaction_demo.py` + `scripts/render_torso_demos.py`）：依次呈现贴肤紧身软体笼与凹陷代理、丝绸束带勒压形变、松带弹性回弹，以及 0-Pin 自由落巾撞击对比。*
+- **一键准备**：根据绑定好的角色自动生成软体笼和碰撞体。
+- **简单好调**：一个 `kPa` 软硬滑块、左右对称同步、一个回放幅度滑块。
+- **不需要好显卡**：可在 Blender 里一键用免费或 Pro 版 Google Colab GPU 解算，也能在本机跑。
+- 支持 Rigify、UE、MMD、VRoid、Mixamo、KKBP、FBX 骨架，Blender 4.2 LTS – 5.x。
 
-### 真实 Colab NVIDIA L4 GPU 纯物理双向耦合演示（`0` 隐形外力）
+---
 
-| Demo A · 纯 `Cloth→Soft→Cloth` 贴肤丝绸束带勒压与回弹 | Demo B · `0-Pin` 自由丝绸方巾空降压陷、滑脱与弹性回弹（`6.0 kPa`） |
+## 演示
+
+| 丝绸束带勒紧再松开 | 丝巾自由落到柔软胸像上 |
 | :---: | :---: |
-| ![双视角纯 Cloth-Soft-Cloth 丝绸束带勒压与弹性回弹实拍](docs/images/demo_strap_squeeze.gif) | ![双视角 0-Pin 自由丝绸方巾空降压陷软体石膏胸像并滑脱回弹实拍](docs/images/demo_cloth_drop.gif) |
-| **90 帧 · `5.5 kPa` · `20` 后系带固定点（`98.27%` 自由）· `0` 外力**<br>纯靠后系带运动学收紧释放（`stretch_scale=75.0`、`bcr=ccr=4.2 mm`）配合贴肤软体笼：峰值勒压（`F26`）压陷 **`indent = -11.29 mm`**（`max = 24.57 mm`、`RMS = 11.70 mm`、下沿挤出 `4.21 mm`、上沿 `0.60 mm`），贴肤距离 **`min_3d_dist = 2.36 mm`**（`front_apex_air_gap_min = 4.80 mm`）；释放后 **`rebound = 9.56 mm`**（`F29`）。**`0`** 穿插、**`0.0 mm`** 身体穿透、**`0.0 mm`** 固定点漂移。 | **105 帧 · `6.0 kPa` · `0` 固定点（`100%` 自由）· `pre_roll=0.0` · `0.33×` 慢放**<br>双视角（**3/4 落布特写** \| **纯侧轮廓 + 静息基准虚线 `DASH=REST`**）呈现 `44×44`（`1,936` 顶点）翡翠金纹丝绸方巾（`density=0.45`、`friction=0.12`）自由空降至静止暖白石膏软体胸像：撞击（`F11`）使双峰向下压陷 **`-16.67 mm`**、向内 **`+6.29 mm`**（`max = 19.45 mm`），顺曲面丝滑滑落并于 `F22` 越峰脱落后触发 **`+5.64 mm`** 向上弹起与阻尼余震。**`0`** 布-四面体穿插、**`0.0 mm`** 身体穿透。 |
+| ![丝绸束带勒压与回弹](docs/images/demo_strap_squeeze.gif) | ![丝巾落到软体胸像上](docs/images/demo_cloth_drop.gif) |
+| 束带收紧，软组织被勒进去；松开后弹回原样。 | 丝巾落下压住胸部，顺着曲面滑落，胸部再弹回来。 |
+
+所有演示都是在 Google Colab NVIDIA L4 GPU 上真实解算的结果，没有加隐形推力。具体测量数字见 [技术细节](#技术细节)。
 
 ---
 
-## 定位对比与相关项目
+## Blender 面板
 
-GitHub 社区已有多个优秀的 NeDO 或布料模拟项目。**`nedo-character-physics`** 专注一个明确的细分痛点：**带骨架角色的一键软体预处理闭环（自动建笼 / 无折叠代理 / 静息清穿模）+ 本机无独显也能跑的云端 Colab GPU 算力方案**。
+在 3D 视口按 **`N`**，打开 **`NeDO Physics`** 标签页。面板按四步引导操作，可在中文和英文之间切换。
 
-| 项目 | 核心定位与优势 | 算力后端 | 带骨架角色一键预处理（建笼 / 代理 / 静息清穿模） |
-| --- | --- | --- | --- |
-| [`zhojyu/nedo`](https://github.com/zhojyu/nedo) | 上游研究框架与预训练 `LearnedOptimizer` 权重（Apache-2.0） | PyTorch + NVIDIA Warp (CUDA) | 底层物理研究仓库（无 Blender 插件） |
-| [`Ni-zav/nedo-blender`](https://github.com/Ni-zav/nedo-blender) | 零依赖通用布料与软体求解器，自带原生 C99 多线程 CPU 内核、视口回放与撕裂 | 本机 CPU（C99 / NumPy，免装 PyTorch） | 通用物理引擎，需用户自行准备网格 |
-| [`LUKE-hyungjin/newton-blender`](https://github.com/LUKE-hyungjin/newton-blender) | 对接 NeDO + Newton 双求解器，支持视口 Live 实时拖动碰撞体 | 本机 Apple Metal / NVIDIA WSL2 | 当前侧重布料与碰撞体（软体规划中） |
-| [`tsist/blender-garment-pattern-workflow`](https://github.com/tsist/blender-garment-pattern-workflow) | 2D 毫米服装打板 CAD、AAMA/ASTM DXF 互通、28 款面料、拉链与分步装衣 | 本机 NVIDIA Warp GPU | 服装制版 CAD 工作台 |
-| **`nedo-character-physics`（本项目）** | **带骨架角色的解剖级软组织 + 紧身/飘逸服装耦合**，提供 `kPa` 有界滑块、左右镜像同步、AI 代理接口与无损回放幅度控制 | **三后端：Colab 一键直连（本机算力不足首选）、云盘同步、本地 GPU/CPU** | **全流程一键自动完成**：胸/臀/选区自动建笼（`0` 笼外点）、5 范围无折叠代理、形态键/姿态 LBS 兼容静息清穿模 |
-
----
-
-## `v0.4.0` 核心亮点
-
-- **四面体 Neo-Hookean 软体 + 布料统一耦合求解 (`nedo_hybrid`)**：
-  - **`DualDomainOptimizer` 双域解耦 + Float32 步长下溢防锁死（`SAFE_MIN_LOG_SCALE = -11.0`）**：共享上游预训练 `LearnedOptimizer` 权重，独立维护布料与四面体的 `(rms, pool, log_scale, history)` 统计量；彻底消除 70–250× 顶点质量比导致的布料梯度淹没，以及静止保持/预卷后接高速旋转时 `log_scale` 下溢造成的 float32 更新死锁（完全兼容 CUDA Graph，零侵入上游 `nedo` 代码）。
-  - **可选软体外力加速度（`soft_external_accel`）+ 0-Pin / `pre_roll_seconds=0.0` 支持（`nedo_hybrid/runner.py`）**：支持在 `job.npz` 中传入有限 `float32` 软体外力加速度（`(T, 3)` 广播或 `(T, S, 3)` 分区域 NeDO 世界坐标），基于 Morton 重排后的精确自由软体掩码逐子步注入 `dv = a * dt` 并在活跃推力帧重置 `iteration_graph.resident = None`（零推力帧保持原批量 `step_many` 零开销），同时完整支持 `soft_accel_sha256` 检查点校验、0-Pin 100% 自由落布与裸软体拓扑，以及 `pre_roll_seconds <= 0.0` 第 0 帧精确静息态保持。
-  - 强制开启 `SolverConfig(dat=True, vt_buffer_size=None, ee_buffer_size=None, rest_exclusion_radius=0.0, iterations=30)`，确保 `cloth↔tet` 与 `cloth↔cloth` 零穿模。
-- **人机与 AI 双向友好的碰撞范围、手动选区与自动化工具（`proxy_collider.py` / `soft_cage_builder.py` / `api.py`）**：
-  - **5 种水密碰撞体范围 + 重网格前表面偏置（`-5..+10 mm`）**：支持**全身水密代理**、**躯干与手臂（防捏合凹口封口重网格）**、**仅包含选区/顶点组**、**排除选区/顶点组（严格内点过滤，一键剔除头发/头部/饰品）**、**自定义身高比例区间（`Z_min..Z_max`）**。
-  - **编辑模式一键选区 + `AUTO_ALL` 胸臀同建 + 无骨几何兜底**：在 3D 视口选中任意面即可一键设置**碰撞体包含 / 排除 / 凹陷范围**或**从选区生成软体笼**（跨中线自动拆分左右）；支持 **`AUTO_ALL`** 一键同建胸+臀（无胸骨角色可无缝仅建臀部），无胸骨的雕刻/石膏胸像亦可通过几何胸丘检测兜底自动建笼（支持低至 `0.25 m` 的半身胸像）。
-  - **外部 AI 代理结构化接口（`blender_nedo.api` + [`docs/AI_AGENT_GUIDE.md`](docs/AI_AGENT_GUIDE.md)）**：提供确定性 JSON 接口（`inspect_scene`、`set_collider_range`、`build_soft_region` 支持顶点索引或 `frame_start` 姿态世界包围盒、`setup_character` 支持 `soft_mode="NONE"` 自动清理旧软体状态及碰撞范围参数、`get_last_report`），全部 22 个 `bpy.ops.nedo.*` 算子与 `api.*` 入口均自动回写规范化 `last_report_json`。
-- **贴肤紧身软体笼核心升级（`blender_nedo/soft_cage_builder.py`、`properties.py` — Blender 5.4 `23/23` 全量通过）**：
-  - **消除空气浮隙，实现毫米级贴肤包裹**：软体笼前悬裕量 `front_overhang_mm` 从 `+21.4 mm` 压缩至 **`2.84–3.10 mm`**，刚性前移 `rigid_shift_mm` 从 `12.6 mm` 归零至 **`0.0 mm`**，默认参数同步校准为 **`recess_depth = 24 mm`**、**`auto_cage_voxel_size = 6.5 mm`**、**`cloth_clearance_gap_mm = 2.5 mm`**，彻底消除紧身衣悬空感。
-  - **高曲率尖端局部鼓包保护（`_apply_localized_apex_puff`）**：最多 6 轮重建 BVH 迭代，仅在突出尖端（如 `6–8 mm` 尖锐乳头）内深 `< 1.8 mm` 时局部触发（平滑曲面零改动），将尖端内深稳稳抬升至 `>= 2.25 mm`（权重 `w_tgt = 0.999`、`0` 笼外点、`ov = 2.46–3.10 mm`）。
-  - **厚度安全后壁精雕与零缺陷兜底**：引入法向平滑 `rear_mask` 与射线回退背平面二分（完整兼容 `RADIAL_NORMAL`、`recess_depth = 0.0` 与自定义代理）、对壁 BVH 最小厚度钳位（`>= 3.6 mm`）、切向等值面钝缘抛光 `_polish_blunt_rim` 及零缺陷重网格兜底，确保 `0` 自交与 `0` `<25°` 尖折（Blender 5.4 `test_blender_v030_headless.py` **`23/23`** 全过）。
-- **生产级加固（Blender 5.4 复测通过）**：
-  - **拓扑修改器全量检测**：`TOPOLOGY_CHANGING_MODIFIER_TYPES` 补充覆盖 `MULTIRES`、`NODES`（几何节点）、`BOOLEAN`、`SKIN`、`SCREW`、`WIREFRAME`、`BUILD`，并在 `eval_bind_mesh_with_shapekeys` 中强制校验绑定网格顶点数一致。
-  - **编辑模式全链路安全（`ensure_object_mode`）**：所有修改几何/顶点组的算子（含 `CLEAR`）、布料静息清穿模、非流形修复、导出器与 `api.*` 均统一安全切回对象模式，消除 `VertexGroup.add()`/`to_mesh()` 崩溃与 `BMEditMesh` 静默丢弃清穿模结果的隐患。
-  - **重网格前表面偏置防自交**：将 `proxy_surface_offset_mm` 移至体素重网格与凹陷通道**之前**执行，配合 BVH 内向中轴钳位与凹陷领口过渡——在 `Showcase_Body` 上实测 `0.0`、`+8.0`、`-5.0 mm` 均达到 **`0`** 对非相邻自交三角形且无软体笼前漂。
-  - **半身胸像 / 裁切躯干原生支持**：导出前体检对 `[0.20, 1.2) m` 半身胸像（及 `(2.2, 3.5] m` 超大角色）改为非阻塞警告而非硬报错，无骨胸丘检测下探至 `0.25 m`。
-  - **本地算力诚实能力探测**：`probe_local_env` 与 `worker/local_runner.py` 实检本机 NeDO Warp 与 `.pt` 权重，缺失时明确提示 **`Preview/Mock Elastic Fallback（本地无完整 NeDO 权重，完整耦合接触请使用 Colab 直连）`**，不再误报完整 CUDA NeDO 就绪。
-  - **修改器顺序、起始帧与界面细节完善**：`NeDO_SoftBody_Cache` 精准挂载于骨骼后变形修改器（如 `CORRECTIVE_SMOOTH`）之后、拓扑修改器之前；导入自动还原 `outbox/metrics.json`/`job.npz` 记录的导出 `frame_start`；建笼后自动隐藏 Step 1 顶部冗余软硬滑块；统一 `1–100 kPa`（`1,000–100,000 Pa`）边界同步；补全中文代理范围与运行状态本地化。
-- **多骨架实战鲁棒性加固**：
-  - 支持 **胸（`-Y`）+ 臀（`+Y`）** 累加无折叠代理凹陷、**Rigify / UE4 / MMD / VRoid / Mixamo / Koikatsu (KKBP)** 多骨链截断权重累加（`clip(sum, 0, 1)`）、高曲率尖端防漏保护（`0` 笼外点、`0` 左右重叠），以及保形态键/UV 的一键 **`修复非流形接缝`**。
-- **四步中英双语 N-Panel 与三大算力后端**：
-  - `1.0–100.0 kPa` 有界弹性滑块与预设双向同步、**左右镜像同步**、Step 4 无损 **`软体回放幅度`**（`0.0–1.0`）、一键显隐辅助体。
-  - **Colab 一键直连（`GPUDOCK_DIRECT`）**（自动排队 `L4,A100,T4`、SHA-256 校验、`finally:` 无条件释放 GPU）、**文件夹 / Drive 同步（`FOLDER_SYNC`）**、**本地 GPU / CPU 直算（`LOCAL_SOLVE`）**。
-- **单包 `.zip` 独立安装**：直接下载 `blender_nedo-0.4.0.zip` 安装至 Blender 4.2 LTS – 5.x（内置 `_bundled_runtime/`，无需克隆代码仓库）。
-
-### 真实 Colab NVIDIA L4 GPU 同勒压刚度梯度对照（`刚体 0.0 mm` / `偏软 5.5 kPa: -11.29 mm` / `偏硬 18.0 kPa: -5.87 mm`）
-
-![真实 Colab NVIDIA L4 GPU 刚体与 5.5 kPa / 18.0 kPa 丝绸束带勒压对照](docs/images/stiffness_comparison.png)
-
-*在同一静止哑光石膏胸像上执行完全相同的 90 帧后系带丝绸勒压动作（`F26`，`0` 隐形外力），并在 **Google Colab NVIDIA L4 GPU** 上完成三组对照求解（全组 **`0`** 穿插、**`0.0 mm`** 身体穿透深度）：*
-
-| 求解作业（`90` 帧，`F26`，Colab L4 GPU） | 软体刚度 | 胸峰压陷深度 | 软体峰值位移 | 软体 RMS | 穿插数 / 身体穿透 |
-| --- | --- | --- | --- | --- | --- |
-| **`torso_strap_rigid`**（刚体对照） | — *（刚体）* | **`0.00 mm`** | `0.00 mm` | `0.00 mm` | `0`（`min_sd = +1.34 mm`） / `0.0 mm` |
-| **`torso_strap_55kpa`**（偏软丝绸勒压） | `5.5 kPa` | **`-11.29 mm`** | `24.57 mm` | `11.70 mm` | `0` / `0.0 mm`（`min_3d_dist = 2.36 mm`） |
-| **`torso_strap_18kpa`**（偏硬丝绸勒压） | `18.0 kPa` | **`-5.87 mm`** | `13.89 mm` | `6.72 mm` | `0` / `0.0 mm` |
-
-*在完全相同的纯布料拉紧力下，软组织压陷随有界 `kPa` 刚度呈清晰单调梯度：`刚体 0.0 mm` < `偏硬 18.0 kPa (-5.87 mm)` < `偏软 5.5 kPa (-11.29 mm)`。*
+![NeDO Character Physics 中文面板](docs/images/ui_panel_zh.png)
 
 ---
 
 ## 安装指南
 
-### 方式一：单包 `.zip` 直接安装（推荐）
-
 无需克隆仓库，支持 Windows / macOS / Linux 上的 **Blender 4.2 LTS – 5.x**。
 
-1. 前往 **GitHub Releases** 下载最新版 `blender_nedo-0.4.0.zip`。
+1. 前往 [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases) 下载最新版 `blender_nedo-0.4.0.zip`。
 2. 在 Blender 中打开 **`编辑 > 偏好设置 > 获取扩展（Edit > Preferences > Get Extensions）`**，点击右上角下拉菜单选择 **`从磁盘安装...（Install from Disk...）`**，选中 `blender_nedo-0.4.0.zip`。
 3. 或使用命令行一键安装并启用：
 
@@ -103,21 +58,6 @@ GitHub 社区已有多个优秀的 NeDO 或布料模拟项目。**`nedo-characte
      ```bash
      blender --command extension install-file -r user_default --enable blender_nedo-0.4.0.zip
      ```
-
-### 方式二：从源码构建扩展包
-
-```bash
-git clone https://github.com/sanjiayi314/nedo-character-physics.git
-cd nedo-character-physics
-
-# 构建内置 _bundled_runtime 的独立发布包到 dist/
-python scripts/build_release.py --output-dir dist
-
-# 可选：调用本机 Blender 执行官方 extension validate + build
-python scripts/build_release.py --output-dir dist --blender /path/to/blender
-```
-
-随后通过偏好设置或 `--command extension install-file` 安装 `dist/blender_nedo-0.4.0.zip`。
 
 ---
 
@@ -171,6 +111,82 @@ pip install -e ".[solver,meshing]"
 
 ---
 
+## 技术细节
+
+以下内容面向想看测量数字、内部实现，或想自己构建和测试的读者。
+
+### 四联管线展示
+
+![NeDO Character Physics 真实 Colab L4 GPU 四联展示](docs/images/showcase_pipeline.png)
+
+*上图：真实 **Google Colab NVIDIA L4 GPU** 纯物理四联管线展示（`docs/images/showcase_pipeline.png`，`0` 隐形外力、`soft_external_accel=None`、无后置 `SOLIDIFY`），基于 Blender Studio 官方 **CC0 1.0** `GEO-body_female_realistic` 裁切而成的 100% 静止水密哑光石膏胸像（`0` 骨骼动画，`scripts/build_torso_interaction_demo.py` + `scripts/render_torso_demos.py`）：依次呈现贴肤紧身软体笼与凹陷代理、丝绸束带勒压形变、松带弹性回弹，以及 0-Pin 自由落巾撞击对比。*
+
+### 真实 Colab NVIDIA L4 GPU 纯物理双向耦合演示（`0` 隐形外力）
+
+| Demo A · 纯 `Cloth→Soft→Cloth` 贴肤丝绸束带勒压与回弹 | Demo B · `0-Pin` 自由丝绸方巾空降压陷、滑脱与弹性回弹（`6.0 kPa`） |
+| :---: | :---: |
+| **90 帧 · `5.5 kPa` · `20` 后系带固定点（`98.27%` 自由）· `0` 外力**<br>纯靠后系带运动学收紧释放（`stretch_scale=75.0`、`bcr=ccr=4.2 mm`）配合贴肤软体笼：峰值勒压（`F26`）压陷 **`indent = -11.29 mm`**（`max = 24.57 mm`、`RMS = 11.70 mm`、下沿挤出 `4.21 mm`、上沿 `0.60 mm`），贴肤距离 **`min_3d_dist = 2.36 mm`**（`front_apex_air_gap_min = 4.80 mm`）；释放后 **`rebound = 9.56 mm`**（`F29`）。**`0`** 穿插、**`0.0 mm`** 身体穿透、**`0.0 mm`** 固定点漂移。 | **105 帧 · `6.0 kPa` · `0` 固定点（`100%` 自由）· `pre_roll=0.0` · `0.33×` 慢放**<br>双视角（**3/4 落布特写** \| **纯侧轮廓 + 静息基准虚线 `DASH=REST`**）呈现 `44×44`（`1,936` 顶点）翡翠金纹丝绸方巾（`density=0.45`、`friction=0.12`）自由空降至静止暖白石膏软体胸像：撞击（`F11`）使双峰向下压陷 **`-16.67 mm`**、向内 **`+6.29 mm`**（`max = 19.45 mm`），顺曲面丝滑滑落并于 `F22` 越峰脱落后触发 **`+5.64 mm`** 向上弹起与阻尼余震。**`0`** 布-四面体穿插、**`0.0 mm`** 身体穿透。 |
+
+---
+
+## `v0.4.0` 核心亮点
+
+- **四面体 Neo-Hookean 软体 + 布料统一耦合求解 (`nedo_hybrid`)**：
+  - **`DualDomainOptimizer` 双域解耦 + Float32 步长下溢防锁死（`SAFE_MIN_LOG_SCALE = -11.0`）**：共享上游预训练 `LearnedOptimizer` 权重，独立维护布料与四面体的 `(rms, pool, log_scale, history)` 统计量；彻底消除 70–250× 顶点质量比导致的布料梯度淹没，以及静止保持/预卷后接高速旋转时 `log_scale` 下溢造成的 float32 更新死锁（完全兼容 CUDA Graph，零侵入上游 `nedo` 代码）。
+  - **可选软体外力加速度（`soft_external_accel`）+ 0-Pin / `pre_roll_seconds=0.0` 支持（`nedo_hybrid/runner.py`）**：支持在 `job.npz` 中传入有限 `float32` 软体外力加速度（`(T, 3)` 广播或 `(T, S, 3)` 分区域 NeDO 世界坐标），基于 Morton 重排后的精确自由软体掩码逐子步注入 `dv = a * dt` 并在活跃推力帧重置 `iteration_graph.resident = None`（零推力帧保持原批量 `step_many` 零开销），同时完整支持 `soft_accel_sha256` 检查点校验、0-Pin 100% 自由落布与裸软体拓扑，以及 `pre_roll_seconds <= 0.0` 第 0 帧精确静息态保持。
+  - 强制开启 `SolverConfig(dat=True, vt_buffer_size=None, ee_buffer_size=None, rest_exclusion_radius=0.0, iterations=30)`，确保 `cloth↔tet` 与 `cloth↔cloth` 零穿模。
+- **人机与 AI 双向友好的碰撞范围、手动选区与自动化工具（`proxy_collider.py` / `soft_cage_builder.py` / `api.py`）**：
+  - **5 种水密碰撞体范围 + 重网格前表面偏置（`-5..+10 mm`）**：支持**全身水密代理**、**躯干与手臂（防捏合凹口封口重网格）**、**仅包含选区/顶点组**、**排除选区/顶点组（严格内点过滤，一键剔除头发/头部/饰品）**、**自定义身高比例区间（`Z_min..Z_max`）**。
+  - **编辑模式一键选区 + `AUTO_ALL` 胸臀同建 + 无骨几何兜底**：在 3D 视口选中任意面即可一键设置**碰撞体包含 / 排除 / 凹陷范围**或**从选区生成软体笼**（跨中线自动拆分左右）；支持 **`AUTO_ALL`** 一键同建胸+臀（无胸骨角色可无缝仅建臀部），无胸骨的雕刻/石膏胸像亦可通过几何胸丘检测兜底自动建笼（支持低至 `0.25 m` 的半身胸像）。
+  - **外部 AI 代理结构化接口（`blender_nedo.api` + [`docs/AI_AGENT_GUIDE.md`](docs/AI_AGENT_GUIDE.md)）**：提供确定性 JSON 接口（`inspect_scene`、`set_collider_range`、`build_soft_region` 支持顶点索引或 `frame_start` 姿态世界包围盒、`setup_character` 支持 `soft_mode="NONE"` 自动清理旧软体状态及碰撞范围参数、`get_last_report`），全部 22 个 `bpy.ops.nedo.*` 算子与 `api.*` 入口均自动回写规范化 `last_report_json`。
+- **贴肤紧身软体笼核心升级（`blender_nedo/soft_cage_builder.py`、`properties.py` — Blender 5.4 `23/23` 全量通过）**：
+  - **消除空气浮隙，实现毫米级贴肤包裹**：软体笼前悬裕量 `front_overhang_mm` 从 `+21.4 mm` 压缩至 **`2.84–3.10 mm`**，刚性前移 `rigid_shift_mm` 从 `12.6 mm` 归零至 **`0.0 mm`**，默认参数同步校准为 **`recess_depth = 24 mm`**、**`auto_cage_voxel_size = 6.5 mm`**、**`cloth_clearance_gap_mm = 2.5 mm`**，彻底消除紧身衣悬空感。
+  - **高曲率尖端局部鼓包保护（`_apply_localized_apex_puff`）**：最多 6 轮重建 BVH 迭代，仅在突出尖端（如 `6–8 mm` 尖锐乳头）内深 `< 1.8 mm` 时局部触发（平滑曲面零改动），将尖端内深稳稳抬升至 `>= 2.25 mm`（权重 `w_tgt = 0.999`、`0` 笼外点、`ov = 2.46–3.10 mm`）。
+  - **厚度安全后壁精雕与零缺陷兜底**：引入法向平滑 `rear_mask` 与射线回退背平面二分（完整兼容 `RADIAL_NORMAL`、`recess_depth = 0.0` 与自定义代理）、对壁 BVH 最小厚度钳位（`>= 3.6 mm`）、切向等值面钝缘抛光 `_polish_blunt_rim` 及零缺陷重网格兜底，确保 `0` 自交与 `0` `<25°` 尖折（Blender 5.4 `test_blender_v030_headless.py` **`23/23`** 全过）。
+- **生产级加固（Blender 5.4 复测通过）**：
+  - **拓扑修改器全量检测**：`TOPOLOGY_CHANGING_MODIFIER_TYPES` 补充覆盖 `MULTIRES`、`NODES`（几何节点）、`BOOLEAN`、`SKIN`、`SCREW`、`WIREFRAME`、`BUILD`，并在 `eval_bind_mesh_with_shapekeys` 中强制校验绑定网格顶点数一致。
+  - **编辑模式全链路安全（`ensure_object_mode`）**：所有修改几何/顶点组的算子（含 `CLEAR`）、布料静息清穿模、非流形修复、导出器与 `api.*` 均统一安全切回对象模式，消除 `VertexGroup.add()`/`to_mesh()` 崩溃与 `BMEditMesh` 静默丢弃清穿模结果的隐患。
+  - **重网格前表面偏置防自交**：将 `proxy_surface_offset_mm` 移至体素重网格与凹陷通道**之前**执行，配合 BVH 内向中轴钳位与凹陷领口过渡——在 `Showcase_Body` 上实测 `0.0`、`+8.0`、`-5.0 mm` 均达到 **`0`** 对非相邻自交三角形且无软体笼前漂。
+  - **半身胸像 / 裁切躯干原生支持**：导出前体检对 `[0.20, 1.2) m` 半身胸像（及 `(2.2, 3.5] m` 超大角色）改为非阻塞警告而非硬报错，无骨胸丘检测下探至 `0.25 m`。
+  - **本地算力诚实能力探测**：`probe_local_env` 与 `worker/local_runner.py` 实检本机 NeDO Warp 与 `.pt` 权重，缺失时明确提示 **`Preview/Mock Elastic Fallback（本地无完整 NeDO 权重，完整耦合接触请使用 Colab 直连）`**，不再误报完整 CUDA NeDO 就绪。
+  - **修改器顺序、起始帧与界面细节完善**：`NeDO_SoftBody_Cache` 精准挂载于骨骼后变形修改器（如 `CORRECTIVE_SMOOTH`）之后、拓扑修改器之前；导入自动还原 `outbox/metrics.json`/`job.npz` 记录的导出 `frame_start`；建笼后自动隐藏 Step 1 顶部冗余软硬滑块；统一 `1–100 kPa`（`1,000–100,000 Pa`）边界同步；补全中文代理范围与运行状态本地化。
+- **多骨架实战鲁棒性加固**：
+  - 支持 **胸（`-Y`）+ 臀（`+Y`）** 累加无折叠代理凹陷、**Rigify / UE4 / MMD / VRoid / Mixamo / Koikatsu (KKBP)** 多骨链截断权重累加（`clip(sum, 0, 1)`）、高曲率尖端防漏保护（`0` 笼外点、`0` 左右重叠），以及保形态键/UV 的一键 **`修复非流形接缝`**。
+- **四步中英双语 N-Panel 与三大算力后端**：
+  - `1.0–100.0 kPa` 有界弹性滑块与预设双向同步、**左右镜像同步**、Step 4 无损 **`软体回放幅度`**（`0.0–1.0`）、一键显隐辅助体。
+  - **Colab 一键直连（`GPUDOCK_DIRECT`）**（自动排队 `L4,A100,T4`、SHA-256 校验、`finally:` 无条件释放 GPU）、**文件夹 / Drive 同步（`FOLDER_SYNC`）**、**本地 GPU / CPU 直算（`LOCAL_SOLVE`）**。
+- **单包 `.zip` 独立安装**：直接下载 `blender_nedo-0.4.0.zip` 安装至 Blender 4.2 LTS – 5.x（内置 `_bundled_runtime/`，无需克隆代码仓库）。
+
+### 真实 Colab NVIDIA L4 GPU 同勒压刚度梯度对照（`刚体 0.0 mm` / `偏软 5.5 kPa: -11.29 mm` / `偏硬 18.0 kPa: -5.87 mm`）
+
+![真实 Colab NVIDIA L4 GPU 刚体与 5.5 kPa / 18.0 kPa 丝绸束带勒压对照](docs/images/stiffness_comparison.png)
+
+*在同一静止哑光石膏胸像上执行完全相同的 90 帧后系带丝绸勒压动作（`F26`，`0` 隐形外力），并在 **Google Colab NVIDIA L4 GPU** 上完成三组对照求解（全组 **`0`** 穿插、**`0.0 mm`** 身体穿透深度）：*
+
+| 求解作业（`90` 帧，`F26`，Colab L4 GPU） | 软体刚度 | 胸峰压陷深度 | 软体峰值位移 | 软体 RMS | 穿插数 / 身体穿透 |
+| --- | --- | --- | --- | --- | --- |
+| **`torso_strap_rigid`**（刚体对照） | — *（刚体）* | **`0.00 mm`** | `0.00 mm` | `0.00 mm` | `0`（`min_sd = +1.34 mm`） / `0.0 mm` |
+| **`torso_strap_55kpa`**（偏软丝绸勒压） | `5.5 kPa` | **`-11.29 mm`** | `24.57 mm` | `11.70 mm` | `0` / `0.0 mm`（`min_3d_dist = 2.36 mm`） |
+| **`torso_strap_18kpa`**（偏硬丝绸勒压） | `18.0 kPa` | **`-5.87 mm`** | `13.89 mm` | `6.72 mm` | `0` / `0.0 mm` |
+
+*在完全相同的纯布料拉紧力下，软组织压陷随有界 `kPa` 刚度呈清晰单调梯度：`刚体 0.0 mm` < `偏硬 18.0 kPa (-5.87 mm)` < `偏软 5.5 kPa (-11.29 mm)`。*
+
+---
+
+## 定位对比与相关项目
+
+GitHub 社区已有多个优秀的 NeDO 或布料模拟项目。**`nedo-character-physics`** 专注一个明确的细分痛点：**带骨架角色的一键软体预处理闭环（自动建笼 / 无折叠代理 / 静息清穿模）+ 本机无独显也能跑的云端 Colab GPU 算力方案**。
+
+| 项目 | 核心定位与优势 | 算力后端 | 带骨架角色一键预处理（建笼 / 代理 / 静息清穿模） |
+| --- | --- | --- | --- |
+| [`zhojyu/nedo`](https://github.com/zhojyu/nedo) | 上游研究框架与预训练 `LearnedOptimizer` 权重（Apache-2.0） | PyTorch + NVIDIA Warp (CUDA) | 底层物理研究仓库（无 Blender 插件） |
+| [`Ni-zav/nedo-blender`](https://github.com/Ni-zav/nedo-blender) | 零依赖通用布料与软体求解器，自带原生 C99 多线程 CPU 内核、视口回放与撕裂 | 本机 CPU（C99 / NumPy，免装 PyTorch） | 通用物理引擎，需用户自行准备网格 |
+| [`LUKE-hyungjin/newton-blender`](https://github.com/LUKE-hyungjin/newton-blender) | 对接 NeDO + Newton 双求解器，支持视口 Live 实时拖动碰撞体 | 本机 Apple Metal / NVIDIA WSL2 | 当前侧重布料与碰撞体（软体规划中） |
+| [`tsist/blender-garment-pattern-workflow`](https://github.com/tsist/blender-garment-pattern-workflow) | 2D 毫米服装打板 CAD、AAMA/ASTM DXF 互通、28 款面料、拉链与分步装衣 | 本机 NVIDIA Warp GPU | 服装制版 CAD 工作台 |
+| **`nedo-character-physics`（本项目）** | **带骨架角色的解剖级软组织 + 紧身/飘逸服装耦合**，提供 `kPa` 有界滑块、左右镜像同步、AI 代理接口与无损回放幅度控制 | **三后端：Colab 一键直连（本机算力不足首选）、云盘同步、本地 GPU/CPU** | **全流程一键自动完成**：胸/臀/选区自动建笼（`0` 笼外点）、5 范围无折叠代理、形态键/姿态 LBS 兼容静息清穿模 |
+
+---
+
 ## 零版权可复现展示脚本体验
 
 既可零联网生成 100% Apache-2.0 程序化绑定展示角色（`scripts/generate_demo_character.py`），也可一键复现上述 **静态 CC0 石膏胸像 + 丝绸束带勒压 / 0-Pin 自由落巾** 场景（`scripts/build_torso_interaction_demo.py`）：
@@ -199,6 +215,23 @@ pip install -e ".[solver,meshing]"
     --python scripts/build_torso_interaction_demo.py -- \
     --mode strap_squeeze --output ./torso_strap_55kpa.blend
   ```
+
+---
+
+## 从源码构建
+
+```bash
+git clone https://github.com/sanjiayi314/nedo-character-physics.git
+cd nedo-character-physics
+
+# 构建内置 _bundled_runtime 的独立发布包到 dist/
+python scripts/build_release.py --output-dir dist
+
+# 可选：调用本机 Blender 执行官方 extension validate + build
+python scripts/build_release.py --output-dir dist --blender /path/to/blender
+```
+
+随后通过偏好设置或 `--command extension install-file` 安装 `dist/blender_nedo-0.4.0.zip`。
 
 ---
 
