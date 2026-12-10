@@ -87,27 +87,27 @@ def evaluate_strap_pin_offsets(
     frame_1based: int,
     num_frames: int = 90,
     *,
-    pull_m: float = 0.055,
-    snug_m: float = 0.014,
-    pull_lift_m: float = 0.000,
-    inward_m: float = 0.014,
-    release_fwd_m: float = 0.000,
-    release_out_m: float = 0.003,
-    release_drop_m: float = -0.006,
+    pull_m: float = 0.084,
+    snug_m: float = 0.020,
+    pull_lift_m: float = 0.009,
+    inward_m: float = 0.000,
+    release_fwd_m: float = -0.018,
+    release_out_m: float = 0.000,
+    release_drop_m: float = -0.005,
 ) -> tuple[float, float, float]:
     """Return `(dy_world, dx_inward, dz_world)` in meters for 1-based Blender frame.
 
     Timeline (exact milestones for `num_frames == 90`, scaled proportionally otherwise):
       - `F01`: Exact rest (`0 mm`)
-      - `F02..F06`: Gentle snug take-up (`+snug_m` in `+Y`, slight lift) seating silk tautly on apexes
-      - `F07..F38`: Smooth ease-in-out deep pullback (`+pull_m` in `+Y`, `+pull_lift_m` upward support)
-      - `F39..F50`: Hold peak squeeze (`12 frames` clear compressed silhouette + upper/lower bulge)
-      - `F51..F58`: Rapid smooth ease-in-out release past rest (`-release_fwd_m`, slightly down/out)
-      - `F59..F90`: Hold released slack position for free elastic rebound & silk settle
+      - `F02..F04`: Fast snug take-up (`+snug_m` in `+Y`, gentle upward lift) seating ribbon tautly on apexes
+      - `F05..F38`: Smooth ease-in-out deep pullback (`+pull_m` in `+Y`, `+pull_lift_m` upward balance)
+      - `F39..F50`: Hold peak squeeze (`12 frames` deep horizontal groove + upper/lower bulge)
+      - `F51..F58`: Rapid smooth ease-in-out release back to snug hold (`-release_fwd_m`)
+      - `F59..F90`: Hold snug released position for free elastic rebound & settle without falling off
     """
     n_f = max(30, int(num_frames))
     scale_t = n_f / 90.0
-    f_snug_end = max(3, int(round(6 * scale_t)))
+    f_snug_end = max(3, int(round(4 * scale_t)))
     f_pull_end = max(f_snug_end + 4, int(round(38 * scale_t)))
     f_hold_end = max(f_pull_end + 2, int(round(50 * scale_t)))
     f_rel_end = max(f_hold_end + 3, int(round(58 * scale_t)))
@@ -237,79 +237,90 @@ def _create_atelier_materials() -> dict[str, bpy.types.Material]:
     nt_pl.links.new(bsdf_pl.outputs["BSDF"], out_pl.inputs["Surface"])
     mats["plinth"] = mat_plinth
 
-    # 3. Demo A Silk Compression Bandeau: Deep Royal Crimson-Burgundy Jacquard Silk
-    #    with crisp woven antique gold grid (`~2.2 cm` square grid cells on metric UV)
-    #    so every millimeter of tightening stretch, sliding, and release ripple pops!
-    mat_strap = bpy.data.materials.new("Mat_Strap_Crimson_Silk")
+    # 3. Demo A Fine-Woven Narrow Compression Ribbon: Deep Burgundy Grosgrain Webbing
+    #    with fine micro-rib weave texture and subtle satin sheen — razor-sharp dark wine
+    #    contrast against warm matte alabaster plaster so upper/lower flesh bulge pops!
+    mat_strap = bpy.data.materials.new("Mat_Strap_Burgundy_Ribbon")
     nt_d = _get_or_init_node_tree(mat_strap)
     nt_d.nodes.clear()
     out_d = nt_d.nodes.new("ShaderNodeOutputMaterial")
     bsdf_d = nt_d.nodes.new("ShaderNodeBsdfPrincipled")
 
     tc_d = nt_d.nodes.new("ShaderNodeTexCoord")
-    sep_d = nt_d.nodes.new("ShaderNodeSeparateXYZ")
-    nt_d.links.new(tc_d.outputs["UV"], sep_d.inputs["Vector"])
 
-    # Strap UV has `u` scaled in units of `band_height_m` (`0.074 m`)
-    # -> `freq = 3.5` on BOTH U and V produces crisp `2.1 cm x 2.1 cm` square woven gold grid cells!
-    stripe_u = _make_grid_stripe_node(nt_d, sep_d.outputs["X"], freq=3.5, width_frac=0.105)
-    stripe_v = _make_grid_stripe_node(nt_d, sep_d.outputs["Y"], freq=3.5, width_frac=0.105)
+    wave_rib = nt_d.nodes.new("ShaderNodeTexWave")
+    wave_rib.wave_type = "BANDS"
+    wave_rib.bands_direction = "X"
+    wave_rib.inputs["Scale"].default_value = 46.0
+    wave_rib.inputs["Distortion"].default_value = 0.35
+    wave_rib.inputs["Detail"].default_value = 1.5
+    nt_d.links.new(tc_d.outputs["UV"], wave_rib.inputs["Vector"])
 
-    grid_max = nt_d.nodes.new("ShaderNodeMath")
-    grid_max.operation = "MAXIMUM"
-    nt_d.links.new(stripe_u, grid_max.inputs[0])
-    nt_d.links.new(stripe_v, grid_max.inputs[1])
+    wave_warp = nt_d.nodes.new("ShaderNodeTexWave")
+    wave_warp.wave_type = "BANDS"
+    wave_warp.bands_direction = "Y"
+    wave_warp.inputs["Scale"].default_value = 22.0
+    nt_d.links.new(tc_d.outputs["UV"], wave_warp.inputs["Vector"])
 
-    wave_twill = nt_d.nodes.new("ShaderNodeTexWave")
-    wave_twill.wave_type = "BANDS"
-    wave_twill.bands_direction = "DIAGONAL"
-    wave_twill.inputs["Scale"].default_value = 34.0
-    nt_d.links.new(tc_d.outputs["UV"], wave_twill.inputs["Vector"])
+    mix_weave = nt_d.nodes.new("ShaderNodeMath")
+    mix_weave.operation = "MULTIPLY_ADD"
+    mix_weave.inputs[1].default_value = 0.72
+    nt_d.links.new(wave_rib.outputs["Fac"], mix_weave.inputs[0])
+    mul_warp = nt_d.nodes.new("ShaderNodeMath")
+    mul_warp.operation = "MULTIPLY"
+    mul_warp.inputs[1].default_value = 0.28
+    nt_d.links.new(wave_warp.outputs["Fac"], mul_warp.inputs[0])
+    nt_d.links.new(mul_warp.outputs["Value"], mix_weave.inputs[2])
 
     mix_silk_base = nt_d.nodes.new("ShaderNodeMix")
     mix_silk_base.data_type = "RGBA"
-    mix_silk_base.inputs[6].default_value = (0.140, 0.009, 0.022, 1.0)  # deep royal crimson
-    mix_silk_base.inputs[7].default_value = (0.245, 0.020, 0.040, 1.0)  # woven silk sheen thread
-    nt_d.links.new(wave_twill.outputs["Fac"], mix_silk_base.inputs["Factor"])
-
-    mix_gold_grid = nt_d.nodes.new("ShaderNodeMix")
-    mix_gold_grid.data_type = "RGBA"
-    mix_gold_grid.inputs[7].default_value = (0.86, 0.65, 0.25, 1.0)  # crisp woven gold grid
-    nt_d.links.new(mix_silk_base.outputs[2], mix_gold_grid.inputs[6])
-    nt_d.links.new(grid_max.outputs["Value"], mix_gold_grid.inputs["Factor"])
+    mix_silk_base.inputs[6].default_value = (0.042, 0.0022, 0.0075, 1.0)  # true deep wine burgundy core
+    mix_silk_base.inputs[7].default_value = (0.092, 0.0060, 0.0165, 1.0)  # fine woven grosgrain rib
+    nt_d.links.new(mix_weave.outputs["Value"], mix_silk_base.inputs["Factor"])
 
     lw_d = nt_d.nodes.new("ShaderNodeLayerWeight")
-    lw_d.inputs["Blend"].default_value = 0.28
+    lw_d.inputs["Blend"].default_value = 0.24
     mul_fd = nt_d.nodes.new("ShaderNodeMath")
     mul_fd.operation = "MULTIPLY"
-    mul_fd.inputs[1].default_value = 0.24
+    mul_fd.inputs[1].default_value = 0.18
     nt_d.links.new(lw_d.outputs["Facing"], mul_fd.inputs[0])
     mix_fres_d = nt_d.nodes.new("ShaderNodeMix")
     mix_fres_d.data_type = "RGBA"
-    mix_fres_d.inputs[7].default_value = (0.48, 0.10, 0.14, 1.0)
-    nt_d.links.new(mix_gold_grid.outputs[2], mix_fres_d.inputs[6])
+    mix_fres_d.inputs[7].default_value = (0.165, 0.015, 0.032, 1.0)
+    nt_d.links.new(mix_silk_base.outputs[2], mix_fres_d.inputs[6])
     nt_d.links.new(mul_fd.outputs["Value"], mix_fres_d.inputs["Factor"])
     nt_d.links.new(mix_fres_d.outputs[2], bsdf_d.inputs["Base Color"])
 
-    mul_met_d = nt_d.nodes.new("ShaderNodeMath")
-    mul_met_d.operation = "MULTIPLY"
-    mul_met_d.inputs[1].default_value = 0.60
-    nt_d.links.new(grid_max.outputs["Value"], mul_met_d.inputs[0])
-    nt_d.links.new(mul_met_d.outputs["Value"], bsdf_d.inputs["Metallic"])
-
-    _set_input_if_present(bsdf_d, "Roughness", 0.38)
-    _set_input_if_present(bsdf_d, ("Specular IOR Level", "Specular"), 0.38)
-    _set_input_if_present(bsdf_d, ("Sheen Weight", "Sheen"), 0.38)
-    _set_input_if_present(bsdf_d, "Sheen Roughness", 0.36)
-    _set_input_if_present(bsdf_d, "Sheen Tint", (0.88, 0.48, 0.40, 1.0))
+    _set_input_if_present(bsdf_d, "Metallic", 0.0)
+    _set_input_if_present(bsdf_d, "Roughness", 0.46)
+    _set_input_if_present(bsdf_d, ("Specular IOR Level", "Specular"), 0.30)
+    _set_input_if_present(bsdf_d, ("Sheen Weight", "Sheen"), 0.28)
+    _set_input_if_present(bsdf_d, "Sheen Roughness", 0.38)
+    _set_input_if_present(bsdf_d, "Sheen Tint", (0.42, 0.08, 0.14, 1.0))
 
     bump_d = nt_d.nodes.new("ShaderNodeBump")
-    bump_d.inputs["Strength"].default_value = 0.15
-    bump_d.inputs["Distance"].default_value = 0.002
-    nt_d.links.new(grid_max.outputs["Value"], bump_d.inputs["Height"])
+    bump_d.inputs["Strength"].default_value = 0.24
+    bump_d.inputs["Distance"].default_value = 0.0012
+    nt_d.links.new(mix_weave.outputs["Value"], bump_d.inputs["Height"])
     nt_d.links.new(bump_d.outputs["Normal"], bsdf_d.inputs["Normal"])
     nt_d.links.new(bsdf_d.outputs["BSDF"], out_d.inputs["Surface"])
     mats["strap_silk"] = mat_strap
+
+    # 3b. Deep Dark-Wine Woven Selvedge Trim (crisp top/bottom ribbon border against alabaster)
+    mat_selvedge = bpy.data.materials.new("Mat_Burgundy_Selvedge")
+    nt_sv = _get_or_init_node_tree(mat_selvedge)
+    nt_sv.nodes.clear()
+    out_sv = nt_sv.nodes.new("ShaderNodeOutputMaterial")
+    bsdf_sv = nt_sv.nodes.new("ShaderNodeBsdfPrincipled")
+    _set_input_if_present(bsdf_sv, "Base Color", (0.024, 0.0012, 0.0045, 1.0))
+    _set_input_if_present(bsdf_sv, "Metallic", 0.0)
+    _set_input_if_present(bsdf_sv, "Roughness", 0.40)
+    _set_input_if_present(bsdf_sv, ("Specular IOR Level", "Specular"), 0.32)
+    _set_input_if_present(bsdf_sv, ("Sheen Weight", "Sheen"), 0.30)
+    _set_input_if_present(bsdf_sv, "Sheen Roughness", 0.36)
+    _set_input_if_present(bsdf_sv, "Sheen Tint", (0.36, 0.06, 0.12, 1.0))
+    nt_sv.links.new(bsdf_sv.outputs["BSDF"], out_sv.inputs["Surface"])
+    mats["strap_trim"] = mat_selvedge
 
     # 4. Warm Satin Gold Piping Trim (for bandeau top/bottom piping & scarf border)
     mat_gold = bpy.data.materials.new("Mat_Satin_Gold_Trim")
@@ -869,15 +880,15 @@ def _build_silk_compression_strap(
     landmarks: dict[str, list[float]],
     *,
     num_frames: int = 90,
-    band_height_m: float = 0.074,
-    band_z_offset_m: float = -0.003,
-    tail_z_lift_m: float = 0.006,
-    tail_height_m: float = 0.044,
-    n_u_wrap: int = 42,
-    n_u_tail: int = 9,
-    n_v: int = 18,
-    rest_skin_ease_m: float = 0.0052,
-    pull_cm: float = 5.5,
+    band_height_m: float = 0.026,
+    band_z_offset_m: float = 0.0005,
+    tail_z_lift_m: float = 0.007,
+    tail_height_m: float = 0.020,
+    n_u_wrap: int = 48,
+    n_u_tail: int = 16,
+    n_v: int = 10,
+    rest_skin_ease_m: float = 0.0042,
+    pull_cm: float = 8.4,
 ) -> tuple[bpy.types.Object, bpy.types.Object]:
     """Build skin-hugging crimson-gold silk compression bandeau + kinematic rear-pin rig.
 
@@ -907,8 +918,8 @@ def _build_silk_compression_strap(
 
     n_u_total = int(n_u_wrap) + 2 * int(n_u_tail)
     n_v_i = int(n_v)
-    phi_wrap_max = 1.85  # wraps cleanly around front bust & lateral ribcage with minimal Capstan drag!
-    tail_length_m = 0.062  # rear tie tails extend smoothly backward (+Y) clear of back proxy!
+    phi_wrap_max = 1.30  # hugs front bust only, then exits straight back clear of side ribcage (0% Capstan drag!)
+    tail_length_m = 0.165  # rear tie tails extend straight backward (+Y) clear of lateral ribcage & back!
 
     # Precompute rear-lateral anchor points at `phi = +/- phi_wrap_max` for each vertical row
     grid = np.zeros((n_v_i + 1, n_u_total + 1, 3), dtype=np.float64)
@@ -1005,8 +1016,8 @@ def _build_silk_compression_strap(
         junc_mid_y = float(np.mean(junc_pts[:, 1]))
         # Aim rear tie end at `x_end = side_sign * 0.095` (slight smooth curve behind shoulder blade)
         # and `y_end = max(junc_mid_y + tail_length_m, 0.145)` so it is >50 mm behind back surface!
-        x_end = side_sign * 0.095
-        y_end = max(junc_mid_y + tail_length_m, 0.148)
+        x_end = side_sign * max(abs(junc_mid_x) + 0.010, 0.152)
+        y_end = max(junc_mid_y + tail_length_m, 0.155)
 
         # Tangent from previous wrap column for C1-smooth exit off the lateral back
         prev_iu = junc_iu - dir_step
@@ -1570,7 +1581,11 @@ def build_torso_interaction_scene(
     cloth_density: float | None = None,
     stretch_scale: float | None = None,
     bending_ke: float | None = None,
-    pull_cm: float = 5.5,
+    pull_cm: float = 8.4,
+    band_height_cm: float = 2.6,
+    band_z_offset_mm: float = 0.5,
+    recess_mm: float | None = None,
+    contact_radius_mm: float | None = None,
     clearance_gap_mm: float | None = None,
     substeps: int | None = None,
     iterations: int | None = None,
@@ -1578,7 +1593,7 @@ def build_torso_interaction_scene(
     bust_sculpt_cm: float = 2.8,
     run_nedo_setup: bool = True,
 ) -> dict[str, object]:
-    """Build static CC0 sculpted plaster torso + Demo A (Strap) or Demo C (Scarf Drop) scene."""
+    """Build static CC0 sculpted plaster torso + Demo A (Narrow Burgundy Ribbon) or Demo C (Scarf Drop) scene."""
     if mode not in VALID_MODES:
         raise ValueError(f"Unsupported mode {mode!r}; expected one of {VALID_MODES}.")
 
@@ -1588,17 +1603,19 @@ def build_torso_interaction_scene(
     # Mode defaults aligned 100% with the approved physical interaction spec
     if is_strap:
         n_frames = 90 if frames is None else int(frames)
-        kpa = 0.0 if is_rigid else (5.5 if young_kpa is None else float(young_kpa))
-        nu = 0.43 if poisson is None else float(poisson)
-        s_dens = 960.0 if soft_density is None else float(soft_density)
-        fric = 0.24 if friction is None else float(friction)
-        c_dens = 0.14 if cloth_density is None else float(cloth_density)
-        c_stretch = 75.0 if stretch_scale is None else float(stretch_scale)
-        c_bend = 4.0e-5 if bending_ke is None else float(bending_ke)
+        kpa = 0.0 if is_rigid else (7.5 if young_kpa is None else float(young_kpa))
+        nu = 0.475 if poisson is None else float(poisson)
+        s_dens = 420.0 if soft_density is None else float(soft_density)
+        fric = 0.64 if friction is None else float(friction)
+        c_dens = 0.12 if cloth_density is None else float(cloth_density)
+        c_stretch = 420.0 if stretch_scale is None else float(stretch_scale)
+        c_bend = 6.0e-5 if bending_ke is None else float(bending_ke)
         n_sub = 8 if substeps is None else int(substeps)
         n_iter = 60 if iterations is None else int(iterations)
         pr_sec = 0.0 if pre_roll is None else float(pre_roll)
-        clr_mm = 3.5 if clearance_gap_mm is None else float(clearance_gap_mm)
+        clr_mm = 4.0 if clearance_gap_mm is None else float(clearance_gap_mm)
+        rec_m = (0.030 if recess_mm is None else float(recess_mm) / 1000.0)
+        cr_m = (0.0045 if contact_radius_mm is None else float(contact_radius_mm) / 1000.0)
     else:
         n_frames = 105 if frames is None else int(frames)
         kpa = 0.0 if is_rigid else (5.5 if young_kpa is None else float(young_kpa))
@@ -1612,6 +1629,8 @@ def build_torso_interaction_scene(
         n_iter = 60 if iterations is None else int(iterations)
         pr_sec = 0.0 if pre_roll is None else float(pre_roll)
         clr_mm = 2.5 if clearance_gap_mm is None else float(clearance_gap_mm)
+        rec_m = (0.024 if recess_mm is None else float(recess_mm) / 1000.0)
+        cr_m = (0.0025 if contact_radius_mm is None else float(contact_radius_mm) / 1000.0)
 
     resolved_bundle = resolve_cc0_bundle_blend(bundle_blend, download=False)
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -1643,16 +1662,20 @@ def build_torso_interaction_scene(
     # 2. Build mode-specific cloth (Demo A Silk Bandeau or Demo C 0-Pin Weighted Silk Scarf)
     pin_rig: bpy.types.Object | None = None
     if is_strap:
+        band_h_m = float(band_height_cm) / 100.0
         cloth_obj, pin_rig = _build_silk_compression_strap(
             context,
             body_obj,
             char_col,
             landmarks,
             num_frames=n_frames,
+            band_height_m=band_h_m,
+            band_z_offset_m=float(band_z_offset_mm) / 1000.0,
+            tail_height_m=max(0.018, band_h_m * 0.74),
             pull_cm=pull_cm,
         )
         cloth_obj.data.materials.append(mats["strap_silk"])
-        cloth_obj.data.materials.append(mats["gold_trim"])
+        cloth_obj.data.materials.append(mats["strap_trim"])
         pin_idx = cloth_obj.vertex_groups["Pin"].index
         pin_verts = sum(
             1 for v in cloth_obj.data.vertices if any(g.group == pin_idx and g.weight > 0.0 for g in v.groups)
@@ -1712,17 +1735,17 @@ def build_torso_interaction_scene(
         settings.frame_end = n_frames
         settings.proxy_voxel_size = 0.0080
         settings.auto_cage_voxel_size = 0.0065
-        settings.recess_depth = 0.016 if is_strap else 0.024
+        settings.recess_depth = rec_m
         settings.global_friction = fric
         settings.global_poisson = nu
         settings.substeps = n_sub
         settings.iterations = n_iter
         settings.pre_roll_seconds = pr_sec
         if is_strap:
-            # Clean 4.2 mm body / 4.2 mm cloth contact radii prevent high-tension silk
-            # from ever visually clipping the rigid proxy or soft-rim blend transition.
-            settings.body_contact_radius = 0.0042
-            settings.cloth_contact_radius = 0.0042
+            # Tight 2.4 mm contact radii let the narrow burgundy ribbon visually bite
+            # right into the mid-bust flesh groove with crisp upper & lower bulge.
+            settings.body_contact_radius = cr_m
+            settings.cloth_contact_radius = cr_m
 
         api_res = nedo.api.setup_character(
             body_name=body_obj.name,
@@ -1738,11 +1761,26 @@ def build_torso_interaction_scene(
             context=context,
         )
 
-        # Configure soft-body volumetric density explicitly (960 kg/m^3)
+        # Configure soft-body volumetric density explicitly and ensure interior breast
+        # vertices inside the solved tet cage are not artificially damped at lateral rim.
         for s_item in settings.soft_items:
             s_item.density = s_dens
             s_item.young_modulus_kpa = kpa
             s_item.young_modulus = kpa * 1000.0
+            if is_strap and s_item.target_vgroup and s_item.target_vgroup in body_obj.vertex_groups:
+                src_name = "breast_l" if s_item.target_vgroup.endswith("_L") else ("breast_r" if s_item.target_vgroup.endswith("_R") else "")
+                if src_name and src_name in body_obj.vertex_groups:
+                    dst_vg = body_obj.vertex_groups[s_item.target_vgroup]
+                    src_vg = body_obj.vertex_groups[src_name]
+                    for v in body_obj.data.vertices:
+                        cw = sw = 0.0
+                        for g in v.groups:
+                            if g.group == dst_vg.index:
+                                cw = g.weight
+                            elif g.group == src_vg.index:
+                                sw = g.weight
+                        if cw > 0.0 and sw > 0.0:
+                            dst_vg.add([v.index], min(1.0, max(cw, sw)), "REPLACE")
 
         # Configure cloth physics parameters cleanly (preserving Pin or 0-pin!)
         if len(settings.cloth_items) > 0:
@@ -1994,7 +2032,11 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--cloth-density", type=float, default=None)
     parser.add_argument("--stretch-scale", type=float, default=None)
     parser.add_argument("--bending-ke", type=float, default=None)
-    parser.add_argument("--pull-cm", type=float, default=5.5)
+    parser.add_argument("--pull-cm", type=float, default=8.4)
+    parser.add_argument("--band-height-cm", type=float, default=2.6)
+    parser.add_argument("--band-z-offset-mm", type=float, default=0.5)
+    parser.add_argument("--recess-mm", type=float, default=None)
+    parser.add_argument("--contact-radius-mm", type=float, default=None)
     parser.add_argument("--clearance-gap-mm", type=float, default=None)
     parser.add_argument("--substeps", type=int, default=None)
     parser.add_argument("--iterations", type=int, default=None)
@@ -2022,6 +2064,10 @@ def main(argv: list[str] | None = None) -> int:
         stretch_scale=args.stretch_scale,
         bending_ke=args.bending_ke,
         pull_cm=args.pull_cm,
+        band_height_cm=args.band_height_cm,
+        band_z_offset_mm=args.band_z_offset_mm,
+        recess_mm=args.recess_mm,
+        contact_radius_mm=args.contact_radius_mm,
         clearance_gap_mm=args.clearance_gap_mm,
         substeps=args.substeps,
         iterations=args.iterations,

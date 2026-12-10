@@ -808,7 +808,7 @@ def render_strap_squeeze_dual_gif(
     panel_w: int = 384,
     panel_h: int = 460,
     stride: int = 2,
-    max_frame: int = 63,
+    max_frame: int = 73,
     samples: int = 28,
     audit_summary: dict[str, object] | None = None,
 ) -> dict[str, object]:
@@ -822,6 +822,11 @@ def render_strap_squeeze_dual_gif(
     cam_target = info["cam_target"]
     f_start = int(settings.frame_start)
     f_end_all = int(settings.frame_end)
+    soft_kpa = (
+        float(settings.soft_items[0].young_modulus_kpa)
+        if len(settings.soft_items) > 0
+        else 4.5
+    )
     strap_phases = (audit_summary or {}).get("strap_phases", {})
     peak_sq_f = int(strap_phases.get("peak_squeeze_frame", 48))
     rebound_f = int(strap_phases.get("release_rebound_frame", 55))
@@ -839,14 +844,14 @@ def render_strap_squeeze_dual_gif(
 
     def _strap_phase(f: int) -> tuple[str, str, tuple[float, float, float]]:
         if f <= 5:
-            return "STAGE 1: SNUG REST HOLD", "0MM PULL  SKIN-HUGGING SILK", (0.55, 0.76, 0.94)
+            return "STAGE 1: SNUG REST HOLD", "0MM PULL  NARROW WOVEN RIBBON", (0.55, 0.76, 0.94)
         if f < max(8, peak_sq_f - 3):
-            return "STAGE 2: REAR-PIN PULLBACK", "CLOTH->SOFT COMPRESSION", (1.00, 0.48, 0.34)
-        if f <= peak_sq_f + 1:
-            return "STAGE 3: PEAK CINCH + BULGE", "DEEP INDENT + UPPER BULGE", (0.98, 0.68, 0.28)
-        if f <= rebound_f + 1:
+            return "STAGE 2: RIBBON CINCHING", "CLOTH->SOFT DEEP PINCH", (1.00, 0.48, 0.34)
+        if f <= max(peak_sq_f + 4, 50):
+            return "STAGE 3: DEEP GROOVE + BULGE", "UPPER & LOWER TISSUE BULGE", (0.98, 0.68, 0.28)
+        if f <= rebound_f + 2:
             return "STAGE 4: ELASTIC SNAP-BACK", "TENSION RELEASE  RAPID REBOUND", (0.28, 0.88, 0.74)
-        return "STAGE 5: FREE ELASTIC REBOUND", "DAMPED JELLY OSCILLATION", (0.44, 0.82, 1.00)
+        return "STAGE 5: FREE ELASTIC REBOUND", "DAMPED SOFT-TISSUE SETTLE", (0.44, 0.82, 1.00)
 
     with tempfile.TemporaryDirectory(prefix="nedo_strap_gif_") as tmp_s:
         tmp_d = Path(tmp_s)
@@ -906,7 +911,7 @@ def render_strap_squeeze_dual_gif(
             right_p = _stamp_panel_caption(
                 raw_r,
                 "PURE SIDE PROFILE",
-                f"5.5KPA SOFT  MAX={float(rf.get('soft_max_mm', 0.0)):4.1f}MM  0 FORCE",
+                f"{soft_kpa:.1f}KPA SOFT  MAX={float(rf.get('soft_max_mm', 0.0)):4.1f}MM  0 FORCE",
                 accent_rgb=(0.98, 0.74, 0.30),
             )
 
@@ -1146,14 +1151,19 @@ def render_4panel_torso_pipeline(
                 for m in ms:
                     o.data.materials.append(m)
 
-        # Shared side-3/4 close-up camera for Panels 2 & 3 so indentation vs rebound compare 1:1!
+        # Shared pure-side-leaning close-up camera for Panels 2 & 3 so groove + upper/lower bulge compare 1:1!
         sp = strap_audit.get("strap_phases", {})
         sq_f = int(sp.get("peak_squeeze_frame", 47))
         reb_f = int(sp.get("release_rebound_frame", 64))
+        strap_kpa = (
+            float(scene.nedo_settings.soft_items[0].young_modulus_kpa)
+            if len(scene.nedo_settings.soft_items) > 0
+            else 7.5
+        )
 
-        cam_target.location = Vector((0.0, -0.095, 1.165))
-        cam_obj.location = Vector((1.24, -0.52, 1.19))
-        cam_obj.data.lens = 78.0
+        cam_target.location = Vector((0.0, -0.10, 1.168))
+        cam_obj.location = Vector((1.34, -0.26, 1.185))
+        cam_obj.data.lens = 82.0
         context.view_layer.update()
         sil_strap = _extract_rest_bust_silhouette_px(context, body_obj, cam_obj, panel_w, panel_h)
 
@@ -1211,22 +1221,27 @@ def render_4panel_torso_pipeline(
             f"OUT=0MM  CONTACT GAP={rest_gap:.1f}MM  PEN=0",
             accent_rgb=(0.24, 0.84, 1.0),
         )
+        drop_kpa = (
+            float(scene.nedo_settings.soft_items[0].young_modulus_kpa)
+            if len(scene.nedo_settings.soft_items) > 0
+            else 6.0
+        )
         p2 = _stamp_panel_caption(
             p2_raw,
-            "2. STRAP CINCH INDENT",
-            f"5.5KPA  INDENT=-{sq_in:.1f}MM  MAX={sp.get('peak_squeeze_soft_max_mm', 0.0):.1f}MM",
+            "2. RIBBON PINCH & BULGE",
+            f"{strap_kpa:.1f}KPA  INDENT=-{sq_in:.1f}MM  MAX={sp.get('peak_squeeze_soft_max_mm', 0.0):.1f}MM",
             accent_rgb=(1.0, 0.48, 0.34),
         )
         p3 = _stamp_panel_caption(
             p3_raw,
-            "3. STRAP RELEASE REBOUND",
+            "3. RELEASE ELASTIC REBOUND",
             f"ELASTIC SWING={reb_swing:.1f}MM  0 EXTERNAL FORCE",
             accent_rgb=(0.34, 0.90, 0.72),
         )
         p4 = _stamp_panel_caption(
             p4_raw,
             "4. 0-PIN SCARF DROP (SOFT)",
-            f"5.5KPA  INDENT=-{imp_mag:.1f}MM  MAX={dp.get('impact_soft_max_mm', 0.0):.1f}MM",
+            f"{drop_kpa:.1f}KPA  INDENT=-{imp_mag:.1f}MM  MAX={dp.get('impact_soft_max_mm', 0.0):.1f}MM",
             accent_rgb=(0.98, 0.82, 0.34),
         )
         panels = [p1, p2, p3, p4]
@@ -1307,10 +1322,10 @@ def render_3panel_stiffness_comparison(
                 + float((w_sol[apex_r_i, 1] - w_rest[apex_r_i, 1]) * 1000.0)
             )
 
-            # Tight 68-deg side-3/4 close-up so BOTH silk band & bust profile contour read crisply!
-            cam_target.location = Vector((0.0, -0.095, 1.165))
-            cam_obj.location = Vector((1.24, -0.52, 1.19))
-            cam_obj.data.lens = 78.0
+            # Tight near-pure side profile close-up so BOTH narrow ribbon groove & upper/lower bulge pop!
+            cam_target.location = Vector((0.0, -0.10, 1.168))
+            cam_obj.location = Vector((1.34, -0.26, 1.185))
+            cam_obj.data.lens = 82.0
             context.view_layer.update()
             sil_px = _extract_rest_bust_silhouette_px(context, body_obj, cam_obj, panel_w, panel_h)
             raw = _render_panel_png(scene, tmp_d / f"s_{idx}.png", width=panel_w, height=panel_h, samples=samples)
@@ -1370,6 +1385,14 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--artifact-dir", type=str, default="")
     p.add_argument("--stiffness-frame", type=int, default=0, help="Override frame for stiffness_comparison (0 = auto peak squeeze).")
     p.add_argument("--drop-max-frame", type=int, default=0, help="Override final frame for Demo C split-screen GIF (0 = auto).")
+    p.add_argument("--skip-drop-gif", action="store_true", help="Do not overwrite existing docs/images/demo_cloth_drop.gif.")
+    p.add_argument("--strap-job-id", type=str, default="torso_strap_75kpa", help="Primary soft strap job id.")
+    p.add_argument("--strap-firm-id", type=str, default="torso_strap_22kpa", help="Firm strap comparison job id.")
+    p.add_argument("--strap-soft-label", type=str, default="", help="Override Panel 2 label in stiffness_comparison.")
+    p.add_argument("--strap-firm-label", type=str, default="", help="Override Panel 3 label in stiffness_comparison.")
+    p.add_argument("--drop-blend", type=str, default="", help="Optional external blend path for Panel 4 scarf drop.")
+    p.add_argument("--drop-outbox", type=str, default="", help="Optional external outbox dir for Panel 4 scarf drop.")
+    p.add_argument("--only-audit-job", type=str, default="", help="Audit a single strap job id + QA sheet and exit.")
     p.add_argument("--samples", type=int, default=36)
     p.add_argument("--gif-samples", type=int, default=24)
     p.add_argument("--gif-stride", type=int, default=2)
@@ -1387,13 +1410,32 @@ def main(argv: list[str] | None = None) -> int:
     docs_img = Path(args.docs_images).resolve()
     art_dir = Path(args.artifact_dir).resolve() if args.artifact_dir.strip() else None
 
+    strap_soft_id = args.strap_job_id.strip() or "torso_strap_75kpa"
+    strap_firm_id = args.strap_firm_id.strip() or "torso_strap_22kpa"
+    if args.only_audit_job.strip():
+        jid = args.only_audit_job.strip()
+        bp = scenes / f"{jid}.blend"
+        pd = outbox / jid
+        if not bp.is_file() or not pd.is_dir():
+            raise FileNotFoundError(f"Missing solved job inputs for {jid}: blend={bp}, outbox={pd}")
+        sheet_p = qa_dir / f"qa_{jid}.png"
+        rep = audit_torso_job(jid, bp, pd, job_kind="strap", contact_sheet_out=sheet_p)
+        (qa_dir / f"audit_{jid}.json").write_text(json.dumps(rep, indent=2, ensure_ascii=False), encoding="utf-8")
+        compact_one = {k: v for k, v in rep.items() if k != "per_frame"}
+        print("TORSO_AUDIT_SUMMARY_JSON:" + json.dumps({jid: compact_one}, indent=2, ensure_ascii=False), flush=True)
+        return 0
+
+    drop_soft_bp = Path(args.drop_blend).resolve() if args.drop_blend.strip() else (scenes / "torso_scarf_drop_soft55.blend")
+    drop_soft_pd = Path(args.drop_outbox).resolve() if args.drop_outbox.strip() else (outbox / "torso_scarf_drop_soft55")
+
     job_defs = {
-        "torso_strap_55kpa": (scenes / "torso_strap_55kpa.blend", outbox / "torso_strap_55kpa", "strap"),
+        strap_soft_id: (scenes / f"{strap_soft_id}.blend", outbox / strap_soft_id, "strap"),
         "torso_strap_rigid": (scenes / "torso_strap_rigid.blend", outbox / "torso_strap_rigid", "strap"),
-        "torso_strap_18kpa": (scenes / "torso_strap_18kpa.blend", outbox / "torso_strap_18kpa", "strap"),
-        "torso_scarf_drop_rigid": (scenes / "torso_scarf_drop_rigid.blend", outbox / "torso_scarf_drop_rigid", "scarf_drop"),
-        "torso_scarf_drop_soft55": (scenes / "torso_scarf_drop_soft55.blend", outbox / "torso_scarf_drop_soft55", "scarf_drop"),
+        strap_firm_id: (scenes / f"{strap_firm_id}.blend", outbox / strap_firm_id, "strap"),
+        "torso_scarf_drop_soft55": (drop_soft_bp, drop_soft_pd, "scarf_drop"),
     }
+    if not args.skip_drop_gif:
+        job_defs["torso_scarf_drop_rigid"] = (scenes / "torso_scarf_drop_rigid.blend", outbox / "torso_scarf_drop_rigid", "scarf_drop")
 
     audit_path = qa_dir / "torso_audit_report.json"
     audits: dict[str, dict[str, object]] = {}
@@ -1402,7 +1444,7 @@ def main(argv: list[str] | None = None) -> int:
         for jid, (bp, pd, jkind) in job_defs.items():
             if not bp.is_file() or not pd.is_dir():
                 raise FileNotFoundError(f"Missing solved job inputs for {jid}: blend={bp}, outbox={pd}")
-            sheet_p = qa_dir / f"qa_{jid}.png" if jid in ("torso_strap_55kpa", "torso_scarf_drop_soft55") else None
+            sheet_p = qa_dir / f"qa_{jid}.png" if jid in (strap_soft_id, "torso_scarf_drop_soft55") else None
             audits[jid] = audit_torso_job(jid, bp, pd, job_kind=jkind, contact_sheet_out=sheet_p)
         audit_path.write_text(json.dumps(audits, indent=2, ensure_ascii=False), encoding="utf-8")
         compact = {
@@ -1420,7 +1462,7 @@ def main(argv: list[str] | None = None) -> int:
         render_summary: dict[str, object] = {}
 
         # 1. Demo A GIF: `demo_strap_squeeze.gif` (+ synced `showcase_motion.gif` + artifact copies!)
-        strap55_bp, strap55_pd, _ = job_defs["torso_strap_55kpa"]
+        strap55_bp, strap55_pd, _ = job_defs[strap_soft_id]
         strap_copies = (
             [docs_img / "showcase_motion.gif"]
             + _copies("demo_strap_squeeze.gif")
@@ -1433,24 +1475,24 @@ def main(argv: list[str] | None = None) -> int:
             copy_paths=strap_copies,
             stride=args.gif_stride,
             samples=args.gif_samples,
-            audit_summary=audits["torso_strap_55kpa"],
+            audit_summary=audits[strap_soft_id],
         )
 
-        # 2. Demo C Split-Screen GIF: `demo_cloth_drop.gif` (RIGID vs NEDO SOFT+CLOTH!)
-        drop_rig_bp, drop_rig_pd, _ = job_defs["torso_scarf_drop_rigid"]
-        drop_soft_bp, drop_soft_pd, _ = job_defs["torso_scarf_drop_soft55"]
-        render_summary["demo_cloth_drop"] = render_scarf_drop_split_gif(
-            drop_rig_bp,
-            drop_rig_pd,
-            drop_soft_bp,
-            drop_soft_pd,
-            docs_img / "demo_cloth_drop.gif",
-            copy_paths=_copies("demo_cloth_drop.gif"),
-            stride=1,
-            max_frame=args.drop_max_frame,
-            samples=args.gif_samples,
-            soft_audit=audits["torso_scarf_drop_soft55"],
-        )
+        # 2. Demo C Split-Screen GIF: `demo_cloth_drop.gif` (skipped when preserving existing drop GIF!)
+        if not args.skip_drop_gif:
+            drop_rig_bp, drop_rig_pd, _ = job_defs["torso_scarf_drop_rigid"]
+            render_summary["demo_cloth_drop"] = render_scarf_drop_split_gif(
+                drop_rig_bp,
+                drop_rig_pd,
+                drop_soft_bp,
+                drop_soft_pd,
+                docs_img / "demo_cloth_drop.gif",
+                copy_paths=_copies("demo_cloth_drop.gif"),
+                stride=1,
+                max_frame=args.drop_max_frame,
+                samples=args.gif_samples,
+                soft_audit=audits["torso_scarf_drop_soft55"],
+            )
 
         # 3. 4-Panel Showcase Pipeline PNG
         render_summary["showcase_pipeline"] = render_4panel_torso_pipeline(
@@ -1460,7 +1502,7 @@ def main(argv: list[str] | None = None) -> int:
             drop_soft_pd,
             docs_img / "showcase_pipeline.png",
             copy_paths=_copies("showcase_pipeline.png"),
-            strap_audit=audits["torso_strap_55kpa"],
+            strap_audit=audits[strap_soft_id],
             scarf_audit=audits["torso_scarf_drop_soft55"],
             samples=args.samples,
         )
@@ -1468,13 +1510,15 @@ def main(argv: list[str] | None = None) -> int:
         # 4. 3-Panel Stiffness & Coupling Comparison PNG (identical peak strap cinch frame!)
         stiff_f = int(args.stiffness_frame)
         if stiff_f <= 0:
-            stiff_f = int(audits["torso_strap_55kpa"].get("strap_phases", {}).get("peak_squeeze_frame", 47))
+            stiff_f = int(audits[strap_soft_id].get("strap_phases", {}).get("peak_squeeze_frame", 47))
 
+        soft_label = args.strap_soft_label.strip() or "2. SOFT 7.5 KPA"
+        firm_label = args.strap_firm_label.strip() or "3. FIRM 22.0 KPA"
         render_summary["stiffness_comparison"] = render_3panel_stiffness_comparison(
             [
                 ("1. RIGID (0.0 MM)", job_defs["torso_strap_rigid"][0], job_defs["torso_strap_rigid"][1]),
-                ("2. SOFT 5.5 KPA", job_defs["torso_strap_55kpa"][0], job_defs["torso_strap_55kpa"][1]),
-                ("3. FIRM 18.0 KPA", job_defs["torso_strap_18kpa"][0], job_defs["torso_strap_18kpa"][1]),
+                (soft_label, job_defs[strap_soft_id][0], job_defs[strap_soft_id][1]),
+                (firm_label, job_defs[strap_firm_id][0], job_defs[strap_firm_id][1]),
             ],
             docs_img / "stiffness_comparison.png",
             frame=stiff_f,

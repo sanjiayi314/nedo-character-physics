@@ -21,12 +21,12 @@ A Blender add-on that makes the soft parts of a rigged character (bust, glutes) 
 
 ## Demos
 
-| Silk strap tightens, then lets go | Free silk scarf drops onto a soft bust |
+| Narrow burgundy ribbon bites in, then releases | Free silk scarf drops onto a soft bust |
 | :---: | :---: |
-| ![Silk strap cinch and rebound](docs/images/demo_strap_squeeze.gif) | ![Silk scarf drop on a soft bust](docs/images/demo_cloth_drop.gif) |
-| The strap pulls in, the soft tissue squeezes, then springs back when released. | The scarf lands, presses the soft bust down, slides off, and the bust bounces back. |
+| ![Narrow burgundy ribbon pinch and rebound](docs/images/demo_strap_squeeze.gif) | ![Silk scarf drop on a soft bust](docs/images/demo_cloth_drop.gif) |
+| The narrow ribbon pulls in, digs a deep horizontal groove with soft upper & lower tissue bulge, then springs back on release. | The scarf lands, presses the soft bust down, slides off, and the bust bounces back. |
 
-All demos are real physics solves on a Google Colab NVIDIA L4 GPU, with no hidden pushing forces. Measured numbers are in [Technical Details](#technical-details).
+All demos are real physics solves on Google Colab NVIDIA GPUs (A100 / L4), with no hidden pushing forces. Measured numbers are in [Technical Details](#technical-details).
 
 ---
 
@@ -119,15 +119,15 @@ Everything below is for readers who want the measured numbers, the internals, or
 
 ### Four-Panel Pipeline Showcase
 
-![NeDO Character Physics Real Colab L4 GPU 4-Panel Showcase](docs/images/showcase_pipeline.png)
+![NeDO Character Physics Real Colab GPU 4-Panel Showcase](docs/images/showcase_pipeline.png)
 
-*4-panel real **Google Colab NVIDIA L4 GPU** pure-physics showcase (`docs/images/showcase_pipeline.png`, `0` invisible external forces, `soft_external_accel=None`, no post-cache `SOLIDIFY`) on a 100% static watertight matte-alabaster plaster torso (`0` skeletal animation) cropped from Blender Studio's **CC0 1.0** `GEO-body_female_realistic` (`scripts/build_torso_interaction_demo.py`, `scripts/render_torso_demos.py`): tight skin-hugging soft cages & recessed proxy, silk strap cinch indentation, elastic snap-back rebound, and 0-pin silk scarf drop.*
+*4-panel real **Google Colab NVIDIA GPU (A100 / L4)** pure-physics showcase (`docs/images/showcase_pipeline.png`, `0` invisible external forces, `soft_external_accel=None`, no post-cache `SOLIDIFY`) on a 100% static watertight matte-alabaster plaster torso (`0` skeletal animation) cropped from Blender Studio's **CC0 1.0** `GEO-body_female_realistic` (`scripts/build_torso_interaction_demo.py`, `scripts/render_torso_demos.py`): tight skin-hugging soft cages & recessed proxy, narrow burgundy woven ribbon pinch & upper/lower tissue bulge, elastic snap-back rebound, and 0-pin silk scarf drop.*
 
-### Real Colab NVIDIA L4 GPU Pure-Physics Coupling Demos (`0` External Forces)
+### Real Colab NVIDIA GPU Pure-Physics Coupling Demos (`0` External Forces)
 
-| Demo A · Pure `Cloth→Soft→Cloth` Skin-Hugging Silk Strap Cinch | Demo B · 0-Pin Free Silk Scarf Drop, Slide-Off & Elastic Rebound (`6.0 kPa`) |
+| Demo A · Pure `Cloth→Soft→Cloth` Narrow Burgundy Ribbon Deep Pinch & Bulge | Demo B · 0-Pin Free Silk Scarf Drop, Slide-Off & Elastic Rebound (`6.0 kPa`) |
 | :---: | :---: |
-| **90f · `5.5 kPa` · `20` rear pins (`98.27%` free) · `0` external force**<br>Pure kinematic rear-tie pullback (`stretch_scale=75.0`, `bcr=ccr=4.2 mm`) on tight skin-hugging cages: peak cinch (`F26`) drives **`indent = -11.29 mm`** (`max = 24.57 mm`, `RMS = 11.70 mm`, `lower_bulge = 4.21 mm`, `upper_bulge = 0.60 mm`) at **`min_3d_dist = 2.36 mm`** (`front_apex_air_gap_min = 4.80 mm`), followed by **`rebound = 9.56 mm`** (`F29`). **`0`** intersections, **`0.0 mm`** body depth, **`0.0 mm`** pin drift. | **105f · `6.0 kPa` · `0` pins (`100%` free) · `pre_roll=0.0` · `0.33×` slow-mo**<br>Dual-view (**3/4 Drop** \| **Pure Side Profile** with `DASH=REST` contour) of a `44×44` (`1,936`-vert) emerald-gold plaid square silk scarf (`density=0.45`, `friction=0.12`) dropping onto the static matte-alabaster soft plaster bust: impact (`F11`) depresses the domes **`-16.67 mm`** downward & **`+6.29 mm`** inward (`max = 19.45 mm`), glides cleanly across the curves, and clears at `F22` triggering **`+5.64 mm`** upward snap-back & damped oscillation. **`0`** cloth-tet intersections, **`0.0 mm`** body depth. |
+| **90f (GIF `F01–F73`) · `7.5 kPa` (`ν=0.475`) · `12` rear pins (`98.55%` free) · `0` external force**<br>Pure kinematic straight-back pull (`2.6 cm` fine-woven deep burgundy ribbon, `stretch_scale=420`, `friction=0.64`) on tight skin-hugging cages: peak pinch (`F51`) carves a deep horizontal mid-bust groove **`indent = -22.94 mm`** (`max = 34.79 mm`, `RMS = 16.93 mm`) with distinct upper & lower tissue pillowing (**`upper_bulge = +2.11 mm`**, **`lower_bulge = +11.54 mm`**), followed by **`rebound = +19.05 mm`** (`F65`). **`0`** cloth-tet / cloth-cloth intersections, **`0.0 mm`** body depth, **`0.0 mm`** pin drift. | **105f · `6.0 kPa` · `0` pins (`100%` free) · `pre_roll=0.0` · `0.33×` slow-mo**<br>Dual-view (**3/4 Drop** \| **Pure Side Profile** with `DASH=REST` contour) of a `44×44` (`1,936`-vert) emerald-gold plaid square silk scarf (`density=0.45`, `friction=0.12`) dropping onto the static matte-alabaster soft plaster bust: impact (`F11`) depresses the domes **`-16.67 mm`** downward & **`+6.29 mm`** inward (`max = 19.45 mm`), glides cleanly across the curves, and clears at `F22` triggering **`+5.64 mm`** upward snap-back & damped oscillation. **`0`** cloth-tet intersections, **`0.0 mm`** body depth. |
 
 ---
 
@@ -161,19 +161,19 @@ Everything below is for readers who want the measured numbers, the internals, or
   - **Colab Direct (`GPUDOCK_DIRECT`)** (auto-queues `L4,A100,T4`, SHA-256 verification, unconditional `finally:` GPU teardown), **Folder / Drive Sync (`FOLDER_SYNC`)**, and **Local GPU / CPU (`LOCAL_SOLVE`)**.
 - **Single-Zip Standalone Install**: Download `blender_nedo-0.4.0.zip` from GitHub Releases and install directly into Blender 4.2+ / 5.x—`_bundled_runtime/` is embedded, requiring zero repository clone.
 
-### Real Colab NVIDIA L4 GPU Identical-Cinch Stiffness Comparison (`Rigid 0.0 mm` vs `Soft 5.5 kPa: -11.29 mm` vs `Firm 18.0 kPa: -5.87 mm`)
+### Real Colab NVIDIA A100 GPU Identical-Pinch Stiffness Comparison (`Rigid 0.0 mm` vs `Soft 7.5 kPa: -22.8 mm` vs `Firm 22.0 kPa: -11.8 mm`)
 
-![Bounded kPa Stiffness & Rigid-vs-Soft Strap Cinch Comparison on Real Colab NVIDIA L4 GPU](docs/images/stiffness_comparison.png)
+![Bounded kPa Stiffness & Rigid-vs-Soft Narrow Burgundy Ribbon Pinch Comparison on Real Colab NVIDIA A100 GPU](docs/images/stiffness_comparison.png)
 
-*Identical 90-frame kinematic rear-tie silk strap cinch (`F26`, `0` invisible external forces) solved on **Google Colab NVIDIA L4 GPU** across three controlled runs on the static matte-alabaster plaster torso (`0` cloth-tet intersections, `0.0 mm` body depth across all runs):*
+*Identical 90-frame kinematic rear-tie narrow burgundy ribbon pinch (`F50`, `0` invisible external forces) solved on **Google Colab NVIDIA A100 GPU** across three controlled runs on the static matte-alabaster plaster torso (`0` cloth-tet / cloth-cloth intersections, `0.0 mm` body depth across all runs):*
 
-| Run (`90` frames, `F26`, Colab L4 GPU) | Soft Stiffness | Apex Indentation | Soft Max Disp | Soft RMS | Intersections / Body Depth |
+| Run (`90` frames, `F50`, Colab A100 GPU) | Soft Stiffness | Apex Indentation | Soft Max Disp | Soft RMS | Intersections / Body Depth |
 | --- | --- | --- | --- | --- | --- |
-| **`torso_strap_rigid`** (Rigid Body Control) | — *(rigid)* | **`0.00 mm`** | `0.00 mm` | `0.00 mm` | `0` (`min_sd = +1.34 mm`) / `0.0 mm` |
-| **`torso_strap_55kpa`** (Soft Silk Strap Cinch) | `5.5 kPa` | **`-11.29 mm`** | `24.57 mm` | `11.70 mm` | `0` / `0.0 mm` (`min_3d_dist = 2.36 mm`) |
-| **`torso_strap_18kpa`** (Firm Silk Strap Cinch) | `18.0 kPa` | **`-5.87 mm`** | `13.89 mm` | `6.72 mm` | `0` / `0.0 mm` |
+| **`torso_strap_rigid`** (Rigid Body Control) | — *(rigid)* | **`0.00 mm`** | `0.00 mm` | `0.00 mm` | `0` (`min_sd = +1.71 mm`) / `0.0 mm` |
+| **`torso_strap_75kpa`** (Soft Burgundy Ribbon Pinch) | `7.5 kPa` | **`-22.77 mm`** *(peak `F51`: `-22.94 mm`)* | `34.71 mm` | `16.45 mm` | `0` / `0.0 mm` |
+| **`torso_strap_22kpa`** (Firm Burgundy Ribbon Pinch) | `22.0 kPa` | **`-11.83 mm`** | `20.40 mm` | `8.91 mm` | `0` (`min_sd = +2.48 mm`) / `0.0 mm` |
 
-*Under the exact same pure cloth-driven strap tension, tissue indentation scales monotonically with bounded `kPa` stiffness: `Rigid 0.0 mm` < `Firm 18.0 kPa (-5.87 mm)` < `Soft 5.5 kPa (-11.29 mm)`.*
+*Under the exact same pure cloth-driven ribbon tension, groove depth scales monotonically with bounded `kPa` stiffness: `Rigid 0.0 mm` < `Firm 22.0 kPa (-11.83 mm)` < `Soft 7.5 kPa (-22.77 mm)`.*
 
 ---
 
@@ -279,11 +279,11 @@ nedo-character-physics/
 │   └── images/
 │       ├── ui_panel_en.png            # Blender N-Panel walkthrough screenshot (English)
 │       ├── ui_panel_zh.png            # Blender N-Panel walkthrough screenshot (Simplified Chinese)
-│       ├── showcase_pipeline.png      # Real Colab L4 GPU 4-panel tight-cage showcase (static CC0 torso)
-│       ├── demo_strap_squeeze.gif     # Dual-view pure Cloth->Soft->Cloth silk strap cinch & rebound
+│       ├── showcase_pipeline.png      # Real Colab GPU 4-panel tight-cage & ribbon-pinch showcase (CC0 torso)
+│       ├── demo_strap_squeeze.gif     # Dual-view pure Cloth->Soft->Cloth narrow burgundy ribbon deep pinch & rebound
 │       ├── demo_cloth_drop.gif        # Dual-view (3/4 + side profile) 6.0 kPa 0-pin silk scarf drop
 │       ├── showcase_motion.gif        # Synced showcase motion alias of demo_strap_squeeze.gif
-│       └── stiffness_comparison.png   # Real Colab L4 GPU Rigid 0.0 vs Soft 5.5 kPa vs Firm 18.0 kPa
+│       └── stiffness_comparison.png   # Real Colab A100 GPU Rigid 0.0 vs Soft 7.5 kPa vs Firm 22.0 kPa
 ├── demo_interactive/              # Optional standalone Three.js interactive browser playground
 ├── tests/                         # CPU unit tests, bridge tests, headless Blender & Colab GPU tests
 └── .github/workflows/ci.yml       # CI test matrix, extension packaging check & tagged Releases
