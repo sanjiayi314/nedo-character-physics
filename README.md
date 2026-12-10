@@ -1,4 +1,4 @@
-# NeDO Character Physics (`nedo-character-physics` v0.4.0)
+# NeDO Character Physics (`nedo-character-physics` v0.4.1)
 
 **English** | [简体中文](README_CN.md)
 
@@ -42,21 +42,21 @@ Press **`N`** in the 3D Viewport and open the **`NeDO Physics`** tab. The panel 
 
 No Git checkout is needed. Works on **Blender 4.2 LTS – 5.x** across Windows, macOS, and Linux.
 
-1. Download `blender_nedo-0.4.0.zip` from [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases).
-2. In Blender, open **`Edit > Preferences > Get Extensions`**, click the top-right dropdown menu, select **`Install from Disk...`**, and choose `blender_nedo-0.4.0.zip`.
+1. Download `blender_nedo-0.4.1.zip` from [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases).
+2. In Blender, open **`Edit > Preferences > Get Extensions`**, click the top-right dropdown menu, select **`Install from Disk...`**, and choose `blender_nedo-0.4.1.zip`.
 3. Alternatively, install from the command line:
 
    - **Linux**:
      ```bash
-     blender --command extension install-file -r user_default --enable blender_nedo-0.4.0.zip
+     blender --command extension install-file -r user_default --enable blender_nedo-0.4.1.zip
      ```
    - **macOS**:
      ```bash
-     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.4.0.zip
+     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.4.1.zip
      ```
    - **Windows (PowerShell)**:
      ```powershell
-     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.4.0.zip
+     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.4.1.zip
      ```
 
 ---
@@ -131,7 +131,7 @@ Everything below is for readers who want the measured numbers, the internals, or
 
 ---
 
-## Highlights in `v0.4.0`
+## Highlights in `v0.4.1`
 
 - **Coupled Tetrahedral Neo-Hookean Soft-Body + Cloth Solver (`nedo_hybrid`)**:
   - **`DualDomainOptimizer` + Float32 Underflow Guard (`SAFE_MIN_LOG_SCALE = -11.0`)**: Splits cloth and tetrahedral optimizer statistics (`rms`, `pool`, `log_scale`, `history`) while sharing upstream pretrained `LearnedOptimizer` weights—eliminating both 70–250× mass-ratio gradient swamping and the float32 `log_scale` underflow deadlock during static holds or pre-roll before fast rotations (100% CUDA-Graph safe, zero upstream `nedo` edits).
@@ -159,7 +159,7 @@ Everything below is for readers who want the measured numbers, the internals, or
 - **4-Step Bilingual (EN / ZH) Blender N-Panel & 3 Compute Backends**:
   - Bounded `1.0–100.0 kPa` elasticity slider synced with presets (`Soft 4 kPa`, `Medium 8 kPa`, `Firm 13.5 kPa`, `Athletic 15 kPa`, `Custom`), **L/R Mirror Sync**, live non-destructive **`Soft-Body Amplitude`** (`0.0–1.0`), and one-click helper visibility toggle.
   - **Colab Direct (`GPUDOCK_DIRECT`)** (auto-queues `L4,A100,T4`, SHA-256 verification, unconditional `finally:` GPU teardown), **Folder / Drive Sync (`FOLDER_SYNC`)**, and **Local GPU / CPU (`LOCAL_SOLVE`)**.
-- **Single-Zip Standalone Install**: Download `blender_nedo-0.4.0.zip` from GitHub Releases and install directly into Blender 4.2+ / 5.x—`_bundled_runtime/` is embedded, requiring zero repository clone.
+- **Single-Zip Standalone Install**: Download `blender_nedo-0.4.1.zip` from GitHub Releases and install directly into Blender 4.2+ / 5.x—`_bundled_runtime/` is embedded, requiring zero repository clone.
 
 ### Real Colab NVIDIA A100 GPU Identical-Pinch Stiffness Comparison (`Rigid 0.0 mm` vs `Soft 7.5 kPa: -21.6 mm` vs `Firm 22.0 kPa: -11.2 mm`)
 
@@ -235,7 +235,7 @@ python scripts/build_release.py --output-dir dist
 python scripts/build_release.py --output-dir dist --blender /path/to/blender
 ```
 
-Then install `dist/blender_nedo-0.4.0.zip` via Preferences or `--command extension install-file`.
+Then install `dist/blender_nedo-0.4.1.zip` via Preferences or `--command extension install-file`.
 
 ---
 
@@ -244,7 +244,7 @@ Then install `dist/blender_nedo-0.4.0.zip` via Preferences or `--command extensi
 ```text
 nedo-character-physics/
 ├── blender_nedo/                  # Zero-dependency Blender 4.2–5.x extension (internal id: blender_nedo)
-│   ├── blender_manifest.toml      # Extension metadata (v0.4.0, blender_version_min = "4.2.0")
+│   ├── blender_manifest.toml      # Extension metadata (v0.4.1, blender_version_min = "4.2.0")
 │   ├── properties.py              # Scene/item properties (kPa sliders, L/R mirror, amplitude, modes)
 │   ├── ui.py / i18n.py            # 4-step bilingual (EN / ZH) N-Panel
 │   ├── operators.py               # Auto-build, selection tools, helper toggle, local/GPUDock/sync solve
@@ -304,7 +304,7 @@ pytest -v -W error
 # 2. Offline folder-watcher mock-solve smoke test
 python -m worker.folder_watcher --sync-dir ./tmp_sync --mock-solve --once
 
-# 3. Headless Blender v0.4.0 & legacy integration tests (Linux / macOS / Windows)
+# 3. Headless Blender v0.4.1 & legacy integration tests (Linux / macOS / Windows)
 blender --background --factory-startup --python-exit-code 1 --python tests/test_blender_v030_headless.py
 blender --background --factory-startup --python-exit-code 1 --python tests/test_blender_headless.py
 ```

@@ -1,4 +1,4 @@
-# NeDO Character Physics (`nedo-character-physics` v0.4.0)
+# NeDO Character Physics (`nedo-character-physics` v0.4.1)
 
 [English](README.md) | **简体中文**
 
@@ -42,21 +42,21 @@
 
 无需克隆仓库，支持 Windows / macOS / Linux 上的 **Blender 4.2 LTS – 5.x**。
 
-1. 前往 [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases) 下载最新版 `blender_nedo-0.4.0.zip`。
-2. 在 Blender 中打开 **`编辑 > 偏好设置 > 获取扩展（Edit > Preferences > Get Extensions）`**，点击右上角下拉菜单选择 **`从磁盘安装...（Install from Disk...）`**，选中 `blender_nedo-0.4.0.zip`。
+1. 前往 [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases) 下载最新版 `blender_nedo-0.4.1.zip`。
+2. 在 Blender 中打开 **`编辑 > 偏好设置 > 获取扩展（Edit > Preferences > Get Extensions）`**，点击右上角下拉菜单选择 **`从磁盘安装...（Install from Disk...）`**，选中 `blender_nedo-0.4.1.zip`。
 3. 或使用命令行一键安装并启用：
 
    - **Windows (PowerShell)**：
      ```powershell
-     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.4.0.zip
+     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.4.1.zip
      ```
    - **macOS**：
      ```bash
-     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.4.0.zip
+     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.4.1.zip
      ```
    - **Linux**：
      ```bash
-     blender --command extension install-file -r user_default --enable blender_nedo-0.4.0.zip
+     blender --command extension install-file -r user_default --enable blender_nedo-0.4.1.zip
      ```
 
 ---
@@ -129,7 +129,7 @@ pip install -e ".[solver,meshing]"
 
 ---
 
-## `v0.4.0` 核心亮点
+## `v0.4.1` 核心亮点
 
 - **四面体 Neo-Hookean 软体 + 布料统一耦合求解 (`nedo_hybrid`)**：
   - **`DualDomainOptimizer` 双域解耦 + Float32 步长下溢防锁死（`SAFE_MIN_LOG_SCALE = -11.0`）**：共享上游预训练 `LearnedOptimizer` 权重，独立维护布料与四面体的 `(rms, pool, log_scale, history)` 统计量；彻底消除 70–250× 顶点质量比导致的布料梯度淹没，以及静止保持/预卷后接高速旋转时 `log_scale` 下溢造成的 float32 更新死锁（完全兼容 CUDA Graph，零侵入上游 `nedo` 代码）。
@@ -155,7 +155,7 @@ pip install -e ".[solver,meshing]"
 - **四步中英双语 N-Panel 与三大算力后端**：
   - `1.0–100.0 kPa` 有界弹性滑块与预设双向同步、**左右镜像同步**、Step 4 无损 **`软体回放幅度`**（`0.0–1.0`）、一键显隐辅助体。
   - **Colab 一键直连（`GPUDOCK_DIRECT`）**（自动排队 `L4,A100,T4`、SHA-256 校验、`finally:` 无条件释放 GPU）、**文件夹 / Drive 同步（`FOLDER_SYNC`）**、**本地 GPU / CPU 直算（`LOCAL_SOLVE`）**。
-- **单包 `.zip` 独立安装**：直接下载 `blender_nedo-0.4.0.zip` 安装至 Blender 4.2 LTS – 5.x（内置 `_bundled_runtime/`，无需克隆代码仓库）。
+- **单包 `.zip` 独立安装**：直接下载 `blender_nedo-0.4.1.zip` 安装至 Blender 4.2 LTS – 5.x（内置 `_bundled_runtime/`，无需克隆代码仓库）。
 
 ### 真实 Colab NVIDIA A100 GPU 同勒压刚度梯度对照（`刚体 0.0 mm` / `偏软 7.5 kPa: -21.6 mm` / `偏硬 22.0 kPa: -11.2 mm`）
 
@@ -231,7 +231,7 @@ python scripts/build_release.py --output-dir dist
 python scripts/build_release.py --output-dir dist --blender /path/to/blender
 ```
 
-随后通过偏好设置或 `--command extension install-file` 安装 `dist/blender_nedo-0.4.0.zip`。
+随后通过偏好设置或 `--command extension install-file` 安装 `dist/blender_nedo-0.4.1.zip`。
 
 ---
 
@@ -240,7 +240,7 @@ python scripts/build_release.py --output-dir dist --blender /path/to/blender
 ```text
 nedo-character-physics/
 ├── blender_nedo/                  # 零外部依赖 Blender 4.2–5.x 扩展插件（内部扩展 ID: blender_nedo）
-│   ├── blender_manifest.toml      # 扩展清单（v0.4.0, blender_version_min = "4.2.0"）
+│   ├── blender_manifest.toml      # 扩展清单（v0.4.1, blender_version_min = "4.2.0"）
 │   ├── properties.py              # 场景与软体属性（kPa 滑块、L/R 镜像、幅度滑块、多后端模式）
 │   ├── ui.py / i18n.py            # 四步中英双语 N-Panel 界面
 │   ├── operators.py               # 自动建笼、选区工具、一键显隐、本地/GPUDock/同步求解与取消
@@ -300,7 +300,7 @@ pytest -v -W error
 # 2. 文件夹同步 Watcher 离线端到端冒烟测试
 python -m worker.folder_watcher --sync-dir ./tmp_sync --mock-solve --once
 
-# 3. Blender v0.4.0 与经典无头集成测试（Windows / macOS / Linux）
+# 3. Blender v0.4.1 与经典无头集成测试（Windows / macOS / Linux）
 blender --background --factory-startup --python-exit-code 1 --python tests/test_blender_v030_headless.py
 blender --background --factory-startup --python-exit-code 1 --python tests/test_blender_headless.py
 ```

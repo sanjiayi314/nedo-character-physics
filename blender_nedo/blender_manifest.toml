@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "blender_nedo"
-version = "0.4.0"
+version = "0.4.1"
 name = "NeDO Character Physics"
 tagline = "Rigged character soft-body & cloth coupling (Local & Colab)"
 maintainer = "NeDO Character Physics Contributors"
