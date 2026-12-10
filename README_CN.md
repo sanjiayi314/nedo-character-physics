@@ -51,7 +51,7 @@ GitHub 社区已有多个优秀的 NeDO 或布料模拟项目。**`nedo-characte
   - **消除空气浮隙，实现毫米级贴肤包裹**：软体笼前悬裕量 `front_overhang_mm` 从 `+21.4 mm` 压缩至 **`2.84–3.10 mm`**，刚性前移 `rigid_shift_mm` 从 `12.6 mm` 归零至 **`0.0 mm`**，默认参数同步校准为 **`recess_depth = 24 mm`**、**`auto_cage_voxel_size = 6.5 mm`**、**`cloth_clearance_gap_mm = 2.5 mm`**，彻底消除紧身衣悬空感。
   - **高曲率尖端局部鼓包保护（`_apply_localized_apex_puff`）**：最多 6 轮重建 BVH 迭代，仅在突出尖端（如 `6–8 mm` 尖锐乳头）内深 `< 1.8 mm` 时局部触发（平滑曲面零改动），将尖端内深稳稳抬升至 `>= 2.25 mm`（权重 `w_tgt = 0.999`、`0` 笼外点、`ov = 2.46–3.10 mm`）。
   - **厚度安全后壁精雕与零缺陷兜底**：引入法向平滑 `rear_mask` 与射线回退背平面二分（完整兼容 `RADIAL_NORMAL`、`recess_depth = 0.0` 与自定义代理）、对壁 BVH 最小厚度钳位（`>= 3.6 mm`）、切向等值面钝缘抛光 `_polish_blunt_rim` 及零缺陷重网格兜底，确保 `0` 自交与 `0` `<25°` 尖折（Blender 5.4 `test_blender_v030_headless.py` **`23/23`** 全过）。
-- **Carbon 独立对抗审计生产级加固（Blender 5.4 复测通过：`0 P0`、`0 P1`）**：
+- **生产级加固（Blender 5.4 复测通过）**：
   - **拓扑修改器全量检测**：`TOPOLOGY_CHANGING_MODIFIER_TYPES` 补充覆盖 `MULTIRES`、`NODES`（几何节点）、`BOOLEAN`、`SKIN`、`SCREW`、`WIREFRAME`、`BUILD`，并在 `eval_bind_mesh_with_shapekeys` 中强制校验绑定网格顶点数一致。
   - **编辑模式全链路安全（`ensure_object_mode`）**：所有修改几何/顶点组的算子（含 `CLEAR`）、布料静息清穿模、非流形修复、导出器与 `api.*` 均统一安全切回对象模式，消除 `VertexGroup.add()`/`to_mesh()` 崩溃与 `BMEditMesh` 静默丢弃清穿模结果的隐患。
   - **重网格前表面偏置防自交**：将 `proxy_surface_offset_mm` 移至体素重网格与凹陷通道**之前**执行，配合 BVH 内向中轴钳位与凹陷领口过渡——在 `Showcase_Body` 上实测 `0.0`、`+8.0`、`-5.0 mm` 均达到 **`0`** 对非相邻自交三角形且无软体笼前漂。
@@ -202,36 +202,6 @@ pip install -e ".[solver,meshing]"
 
 ---
 
-## 可选实时 WebGL 交互演示（`demo_interactive/`）
-
-`demo_interactive/` 提供了一个基于 Three.js + Vite 的轻量浏览器交互工作台，实时呈现体四面体 XPBD 软体形变（`730` 四面体）、**活布料↔软体双向耦合**（`2,161` 布料顶点，其中 `239` 为胸部耦合布料顶点 + 实时双向反作用力）、连续 `kPa` 软硬滑块（`1.0–30.0 kPa`），Chrome 实测稳定 **`164–180 FPS`**（`0` 控制台/页面/网络报错）。
-
-`v0.4.0` 新增中英双语 **`软体推力 / Soft Impulse`** 快捷按钮（及 **`I` / `Space`** 快捷键）：在不移动骨骼、不向布料注入初速度的前提下，循环触发 **3 种纯软体胸部推力**——**(1) 横向扫推**（`+X`/`-X` 交替）、**(2) 托举下落**（`+Y, +Z`）、**(3) 非对称脉冲**（若当前处于 `arm_bust`/`bounce`/`spin` 动作将自动切换至 `idle` 静止态展示纯软体交互）。
-
-3×3 刚度×推力实测矩阵（全程 `0` 翻转四面体、`minClearance = 6.00 mm`、`0` 穿模）：
-- **`4.0 kPa`**：峰值位移 `33.0 / 39.1 / 39.8 mm`（`minVolRatio >= 0.792`），最多 `242` 耦合顶点（布料滑移 `5.4–8.8 mm`）
-- **`8.0 kPa`**：峰值位移 `26.0 / 22.2 / 27.5 mm`（`minVolRatio >= 0.787`），最多 `185` 耦合顶点（布料滑移 `4.8–5.2 mm`）
-- **`15.0 kPa`**：峰值位移 `19.9 / 21.9 / 22.3 mm`（`minVolRatio >= 0.766`），最多 `112` 耦合顶点（布料滑移 `4.5–6.1 mm`）
-
-![NeDO 实时 WebGL 交互工作室](docs/images/webgl_studio_preview.png)
-
-> **资产合规说明**：本仓库不提交任何 `.glb` 或第三方版权模型资产。运行前可用以下两行命令在本地生成零版权 Apache-2.0 程序化展示角色并启动：
-
-```bash
-# 1. 本地生成并导出零版权 Apache-2.0 程序化展示角色
-blender --background --factory-startup --python-exit-code 1 \
-  --python scripts/generate_demo_character.py -- --output ./tmp_showcase.blend
-blender --background --factory-startup --python-exit-code 1 \
-  --python demo_interactive/export_demo_glb.py -- --blend ./tmp_showcase.blend
-
-# 2. 启动实时 WebGL 交互工作室
-cd demo_interactive
-npm install
-npm run dev
-```
-
----
-
 ## 目录结构
 
 ```text
@@ -267,16 +237,14 @@ nedo-character-physics/
 │   └── render_showcase.py               # 四联管线展示图自动渲染脚本
 ├── notebooks/
 │   └── nedo_colab_worker.ipynb    # Colab Pro CUDA 12 工作端 Notebook（micromamba + Drive 缓存）
-├── demo_interactive/              # 可选 Three.js + Vite 实时 XPBD WebGL 交互演示（含软体推力）
 ├── docs/
 │   ├── AI_AGENT_GUIDE.md          # 面向外部 AI 代理 / MCP 的结构化调用手册
 │   └── images/
 │       ├── showcase_pipeline.png      # 真实 Colab L4 GPU 贴肤四联展示图（静态 CC0 石膏胸像）
 │       ├── demo_strap_squeeze.gif     # 双视角纯 Cloth->Soft->Cloth 丝绸束带勒压与回弹动图
-│       ├── demo_cloth_drop.gif        # 分屏对照刚体 vs 5.5 kPa 软体 0-Pin 丝巾落压动图
+│       ├── demo_cloth_drop.gif        # 双视角（3/4 + 纯侧面）6.0 kPa 软体 0-Pin 丝巾落压动图
 │       ├── showcase_motion.gif        # demo_strap_squeeze.gif 同步主展示别名
-│       ├── stiffness_comparison.png   # 真实 Colab L4 GPU 刚体 0.0 vs 5.5 kPa vs 18.0 kPa 勒压对照
-│       └── webgl_studio_preview.png   # 实时 WebGL 工作室预览图（软体推力 + 双向耦合）
+│       └── stiffness_comparison.png   # 真实 Colab L4 GPU 刚体 0.0 vs 5.5 kPa vs 18.0 kPa 勒压对照
 ├── tests/                         # CPU 单测、桥接单测、Blender 无头集成测试与 Colab GPU 验收脚本
 └── .github/workflows/ci.yml       # GitHub Actions 自动化单测、扩展打包校验与 Tag 自动发布
 ```

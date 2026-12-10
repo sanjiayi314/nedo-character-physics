@@ -51,7 +51,7 @@ Several excellent open-source projects bring NeDO or garment simulation into Ble
   - **Zero-Air-Gap Skin-Hugging Envelope**: Cut cage front overhang from `+21.4 mm` down to **`2.84–3.10 mm`** (`front_overhang_mm`) and eliminated rigid forward drift (`rigid_shift_mm: 12.6 mm -> 0.0 mm`), paired with refined defaults **`recess_depth = 24 mm`**, **`auto_cage_voxel_size = 6.5 mm`**, and **`cloth_clearance_gap_mm = 2.5 mm`** so tight garments sit directly on skin without floating.
   - **Localized Apex Puff for Protruding Nipples (`_apply_localized_apex_puff`)**: Up to 6 iterative BVH passes trigger exclusively on sharp front-facing apexes sitting `< 1.8 mm` inside (0-op on smooth domes), raising protruding `6–8 mm` nipple tips to `>= 2.25 mm` interior depth (`apex w_tgt = 0.999`, `0` outside verts, `ov = 2.46–3.10 mm`).
   - **Thickness-Safe Back-Only Carving & Rear Clearance**: Normal-oriented `rear_mask` with ray-cast fallback back-plane bisection (`RADIAL_NORMAL`, `recess_depth = 0.0`, custom proxies), opposite-wall BVH thickness clamps (`>= 3.6 mm`), tangential `_polish_blunt_rim`, and zero-defect re-remesh fallback—verified at `0` self-intersections and `0` sharp `<25°` creases across Blender 5.4 (`23/23` checks in `test_blender_v030_headless.py`).
-- **Carbon-Audited Production Hardening (Independent Adversarial Blender 5.4 Audit — `0 P0`, `0 P1`)**:
+- **Production Hardening (Re-verified on Blender 5.4)**:
   - **Topology-Changing Modifier Guard**: Expanded `TOPOLOGY_CHANGING_MODIFIER_TYPES` to detect `MULTIRES`, `NODES` (Geometry Nodes), `BOOLEAN`, `SKIN`, `SCREW`, `WIREFRAME`, and `BUILD` alongside `SUBSURF`/`SOLIDIFY`/`MIRROR`, plus bind-mesh vertex-count validation in `eval_bind_mesh_with_shapekeys`.
   - **Edit-Mode Safety**: Shared `ensure_object_mode` across all mutating operators (including `CLEAR`), cloth rest clearance, non-manifold seam repair, export, and `api.*`, eliminating `VertexGroup.add()`/`to_mesh()` crashes and silent `BMEditMesh` clearance overwrites.
   - **Zero-Self-Intersection Pre-Remesh Surface Offset**: Applies `proxy_surface_offset_mm` with BVH inward medial-axis clamping and recess-pocket collar taper *before* voxel remeshing and recess passes—verified on `Showcase_Body` with **`0`** non-adjacent self-intersecting proxy triangle pairs across `0.0`, `+8.0`, and `-5.0 mm` and zero cage float.
@@ -206,36 +206,6 @@ Reproduce either the **static CC0 matte-alabaster plaster torso interaction demo
 
 ---
 
-## Optional Real-Time WebGL Demo (`demo_interactive/`)
-
-`demo_interactive/` provides an interactive Three.js + Vite studio showcasing real-time volumetric tetrahedral XPBD soft-body deformation (`730` XPBD tets), **live two-way cloth↔soft-body coupling** (`2,161` cloth vertices, `239` bust cloth vertices, active two-way containment reaction), continuous bounded `kPa` stiffness control (`1.0–30.0 kPa`), and live browser telemetry verified at **`164–180 FPS`** (`0` console/page/network errors).
-
-New in `v0.4.0`: click the bilingual **`Soft Impulse` / `软体推力`** button (or press **`I`** / **`Space`**) to cycle **3 pure soft-body bust impulses** without moving the skeleton or injecting cloth velocity—**(1) Lateral Swipe** (`+X`/`-X` alternating), **(2) Upward Lift & Drop** (`+Y, +Z`), and **(3) Asymmetric Pulse** (auto-switching scripted demos `arm_bust`/`bounce`/`spin` back to `idle`).
-
-Verified 3×3 stiffness × impulse sweep (`0` inverted tets, `minClearance = 6.00 mm`, `0` poke-through):
-- **`4.0 kPa`**: peak disp `33.0 / 39.1 / 39.8 mm` (`minVolRatio >= 0.792`), up to `242` coupled verts (`5.4–8.8 mm` cloth slide)
-- **`8.0 kPa`**: peak disp `26.0 / 22.2 / 27.5 mm` (`minVolRatio >= 0.787`), up to `185` coupled verts (`4.8–5.2 mm` cloth slide)
-- **`15.0 kPa`**: peak disp `19.9 / 21.9 / 22.3 mm` (`minVolRatio >= 0.766`), up to `112` coupled verts (`4.5–6.1 mm` cloth slide)
-
-![NeDO Interactive WebGL Studio](docs/images/webgl_studio_preview.png)
-
-> **Asset Policy**: No `.glb` or third-party character assets are committed to this repository. Generate the Apache-2.0 procedural studio figure locally in two commands before launching:
-
-```bash
-# 1. Generate & export the Apache-2.0 procedural studio figure (zero copyright)
-blender --background --factory-startup --python-exit-code 1 \
-  --python scripts/generate_demo_character.py -- --output ./tmp_showcase.blend
-blender --background --factory-startup --python-exit-code 1 \
-  --python demo_interactive/export_demo_glb.py -- --blend ./tmp_showcase.blend
-
-# 2. Launch the interactive WebGL studio
-cd demo_interactive
-npm install
-npm run dev
-```
-
----
-
 ## Repository Layout
 
 ```text
@@ -271,16 +241,14 @@ nedo-character-physics/
 │   └── render_showcase.py               # Automated 4-panel showcase pipeline renderer
 ├── notebooks/
 │   └── nedo_colab_worker.ipynb    # Colab Pro CUDA 12 worker notebook (micromamba + Drive cache)
-├── demo_interactive/              # Optional Three.js + Vite real-time XPBD WebGL studio (Soft Impulse)
 ├── docs/
 │   ├── AI_AGENT_GUIDE.md          # Deterministic Python / MCP tool contract for external AI agents
 │   └── images/
 │       ├── showcase_pipeline.png      # Real Colab L4 GPU 4-panel tight-cage showcase (static CC0 torso)
 │       ├── demo_strap_squeeze.gif     # Dual-view pure Cloth->Soft->Cloth silk strap cinch & rebound
-│       ├── demo_cloth_drop.gif        # Split-screen Rigid vs 5.5 kPa Soft+Cloth 0-pin silk scarf drop
+│       ├── demo_cloth_drop.gif        # Dual-view (3/4 + side profile) 6.0 kPa 0-pin silk scarf drop
 │       ├── showcase_motion.gif        # Synced showcase motion alias of demo_strap_squeeze.gif
-│       ├── stiffness_comparison.png   # Real Colab L4 GPU Rigid 0.0 vs Soft 5.5 kPa vs Firm 18.0 kPa
-│       └── webgl_studio_preview.png   # Interactive WebGL studio preview (Soft Impulse + two-way coupling)
+│       └── stiffness_comparison.png   # Real Colab L4 GPU Rigid 0.0 vs Soft 5.5 kPa vs Firm 18.0 kPa
 ├── tests/                         # CPU unit tests, bridge tests, headless Blender & Colab GPU tests
 └── .github/workflows/ci.yml       # CI test matrix, extension packaging check & tagged Releases
 ```
