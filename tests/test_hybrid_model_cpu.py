@@ -1949,5 +1949,52 @@ def test_runner_gpu_solve_soft_external_accel_and_zero_pin_mocked_upstream(monke
     assert torch.all(call_log[0]["vel_snapshot"][call_log[0]["pinned"]] == 0.0)
 
 
+def test_soft_viscoelastic_damping_ribcage_relative_and_cloth_untouched():
+    """Verify soft_damping decays ONLY free soft-body velocity relative to pinned root, leaving cloth untouched."""
+    from types import SimpleNamespace
+    from nedo_hybrid.runner import _PreparedSoft, _apply_soft_viscoelastic_damping, _build_soft_damping_masks
+
+    # Layout before Morton perm: 3 cloth verts [0..3), 4 soft verts [3..7) (vert 3 pinned, verts 4..6 free).
+    nc = 3
+    n_total = 7
+    soft_stub = SimpleNamespace(vert_slice=slice(0, 4))
+    # Permute cloth [2, 0, 1] and soft [5, 3, 6, 4]
+    perm = torch.tensor([2, 0, 1, 5, 3, 6, 4], dtype=torch.long)
+    pinned = torch.tensor([False, True, False, False, True, False, False], dtype=torch.bool)
+    masks = _build_soft_damping_masks([soft_stub], nc, n_total, perm, pinned)
+    assert len(masks) == 1
+    free_m, pin_m = masks[0]
+    assert not bool(free_m[:nc].any())
+    assert not bool(pin_m[:nc].any())
+    assert int(free_m.sum().item()) == 3
+    assert int(pin_m.sum().item()) == 1
+
+    # Moving character: ribcage root translates at v_pin = [2.0, -0.5, 1.0]; free soft has +[0.0, -1.0, 0.0] wobble.
+    v_pin = torch.tensor([2.0, -0.5, 1.0], dtype=torch.float32)
+    vel = torch.zeros((n_total, 3), dtype=torch.float32)
+    vel[:nc] = torch.tensor([[5.0, 4.0, 3.0], [1.0, 2.0, 3.0], [-2.0, 1.0, 0.5]])
+    vel[pin_m] = v_pin
+    vel[free_m] = v_pin + torch.tensor([0.0, -1.0, 0.0])
+    cloth_vel_before = vel[:nc].clone()
+
+    state = SimpleNamespace(velocity=vel, previous_velocity=vel.clone())
+    fake_solver = SimpleNamespace(iteration_graph=SimpleNamespace(resident="cached"))
+
+    rate = 12.0
+    dt = 1.0 / 60.0
+    _apply_soft_viscoelastic_damping(state, masks, rate, dt, fake_solver)
+
+    expected_decay = math.exp(-rate * dt)
+    assert fake_solver.iteration_graph.resident is None
+    # Cloth & pinned velocities remain bit-exact untouched
+    assert torch.equal(state.velocity[:nc], cloth_vel_before)
+    assert torch.allclose(state.velocity[pin_m], v_pin[None, :], atol=1e-6)
+    # Free soft preserves bulk ribcage velocity v_pin (zero air drag) and damps only relative wobble
+    expected_free = v_pin + torch.tensor([0.0, -1.0 * expected_decay, 0.0])
+    assert torch.allclose(state.velocity[free_m], expected_free[None, :], atol=1e-5)
+    assert torch.allclose(state.previous_velocity[free_m], expected_free[None, :], atol=1e-5)
+
+
+
 
 

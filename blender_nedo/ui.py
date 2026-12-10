@@ -255,6 +255,12 @@ class NEDO_PT_main(bpy.types.Panel):
                     text=tr(context, "soft_kpa_slider"),
                     slider=True,
                 )
+                sub_s.prop(
+                    settings,
+                    "global_soft_damping",
+                    text=tr(context, "soft_damping"),
+                    slider=True,
+                )
                 if len(settings.soft_items) >= 2:
                     sub_s.prop(settings, "soft_mirror_sync", text=tr(context, "soft_mirror_sync"))
                 if settings.show_advanced_setup:
@@ -447,6 +453,7 @@ class NEDO_PT_main(bpy.types.Panel):
             adv2.prop(settings, "normalization_mode", text=tr(context, "opt_mode"))
             adv2.prop(settings, "global_friction", text=tr(context, "friction"))
             adv2.prop(settings, "global_poisson", text=tr(context, "poisson"))
+            adv2.prop(settings, "global_damping_rate", text=tr(context, "global_damping"))
             adv2.prop(settings, "body_contact_radius", text=tr(context, "body_rad"))
             adv2.prop(settings, "cloth_contact_radius", text=tr(context, "cloth_rad"))
             adv2.prop(settings, "cloth_clearance_gap_mm", text=tr(context, "clear_gap"))

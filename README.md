@@ -13,7 +13,7 @@
 A Blender add-on that makes the soft parts of a rigged character (bust, glutes) jiggle, squash and bounce back, while tight or flowing clothes press into them and slide over them. It is built on the upstream [`zhojyu/nedo`](https://github.com/zhojyu/nedo) physics solver (Apache-2.0).
 
 - **One click setup**: builds the soft-body cages and the collision body for you from the rigged mesh.
-- **Plain controls**: a softness slider in `kPa`, left/right mirror, and a playback strength slider.
+- **Plain controls**: a softness slider in `kPa`, a soft-tissue damping slider (zero jitter), left/right mirror, and a playback strength slider.
 - **No strong GPU needed**: solve on a free or Pro Google Colab GPU straight from Blender, or run locally.
 - Works with Rigify, UE, MMD, VRoid, Mixamo, KKBP and FBX rigs on Blender 4.2 LTS – 5.x.
 
@@ -127,7 +127,7 @@ Everything below is for readers who want the measured numbers, the internals, or
 
 | Demo A · Pure `Cloth→Soft→Cloth` Narrow Burgundy Ribbon Deep Pinch & Bulge | Demo B · 0-Pin Free Silk Scarf Drop, Slide-Off & Elastic Rebound (`6.0 kPa`) |
 | :---: | :---: |
-| **90f (GIF `F01–F73`) · `7.5 kPa` (`ν=0.475`) · `12` rear pins (`98.55%` free) · `0` external force**<br>Pure kinematic straight-back pull (`2.6 cm` fine-woven deep burgundy ribbon, `stretch_scale=420`, `friction=0.64`) on tight skin-hugging cages: peak pinch (`F51`) carves a deep horizontal mid-bust groove **`indent = -22.94 mm`** (`max = 34.79 mm`, `RMS = 16.93 mm`) with distinct upper & lower tissue pillowing (**`upper_bulge = +2.11 mm`**, **`lower_bulge = +11.54 mm`**), followed by **`rebound = +19.05 mm`** (`F65`). **`0`** cloth-tet / cloth-cloth intersections, **`0.0 mm`** body depth, **`0.0 mm`** pin drift. | **105f · `6.0 kPa` · `0` pins (`100%` free) · `pre_roll=0.0` · `0.33×` slow-mo**<br>Dual-view (**3/4 Drop** \| **Pure Side Profile** with `DASH=REST` contour) of a `44×44` (`1,936`-vert) emerald-gold plaid square silk scarf (`density=0.45`, `friction=0.12`) dropping onto the static matte-alabaster soft plaster bust: impact (`F11`) depresses the domes **`-16.67 mm`** downward & **`+6.29 mm`** inward (`max = 19.45 mm`), glides cleanly across the curves, and clears at `F22` triggering **`+5.64 mm`** upward snap-back & damped oscillation. **`0`** cloth-tet intersections, **`0.0 mm`** body depth. |
+| **90f (GIF `F01–F73`) · `7.5 kPa` (`ν=0.475`, `damping=14.0/s`) · `12` rear pins (`98.55%` free) · `0` external force**<br>Pure kinematic straight-back pull (`2.6 cm` fine-woven deep burgundy ribbon, `stretch_scale=420`, `friction=0.64`) with native per-substep viscoelastic damping: peak pinch (`F51`) carves a calm, jitter-free horizontal groove **`indent = -21.55 mm`** (`max = 28.73 mm`, `RMS = 12.36 mm`, `<0.05 mm` hold ripple) with pronounced upper & lower tissue pillowing (**`upper_bulge = +3.34 mm`**, **`lower_bulge = +7.12 mm`**), followed by a single smooth elastic rebound **`+16.43 mm`** (`F58`) that settles calmly to rest. **`0`** cloth-tet / cloth-cloth intersections, **`0.0 mm`** body depth, **`0.0 mm`** pin drift (`min_sd = +2.21 mm`). | **105f · `6.0 kPa` · `0` pins (`100%` free) · `pre_roll=0.0` · `0.33×` slow-mo**<br>Dual-view (**3/4 Drop** \| **Pure Side Profile** with `DASH=REST` contour) of a `44×44` (`1,936`-vert) emerald-gold plaid square silk scarf (`density=0.45`, `friction=0.12`) dropping onto the static matte-alabaster soft plaster bust: impact (`F11`) depresses the domes **`-16.67 mm`** downward & **`+6.29 mm`** inward (`max = 19.45 mm`), glides cleanly across the curves, and clears at `F22` triggering **`+5.64 mm`** upward snap-back & damped oscillation. **`0`** cloth-tet intersections, **`0.0 mm`** body depth. |
 
 ---
 
@@ -161,19 +161,19 @@ Everything below is for readers who want the measured numbers, the internals, or
   - **Colab Direct (`GPUDOCK_DIRECT`)** (auto-queues `L4,A100,T4`, SHA-256 verification, unconditional `finally:` GPU teardown), **Folder / Drive Sync (`FOLDER_SYNC`)**, and **Local GPU / CPU (`LOCAL_SOLVE`)**.
 - **Single-Zip Standalone Install**: Download `blender_nedo-0.4.0.zip` from GitHub Releases and install directly into Blender 4.2+ / 5.x—`_bundled_runtime/` is embedded, requiring zero repository clone.
 
-### Real Colab NVIDIA A100 GPU Identical-Pinch Stiffness Comparison (`Rigid 0.0 mm` vs `Soft 7.5 kPa: -22.8 mm` vs `Firm 22.0 kPa: -11.8 mm`)
+### Real Colab NVIDIA A100 GPU Identical-Pinch Stiffness Comparison (`Rigid 0.0 mm` vs `Soft 7.5 kPa: -21.6 mm` vs `Firm 22.0 kPa: -11.2 mm`)
 
 ![Bounded kPa Stiffness & Rigid-vs-Soft Narrow Burgundy Ribbon Pinch Comparison on Real Colab NVIDIA A100 GPU](docs/images/stiffness_comparison.png)
 
-*Identical 90-frame kinematic rear-tie narrow burgundy ribbon pinch (`F50`, `0` invisible external forces) solved on **Google Colab NVIDIA A100 GPU** across three controlled runs on the static matte-alabaster plaster torso (`0` cloth-tet / cloth-cloth intersections, `0.0 mm` body depth across all runs):*
+*Identical 90-frame kinematic rear-tie narrow burgundy ribbon pinch (`F51`, `0` invisible external forces, native per-substep `damping_rate = 14.0/s`) solved on **Google Colab NVIDIA A100 GPU** across three controlled runs on the static matte-alabaster plaster torso (`0` cloth-tet / cloth-cloth intersections, `0.0 mm` body depth across all runs):*
 
-| Run (`90` frames, `F50`, Colab A100 GPU) | Soft Stiffness | Apex Indentation | Soft Max Disp | Soft RMS | Intersections / Body Depth |
+| Run (`90` frames, `F51`, Colab A100 GPU) | Soft Stiffness | Apex Indentation | Soft Max Disp | Soft RMS | Intersections / Body Depth |
 | --- | --- | --- | --- | --- | --- |
 | **`torso_strap_rigid`** (Rigid Body Control) | — *(rigid)* | **`0.00 mm`** | `0.00 mm` | `0.00 mm` | `0` (`min_sd = +1.71 mm`) / `0.0 mm` |
-| **`torso_strap_75kpa`** (Soft Burgundy Ribbon Pinch) | `7.5 kPa` | **`-22.77 mm`** *(peak `F51`: `-22.94 mm`)* | `34.71 mm` | `16.45 mm` | `0` / `0.0 mm` |
-| **`torso_strap_22kpa`** (Firm Burgundy Ribbon Pinch) | `22.0 kPa` | **`-11.83 mm`** | `20.40 mm` | `8.91 mm` | `0` (`min_sd = +2.48 mm`) / `0.0 mm` |
+| **`torso_strap_75kpa`** (Soft Burgundy Ribbon Pinch) | `7.5 kPa` | **`-21.55 mm`** | `28.73 mm` | `12.36 mm` | `0` (`min_sd = +2.21 mm`) / `0.0 mm` |
+| **`torso_strap_22kpa`** (Firm Burgundy Ribbon Pinch) | `22.0 kPa` | **`-11.20 mm`** | `17.82 mm` | `7.01 mm` | `0` (`min_sd = +2.51 mm`) / `0.0 mm` |
 
-*Under the exact same pure cloth-driven ribbon tension, groove depth scales monotonically with bounded `kPa` stiffness: `Rigid 0.0 mm` < `Firm 22.0 kPa (-11.83 mm)` < `Soft 7.5 kPa (-22.77 mm)`.*
+*Under the exact same pure cloth-driven ribbon tension, groove depth scales monotonically with bounded `kPa` stiffness: `Rigid 0.0 mm` < `Firm 22.0 kPa (-11.20 mm)` < `Soft 7.5 kPa (-21.55 mm)`.*
 
 ---
 

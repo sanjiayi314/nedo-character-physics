@@ -791,6 +791,8 @@ def export_job_bundle(
                 "normalization_mode": norm_mode,
                 "global_friction": float(settings.global_friction),
                 "global_poisson": float(settings.global_poisson),
+                "damping_rate": float(getattr(settings, "global_damping_rate", 1.5)),
+                "soft_damping": float(getattr(settings, "global_soft_damping", 10.0)),
                 "body_contact_radius": float(settings.body_contact_radius),
                 "cloth_contact_radius": float(settings.cloth_contact_radius),
             },

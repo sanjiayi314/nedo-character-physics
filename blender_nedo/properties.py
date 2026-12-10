@@ -976,6 +976,36 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
         precision=3,
     )
 
+    global_soft_damping: FloatProperty(
+        name="Soft Damping",
+        description=(
+            "Ribcage-relative viscoelastic velocity damping for soft tissue only (1/s). "
+            "0 = bouncy jelly, 8-14 = natural human tissue that settles smoothly, 20+ = ultra-calm (cloth unaffected)"
+        ),
+        default=10.0,
+        min=0.0,
+        max=30.0,
+        soft_min=0.0,
+        soft_max=20.0,
+        step=50,
+        precision=1,
+    )
+
+    global_damping_rate: FloatProperty(
+        name="Global Damping",
+        description=(
+            "Per-substep velocity damping rate passed to NeDO PhysicsConfig.damping_rate (1/s) "
+            "for both cloth and soft bodies (1-3 keeps cloth crisp without micro-buzz; 10-16 settles tight straps calmly)"
+        ),
+        default=1.5,
+        min=0.0,
+        max=30.0,
+        soft_min=0.0,
+        soft_max=20.0,
+        step=50,
+        precision=1,
+    )
+
     body_contact_radius: FloatProperty(
         name="Body Contact Radius",
         description="Contact offset radius against the kinematic body proxy collider (meters)",

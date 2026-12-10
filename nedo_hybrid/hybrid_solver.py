@@ -1050,6 +1050,7 @@ class HybridSolver:
         attachment_targets: torch.Tensor | None = None,
         chunk_steps: int = 10,
         progress_cb: Callable[[int, int], None] | None = None,
+        chunk_hook: Callable[[Any, int], None] | None = None,
     ) -> dict[str, Any]:
         """Hold frame-0 body pose under gravity until soft tissue + cloth reach equilibrium (P0-7).
 
@@ -1081,6 +1082,8 @@ class HybridSolver:
             batch_n = min(chunk, n_steps - done)
             is_last = (done + batch_n) == n_steps
             terms = self.step_many(state, [control] * batch_n, compute_last_energy=is_last)
+            if chunk_hook is not None:
+                chunk_hook(state, batch_n)
             done += batch_n
             if progress_cb is not None:
                 progress_cb(done, n_steps)

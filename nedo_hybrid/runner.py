@@ -691,6 +691,73 @@ def _build_soft_free_masks(
     return masks
 
 
+def _build_soft_damping_masks(
+    softs: list[_PreparedSoft],
+    nc: int,
+    n_total: int,
+    perm: Any,
+    pinned: Any,
+) -> list[tuple[Any, Any]]:
+    """Build per-soft ``(free_mask_s, pin_mask_s)`` boolean masks over post-Morton vertices.
+
+    Used for ribcage-relative viscoelastic velocity damping on soft-body tetrahedral
+    vertices ONLY (cloth ``[0..nc)`` stays completely untouched and airy).
+    """
+    import torch
+
+    device = perm.device
+    pin_bool = pinned.to(device=device, dtype=torch.bool)
+    not_pinned = ~pin_bool
+    masks: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for s in softs:
+        orig_mask = torch.zeros(n_total, dtype=torch.bool, device=device)
+        orig_mask[nc + s.vert_slice.start : nc + s.vert_slice.stop] = True
+        reordered_mask = orig_mask[perm]
+        if nc > 0:
+            reordered_mask[:nc] = False
+        free_mask_s = reordered_mask & not_pinned
+        pin_mask_s = reordered_mask & pin_bool
+        if bool(free_mask_s.any()):
+            masks.append((free_mask_s, pin_mask_s))
+    return masks
+
+
+def _apply_soft_viscoelastic_damping(
+    state: Any,
+    soft_damp_masks: list[tuple[Any, Any]],
+    damping_rate: float,
+    elapsed_dt: float,
+    solver: Any | None = None,
+) -> None:
+    """Apply ribcage-relative exponential velocity damping strictly to free soft-body tets.
+
+    For each soft region ``(free_m, pin_m)``, damps ``(v_free - v_pin_mean)`` by
+    ``exp(-damping_rate * elapsed_dt)``. On moving characters, rigid ribcage motion
+    ``v_pin_mean`` is preserved with zero artificial air-drag lag; on static holds,
+    residual elastic oscillation decays smoothly without affecting cloth vertices.
+    """
+    if damping_rate <= 0.0 or elapsed_dt <= 0.0 or not soft_damp_masks:
+        return
+    decay = math.exp(-float(damping_rate) * float(elapsed_dt))
+    vel = state.velocity
+    for free_m, pin_m in soft_damp_masks:
+        if bool(pin_m.any()):
+            v_ref = vel[pin_m].mean(dim=0, keepdim=True)
+            vel[free_m] = v_ref + (vel[free_m] - v_ref) * decay
+        else:
+            vel[free_m].mul_(decay)
+    prev_vel = getattr(state, "previous_velocity", None)
+    if prev_vel is not None:
+        for free_m, pin_m in soft_damp_masks:
+            if bool(pin_m.any()):
+                pv_ref = prev_vel[pin_m].mean(dim=0, keepdim=True)
+                prev_vel[free_m] = pv_ref + (prev_vel[free_m] - pv_ref) * decay
+            else:
+                prev_vel[free_m].mul_(decay)
+    if solver is not None and getattr(solver, "iteration_graph", None) is not None:
+        solver.iteration_graph.resident = None
+
+
 def _run_mock_solve(
     config: dict[str, Any],
     body_frames: np.ndarray,
@@ -710,6 +777,7 @@ def _run_mock_solve(
     substeps = max(int(solver_cfg.get("substeps", 5)), 1)
     dt = 1.0 / (fps * substeps)
     pre_roll_seconds = float(solver_cfg.get("pre_roll_seconds", 0.6))
+    soft_damping = max(0.0, float(solver_cfg.get("soft_damping", 0.0)))
     n_total = nc + nt
 
     # Exercise real HybridModelBundle + per-domain Morton + HybridModelBuilder whenever CPU torch is installed.
@@ -857,13 +925,14 @@ def _run_mock_solve(
             pos_t = rigid_pos.copy()
             if apply_rest_motion:
                 sag_y = -0.005 * compliance * w
-                osc_y = 0.003 * compliance * w * math.sin(2.0 * math.pi * 2.0 * t_sec) * math.exp(-0.4 * t_sec)
+                damp_k = 0.4 + 0.35 * soft_damping
+                osc_y = 0.003 * compliance * w * math.sin(2.0 * math.pi * 2.0 * t_sec) * math.exp(-damp_k * t_sec)
                 pos_t[:, 1] += sag_y + osc_y
 
             if soft_external_accel is not None and f > 0:
                 a_ext = soft_external_accel[f, soft_pos].astype(np.float64)
                 k_spring = 400.0 / compliance
-                c_damp = 14.0
+                c_damp = max(14.0, 6.0 + 1.4 * soft_damping)
                 denom = 1.0 + c_damp * dt + k_spring * (dt * dt)
                 vel_s = soft_accel_vel[soft_pos]
                 disp_s = soft_accel_disp[soft_pos]
@@ -958,6 +1027,8 @@ def _run_gpu_solve(
     norm_mode = str(solver_cfg_dict.get("normalization_mode", "dual_domain"))
     global_friction = float(solver_cfg_dict.get("global_friction", 0.6))
     global_poisson = float(solver_cfg_dict.get("global_poisson", 0.42))
+    damping_rate = max(0.0, float(solver_cfg_dict.get("damping_rate", 0.0)))
+    soft_damping = max(0.0, float(solver_cfg_dict.get("soft_damping", 0.0)))
     body_contact_radius = float(solver_cfg_dict.get("body_contact_radius", 0.002))
     cloth_contact_radius = float(solver_cfg_dict.get("cloth_contact_radius", 0.0015))
 
@@ -966,6 +1037,7 @@ def _run_gpu_solve(
 
     phys_cfg = PhysicsConfig(
         dt=dt,
+        damping_rate=damping_rate,
         body_contact_radius=body_contact_radius,
         cloth_contact_radius=cloth_contact_radius,
     )
@@ -1073,6 +1145,12 @@ def _run_gpu_solve(
             soft_accel_t = torch.as_tensor(soft_accel_np, dtype=torch.float32, device=device)
             soft_free_masks = _build_soft_free_masks(softs, nc, n_total, perm, model.pinned)
 
+    soft_damp_masks: list[tuple[torch.Tensor, torch.Tensor]] = (
+        _build_soft_damping_masks(softs, nc, n_total, perm, model.pinned)
+        if soft_damping > 0.0 and len(softs) > 0
+        else []
+    )
+
     ckpt_path = None
     frames_ckpt_path = None
     if checkpoint_dir is not None:
@@ -1093,6 +1171,10 @@ def _run_gpu_solve(
     }
     if soft_accel_np is not None:
         expected_ckpt_meta["soft_accel_sha256"] = _array_sha256(soft_accel_np)
+    if damping_rate > 0.0:
+        expected_ckpt_meta["damping_rate"] = round(damping_rate, 6)
+    if soft_damping > 0.0:
+        expected_ckpt_meta["soft_damping"] = round(soft_damping, 6)
 
     state = None
     start_frame = 0
@@ -1156,12 +1238,20 @@ def _run_gpu_solve(
             )
 
         pin0 = _pin_targets_at(0, 0, 0.0, body_frames_t[0])
+        pre_roll_kwargs: dict[str, Any] = {
+            "pre_roll_seconds": pre_roll_seconds,
+            "pin_targets": pin0,
+            "progress_cb": _pre_roll_progress,
+        }
+        if soft_damping > 0.0 and soft_damp_masks:
+            pre_roll_kwargs["chunk_steps"] = min(4, max(1, substeps // 2))
+            pre_roll_kwargs["chunk_hook"] = lambda st, n_st: _apply_soft_viscoelastic_damping(
+                st, soft_damp_masks, soft_damping, float(n_st) * dt, solver
+            )
         pre_roll_stats = solver.pre_roll(
             state,
             body_frames_t[0],
-            pre_roll_seconds=pre_roll_seconds,
-            pin_targets=pin0,
-            progress_cb=_pre_roll_progress,
+            **pre_roll_kwargs,
         )
         pre_roll_done = True
 
@@ -1208,6 +1298,24 @@ def _run_gpu_solve(
                             state,
                             [ctrl],
                             compute_last_energy=(is_diag and s_idx == substeps - 1),
+                        )
+                        if soft_damping > 0.0 and soft_damp_masks:
+                            _apply_soft_viscoelastic_damping(
+                                state, soft_damp_masks, soft_damping, dt, solver
+                            )
+                elif soft_damping > 0.0 and soft_damp_masks:
+                    # Half-frame viscoelastic damping chunks: smooth sub-frame decay
+                    # with only 2 CUDA-Graph launches per animation frame.
+                    mid = max(1, len(controls) // 2)
+                    chunks = [controls[:mid], controls[mid:]] if mid < len(controls) else [controls]
+                    for c_idx, chunk_ctrls in enumerate(chunks):
+                        terms = solver.step_many(
+                            state,
+                            chunk_ctrls,
+                            compute_last_energy=(is_diag and c_idx == len(chunks) - 1),
+                        )
+                        _apply_soft_viscoelastic_damping(
+                            state, soft_damp_masks, soft_damping, len(chunk_ctrls) * dt, solver
                         )
                 else:
                     terms = solver.step_many(state, controls, compute_last_energy=is_diag)

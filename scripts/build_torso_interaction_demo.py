@@ -1577,6 +1577,8 @@ def build_torso_interaction_scene(
     young_kpa: float | None = None,
     poisson: float | None = None,
     soft_density: float | None = None,
+    damping_rate: float | None = None,
+    soft_damping: float | None = None,
     friction: float | None = None,
     cloth_density: float | None = None,
     stretch_scale: float | None = None,
@@ -1605,7 +1607,9 @@ def build_torso_interaction_scene(
         n_frames = 90 if frames is None else int(frames)
         kpa = 0.0 if is_rigid else (7.5 if young_kpa is None else float(young_kpa))
         nu = 0.475 if poisson is None else float(poisson)
-        s_dens = 420.0 if soft_density is None else float(soft_density)
+        s_dens = 360.0 if soft_density is None else float(soft_density)
+        g_damp = 14.0 if damping_rate is None else float(damping_rate)
+        s_damp = 0.0 if soft_damping is None else float(soft_damping)
         fric = 0.64 if friction is None else float(friction)
         c_dens = 0.12 if cloth_density is None else float(cloth_density)
         c_stretch = 420.0 if stretch_scale is None else float(stretch_scale)
@@ -1621,6 +1625,8 @@ def build_torso_interaction_scene(
         kpa = 0.0 if is_rigid else (5.5 if young_kpa is None else float(young_kpa))
         nu = 0.43 if poisson is None else float(poisson)
         s_dens = 960.0 if soft_density is None else float(soft_density)
+        g_damp = 1.5 if damping_rate is None else float(damping_rate)
+        s_damp = 10.0 if soft_damping is None else float(soft_damping)
         fric = 0.12 if friction is None else float(friction)
         c_dens = 1.15 if cloth_density is None else float(cloth_density)
         c_stretch = 3.5 if stretch_scale is None else float(stretch_scale)
@@ -1705,6 +1711,8 @@ def build_torso_interaction_scene(
         "young_kpa": kpa,
         "poisson": nu,
         "soft_density": s_dens,
+        "damping_rate": g_damp,
+        "soft_damping": s_damp,
         "friction": fric,
         "cloth_density": c_dens,
         "stretch_scale": c_stretch,
@@ -1738,6 +1746,8 @@ def build_torso_interaction_scene(
         settings.recess_depth = rec_m
         settings.global_friction = fric
         settings.global_poisson = nu
+        settings.global_damping_rate = g_damp
+        settings.global_soft_damping = s_damp
         settings.substeps = n_sub
         settings.iterations = n_iter
         settings.pre_roll_seconds = pr_sec
@@ -2028,6 +2038,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--young-kpa", type=float, default=None)
     parser.add_argument("--poisson", type=float, default=None)
     parser.add_argument("--soft-density", type=float, default=None)
+    parser.add_argument("--damping-rate", type=float, default=None)
+    parser.add_argument("--soft-damping", type=float, default=None)
     parser.add_argument("--friction", type=float, default=None)
     parser.add_argument("--cloth-density", type=float, default=None)
     parser.add_argument("--stretch-scale", type=float, default=None)
@@ -2059,6 +2071,8 @@ def main(argv: list[str] | None = None) -> int:
         young_kpa=args.young_kpa,
         poisson=args.poisson,
         soft_density=args.soft_density,
+        damping_rate=args.damping_rate,
+        soft_damping=args.soft_damping,
         friction=args.friction,
         cloth_density=args.cloth_density,
         stretch_scale=args.stretch_scale,
