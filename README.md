@@ -125,9 +125,9 @@ Everything below is for readers who want the measured numbers, the internals, or
 
 ### Real Colab NVIDIA L4 GPU Pure-Physics Coupling Demos (`0` External Forces)
 
-| Demo A · Pure `Cloth→Soft→Cloth` Skin-Hugging Silk Strap Cinch | Demo B · 0-Pin Free Silk Square Drop, Slide-Off & Elastic Rebound (`6.0 kPa`) |
+| Demo A · Pure `Cloth→Soft→Cloth` Skin-Hugging Silk Strap Cinch | Demo B · 0-Pin Free Silk Scarf Drop, Slide-Off & Elastic Rebound (`6.0 kPa`) |
 | :---: | :---: |
-| **90f · `5.5 kPa` · `20` rear pins (`98.27%` free) · `0` external force**<br>Pure kinematic rear-tie pullback (`stretch_scale=75.0`, `bcr=ccr=4.2 mm`) on tight skin-hugging cages: peak cinch (`F26`) drives **`indent = -11.29 mm`** (`max = 24.57 mm`, `RMS = 11.70 mm`, `lower_bulge = 4.21 mm`, `upper_bulge = 0.60 mm`) at **`min_3d_dist = 2.36 mm`** (`front_apex_air_gap_min = 4.80 mm`), followed by **`rebound = 9.56 mm`** (`F29`). **`0`** intersections, **`0.0 mm`** body depth, **`0.0 mm`** pin drift. | **105f · `6.0 kPa` · `0` pins (`100%` free) · `pre_roll=0.0` · `0.33×` slow-mo**<br>Dual-view (**3/4 Drop** \| **Pure Side Profile** with `DASH=REST` contour) of a `44×44` (`1,936`-vert) emerald-gold plaid silk square (`density=0.45`, `friction=0.12`) dropping onto the static matte-alabaster soft plaster bust: impact (`F11`) depresses the domes **`-16.67 mm`** downward & **`+6.29 mm`** inward (`max = 19.45 mm`), glides cleanly across the curves, and clears at `F22` triggering **`+5.64 mm`** upward snap-back & damped oscillation. **`0`** cloth-tet intersections, **`0.0 mm`** body depth. |
+| **90f · `5.5 kPa` · `20` rear pins (`98.27%` free) · `0` external force**<br>Pure kinematic rear-tie pullback (`stretch_scale=75.0`, `bcr=ccr=4.2 mm`) on tight skin-hugging cages: peak cinch (`F26`) drives **`indent = -11.29 mm`** (`max = 24.57 mm`, `RMS = 11.70 mm`, `lower_bulge = 4.21 mm`, `upper_bulge = 0.60 mm`) at **`min_3d_dist = 2.36 mm`** (`front_apex_air_gap_min = 4.80 mm`), followed by **`rebound = 9.56 mm`** (`F29`). **`0`** intersections, **`0.0 mm`** body depth, **`0.0 mm`** pin drift. | **105f · `6.0 kPa` · `0` pins (`100%` free) · `pre_roll=0.0` · `0.33×` slow-mo**<br>Dual-view (**3/4 Drop** \| **Pure Side Profile** with `DASH=REST` contour) of a `44×44` (`1,936`-vert) emerald-gold plaid square silk scarf (`density=0.45`, `friction=0.12`) dropping onto the static matte-alabaster soft plaster bust: impact (`F11`) depresses the domes **`-16.67 mm`** downward & **`+6.29 mm`** inward (`max = 19.45 mm`), glides cleanly across the curves, and clears at `F22` triggering **`+5.64 mm`** upward snap-back & damped oscillation. **`0`** cloth-tet intersections, **`0.0 mm`** body depth. |
 
 ---
 
@@ -277,11 +277,14 @@ nedo-character-physics/
 ├── docs/
 │   ├── AI_AGENT_GUIDE.md          # Deterministic Python / MCP tool contract for external AI agents
 │   └── images/
+│       ├── ui_panel_en.png            # Blender N-Panel walkthrough screenshot (English)
+│       ├── ui_panel_zh.png            # Blender N-Panel walkthrough screenshot (Simplified Chinese)
 │       ├── showcase_pipeline.png      # Real Colab L4 GPU 4-panel tight-cage showcase (static CC0 torso)
 │       ├── demo_strap_squeeze.gif     # Dual-view pure Cloth->Soft->Cloth silk strap cinch & rebound
 │       ├── demo_cloth_drop.gif        # Dual-view (3/4 + side profile) 6.0 kPa 0-pin silk scarf drop
 │       ├── showcase_motion.gif        # Synced showcase motion alias of demo_strap_squeeze.gif
 │       └── stiffness_comparison.png   # Real Colab L4 GPU Rigid 0.0 vs Soft 5.5 kPa vs Firm 18.0 kPa
+├── demo_interactive/              # Optional standalone Three.js interactive browser playground
 ├── tests/                         # CPU unit tests, bridge tests, headless Blender & Colab GPU tests
 └── .github/workflows/ci.yml       # CI test matrix, extension packaging check & tagged Releases
 ```

@@ -123,9 +123,9 @@ pip install -e ".[solver,meshing]"
 
 ### 真实 Colab NVIDIA L4 GPU 纯物理双向耦合演示（`0` 隐形外力）
 
-| Demo A · 纯 `Cloth→Soft→Cloth` 贴肤丝绸束带勒压与回弹 | Demo B · `0-Pin` 自由丝绸方巾空降压陷、滑脱与弹性回弹（`6.0 kPa`） |
+| Demo A · 纯 `Cloth→Soft→Cloth` 贴肤丝绸束带勒压与回弹 | Demo B · `0-Pin` 自由丝巾空降压陷、滑脱与弹性回弹（`6.0 kPa`） |
 | :---: | :---: |
-| **90 帧 · `5.5 kPa` · `20` 后系带固定点（`98.27%` 自由）· `0` 外力**<br>纯靠后系带运动学收紧释放（`stretch_scale=75.0`、`bcr=ccr=4.2 mm`）配合贴肤软体笼：峰值勒压（`F26`）压陷 **`indent = -11.29 mm`**（`max = 24.57 mm`、`RMS = 11.70 mm`、下沿挤出 `4.21 mm`、上沿 `0.60 mm`），贴肤距离 **`min_3d_dist = 2.36 mm`**（`front_apex_air_gap_min = 4.80 mm`）；释放后 **`rebound = 9.56 mm`**（`F29`）。**`0`** 穿插、**`0.0 mm`** 身体穿透、**`0.0 mm`** 固定点漂移。 | **105 帧 · `6.0 kPa` · `0` 固定点（`100%` 自由）· `pre_roll=0.0` · `0.33×` 慢放**<br>双视角（**3/4 落布特写** \| **纯侧轮廓 + 静息基准虚线 `DASH=REST`**）呈现 `44×44`（`1,936` 顶点）翡翠金纹丝绸方巾（`density=0.45`、`friction=0.12`）自由空降至静止暖白石膏软体胸像：撞击（`F11`）使双峰向下压陷 **`-16.67 mm`**、向内 **`+6.29 mm`**（`max = 19.45 mm`），顺曲面丝滑滑落并于 `F22` 越峰脱落后触发 **`+5.64 mm`** 向上弹起与阻尼余震。**`0`** 布-四面体穿插、**`0.0 mm`** 身体穿透。 |
+| **90 帧 · `5.5 kPa` · `20` 后系带固定点（`98.27%` 自由）· `0` 外力**<br>纯靠后系带运动学收紧释放（`stretch_scale=75.0`、`bcr=ccr=4.2 mm`）配合贴肤软体笼：峰值勒压（`F26`）压陷 **`indent = -11.29 mm`**（`max = 24.57 mm`、`RMS = 11.70 mm`、下沿挤出 `4.21 mm`、上沿 `0.60 mm`），贴肤距离 **`min_3d_dist = 2.36 mm`**（`front_apex_air_gap_min = 4.80 mm`）；释放后 **`rebound = 9.56 mm`**（`F29`）。**`0`** 穿插、**`0.0 mm`** 身体穿透、**`0.0 mm`** 固定点漂移。 | **105 帧 · `6.0 kPa` · `0` 固定点（`100%` 自由）· `pre_roll=0.0` · `0.33×` 慢放**<br>双视角（**3/4 落布特写** \| **纯侧轮廓 + 静息基准虚线 `DASH=REST`**）呈现 `44×44`（`1,936` 顶点）翡翠金纹方形丝巾（`density=0.45`、`friction=0.12`）自由空降至静止暖白石膏软体胸像：撞击（`F11`）使双峰向下压陷 **`-16.67 mm`**、向内 **`+6.29 mm`**（`max = 19.45 mm`），顺曲面丝滑滑落并于 `F22` 越峰脱落后触发 **`+5.64 mm`** 向上弹起与阻尼余震。**`0`** 布-四面体穿插、**`0.0 mm`** 身体穿透。 |
 
 ---
 
@@ -273,11 +273,14 @@ nedo-character-physics/
 ├── docs/
 │   ├── AI_AGENT_GUIDE.md          # 面向外部 AI 代理 / MCP 的结构化调用手册
 │   └── images/
+│       ├── ui_panel_en.png            # Blender 四步工作流 N-Panel 实机截图（英文）
+│       ├── ui_panel_zh.png            # Blender 四步工作流 N-Panel 实机截图（简体中文）
 │       ├── showcase_pipeline.png      # 真实 Colab L4 GPU 贴肤四联展示图（静态 CC0 石膏胸像）
 │       ├── demo_strap_squeeze.gif     # 双视角纯 Cloth->Soft->Cloth 丝绸束带勒压与回弹动图
 │       ├── demo_cloth_drop.gif        # 双视角（3/4 + 纯侧面）6.0 kPa 软体 0-Pin 丝巾落压动图
 │       ├── showcase_motion.gif        # demo_strap_squeeze.gif 同步主展示别名
 │       └── stiffness_comparison.png   # 真实 Colab L4 GPU 刚体 0.0 vs 5.5 kPa vs 18.0 kPa 勒压对照
+├── demo_interactive/              # 可选独立 Three.js 浏览器交互演示沙盒
 ├── tests/                         # CPU 单测、桥接单测、Blender 无头集成测试与 Colab GPU 验收脚本
 └── .github/workflows/ci.yml       # GitHub Actions 自动化单测、扩展打包校验与 Tag 自动发布
 ```
