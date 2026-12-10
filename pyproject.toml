@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nedo-character-physics"
+version = "0.4.0"
+description = "Auto-rigged character soft-body & cloth coupled physics for Blender 4.2+ / 5.x powered by NeDO (Local GPU & Colab)"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+cpu = [
+    "scipy>=1.13",
+    "pytest>=8.0",
+]
+meshing = [
+    "wildmeshing>=2.0.0",
+    "pytetwild>=0.4.2",
+    "scipy>=1.13",
+    "trimesh>=4.0",
+]
+solver = [
+    "torch>=2.4",
+    "PyYAML>=6.0",
+]
+dev = [
+    "pytest>=8.0",
+    "scipy>=1.13",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["nedo_hybrid*", "worker*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

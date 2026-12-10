@@ -1,0 +1,696 @@
+"""Cloth & body mesh sanitization, pre-flight checks, and lossless frame restoration.
+
+Handles real-world MMD / Blender meshes safely for NeDO:
+- Welds duplicate vertices within ``weld_eps`` using exact 27-cell spatial hashing.
+- Drops zero-area / degenerate / duplicate triangles (preventing upstream
+  ``ModelBuilder`` ``area <= 1e-12`` failures and degenerate hinge normals).
+- Detects non-manifold edges (``len(adj_faces) > 2``) and either splits extra
+  incident faces into clean manifold sheets or raises an actionable error.
+- Preserves exact ``sim_to_orig`` and ``orig_to_sim`` maps so simulated frames
+  reconstruct ``(T, N_orig, 3)`` losslessly for Blender ``MESH_CACHE`` (.pc2).
+- Checks character Z height in ``[1.2, 2.2]`` m (catching MMD 0.08 vs 1.0 scale
+  bugs) and rest-pose cloth-to-body clearance / penetration.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+
+
+@dataclass
+class SanitizeResult:
+    """Sanitized manifold cloth mesh and bidirectional vertex index maps."""
+
+    vertices: np.ndarray  # (M, 3) float32
+    faces: np.ndarray  # (F, 3) int32
+    sim_to_orig: np.ndarray  # (N_orig,) int32 -> sim vertex index (or -1 if orphaned)
+    orig_to_sim: np.ndarray  # (M,) int32 -> representative original vertex index
+    dropped_degenerate_faces: int
+    non_manifold_edges: int
+    duplicate_verts_welded: int
+    warnings: list[str] = field(default_factory=list)
+
+
+class _UnionFind:
+    def __init__(self, n: int) -> None:
+        self.parent = list(range(n))
+
+    def find(self, x: int) -> int:
+        p = self.parent
+        while p[x] != x:
+            p[x] = p[p[x]]
+            x = p[x]
+        return x
+
+    def union(self, a: int, b: int) -> None:
+        ra, rb = self.find(a), self.find(b)
+        if ra == rb:
+            return
+        if ra < rb:
+            self.parent[rb] = ra
+        else:
+            self.parent[ra] = rb
+
+
+_FORWARD_NEIGHBOR_OFFSETS: tuple[tuple[int, int, int], ...] = tuple(
+    (dx, dy, dz)
+    for dx in (-1, 0, 1)
+    for dy in (-1, 0, 1)
+    for dz in (-1, 0, 1)
+    if (dx, dy, dz) > (0, 0, 0)
+)
+
+
+def _weld_vertices(verts: np.ndarray, weld_eps: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Weld vertices within ``weld_eps`` Euclidean distance.
+
+    Returns ``(welded_verts, orig_to_welded, welded_rep_orig, welded_count)``.
+    """
+    n_orig = len(verts)
+    if n_orig == 0:
+        return (
+            np.empty((0, 3), dtype=np.float64),
+            np.empty(0, dtype=np.int32),
+            np.empty(0, dtype=np.int32),
+            0,
+        )
+
+    if weld_eps < 0.0:
+        raise ValueError(f"weld_eps must be >= 0, got {weld_eps}")
+
+    if weld_eps == 0.0:
+        # Exact bit-identical deduplication preserving first occurrence order.
+        _, first_idx, inv = np.unique(verts, axis=0, return_index=True, return_inverse=True)
+        order = np.argsort(first_idx)
+        inv_order = np.empty_like(order)
+        inv_order[order] = np.arange(len(order))
+        rep_orig = first_idx[order].astype(np.int32)
+        orig_to_welded = inv_order[inv].astype(np.int32)
+        welded_verts = verts[rep_orig].copy()
+        return welded_verts, orig_to_welded, rep_orig, int(n_orig - len(rep_orig))
+
+    uf = _UnionFind(n_orig)
+    eps2 = float(weld_eps) ** 2
+
+    cells = np.floor(verts / weld_eps).astype(np.int64)
+    grid: dict[tuple[int, int, int], list[int]] = defaultdict(list)
+    for idx, key in enumerate(map(tuple, cells.tolist())):
+        grid[key].append(idx)
+
+    for key, idxs in grid.items():
+        if len(idxs) > 1:
+            pts = verts[idxs]
+            diff = pts[:, None, :] - pts[None, :, :]
+            dist2 = np.einsum("ijk,ijk->ij", diff, diff)
+            rows, cols = np.nonzero(np.triu(dist2 <= eps2, k=1))
+            for r, c in zip(rows.tolist(), cols.tolist()):
+                uf.union(idxs[r], idxs[c])
+
+        cx, cy, cz = key
+        pts_a = verts[idxs]
+        for dx, dy, dz in _FORWARD_NEIGHBOR_OFFSETS:
+            nbr = grid.get((cx + dx, cy + dy, cz + dz))
+            if nbr is None:
+                continue
+            pts_b = verts[nbr]
+            diff = pts_a[:, None, :] - pts_b[None, :, :]
+            dist2 = np.einsum("ijk,ijk->ij", diff, diff)
+            rows, cols = np.nonzero(dist2 <= eps2)
+            for r, c in zip(rows.tolist(), cols.tolist()):
+                uf.union(idxs[r], nbr[c])
+
+    root_to_new: dict[int, int] = {}
+    orig_to_welded = np.empty(n_orig, dtype=np.int32)
+    groups: list[list[int]] = []
+    for i in range(n_orig):
+        root = uf.find(i)
+        new_id = root_to_new.get(root)
+        if new_id is None:
+            new_id = len(groups)
+            root_to_new[root] = new_id
+            groups.append([i])
+        else:
+            groups[new_id].append(i)
+        orig_to_welded[i] = new_id
+
+    n_welded = len(groups)
+    welded_verts = np.empty((n_welded, 3), dtype=np.float64)
+    rep_orig = np.empty(n_welded, dtype=np.int32)
+    for new_id, members in enumerate(groups):
+        rep_orig[new_id] = members[0]
+        if len(members) == 1:
+            welded_verts[new_id] = verts[members[0]]
+        else:
+            welded_verts[new_id] = verts[members].mean(axis=0)
+
+    return welded_verts, orig_to_welded, rep_orig, int(n_orig - n_welded)
+
+
+def _edge_adjacency(faces: np.ndarray) -> dict[tuple[int, int], list[int]]:
+    adj: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for fi, (a, b, c) in enumerate(faces.tolist()):
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            adj[key].append(fi)
+    return adj
+
+
+def sanitize_cloth_mesh(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    weld_eps: float = 1e-6,
+    min_area: float = 1e-12,
+    *,
+    on_non_manifold: str = "split",
+) -> SanitizeResult:
+    """Clean a triangle cloth mesh for NeDO while preserving exact ``sim_to_orig`` maps.
+
+    Steps:
+    1. Weld duplicate vertices within ``weld_eps``.
+    2. Drop degenerate triangles (repeated vertex index, ``area <= min_area``, or
+       exact duplicate vertex-triple faces).
+    3. Detect non-manifold edges (``len(adj_faces) > 2``). When
+       ``on_non_manifold == "split"`` (default), split extra incident faces onto
+       duplicated seam vertices so every edge has ``<= 2`` incident faces; when
+       ``"raise"``, raise ``ValueError`` with an actionable report.
+    4. Compact unused vertices and build exact ``sim_to_orig (N_orig,)`` and
+       ``orig_to_sim (M,)`` index arrays.
+    """
+    if on_non_manifold not in {"split", "raise"}:
+        raise ValueError(
+            f"on_non_manifold must be 'split' or 'raise', got {on_non_manifold!r}"
+        )
+
+    verts_in = np.asarray(vertices, dtype=np.float64)
+    if verts_in.ndim != 2 or verts_in.shape[1] != 3:
+        raise ValueError(f"vertices must have shape (N, 3), got {verts_in.shape}")
+    if not np.isfinite(verts_in).all():
+        raise ValueError("vertices contain NaN or Inf values")
+
+    faces_in = np.asarray(faces, dtype=np.int64)
+    if faces_in.ndim != 2 or faces_in.shape[1] != 3:
+        raise ValueError(f"faces must have shape (F, 3), got {faces_in.shape}")
+    n_orig = len(verts_in)
+    if len(faces_in) > 0:
+        if int(faces_in.min()) < 0 or int(faces_in.max()) >= n_orig:
+            raise ValueError(
+                f"faces contain out-of-range vertex index for N={n_orig}: "
+                f"min={int(faces_in.min())}, max={int(faces_in.max())}"
+            )
+
+    warnings: list[str] = []
+
+    # Step 1: Weld duplicate vertices.
+    welded_verts, orig_to_welded, welded_rep_orig, dup_welded = _weld_vertices(
+        verts_in, float(weld_eps)
+    )
+    if dup_welded > 0:
+        warnings.append(
+            f"Welded {dup_welded} duplicate vertices within weld_eps={weld_eps:g} m."
+        )
+
+    # Step 2: Remap faces & drop degenerate / duplicate triangles.
+    remapped_faces = orig_to_welded[faces_in] if len(faces_in) > 0 else faces_in.copy()
+    dropped_degen = 0
+    kept_faces_list: list[tuple[int, int, int]] = []
+    seen_triples: set[tuple[int, int, int]] = set()
+    dup_face_count = 0
+
+    if len(remapped_faces) > 0:
+        v0 = welded_verts[remapped_faces[:, 0]]
+        v1 = welded_verts[remapped_faces[:, 1]]
+        v2 = welded_verts[remapped_faces[:, 2]]
+        areas = 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
+
+        for idx, (a, b, c) in enumerate(remapped_faces.tolist()):
+            if a == b or b == c or a == c or areas[idx] <= min_area:
+                dropped_degen += 1
+                continue
+            triple = tuple(sorted((a, b, c)))
+            if triple in seen_triples:
+                dropped_degen += 1
+                dup_face_count += 1
+                continue
+            seen_triples.add(triple)
+            kept_faces_list.append((a, b, c))
+
+    if dropped_degen > 0:
+        detail = (
+            f" (including {dup_face_count} duplicate overlapping triangles)"
+            if dup_face_count > 0
+            else ""
+        )
+        warnings.append(
+            f"Dropped {dropped_degen} degenerate/zero-area triangles (min_area={min_area:g}){detail}."
+        )
+
+    if len(kept_faces_list) == 0:
+        raise ValueError(
+            "Cloth mesh has no valid non-degenerate faces remaining after sanitization"
+        )
+
+    sim_verts = welded_verts.tolist()
+    sim_rep_orig = welded_rep_orig.tolist()
+    sim_faces = np.array(kept_faces_list, dtype=np.int32)
+
+    # Step 3: Detect (and split or reject) non-manifold edges.
+    adj = _edge_adjacency(sim_faces)
+    nm_edges = {edge: flist for edge, flist in adj.items() if len(flist) > 2}
+    initial_nm_count = len(nm_edges)
+
+    if initial_nm_count > 0:
+        sample_edges = list(nm_edges.items())[:5]
+        sample_str = ", ".join(f"{e} ({len(fl)} faces)" for e, fl in sample_edges)
+        if on_non_manifold == "raise":
+            raise ValueError(
+                f"Detected {initial_nm_count} non-manifold cloth edge(s) with >2 incident faces "
+                f"(e.g. {sample_str}). Separate T-junctions, inner linings, or solid thickness "
+                f"before simulation, or call sanitize_cloth_mesh(..., on_non_manifold='split')."
+            )
+
+        # Iteratively detach extra faces (>2) along non-manifold edges onto fresh vertices.
+        max_passes = max(4, len(sim_faces))
+        for _ in range(max_passes):
+            adj = _edge_adjacency(sim_faces)
+            nm_edges = {edge: flist for edge, flist in adj.items() if len(flist) > 2}
+            if not nm_edges:
+                break
+            for (u, v), flist in nm_edges.items():
+                # Keep the first 2 incident faces as a manifold hinge; detach extra faces.
+                for extra_fi in flist[2:]:
+                    tri = sim_faces[extra_fi]
+                    if u not in tri or v not in tri:
+                        continue
+                    u_new = len(sim_verts)
+                    sim_verts.append(list(sim_verts[u]))
+                    sim_rep_orig.append(sim_rep_orig[u])
+
+                    v_new = len(sim_verts)
+                    sim_verts.append(list(sim_verts[v]))
+                    sim_rep_orig.append(sim_rep_orig[v])
+
+                    for c_idx in range(3):
+                        if tri[c_idx] == u:
+                            tri[c_idx] = u_new
+                        elif tri[c_idx] == v:
+                            tri[c_idx] = v_new
+        else:
+            adj_check = _edge_adjacency(sim_faces)
+            remaining_nm = sum(1 for fl in adj_check.values() if len(fl) > 2)
+            if remaining_nm > 0:
+                raise ValueError(
+                    f"Failed to resolve {remaining_nm} non-manifold edges after splitting"
+                )
+
+        warnings.append(
+            f"Detected and split {initial_nm_count} non-manifold edge(s) (e.g. {sample_str}) "
+            f"so every cloth edge belongs to <=2 triangles."
+        )
+
+    # Step 4: Compact unused vertices and build exact sim_to_orig / orig_to_sim maps.
+    used_sim_ids = np.unique(sim_faces.ravel())
+    old_to_compact = np.full(len(sim_verts), -1, dtype=np.int32)
+    old_to_compact[used_sim_ids] = np.arange(len(used_sim_ids), dtype=np.int32)
+
+    compact_verts = np.asarray(sim_verts, dtype=np.float32)[used_sim_ids]
+    compact_faces = old_to_compact[sim_faces].astype(np.int32)
+    orig_to_sim = np.asarray(sim_rep_orig, dtype=np.int32)[used_sim_ids]
+    sim_to_orig = old_to_compact[orig_to_welded].astype(np.int32)
+
+    orphaned = int(np.sum(sim_to_orig < 0))
+    if orphaned > 0:
+        warnings.append(
+            f"{orphaned} original cloth vertex/vertices became unreferenced after dropping "
+            f"degenerate faces (sim_to_orig == -1); provide fallback_orig_frames when restoring."
+        )
+
+    return SanitizeResult(
+        vertices=np.ascontiguousarray(compact_verts, dtype=np.float32),
+        faces=np.ascontiguousarray(compact_faces, dtype=np.int32),
+        sim_to_orig=np.ascontiguousarray(sim_to_orig, dtype=np.int32),
+        orig_to_sim=np.ascontiguousarray(orig_to_sim, dtype=np.int32),
+        dropped_degenerate_faces=int(dropped_degen),
+        non_manifold_edges=int(initial_nm_count),
+        duplicate_verts_welded=int(dup_welded),
+        warnings=warnings,
+    )
+
+
+def restore_orig_cloth_frames(
+    sim_frames: np.ndarray,
+    sim_to_orig: np.ndarray,
+    fallback_orig_frames: np.ndarray | None = None,
+) -> np.ndarray:
+    """Reconstruct ``(T, N_orig, 3)`` frames from sanitized ``(T, M, 3)`` simulation frames.
+
+    For any original vertex orphaned by degenerate-face removal (``sim_to_orig == -1``),
+    coordinates are copied from ``fallback_orig_frames``.
+    """
+    sim = np.asarray(sim_frames, dtype=np.float32)
+    if sim.ndim != 3 or sim.shape[2] != 3:
+        raise ValueError(f"sim_frames must have shape (T, M, 3), got {sim.shape}")
+    mapping = np.asarray(sim_to_orig, dtype=np.int64)
+    if mapping.ndim != 1:
+        raise ValueError(f"sim_to_orig must be 1-D (N_orig,), got {mapping.shape}")
+
+    t_frames, m_verts, _ = sim.shape
+    n_orig = len(mapping)
+    valid_mask = mapping >= 0
+    if np.any(valid_mask):
+        max_idx = int(mapping[valid_mask].max())
+        if max_idx >= m_verts:
+            raise ValueError(
+                f"sim_to_orig index {max_idx} out of bounds for sim_frames M={m_verts}"
+            )
+
+    orphan_mask = ~valid_mask
+    out = np.empty((t_frames, n_orig, 3), dtype=np.float32)
+    if np.any(valid_mask):
+        out[:, valid_mask, :] = sim[:, mapping[valid_mask], :]
+
+    if np.any(orphan_mask):
+        if fallback_orig_frames is None:
+            raise ValueError(
+                f"{int(orphan_mask.sum())} original vertices have sim_to_orig == -1; "
+                "pass fallback_orig_frames to restore orphaned vertices losslessly."
+            )
+        fb = np.asarray(fallback_orig_frames, dtype=np.float32)
+        if fb.shape != (t_frames, n_orig, 3):
+            raise ValueError(
+                f"fallback_orig_frames must have shape {(t_frames, n_orig, 3)}, got {fb.shape}"
+            )
+        out[:, orphan_mask, :] = fb[:, orphan_mask, :]
+
+    return out
+
+
+def check_character_height(body_verts_bl: np.ndarray) -> tuple[bool, float, str]:
+    """Check character height along Blender Z axis is within ``[1.2, 2.2]`` meters.
+
+    Catches common MMD ``mmd_tools`` scale-factor mistakes (``1.0`` vs ``0.08``).
+    """
+    verts = np.asarray(body_verts_bl, dtype=np.float64)
+    if verts.ndim != 2 or verts.shape[1] != 3 or len(verts) == 0:
+        raise ValueError(f"body_verts_bl must be non-empty (N, 3), got {verts.shape}")
+    if not np.isfinite(verts).all():
+        raise ValueError("body_verts_bl contains NaN or Inf values")
+
+    height = float(verts[:, 2].max() - verts[:, 2].min())
+    if 1.2 <= height <= 2.2:
+        return True, height, f"OK: character Z-height is {height:.3f} m (within 1.2–2.2 m)."
+    if height > 10.0:
+        return (
+            False,
+            height,
+            f"ERROR: character Z-height is {height:.2f} m (expected 1.2–2.2 m). "
+            "Likely MMD mmd_tools import scale=1.0 instead of 0.08 (~12.5x too large).",
+        )
+    if height < 0.3:
+        return (
+            False,
+            height,
+            f"ERROR: character Z-height is {height:.4f} m (expected 1.2–2.2 m). "
+            "Likely double-scaled (0.08x applied twice) or millimeter/centimeter unit mismatch.",
+        )
+    return (
+        False,
+        height,
+        f"ERROR: character Z-height is {height:.3f} m, outside recommended human range [1.2, 2.2] m.",
+    )
+
+
+def _closest_point_on_triangles_single(
+    p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Exact closest points and barycentric coords from point ``p (3,)`` to triangles ``(K, 3)``."""
+    k = len(a)
+    ab = b - a
+    ac = c - a
+    ap = p - a
+
+    d1 = np.einsum("ij,ij->i", ab, ap)
+    d2 = np.einsum("ij,ij->i", ac, ap)
+
+    bp = p - b
+    d3 = np.einsum("ij,ij->i", ab, bp)
+    d4 = np.einsum("ij,ij->i", ac, bp)
+
+    vc = d1 * d4 - d3 * d2
+
+    cp = p - c
+    d5 = np.einsum("ij,ij->i", ab, cp)
+    d6 = np.einsum("ij,ij->i", ac, cp)
+
+    vb = d5 * d2 - d1 * d6
+    va = d3 * d6 - d5 * d4
+
+    u = np.zeros(k, dtype=np.float64)
+    v = np.zeros(k, dtype=np.float64)
+    w = np.zeros(k, dtype=np.float64)
+    rem = np.ones(k, dtype=bool)
+
+    m = rem & (d1 <= 0.0) & (d2 <= 0.0)
+    u[m] = 1.0
+    rem &= ~m
+
+    m = rem & (d3 >= 0.0) & (d4 <= d3)
+    v[m] = 1.0
+    rem &= ~m
+
+    m = rem & (vc <= 0.0) & (d1 >= 0.0) & (d3 <= 0.0)
+    if np.any(m):
+        denom = d1[m] - d3[m]
+        safe = np.where(denom > 0.0, denom, 1.0)
+        t = np.where(denom > 0.0, d1[m] / safe, 0.0)
+        u[m] = 1.0 - t
+        v[m] = t
+    rem &= ~m
+
+    m = rem & (d6 >= 0.0) & (d5 <= d6)
+    w[m] = 1.0
+    rem &= ~m
+
+    m = rem & (vb <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0)
+    if np.any(m):
+        denom = d2[m] - d6[m]
+        safe = np.where(denom > 0.0, denom, 1.0)
+        t = np.where(denom > 0.0, d2[m] / safe, 0.0)
+        u[m] = 1.0 - t
+        w[m] = t
+    rem &= ~m
+
+    m = rem & (va <= 0.0) & ((d4 - d3) >= 0.0) & ((d5 - d6) >= 0.0)
+    if np.any(m):
+        num = d4[m] - d3[m]
+        denom = num + (d5[m] - d6[m])
+        safe = np.where(denom > 0.0, denom, 1.0)
+        t = np.where(denom > 0.0, num / safe, 0.0)
+        v[m] = 1.0 - t
+        w[m] = t
+    rem &= ~m
+
+    if np.any(rem):
+        denom = va[rem] + vb[rem] + vc[rem]
+        safe = np.where(denom > 0.0, denom, 1.0)
+        vv = np.where(denom > 0.0, vb[rem] / safe, 0.0)
+        ww = np.where(denom > 0.0, vc[rem] / safe, 0.0)
+        u[rem] = 1.0 - vv - ww
+        v[rem] = vv
+        w[rem] = ww
+
+    closest = u[:, None] * a + v[:, None] * b + w[:, None] * c
+    diff = p[None, :] - closest
+    dist2 = np.einsum("ij,ij->i", diff, diff)
+    bary = np.stack((u, v, w), axis=-1)
+    return closest, bary, dist2
+
+
+def _solid_angle_winding(points: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:
+    """Compute exact 3D generalized winding number (Van Oosterom & Strackee 1983)."""
+    n_pts = len(points)
+    winding = np.zeros(n_pts, dtype=np.float64)
+    n_tris = len(a)
+    if n_pts == 0 or n_tris == 0:
+        return winding
+
+    # Adaptive chunk size to keep peak temporary memory <= ~16 MiB.
+    chunk = max(1, min(n_pts, 131072 // max(n_tris, 1)))
+    for start in range(0, n_pts, chunk):
+        q = points[start : start + chunk]
+        va = a[None, :, :] - q[:, None, :]
+        vb = b[None, :, :] - q[:, None, :]
+        vc = c[None, :, :] - q[:, None, :]
+
+        la = np.linalg.norm(va, axis=-1)
+        lb = np.linalg.norm(vb, axis=-1)
+        lc = np.linalg.norm(vc, axis=-1)
+
+        num = np.einsum("qfi,qfi->qf", va, np.cross(vb, vc))
+        den = (
+            la * lb * lc
+            + np.einsum("qfi,qfi->qf", va, vb) * lc
+            + np.einsum("qfi,qfi->qf", vb, vc) * la
+            + np.einsum("qfi,qfi->qf", vc, va) * lb
+        )
+        winding[start : start + chunk] = 2.0 * np.arctan2(num, den).sum(axis=1)
+    return winding
+
+
+def _is_closed_mesh(faces: np.ndarray) -> bool:
+    if len(faces) < 4:
+        return False
+    edges = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]), axis=0)
+    edges = np.sort(edges, axis=1)
+    _, counts = np.unique(edges, axis=0, return_counts=True)
+    return bool(np.all(counts == 2))
+
+
+def _query_closest_mesh_numpy(
+    query_pts: np.ndarray,
+    mesh_verts: np.ndarray,
+    mesh_faces: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Pure-NumPy exact closest point on triangle mesh with AABB pruning.
+
+    Returns ``(closest_pts, tri_indices, barycentric, unsigned_dist)``.
+    """
+    a = mesh_verts[mesh_faces[:, 0]]
+    b = mesh_verts[mesh_faces[:, 1]]
+    c = mesh_verts[mesh_faces[:, 2]]
+    centroids = (a + b + c) / 3.0
+    tri_min = np.minimum(np.minimum(a, b), c)
+    tri_max = np.maximum(np.maximum(a, b), c)
+
+    n_q = len(query_pts)
+    closest_pts = np.empty((n_q, 3), dtype=np.float64)
+    tri_indices = np.empty(n_q, dtype=np.int64)
+    bary_out = np.empty((n_q, 3), dtype=np.float64)
+    dists = np.empty(n_q, dtype=np.float64)
+
+    for i in range(n_q):
+        p = query_pts[i]
+        # Exact upper bound from nearest triangle centroid (centroid lies on triangle).
+        c_diff = centroids - p
+        upper_d2 = float(np.min(np.einsum("ij,ij->i", c_diff, c_diff)))
+        # Exact lower bound from triangle AABBs.
+        d_box = np.maximum(0.0, np.maximum(tri_min - p, p - tri_max))
+        box_d2 = np.einsum("ij,ij->i", d_box, d_box)
+        cand = np.flatnonzero(box_d2 <= upper_d2 * (1.0 + 1e-12) + 1e-24)
+        if len(cand) == 0:
+            cand = np.arange(len(mesh_faces))
+
+        c_pts, c_bary, c_d2 = _closest_point_on_triangles_single(
+            p, a[cand], b[cand], c[cand]
+        )
+        best_local = int(np.argmin(c_d2))
+        closest_pts[i] = c_pts[best_local]
+        tri_indices[i] = cand[best_local]
+        bary_out[i] = c_bary[best_local]
+        dists[i] = float(np.sqrt(max(c_d2[best_local], 0.0)))
+
+    return closest_pts, tri_indices, bary_out, dists
+
+
+def check_cloth_body_clearance(
+    cloth_verts: np.ndarray,
+    body_verts: np.ndarray,
+    body_faces: np.ndarray,
+    min_gap: float = 0.0025,
+) -> dict[str, Any]:
+    """Check rest-pose cloth-to-body clearance and initial penetration.
+
+    Uses ``trimesh`` when available for watertight bodies, and falls back cleanly
+    to exact pure-NumPy point-to-triangle distance + solid-angle winding parity.
+    """
+    c_verts = np.asarray(cloth_verts, dtype=np.float64)
+    b_verts = np.asarray(body_verts, dtype=np.float64)
+    b_faces = np.asarray(body_faces, dtype=np.int64)
+
+    if c_verts.ndim != 2 or c_verts.shape[1] != 3 or len(c_verts) == 0:
+        raise ValueError(f"cloth_verts must be non-empty (N, 3), got {c_verts.shape}")
+    if b_verts.ndim != 2 or b_verts.shape[1] != 3 or len(b_verts) == 0:
+        raise ValueError(f"body_verts must be non-empty (Nb, 3), got {b_verts.shape}")
+    if b_faces.ndim != 2 or b_faces.shape[1] != 3 or len(b_faces) == 0:
+        raise ValueError(f"body_faces must be non-empty (Fb, 3), got {b_faces.shape}")
+    if not (np.isfinite(c_verts).all() and np.isfinite(b_verts).all()):
+        raise ValueError("Input cloth_verts or body_verts contain NaN or Inf")
+
+    # Drop degenerate body triangles before computing normals/distances.
+    a = b_verts[b_faces[:, 0]]
+    b = b_verts[b_faces[:, 1]]
+    c = b_verts[b_faces[:, 2]]
+    tri_cross = np.cross(b - a, c - a)
+    tri_norm = np.linalg.norm(tri_cross, axis=1)
+    valid_tris = tri_norm > 1e-12
+    if not np.any(valid_tris):
+        raise ValueError("body_faces contains only degenerate triangles")
+    b_faces_valid = b_faces[valid_tris]
+    tri_normals = tri_cross[valid_tris] / tri_norm[valid_tris, None]
+
+    signed_dists: np.ndarray | None = None
+    try:
+        import trimesh  # type: ignore[import-not-found]
+
+        mesh = trimesh.Trimesh(vertices=b_verts, faces=b_faces_valid, process=False)
+        if mesh.is_watertight:
+            # trimesh.proximity.signed_distance returns positive INSIDE; flip so outside > 0.
+            signed_dists = -np.asarray(
+                trimesh.proximity.signed_distance(mesh, c_verts), dtype=np.float64
+            )
+    except Exception:
+        signed_dists = None
+
+    if signed_dists is None:
+        closest_pts, tri_ids, _, unsigned_dists = _query_closest_mesh_numpy(
+            c_verts, b_verts, b_faces_valid
+        )
+        if _is_closed_mesh(b_faces_valid):
+            winding = _solid_angle_winding(
+                c_verts,
+                b_verts[b_faces_valid[:, 0]],
+                b_verts[b_faces_valid[:, 1]],
+                b_verts[b_faces_valid[:, 2]],
+            )
+            inside = np.abs(winding) > (2.0 * np.pi)
+            signed_dists = np.where(inside, -unsigned_dists, unsigned_dists)
+        else:
+            delta = c_verts - closest_pts
+            dot_n = np.einsum("ij,ij->i", delta, tri_normals[tri_ids])
+            signed_dists = np.where(dot_n < 0.0, -unsigned_dists, unsigned_dists)
+
+    min_clearance = float(np.min(signed_dists))
+    mean_clearance = float(np.mean(signed_dists))
+    penetrating_count = int(np.sum(signed_dists < 0.0))
+    below_min_gap_count = int(np.sum(signed_dists < float(min_gap)))
+    max_penetration = float(max(0.0, -min_clearance))
+    passed = penetrating_count == 0 and min_clearance >= float(min_gap)
+
+    if passed:
+        msg = (
+            f"OK: rest cloth-body clearance min={min_clearance * 1000:.2f} mm "
+            f">= required {min_gap * 1000:.2f} mm (0 penetrating vertices)."
+        )
+    else:
+        msg = (
+            f"WARNING: rest cloth-body clearance failed: min={min_clearance * 1000:.2f} mm "
+            f"(required >= {min_gap * 1000:.2f} mm), {penetrating_count} penetrating vertex/vertices "
+            f"(max penetration {max_penetration * 1000:.2f} mm), "
+            f"{below_min_gap_count} below min_gap."
+        )
+
+    return {
+        "passed": bool(passed),
+        "min_clearance": min_clearance,
+        "min_gap_required": float(min_gap),
+        "mean_clearance": mean_clearance,
+        "penetrating_count": penetrating_count,
+        "below_min_gap_count": below_min_gap_count,
+        "max_penetration": max_penetration,
+        "max_penetration_mm": max_penetration * 1000.0,
+        "num_cloth_verts": int(len(c_verts)),
+        "message": msg,
+    }

@@ -1,0 +1,822 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Self-contained Pre-Flight checker, coordinate/manifest protocol, and job bundle exporter."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import uuid
+
+import bmesh
+import bpy
+import numpy as np
+
+from .proxy_collider import (
+    TOPOLOGY_CHANGING_MODIFIER_TYPES,
+    disable_export_modifiers,
+    ensure_object_mode,
+    inspect_mesh_manifold,
+    restore_modifiers,
+)
+
+_SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_HEIGHT_MIN_M = 1.2
+_HEIGHT_MAX_M = 2.2
+_HEIGHT_ERR_MIN_M = 0.20
+_HEIGHT_ERR_MAX_M = 3.5
+_ZERO_AREA_EPS = 1.0e-12
+
+
+# ---------------------------------------------------------------------------
+# Self-contained coordinate & manifest protocol (matches nedo_hybrid 100%)
+# ---------------------------------------------------------------------------
+
+
+def bl_to_nedo(pts: np.ndarray) -> np.ndarray:
+    """Right-handed orthonormal rotation (det=+1): Blender Z-up -> NeDO Y-up (x, z, -y)."""
+    arr = np.asarray(pts, dtype=np.float32)
+    if arr.ndim < 1 or arr.shape[-1] != 3:
+        raise ValueError(f"Expected array with shape (..., 3), got {arr.shape}.")
+    out = np.empty_like(arr, dtype=np.float32)
+    out[..., 0] = arr[..., 0]
+    out[..., 1] = arr[..., 2]
+    out[..., 2] = -arr[..., 1]
+    return out
+
+
+def nedo_to_bl(pts: np.ndarray) -> np.ndarray:
+    """Exact inverse right-handed rotation: NeDO Y-up -> Blender Z-up (x, -z, y)."""
+    arr = np.asarray(pts, dtype=np.float32)
+    if arr.ndim < 1 or arr.shape[-1] != 3:
+        raise ValueError(f"Expected array with shape (..., 3), got {arr.shape}.")
+    out = np.empty_like(arr, dtype=np.float32)
+    out[..., 0] = arr[..., 0]
+    out[..., 1] = -arr[..., 2]
+    out[..., 2] = arr[..., 1]
+    return out
+
+
+def validate_safe_relpath(name: str) -> str:
+    """Validate that a manifest filename is a safe relative path with no traversal."""
+    if not isinstance(name, str) or not name or "\x00" in name:
+        raise ValueError(f"Invalid manifest filename: {name!r}")
+    if "\\" in name or name.startswith("/") or name.startswith("~") or ":" in name:
+        raise ValueError(f"Unsafe manifest path (absolute or drive/backslash): {name!r}")
+    parts = name.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise ValueError(f"Unsafe manifest path traversal segment: {name!r}")
+    return name
+
+
+def validate_job_id(job_id: str) -> str:
+    """Validate that job_id is a safe single path segment."""
+    if not isinstance(job_id, str) or not _SAFE_JOB_ID_RE.match(job_id) or ".." in job_id:
+        raise ValueError(f"Unsafe job_id: {job_id!r}")
+    return job_id
+
+
+def sha256_file(path: str | Path) -> str:
+    """Compute SHA-256 hex digest of a file in chunks."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def write_manifest(
+    dir_path: str | Path,
+    filenames: list[str],
+    job_id: str,
+    version: int = 1,
+) -> Path:
+    """Write manifest.json with exact byte sizes and SHA-256 hashes."""
+    root = Path(dir_path).resolve()
+    validate_job_id(job_id)
+
+    entries: list[dict[str, object]] = []
+    for raw_name in filenames:
+        rel_name = validate_safe_relpath(raw_name)
+        file_path = (root / rel_name).resolve()
+        try:
+            file_path.relative_to(root)
+        except ValueError as exc:
+            raise ValueError(f"Manifest path escapes directory: {rel_name!r}") from exc
+        if not file_path.is_file():
+            raise FileNotFoundError(f"Manifest target missing: {file_path}")
+        entries.append(
+            {
+                "name": rel_name,
+                "size": int(file_path.stat().st_size),
+                "sha256": sha256_file(file_path),
+            }
+        )
+
+    payload = {
+        "job_id": job_id,
+        "version": int(version),
+        "files": entries,
+    }
+    manifest_path = root / "manifest.json"
+    tmp_path = root / "manifest.json.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, manifest_path)
+    return manifest_path
+
+
+def verify_manifest(dir_path: str | Path) -> dict:
+    """Strictly verify manifest.json: safe paths, exact file sizes, and SHA-256 digests."""
+    root = Path(dir_path).resolve()
+    manifest_path = root / "manifest.json"
+    if not manifest_path.is_file():
+        raise ValueError(f"Missing manifest.json in {root}")
+
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Corrupt manifest.json in {root}: {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise ValueError("manifest.json root must be a JSON object.")
+
+    job_id = data.get("job_id")
+    validate_job_id(job_id)
+    version = data.get("version")
+    if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+        raise ValueError(f"Invalid manifest version: {version!r}")
+    files = data.get("files")
+    if not isinstance(files, list) or len(files) == 0:
+        raise ValueError("manifest.json must contain a non-empty 'files' list.")
+
+    seen_names: set[str] = set()
+    for entry in files:
+        if not isinstance(entry, dict):
+            raise ValueError("Invalid entry in manifest.json 'files'.")
+        rel_name = validate_safe_relpath(entry.get("name", ""))
+        if rel_name in seen_names:
+            raise ValueError(f"Duplicate filename in manifest: {rel_name!r}")
+        seen_names.add(rel_name)
+        expected_size = entry.get("size")
+        expected_sha = entry.get("sha256")
+        if not isinstance(expected_size, int) or isinstance(expected_size, bool) or expected_size < 0:
+            raise ValueError(f"Invalid size in manifest for {rel_name!r}")
+        if not isinstance(expected_sha, str) or not _SHA256_HEX_RE.match(expected_sha):
+            raise ValueError(f"Invalid sha256 in manifest for {rel_name!r}")
+
+        candidate = (root / rel_name).resolve()
+        try:
+            candidate.relative_to(root)
+        except ValueError as exc:
+            raise ValueError(f"Path traversal detected for {rel_name!r}") from exc
+
+        if not candidate.is_file():
+            raise ValueError(f"Manifest file missing: {rel_name}")
+
+        actual_size = int(candidate.stat().st_size)
+        if actual_size != expected_size:
+            raise ValueError(
+                f"Size mismatch for {rel_name}: expected {expected_size}, got {actual_size}"
+            )
+
+        actual_sha = sha256_file(candidate)
+        if not hmac.compare_digest(actual_sha.lower(), expected_sha.lower()):
+            raise ValueError(
+                f"SHA-256 mismatch for {rel_name}: expected {expected_sha}, got {actual_sha}"
+            )
+
+    return data
+
+
+def save_job_npz(path: str | Path, arrays: dict[str, np.ndarray], config: dict) -> Path:
+    """Save job.npz with UTF-8 uint8 config_json strictly compatible with allow_pickle=False."""
+    out_path = Path(path)
+    config_bytes = json.dumps(config, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    payload: dict[str, np.ndarray] = {
+        "config_json": np.frombuffer(config_bytes, dtype=np.uint8).copy()
+    }
+    for key, arr in arrays.items():
+        np_arr = np.asarray(arr)
+        if np_arr.dtype == object:
+            raise ValueError(f"Array {key!r} has object dtype, forbidden by allow_pickle=False.")
+        payload[key] = np_arr
+
+    tmp_path = out_path.with_suffix(".npz.tmp")
+    with open(tmp_path, "wb") as f:
+        np.savez_compressed(f, **payload)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, out_path)
+    return out_path
+
+
+# ---------------------------------------------------------------------------
+# Blender mesh evaluation & anti-feedback-loop helpers (P1-7)
+# ---------------------------------------------------------------------------
+
+_disable_export_modifiers = disable_export_modifiers
+_restore_modifiers = restore_modifiers
+
+
+def _find_pre_armature_topology_modifiers(obj: bpy.types.Object) -> list[str]:
+    """Return enabled topology-changing modifier names placed BEFORE an ARMATURE modifier."""
+    last_armature_idx = max(
+        (i for i, m in enumerate(obj.modifiers) if m.type == "ARMATURE"), default=-1
+    )
+    if last_armature_idx <= 0:
+        return []
+    return [
+        m.name
+        for i, m in enumerate(obj.modifiers)
+        if i < last_armature_idx
+        and m.type in TOPOLOGY_CHANGING_MODIFIER_TYPES
+        and (m.show_viewport or m.show_render)
+    ]
+
+
+def _extract_vgroup_weights(obj: bpy.types.Object, vgroup_name: str) -> np.ndarray:
+    """Return float32[N_orig] weights for vgroup_name on obj.data."""
+    nv = len(obj.data.vertices)
+    weights = np.zeros(nv, dtype=np.float32)
+    if not vgroup_name or vgroup_name not in obj.vertex_groups:
+        return weights
+    vg_idx = obj.vertex_groups[vgroup_name].index
+    for i, vert in enumerate(obj.data.vertices):
+        for grp in vert.groups:
+            if grp.group == vg_idx:
+                weights[i] = float(np.clip(grp.weight, 0.0, 1.0))
+                break
+    return weights
+
+
+def _eval_object_world_nedo(
+    obj: bpy.types.Object,
+    depsgraph: bpy.types.Depsgraph,
+    *,
+    require_orig_vert_count: bool = False,
+    extract_tris: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Evaluate object at current frame -> (world_nedo[N,3], inv_world_bl[4,4], tris[F,3]|None)."""
+    eval_obj = obj.evaluated_get(depsgraph)
+    eval_mesh = eval_obj.to_mesh()
+    try:
+        nv = len(eval_mesh.vertices)
+        orig_nv = len(obj.data.vertices)
+        if require_orig_vert_count and nv != orig_nv:
+            raise RuntimeError(
+                f"Vertex count mismatch on '{obj.name}': evaluated={nv}, original={orig_nv}. "
+                "A topology-changing modifier remained active during export."
+            )
+
+        local_flat = np.empty(nv * 3, dtype=np.float32)
+        eval_mesh.vertices.foreach_get("co", local_flat)
+        local_bl = local_flat.reshape((nv, 3))
+
+        mat_world = np.array(eval_obj.matrix_world, dtype=np.float64)
+        world_bl = (local_bl.astype(np.float64) @ mat_world[:3, :3].T + mat_world[:3, 3]).astype(
+            np.float32
+        )
+        world_nedo = bl_to_nedo(world_bl)
+        inv_world = np.array(eval_obj.matrix_world.inverted(), dtype=np.float32)
+
+        tris: np.ndarray | None = None
+        if extract_tris:
+            eval_mesh.calc_loop_triangles()
+            ntri = len(eval_mesh.loop_triangles)
+            tri_flat = np.empty(ntri * 3, dtype=np.int32)
+            eval_mesh.loop_triangles.foreach_get("vertices", tri_flat)
+            tris = tri_flat.reshape((ntri, 3))
+
+        return world_nedo, inv_world, tris
+    finally:
+        eval_obj.to_mesh_clear()
+
+
+def _inspect_cloth_mesh(mesh: bpy.types.Mesh) -> tuple[int, int, int]:
+    """Return (non_manifold_edges, zero_area_faces, total_faces) for a cloth mesh."""
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        bm.edges.ensure_lookup_table()
+        bm.faces.ensure_lookup_table()
+        non_manifold = sum(1 for e in bm.edges if len(e.link_faces) > 2)
+        zero_area = sum(1 for f in bm.faces if f.calc_area() <= _ZERO_AREA_EPS)
+        return non_manifold, zero_area, len(bm.faces)
+    finally:
+        bm.free()
+
+
+# ---------------------------------------------------------------------------
+# Pre-flight validation
+# ---------------------------------------------------------------------------
+
+
+def run_preflight_checks(
+    context: bpy.types.Context,
+    settings,
+) -> tuple[bool, list[str], list[str]]:
+    """Validate scene configuration before exporting to NeDO.
+
+    Returns (ok, errors, warnings). `ok` is True iff `errors` is empty.
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    scene = context.scene
+
+    # 1. Frame range & solver sanity
+    frame_start = int(settings.frame_start)
+    frame_end = int(settings.frame_end)
+    if frame_end < frame_start:
+        errors.append(f"Invalid frame range: frame_end ({frame_end}) < frame_start ({frame_start}).")
+
+    if float(settings.body_contact_radius) <= 0.0:
+        errors.append("body_contact_radius must be > 0.")
+    if float(settings.cloth_contact_radius) <= 0.0:
+        errors.append("cloth_contact_radius must be > 0.")
+    if int(settings.iterations) < 30:
+        errors.append(
+            f"Solver iterations={settings.iterations} is below P0-2 minimum (30 required with DAT=True)."
+        )
+
+    if len(settings.cloth_items) == 0 and len(settings.soft_items) == 0:
+        errors.append("Add at least one cloth object or soft-body cage before solving.")
+
+    # 2. Proxy collider & height check (catches mmd_tools 1.0 vs 0.08 scale error)
+    proxy_obj = settings.proxy_collider
+    body_obj = settings.body_object
+    if proxy_obj is None or proxy_obj.type != "MESH":
+        errors.append("Proxy Collider is missing. Generate or assign a watertight proxy mesh.")
+    else:
+        b_edges, nm_edges, f_cnt = inspect_mesh_manifold(proxy_obj.data)
+        if f_cnt == 0 or b_edges > 0 or nm_edges > 0:
+            errors.append(
+                f"Proxy Collider '{proxy_obj.name}' is not watertight "
+                f"(faces={f_cnt}, boundary_edges={b_edges}, non_manifold_edges={nm_edges})."
+            )
+        for mod in proxy_obj.modifiers:
+            if mod.type == "SURFACE_DEFORM":
+                if mod.target is None:
+                    errors.append(
+                        f"Proxy Collider '{proxy_obj.name}' SURFACE_DEFORM modifier '{mod.name}' "
+                        "has no target object assigned."
+                    )
+                elif not mod.is_bound:
+                    errors.append(
+                        f"Proxy Collider '{proxy_obj.name}' SURFACE_DEFORM modifier '{mod.name}' "
+                        "is unbound; re-generate or re-bind proxy collider."
+                    )
+                elif body_obj is None or mod.target != body_obj:
+                    body_name = body_obj.name if body_obj is not None else "<None>"
+                    errors.append(
+                        f"Proxy Collider '{proxy_obj.name}' SURFACE_DEFORM target "
+                        f"'{mod.target.name}' != Body Object '{body_name}'; "
+                        "re-generate proxy for the current body."
+                    )
+
+    if body_obj is not None and body_obj.type == "MESH":
+        pre_topo_body = _find_pre_armature_topology_modifiers(body_obj)
+        if pre_topo_body:
+            errors.append(
+                f"Body '{body_obj.name}' has topology-changing modifier(s) {pre_topo_body} "
+                "placed BEFORE ARMATURE; move them after ARMATURE or apply them."
+            )
+
+    height_obj = body_obj if (body_obj is not None and body_obj.type == "MESH") else proxy_obj
+    if height_obj is not None and height_obj.type == "MESH":
+        orig_frame = scene.frame_current
+        saved_mods = _disable_export_modifiers([height_obj])
+        try:
+            scene.frame_set(frame_start)
+            depsgraph = context.evaluated_depsgraph_get()
+            eval_obj = height_obj.evaluated_get(depsgraph)
+            eval_mesh = eval_obj.to_mesh()
+            try:
+                nv = len(eval_mesh.vertices)
+                if nv == 0:
+                    errors.append(f"Character mesh '{height_obj.name}' has 0 vertices.")
+                else:
+                    local_flat = np.empty(nv * 3, dtype=np.float32)
+                    eval_mesh.vertices.foreach_get("co", local_flat)
+                    local_bl = local_flat.reshape((nv, 3)).astype(np.float64)
+                    mat_w = np.array(eval_obj.matrix_world, dtype=np.float64)
+                    world_z = local_bl @ mat_w[2, :3] + mat_w[2, 3]
+                    z_height = float(np.max(world_z) - np.min(world_z))
+                    if z_height < _HEIGHT_ERR_MIN_M or z_height > _HEIGHT_ERR_MAX_M:
+                        hint = ""
+                        if z_height > 5.0 or z_height < _HEIGHT_ERR_MIN_M:
+                            hint = " (Check mmd_tools/FBX import scale: 0.08 m vs 1.0 causes 12.5x error!)"
+                        errors.append(
+                            f"Character Z height on '{height_obj.name}' is {z_height:.3f} m, "
+                            f"outside valid [{_HEIGHT_ERR_MIN_M:.2f}, {_HEIGHT_ERR_MAX_M:.1f}] m{hint}"
+                        )
+                    elif z_height < _HEIGHT_MIN_M or z_height > _HEIGHT_MAX_M:
+                        warnings.append(
+                            f"Character Z height on '{height_obj.name}' is {z_height:.3f} m, "
+                            f"outside standard full-body [{_HEIGHT_MIN_M:.1f}, {_HEIGHT_MAX_M:.1f}] m "
+                            "(normal for cropped torsos/busts, seated poses, or tall/chibi characters)."
+                        )
+            finally:
+                eval_obj.to_mesh_clear()
+        finally:
+            _restore_modifiers(saved_mods)
+            scene.frame_set(orig_frame)
+
+    # 3. MMD SDEF autoexec & shape-key override warnings
+    if body_obj is not None and body_obj.type == "MESH":
+        has_drivers = (
+            body_obj.animation_data is not None and len(body_obj.animation_data.drivers) > 0
+        ) or (
+            body_obj.data.animation_data is not None
+            and len(body_obj.data.animation_data.drivers) > 0
+        )
+        has_mmd_props = any(k.startswith("mmd_") for k in body_obj.keys())
+        if has_drivers or has_mmd_props:
+            autoexec = getattr(
+                getattr(context.preferences, "filepaths", None),
+                "use_scripts_auto_execute",
+                True,
+            )
+            if not autoexec:
+                warnings.append(
+                    "MMD/driver-driven body detected while 'Auto Run Python Scripts' is disabled; "
+                    "enable it so SDEF/MMD drivers evaluate accurately."
+                )
+
+        shape_keys = getattr(body_obj.data, "shape_keys", None)
+        if shape_keys is not None and len(shape_keys.key_blocks) > 1 and len(settings.soft_items) > 0:
+            warnings.append(
+                f"Body '{body_obj.name}' has shape keys: shape keys inside the soft-body vertex group "
+                "will be overridden by NeDO_SoftBody_Cache (vertices outside the group stay intact)."
+            )
+
+    # 4. Cloth checks
+    for idx, item in enumerate(settings.cloth_items):
+        c_obj = item.obj
+        if c_obj is None or c_obj.type != "MESH":
+            errors.append(f"Cloth item #{idx + 1} has no valid MESH object assigned.")
+            continue
+        pre_topo_cloth = _find_pre_armature_topology_modifiers(c_obj)
+        if pre_topo_cloth:
+            errors.append(
+                f"Cloth '{c_obj.name}' has topology-changing modifier(s) {pre_topo_cloth} "
+                "placed BEFORE ARMATURE; move them after ARMATURE or apply them."
+            )
+        nm_edges, zero_faces, total_faces = _inspect_cloth_mesh(c_obj.data)
+        if total_faces == 0:
+            errors.append(f"Cloth '{c_obj.name}' has 0 faces.")
+        if nm_edges > 0:
+            errors.append(
+                f"Cloth '{c_obj.name}' has {nm_edges} non-manifold edge(s) (len(link_faces) > 2). "
+                "Click 'Repair Non-Manifold Seams' in Cloth Garments before solving."
+            )
+        if zero_faces > 0:
+            if zero_faces == total_faces:
+                errors.append(f"Cloth '{c_obj.name}' has only zero-area degenerate faces ({zero_faces}).")
+            else:
+                warnings.append(
+                    f"Cloth '{c_obj.name}' has {zero_faces} zero-area face(s); sanitizer will drop them via sim_to_orig."
+                )
+
+        if item.pin_vgroup:
+            if item.pin_vgroup not in c_obj.vertex_groups:
+                errors.append(
+                    f"Cloth '{c_obj.name}' pin vertex group '{item.pin_vgroup}' does not exist."
+                )
+            else:
+                w = _extract_vgroup_weights(c_obj, item.pin_vgroup)
+                if not np.any(w > 0.0):
+                    errors.append(
+                        f"Cloth '{c_obj.name}' pin vertex group '{item.pin_vgroup}' has 0 weighted vertices."
+                    )
+
+        has_auto_disabled = any(
+            (m.type == "MESH_CACHE" and m.name.startswith("NeDO_"))
+            or (m.type in TOPOLOGY_CHANGING_MODIFIER_TYPES)
+            for m in c_obj.modifiers
+        )
+        if has_auto_disabled:
+            warnings.append(
+                f"Cloth '{c_obj.name}' has existing NeDO cache or topology-changing modifiers; "
+                "they will be temporarily disabled during export and restored afterward."
+            )
+
+    # 5. Soft-body cage checks
+    for idx, item in enumerate(settings.soft_items):
+        cage = item.cage_obj
+        target = item.target_body_obj
+        if cage is None or cage.type != "MESH":
+            errors.append(f"Soft item #{idx + 1} has no valid Soft Cage MESH assigned.")
+        else:
+            b_edges, nm_edges, f_cnt = inspect_mesh_manifold(cage.data)
+            if f_cnt == 0 or b_edges > 0 or nm_edges > 0:
+                errors.append(
+                    f"Soft cage '{cage.name}' must be a closed manifold mesh "
+                    f"(faces={f_cnt}, boundary_edges={b_edges}, non_manifold_edges={nm_edges})."
+                )
+            if not item.pin_vgroup or item.pin_vgroup not in cage.vertex_groups:
+                errors.append(
+                    f"Soft cage '{cage.name}' requires a valid pin_vgroup (got {item.pin_vgroup!r})."
+                )
+            else:
+                pin_w = _extract_vgroup_weights(cage, item.pin_vgroup)
+                if not np.any(pin_w > 0.0):
+                    errors.append(
+                        f"Soft cage '{cage.name}' pin_vgroup '{item.pin_vgroup}' is empty (0 weighted vertices)."
+                    )
+
+        if target is None or target.type != "MESH":
+            errors.append(f"Soft item #{idx + 1} has no valid Target Body MESH assigned.")
+        else:
+            if target != body_obj:
+                pre_topo_tgt = _find_pre_armature_topology_modifiers(target)
+                if pre_topo_tgt:
+                    errors.append(
+                        f"Soft target body '{target.name}' has topology-changing modifier(s) "
+                        f"{pre_topo_tgt} placed BEFORE ARMATURE; move them after ARMATURE or apply them."
+                    )
+            if not item.target_vgroup or item.target_vgroup not in target.vertex_groups:
+                errors.append(
+                    f"Soft target body '{target.name}' requires a valid target_vgroup "
+                    f"(got {item.target_vgroup!r})."
+                )
+            else:
+                tgt_w = _extract_vgroup_weights(target, item.target_vgroup)
+                if not np.any(tgt_w > 0.0):
+                    errors.append(
+                        f"Soft target body '{target.name}' target_vgroup '{item.target_vgroup}' "
+                        "is empty (0 weighted vertices)."
+                    )
+
+    return len(errors) == 0, errors, warnings
+
+
+# ---------------------------------------------------------------------------
+# Job bundle exporter
+# ---------------------------------------------------------------------------
+
+
+def export_job_bundle(
+    context: bpy.types.Context,
+    settings,
+    sync_dir: str | Path,
+) -> tuple[str, Path]:
+    """Export animated proxy collider, cloth garments, and soft cages to inbox/<job_id>/."""
+    scene = context.scene
+    frame_start = int(settings.frame_start)
+    frame_end = int(settings.frame_end)
+    if frame_end < frame_start:
+        raise ValueError(f"Invalid frame range: {frame_start}..{frame_end}")
+    num_frames = frame_end - frame_start + 1
+
+    proxy_obj = settings.proxy_collider
+    if proxy_obj is None or proxy_obj.type != "MESH":
+        raise ValueError("settings.proxy_collider must be assigned before exporting.")
+
+    cloth_items = list(settings.cloth_items)
+    soft_items = list(settings.soft_items)
+    if not cloth_items and not soft_items:
+        raise ValueError("At least one cloth item or soft-body item is required to export.")
+
+    sync_root = Path(bpy.path.abspath(str(sync_dir))).resolve()
+    job_id = uuid.uuid4().hex
+    inbox_job_dir = sync_root / "inbox" / job_id
+    inbox_job_dir.mkdir(parents=True, exist_ok=True)
+
+    # Collect objects whose NeDO caches and post-ARMATURE topology modifiers must be disabled
+    objects_to_sanitize: list[bpy.types.Object] = []
+    if settings.body_object is not None:
+        objects_to_sanitize.append(settings.body_object)
+    for mod in proxy_obj.modifiers:
+        if mod.type == "SURFACE_DEFORM" and mod.target is not None:
+            objects_to_sanitize.append(mod.target)
+    for item in cloth_items:
+        if item.obj is None or item.obj.type != "MESH":
+            raise ValueError("All cloth_items must reference valid MESH objects.")
+        objects_to_sanitize.append(item.obj)
+    for item in soft_items:
+        if item.cage_obj is None or item.cage_obj.type != "MESH":
+            raise ValueError("All soft_items must reference valid Soft Cage MESH objects.")
+        if item.target_body_obj is None or item.target_body_obj.type != "MESH":
+            raise ValueError("All soft_items must reference valid Target Body MESH objects.")
+        objects_to_sanitize.append(item.cage_obj)
+        objects_to_sanitize.append(item.target_body_obj)
+
+    ensure_object_mode(context, [proxy_obj, *objects_to_sanitize])
+    orig_frame = scene.frame_current
+    saved_modifiers = _disable_export_modifiers(objects_to_sanitize)
+    try:
+        fps = float(scene.render.fps) / float(scene.render.fps_base or 1.0)
+
+        # Evaluate frame_start first to determine shapes and rest topology
+        scene.frame_set(frame_start)
+        depsgraph = context.evaluated_depsgraph_get()
+
+        body_v0, _body_inv0, body_faces = _eval_object_world_nedo(
+            proxy_obj, depsgraph, require_orig_vert_count=False, extract_tris=True
+        )
+        assert body_faces is not None
+        nb = body_v0.shape[0]
+        body_frames = np.empty((num_frames, nb, 3), dtype=np.float32)
+        body_frames[0] = body_v0
+
+        arrays: dict[str, np.ndarray] = {
+            "body_faces": body_faces.astype(np.int32),
+        }
+
+        cloth_configs: list[dict[str, object]] = []
+        cloth_frame_buffers: list[tuple[np.ndarray, np.ndarray]] = []
+        for k, item in enumerate(cloth_items):
+            c_obj = item.obj
+            c_v0, c_inv0, c_faces = _eval_object_world_nedo(
+                c_obj, depsgraph, require_orig_vert_count=True, extract_tris=True
+            )
+            assert c_faces is not None
+            nc = c_v0.shape[0]
+            c_frames = np.empty((num_frames, nc, 3), dtype=np.float32)
+            c_invs = np.empty((num_frames, 4, 4), dtype=np.float32)
+            c_frames[0] = c_v0
+            c_invs[0] = c_inv0
+            pin_mask = (
+                _extract_vgroup_weights(c_obj, item.pin_vgroup) > 0.0
+                if item.pin_vgroup
+                else np.zeros(nc, dtype=bool)
+            )
+            arrays[f"cloth_{k}_rest"] = c_v0.copy()
+            arrays[f"cloth_{k}_faces"] = c_faces.astype(np.int32)
+            arrays[f"cloth_{k}_pin_mask"] = pin_mask.astype(bool)
+            cloth_frame_buffers.append((c_frames, c_invs))
+            cloth_configs.append(
+                {
+                    "index": k,
+                    "name": c_obj.name,
+                    "output_pc2": f"cloth_{k}.pc2",
+                    "preset": str(item.preset),
+                    "density": float(item.density),
+                    "stretch_scale": float(item.stretch_scale),
+                    "bending_ke": float(item.bending_ke),
+                    "pin_vgroup": str(item.pin_vgroup or ""),
+                    "num_vertices": int(nc),
+                    "num_faces": int(c_faces.shape[0]),
+                }
+            )
+
+        soft_configs: list[dict[str, object]] = []
+        soft_target_buffers: list[tuple[bpy.types.Object, np.ndarray, np.ndarray]] = []
+        min_normal_offset = float(settings.body_contact_radius) + 0.0015
+        for j, item in enumerate(soft_items):
+            cage_obj = item.cage_obj
+            tgt_obj = item.target_body_obj
+
+            cage_v0, _cage_inv0, cage_faces = _eval_object_world_nedo(
+                cage_obj, depsgraph, require_orig_vert_count=True, extract_tris=True
+            )
+            assert cage_faces is not None
+            tgt_v0, tgt_inv0, _ = _eval_object_world_nedo(
+                tgt_obj, depsgraph, require_orig_vert_count=True, extract_tris=False
+            )
+
+            ns = cage_v0.shape[0]
+            nt = tgt_v0.shape[0]
+            pin_mask = _extract_vgroup_weights(cage_obj, item.pin_vgroup) > 0.0
+            if not np.any(pin_mask):
+                raise ValueError(
+                    f"Soft cage '{cage_obj.name}' pin_vgroup '{item.pin_vgroup}' has 0 weighted vertices."
+                )
+            tgt_weights = _extract_vgroup_weights(tgt_obj, item.target_vgroup)
+            if not np.any(tgt_weights > 0.0):
+                raise ValueError(
+                    f"Soft target body '{tgt_obj.name}' target_vgroup '{item.target_vgroup}' "
+                    "has 0 weighted vertices."
+                )
+
+            tgt_frames = np.empty((num_frames, nt, 3), dtype=np.float32)
+            tgt_invs = np.empty((num_frames, 4, 4), dtype=np.float32)
+            tgt_frames[0] = tgt_v0
+            tgt_invs[0] = tgt_inv0
+
+            arrays[f"soft_{j}_cage_rest"] = cage_v0.copy()
+            arrays[f"soft_{j}_cage_faces"] = cage_faces.astype(np.int32)
+            arrays[f"soft_{j}_pin_mask"] = pin_mask.astype(bool)
+            arrays[f"soft_{j}_target_weights"] = tgt_weights.astype(np.float32)
+            soft_target_buffers.append((tgt_obj, tgt_frames, tgt_invs))
+            soft_configs.append(
+                {
+                    "index": j,
+                    "cage_name": cage_obj.name,
+                    "target_body_name": tgt_obj.name,
+                    "target_vgroup": str(item.target_vgroup),
+                    "pin_vgroup": str(item.pin_vgroup),
+                    "output_pc2": f"soft_{j}_body.pc2",
+                    "preset": str(item.preset),
+                    "young_modulus": float(item.young_modulus),
+                    "density": float(item.density),
+                    "min_normal_offset": float(min_normal_offset),
+                    "num_cage_vertices": int(ns),
+                    "num_cage_faces": int(cage_faces.shape[0]),
+                    "num_target_vertices": int(nt),
+                }
+            )
+
+        # Evaluate remaining frames frame_start + 1 .. frame_end
+        for t in range(1, num_frames):
+            scene.frame_set(frame_start + t)
+            depsgraph = context.evaluated_depsgraph_get()
+
+            bv, _, _ = _eval_object_world_nedo(
+                proxy_obj, depsgraph, require_orig_vert_count=False, extract_tris=False
+            )
+            if bv.shape[0] != nb:
+                raise RuntimeError(
+                    f"Proxy collider '{proxy_obj.name}' vertex count changed at frame "
+                    f"{frame_start + t}: expected {nb}, got {bv.shape[0]}."
+                )
+            body_frames[t] = bv
+
+            for k, item in enumerate(cloth_items):
+                cv, cinv, _ = _eval_object_world_nedo(
+                    item.obj, depsgraph, require_orig_vert_count=True, extract_tris=False
+                )
+                c_frames, c_invs = cloth_frame_buffers[k]
+                c_frames[t] = cv
+                c_invs[t] = cinv
+
+            # Deduplicate target body evaluations within the same frame if shared across soft items
+            frame_target_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+            for tgt_obj, tgt_frames, tgt_invs in soft_target_buffers:
+                ptr = tgt_obj.as_pointer()
+                cached = frame_target_cache.get(ptr)
+                if cached is None:
+                    tv, tinv, _ = _eval_object_world_nedo(
+                        tgt_obj, depsgraph, require_orig_vert_count=True, extract_tris=False
+                    )
+                    cached = (tv, tinv)
+                    frame_target_cache[ptr] = cached
+                tgt_frames[t] = cached[0]
+                tgt_invs[t] = cached[1]
+
+        arrays["body_frames"] = body_frames
+        for k, (c_frames, c_invs) in enumerate(cloth_frame_buffers):
+            arrays[f"cloth_{k}_frames"] = c_frames
+            arrays[f"cloth_{k}_inv_world"] = c_invs
+        for j, (_tgt_obj, tgt_frames, tgt_invs) in enumerate(soft_target_buffers):
+            arrays[f"soft_{j}_target_frames"] = tgt_frames
+            arrays[f"soft_{j}_target_inv_world"] = tgt_invs
+
+        norm_mode = (
+            "dual_domain"
+            if str(settings.normalization_mode).upper() == "DUAL_DOMAIN"
+            else "unified"
+        )
+        config = {
+            "schema_version": 1,
+            "job_id": job_id,
+            "fps": float(fps),
+            "frame_start": frame_start,
+            "frame_end": frame_end,
+            "num_frames": num_frames,
+            "solver": {
+                "substeps": int(settings.substeps),
+                "pre_roll_seconds": float(settings.pre_roll_seconds),
+                "iterations": int(settings.iterations),
+                "normalization_mode": norm_mode,
+                "global_friction": float(settings.global_friction),
+                "global_poisson": float(settings.global_poisson),
+                "body_contact_radius": float(settings.body_contact_radius),
+                "cloth_contact_radius": float(settings.cloth_contact_radius),
+            },
+            "body": {
+                "object_name": proxy_obj.name,
+                "source_body_name": (
+                    settings.body_object.name if settings.body_object is not None else proxy_obj.name
+                ),
+                "num_vertices": int(nb),
+                "num_faces": int(body_faces.shape[0]),
+            },
+            "cloths": cloth_configs,
+            "softs": soft_configs,
+        }
+
+        save_job_npz(inbox_job_dir / "job.npz", arrays, config)
+        write_manifest(inbox_job_dir, ["job.npz"], job_id=job_id, version=1)
+
+        # Two-phase commit: ready.flag MUST be written LAST
+        ready_path = inbox_job_dir / "ready.flag"
+        with open(ready_path, "w", encoding="utf-8") as f:
+            f.write(f"{job_id}\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+        return job_id, inbox_job_dir
+    finally:
+        _restore_modifiers(saved_modifiers)
+        scene.frame_set(orig_frame)

@@ -1,0 +1,22 @@
+schema_version = "1.0.0"
+
+id = "blender_nedo"
+version = "0.4.0"
+name = "NeDO Character Physics"
+tagline = "Rigged character soft-body & cloth coupling (Local & Colab)"
+maintainer = "NeDO Character Physics Contributors"
+type = "add-on"
+
+website = "https://github.com/sanjiayi314/nedo-character-physics"
+
+blender_version_min = "4.2.0"
+
+license = [
+  "SPDX:Apache-2.0",
+]
+
+tags = ["Physics", "Animation"]
+
+[permissions]
+files = "Read/write NeDO simulation jobs and PC2 mesh caches"
+network = "Submit NeDO jobs to Colab via local GPUDock bridge"

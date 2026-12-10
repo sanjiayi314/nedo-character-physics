@@ -1,0 +1,1025 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Scene properties and AddonPreferences for NeDO Hybrid Physics (v0.4.0)."""
+
+from __future__ import annotations
+
+import re
+
+import bpy
+from bpy.props import (
+    BoolProperty,
+    CollectionProperty,
+    EnumProperty,
+    FloatProperty,
+    IntProperty,
+    PointerProperty,
+    StringProperty,
+)
+
+from .i18n import default_ui_language, get_enum_items, tr
+
+
+CLOTH_PRESETS: dict[str, dict[str, float]] = {
+    "SPANDEX": {"density": 0.22, "stretch_scale": 1.5, "bending_ke": 5.0e-5},
+    "COTTON": {"density": 0.18, "stretch_scale": 1.0, "bending_ke": 2.0e-4},
+    "SILK": {"density": 0.08, "stretch_scale": 0.8, "bending_ke": 3.0e-5},
+}
+
+SOFT_PRESETS: dict[str, dict[str, float]] = {
+    "SOFT_4KPA": {"young_modulus": 4000.0, "density": 950.0},
+    "MEDIUM_8KPA": {"young_modulus": 8000.0, "density": 980.0},
+    "FIRM_13KPA": {"young_modulus": 13500.0, "density": 960.0},
+    "FIRM_15KPA": {"young_modulus": 15000.0, "density": 1020.0},
+}
+
+_SOFT_KPA_MIN = 1.0
+_SOFT_KPA_MAX = 100.0
+_SOFT_PA_MIN = _SOFT_KPA_MIN * 1000.0
+_SOFT_PA_MAX = _SOFT_KPA_MAX * 1000.0
+_SYNCING_SOFT_PROPS: bool = False
+
+_SIDE_TOKEN_RE = re.compile(
+    r"(?:(?<=[^A-Za-z])|^)(left|right)(?![A-Za-z])"
+    r"|(?:(?<=[^A-Za-z])|^)(LEFT|RIGHT)(?![A-Za-z])"
+    r"|(?:(?<=[^A-Z])|^)(Left|Right)(?![a-z])"
+    r"|(?<=[._\- ])([LRlr])(?=[._\- ]|$)"
+    r"|^([LRlr])(?=[._\- ])"
+)
+_SIDE_SWAP: dict[str, str] = {
+    "L": "R",
+    "R": "L",
+    "l": "r",
+    "r": "l",
+    "Left": "Right",
+    "Right": "Left",
+    "left": "right",
+    "right": "left",
+    "LEFT": "RIGHT",
+    "RIGHT": "LEFT",
+}
+
+
+def _clamp_kpa(value: float) -> float:
+    return max(_SOFT_KPA_MIN, min(_SOFT_KPA_MAX, float(value)))
+
+
+def _opposite_side_name(name: str) -> str | None:
+    """Return opposite L/R paired name if a side token is present, else None."""
+    if not name:
+        return None
+    swapped = _SIDE_TOKEN_RE.sub(lambda m: _SIDE_SWAP[m.group(0)], name)
+    return swapped if swapped != name else None
+
+
+def _resolve_settings_for_soft_item(
+    item: "NedoSoftItem",
+    context: bpy.types.Context | None,
+) -> "NedoSceneSettings | None":
+    owner = getattr(item, "id_data", None)
+    settings = getattr(owner, "nedo_settings", None)
+    if settings is not None:
+        return settings
+    scene = getattr(context, "scene", None) if context is not None else getattr(bpy, "context", None)
+    if scene is not None and not isinstance(scene, bpy.types.Scene):
+        scene = getattr(scene, "scene", None)
+    return getattr(scene, "nedo_settings", None) if scene is not None else None
+
+
+def _find_mirror_soft_items(
+    item: "NedoSoftItem",
+    context: bpy.types.Context | None,
+) -> list["NedoSoftItem"]:
+    """Return paired opposite-side NedoSoftItem(s) when soft_mirror_sync is enabled."""
+    settings = _resolve_settings_for_soft_item(item, context)
+    if settings is None or not getattr(settings, "soft_mirror_sync", True):
+        return []
+
+    cage_name = item.cage_obj.name if item.cage_obj is not None else ""
+    vg_name = str(item.target_vgroup or "")
+    opp_cage = _opposite_side_name(cage_name)
+    opp_vg = _opposite_side_name(vg_name)
+    if opp_cage is None and opp_vg is None:
+        return []
+
+    try:
+        self_ptr = item.as_pointer()
+    except Exception:
+        self_ptr = id(item)
+
+    twins: list["NedoSoftItem"] = []
+    for other in settings.soft_items:
+        try:
+            other_ptr = other.as_pointer()
+        except Exception:
+            other_ptr = id(other)
+        if other_ptr == self_ptr or other == item:
+            continue
+        other_cage = other.cage_obj.name if other.cage_obj is not None else ""
+        other_vg = str(other.target_vgroup or "")
+        if (opp_cage is not None and other_cage == opp_cage) or (
+            opp_vg is not None and other_vg == opp_vg
+        ):
+            twins.append(other)
+    return twins
+
+
+def _poll_mesh_object(self, obj: bpy.types.Object) -> bool:
+    return obj is not None and obj.type == "MESH"
+
+
+def _on_cloth_preset_update(self: "NedoClothItem", context: bpy.types.Context) -> None:
+    preset = CLOTH_PRESETS.get(self.preset)
+    if preset is not None:
+        self.density = preset["density"]
+        self.stretch_scale = preset["stretch_scale"]
+        self.bending_ke = preset["bending_ke"]
+
+
+def _on_soft_preset_update(self: "NedoSoftItem", context: bpy.types.Context) -> None:
+    global _SYNCING_SOFT_PROPS
+    if _SYNCING_SOFT_PROPS:
+        return
+    _SYNCING_SOFT_PROPS = True
+    try:
+        preset = SOFT_PRESETS.get(self.preset)
+        if preset is not None:
+            pa = float(preset["young_modulus"])
+            kpa = _clamp_kpa(pa / 1000.0)
+            dens = float(preset["density"])
+            self.young_modulus = pa
+            self.young_modulus_kpa = kpa
+            self.density = dens
+            for twin in _find_mirror_soft_items(self, context):
+                twin.preset = self.preset
+                twin.young_modulus = pa
+                twin.young_modulus_kpa = kpa
+                twin.density = dens
+        else:
+            for twin in _find_mirror_soft_items(self, context):
+                twin.preset = self.preset
+    finally:
+        _SYNCING_SOFT_PROPS = False
+
+
+def _on_soft_kpa_update(self: "NedoSoftItem", context: bpy.types.Context) -> None:
+    global _SYNCING_SOFT_PROPS
+    if _SYNCING_SOFT_PROPS:
+        return
+    _SYNCING_SOFT_PROPS = True
+    try:
+        kpa = _clamp_kpa(self.young_modulus_kpa)
+        pa = kpa * 1000.0
+        self.young_modulus = pa
+        cur_preset = SOFT_PRESETS.get(self.preset)
+        if cur_preset is not None and abs(kpa - cur_preset["young_modulus"] / 1000.0) > 0.01:
+            self.preset = "CUSTOM"
+        for twin in _find_mirror_soft_items(self, context):
+            twin.young_modulus_kpa = kpa
+            twin.young_modulus = pa
+            twin.preset = self.preset
+    finally:
+        _SYNCING_SOFT_PROPS = False
+
+
+def _on_soft_young_modulus_update(self: "NedoSoftItem", context: bpy.types.Context) -> None:
+    global _SYNCING_SOFT_PROPS
+    if _SYNCING_SOFT_PROPS:
+        return
+    _SYNCING_SOFT_PROPS = True
+    try:
+        kpa = _clamp_kpa(float(self.young_modulus) / 1000.0)
+        pa = kpa * 1000.0
+        self.young_modulus = pa
+        self.young_modulus_kpa = kpa
+        cur_preset = SOFT_PRESETS.get(self.preset)
+        if cur_preset is not None and abs(pa - cur_preset["young_modulus"]) > 10.0:
+            self.preset = "CUSTOM"
+        for twin in _find_mirror_soft_items(self, context):
+            twin.young_modulus = pa
+            twin.young_modulus_kpa = kpa
+            twin.preset = self.preset
+    finally:
+        _SYNCING_SOFT_PROPS = False
+
+
+def _on_soft_density_update(self: "NedoSoftItem", context: bpy.types.Context) -> None:
+    global _SYNCING_SOFT_PROPS
+    if _SYNCING_SOFT_PROPS:
+        return
+    _SYNCING_SOFT_PROPS = True
+    try:
+        dens = float(self.density)
+        for twin in _find_mirror_soft_items(self, context):
+            twin.density = dens
+    finally:
+        _SYNCING_SOFT_PROPS = False
+
+
+def _on_auto_cage_preset_update(self: "NedoSceneSettings", context: bpy.types.Context) -> None:
+    global _SYNCING_SOFT_PROPS
+    if _SYNCING_SOFT_PROPS:
+        return
+    _SYNCING_SOFT_PROPS = True
+    try:
+        preset = SOFT_PRESETS.get(self.auto_cage_preset)
+        if preset is not None:
+            self.auto_cage_young_kpa = _clamp_kpa(preset["young_modulus"] / 1000.0)
+    finally:
+        _SYNCING_SOFT_PROPS = False
+
+
+def _on_auto_cage_kpa_update(self: "NedoSceneSettings", context: bpy.types.Context) -> None:
+    global _SYNCING_SOFT_PROPS
+    if _SYNCING_SOFT_PROPS:
+        return
+    _SYNCING_SOFT_PROPS = True
+    try:
+        kpa = float(self.auto_cage_young_kpa)
+        cur_preset = SOFT_PRESETS.get(self.auto_cage_preset)
+        if cur_preset is not None and abs(kpa - cur_preset["young_modulus"] / 1000.0) > 0.01:
+            self.auto_cage_preset = "CUSTOM"
+    finally:
+        _SYNCING_SOFT_PROPS = False
+
+
+def _on_soft_influence_update(self: "NedoSceneSettings", context: bpy.types.Context) -> None:
+    factor = max(0.0, min(1.0, float(self.soft_cache_influence)))
+    targets: list[bpy.types.Object] = []
+    if self.body_object is not None:
+        targets.append(self.body_object)
+    for item in self.soft_items:
+        if item.target_body_obj is not None:
+            targets.append(item.target_body_obj)
+
+    seen: set[int] = set()
+    updated = False
+    for obj in targets:
+        try:
+            ptr = obj.as_pointer()
+        except Exception:
+            ptr = id(obj)
+        if ptr in seen:
+            continue
+        seen.add(ptr)
+        obj_changed = False
+        for mod in getattr(obj, "modifiers", ()):
+            if mod.type == "MESH_CACHE" and mod.name.startswith("NeDO_SoftBody"):
+                mod.factor = factor
+                obj_changed = True
+                updated = True
+        if obj_changed:
+            try:
+                obj.update_tag()
+            except Exception:
+                pass
+
+    if updated and context is not None:
+        view_layer = getattr(context, "view_layer", None)
+        if view_layer is not None:
+            try:
+                view_layer.update()
+            except Exception:
+                pass
+
+
+def _on_body_object_update(self: "NedoSceneSettings", context: bpy.types.Context) -> None:
+    """Clear stale body-specific vertex-group names when body_object changes."""
+    body = self.body_object
+    valid_vgs = (
+        set(body.vertex_groups.keys()) if (body is not None and body.type == "MESH") else set()
+    )
+    if self.proxy_collider_vgroup and self.proxy_collider_vgroup not in valid_vgs:
+        self.proxy_collider_vgroup = ""
+        if self.proxy_collider_scope in {"INCLUDE_VGROUP", "EXCLUDE_VGROUP"}:
+            self.proxy_collider_scope = "FULL_BODY"
+    if self.recess_vgroup and self.recess_vgroup not in valid_vgs:
+        self.recess_vgroup = ""
+    if self.auto_cage_vgroup_l and self.auto_cage_vgroup_l not in valid_vgs:
+        self.auto_cage_vgroup_l = ""
+    if self.auto_cage_vgroup_r and self.auto_cage_vgroup_r not in valid_vgs:
+        self.auto_cage_vgroup_r = ""
+
+
+def _on_language_update(self: "NedoSceneSettings", context: bpy.types.Context) -> None:
+    wm = getattr(context, "window_manager", None)
+    if wm is None:
+        return
+    for window in wm.windows:
+        screen = window.screen
+        if screen is None:
+            continue
+        for area in screen.areas:
+            if area.type in ("VIEW_3D", "PREFERENCES"):
+                area.tag_redraw()
+
+
+# Dynamic bilingual EnumProperty item callbacks (returning immutable module-level tuples)
+def _items_execution_mode(self, context):
+    return get_enum_items("execution_mode", context)
+
+
+def _items_local_device(self, context):
+    return get_enum_items("local_device", context)
+
+
+def _items_recess_mode(self, context):
+    return get_enum_items("recess_mode", context)
+
+
+def _items_auto_cage_region(self, context):
+    return get_enum_items("auto_cage_region", context)
+
+
+def _items_proxy_collider_scope(self, context):
+    return get_enum_items("proxy_collider_scope", context)
+
+
+def _items_auto_cage_preset(self, context):
+    return get_enum_items("auto_cage_preset", context)
+
+
+def _items_soft_preset(self, context):
+    return get_enum_items("soft_preset", context)
+
+
+def _items_cloth_preset(self, context):
+    return get_enum_items("cloth_preset", context)
+
+
+def _items_normalization_mode(self, context):
+    return get_enum_items("normalization_mode", context)
+
+
+def get_addon_preferences(context: bpy.types.Context | None = None) -> "NedoAddonPreferences | None":
+    """Return NedoAddonPreferences safely for both extension and standalone imports."""
+    ctx = context if context is not None else bpy.context
+    if ctx is None or not hasattr(ctx, "preferences"):
+        return None
+    addons = ctx.preferences.addons
+    addon = addons.get(__package__)
+    if addon is None and "." in (__package__ or ""):
+        addon = addons.get(__package__.rsplit(".", 1)[-1])
+    if addon is None:
+        return None
+    return addon.preferences
+
+
+def resolve_sync_dir(context: bpy.types.Context, settings: "NedoSceneSettings") -> str:
+    """Resolve active sync directory from Scene settings, falling back to AddonPreferences."""
+    raw = (settings.sync_dir or "").strip()
+    if not raw:
+        prefs = get_addon_preferences(context)
+        if prefs is not None:
+            raw = (prefs.default_sync_dir or "").strip()
+    if not raw:
+        return ""
+    return bpy.path.abspath(raw)
+
+
+class NedoAddonPreferences(bpy.types.AddonPreferences):
+    bl_idname = __package__
+
+    default_sync_dir: StringProperty(
+        name="Default Sync Directory",
+        description="Default local or Google Drive sync directory for inbox/outbox NeDO jobs",
+        subtype="DIR_PATH",
+        default="",
+    )
+
+    gpudock_python_path: StringProperty(
+        name="GPUDock Python",
+        description=(
+            "Optional path to the gpudock-core Python executable. "
+            "Leave blank to auto-detect uv's gpudock-core installation."
+        ),
+        subtype="FILE_PATH",
+        default="",
+    )
+
+    nedo_repo_dir: StringProperty(
+        name="NeDO Repo Folder",
+        description=(
+            "Optional path to the local nedo_blender repository containing worker/gpudock_bridge.py. "
+            "Leave blank to auto-detect."
+        ),
+        subtype="DIR_PATH",
+        default="",
+    )
+
+    gpudock_gpu_order: StringProperty(
+        name="Colab GPU Priority",
+        description="Comma-separated Colab GPU fallback order (e.g. L4,A100,T4)",
+        default="L4,A100,T4",
+    )
+
+    gpudock_retry_seconds: FloatProperty(
+        name="Queue Retry (s)",
+        description="Seconds between Colab GPU availability retries when GPUs are busy",
+        default=30.0,
+        min=5.0,
+        max=300.0,
+        precision=1,
+    )
+
+    gpudock_max_wait_minutes: FloatProperty(
+        name="Max Queue Wait (min)",
+        description="Maximum minutes to wait for a Colab GPU before aborting",
+        default=15.0,
+        min=1.0,
+        max=120.0,
+        precision=1,
+    )
+
+    gpudock_total_timeout_minutes: FloatProperty(
+        name="Max Solve Timeout (min)",
+        description="Maximum total minutes allowed for a single remote Colab solve before aborting",
+        default=90.0,
+        min=5.0,
+        max=360.0,
+        precision=1,
+    )
+
+    local_python_path: StringProperty(
+        name="Local Python",
+        description=(
+            "Optional path to a local Python executable with PyTorch installed for Local GPU/CPU mode. "
+            "Leave blank to auto-detect."
+        ),
+        subtype="FILE_PATH",
+        default="",
+    )
+
+    local_device: EnumProperty(
+        name="Compute Device",
+        description="Compute device preference for Local GPU / CPU solve mode",
+        items=_items_local_device,
+        default=0,  # AUTO
+    )
+
+    api_token: StringProperty(
+        name="API Token (M4 Reserved)",
+        description=(
+            "Reserved bearer token slot for M4 HTTP mode. Stored only in User Preferences, "
+            "never saved inside .blend Scene properties."
+        ),
+        subtype="PASSWORD",
+        default="",
+    )
+
+    def draw(self, context: bpy.types.Context) -> None:
+        layout = self.layout
+
+        box_local = layout.box()
+        box_local.label(text=tr(context, "pref_local_box"), icon="DESKTOP")
+        box_local.prop(self, "local_python_path", text=tr(context, "pref_local_py"))
+        box_local.prop(self, "local_device", text=tr(context, "pref_local_device"))
+
+        box_gd = layout.box()
+        box_gd.label(text=tr(context, "pref_gd_box"), icon="WORLD")
+        box_gd.prop(self, "gpudock_python_path", text=tr(context, "pref_gd_py"))
+        box_gd.prop(self, "nedo_repo_dir", text=tr(context, "pref_repo"))
+        box_gd.prop(self, "gpudock_gpu_order", text=tr(context, "pref_gpu_order"))
+        row = box_gd.row(align=True)
+        row.prop(self, "gpudock_retry_seconds", text=tr(context, "pref_retry"))
+        row.prop(self, "gpudock_max_wait_minutes", text=tr(context, "pref_wait"))
+        box_gd.prop(self, "gpudock_total_timeout_minutes", text=tr(context, "pref_total_timeout"))
+
+        box_sync = layout.box()
+        box_sync.label(text=tr(context, "pref_sync_box"), icon="FILE_FOLDER")
+        box_sync.prop(self, "default_sync_dir", text=tr(context, "pref_default_sync"))
+
+
+class NedoClothItem(bpy.types.PropertyGroup):
+    """Per-garment cloth settings. Friction is global only (per P1-5)."""
+
+    obj: PointerProperty(
+        name="Cloth Object",
+        description="Cloth mesh object to simulate",
+        type=bpy.types.Object,
+        poll=_poll_mesh_object,
+    )
+
+    preset: EnumProperty(
+        name="Preset",
+        description="Cloth material stiffness preset",
+        items=_items_cloth_preset,
+        default=0,  # COTTON
+        update=_on_cloth_preset_update,
+    )
+
+    density: FloatProperty(
+        name="Density (kg/m^2)",
+        description="Areal cloth mass density",
+        default=0.18,
+        min=0.01,
+        max=5.0,
+        precision=3,
+    )
+
+    stretch_scale: FloatProperty(
+        name="Stretch Scale",
+        description="Per-garment membrane stretch stiffness multiplier applied after true-area mass",
+        default=1.0,
+        min=0.05,
+        max=20.0,
+        precision=3,
+    )
+
+    bending_ke: FloatProperty(
+        name="Bending ke",
+        description="Per-garment hinge bending stiffness",
+        default=2.0e-4,
+        min=1.0e-7,
+        max=1.0,
+        precision=6,
+    )
+
+    pin_vgroup: StringProperty(
+        name="Pin Vertex Group",
+        description="Optional vertex group on cloth object whose vertices follow animation",
+        default="",
+    )
+
+
+class NedoSoftItem(bpy.types.PropertyGroup):
+    """Per-region tetrahedral soft-body cage and target body skinning binding."""
+
+    cage_obj: PointerProperty(
+        name="Soft Cage",
+        description="Closed manifold cage mesh enclosing the soft-body region",
+        type=bpy.types.Object,
+        poll=_poll_mesh_object,
+    )
+
+    target_body_obj: PointerProperty(
+        name="Target Body",
+        description="Animated character body mesh receiving MESH_CACHE via vertex group",
+        type=bpy.types.Object,
+        poll=_poll_mesh_object,
+    )
+
+    target_vgroup: StringProperty(
+        name="Target Vertex Group",
+        description="Vertex group on Target Body blended by NeDO_SoftBody_Cache",
+        default="",
+    )
+
+    pin_vgroup: StringProperty(
+        name="Pin Vertex Group",
+        description="Vertex group on Soft Cage pinned to the moving proxy collider",
+        default="",
+    )
+
+    preset: EnumProperty(
+        name="Preset",
+        description="Soft tissue stiffness preset",
+        items=_items_soft_preset,
+        default=0,  # FIRM_13KPA
+        update=_on_soft_preset_update,
+    )
+
+    young_modulus_kpa: FloatProperty(
+        name="Elasticity (kPa)",
+        description="Tetrahedral Neo-Hookean soft-body elasticity in kPa (lower = softer, higher = firmer)",
+        default=13.5,
+        min=_SOFT_KPA_MIN,
+        max=_SOFT_KPA_MAX,
+        soft_min=2.0,
+        soft_max=30.0,
+        precision=1,
+        step=50,
+        update=_on_soft_kpa_update,
+    )
+
+    young_modulus: FloatProperty(
+        name="Young's Modulus (Pa)",
+        description="Tetrahedral Neo-Hookean Young's modulus in Pascals (1,000-100,000 Pa)",
+        default=13500.0,
+        min=_SOFT_PA_MIN,
+        max=_SOFT_PA_MAX,
+        precision=1,
+        update=_on_soft_young_modulus_update,
+    )
+
+    density: FloatProperty(
+        name="Density (kg/m^3)",
+        description="Volumetric soft-body mass density",
+        default=960.0,
+        min=100.0,
+        max=5000.0,
+        precision=1,
+        update=_on_soft_density_update,
+    )
+
+
+class NedoSceneSettings(bpy.types.PropertyGroup):
+    """Scene-level configuration for NeDO Hybrid Physics."""
+
+    ui_language: EnumProperty(
+        name="UI Language",
+        description="Switch NeDO panel language between Chinese and English immediately",
+        items=[
+            ("ZH", "中文", "使用简体中文界面"),
+            ("EN", "English", "Use English interface"),
+        ],
+        default=default_ui_language(),
+        update=_on_language_update,
+    )
+
+    show_advanced_setup: BoolProperty(
+        name="Advanced Proxy & Cage Settings",
+        description="Show low-level proxy voxel, recess, and manual cage binding parameters",
+        default=False,
+    )
+
+    show_advanced_solver: BoolProperty(
+        name="Advanced Solver & Cache Settings",
+        description="Show low-level physics substeps, iterations, contact radii, and cache folder",
+        default=False,
+    )
+
+    execution_mode: EnumProperty(
+        name="Mode",
+        description="How NeDO jobs are dispatched to the CUDA GPU solver",
+        items=_items_execution_mode,
+        default=0,  # GPUDOCK_DIRECT
+    )
+
+    gpudock_status_text: StringProperty(
+        name="GPUDock Status",
+        description="Last GPUDock connectivity check result",
+        default="",
+    )
+
+    local_status_text: StringProperty(
+        name="Local Environment Status",
+        description="Last local Python / PyTorch / CUDA environment check result",
+        default="",
+    )
+
+    sync_dir: StringProperty(
+        name="Sync Folder",
+        description="Folder or Google Drive sync root containing inbox/ and outbox/",
+        subtype="DIR_PATH",
+        default="",
+    )
+
+    cache_dir: StringProperty(
+        name="Cache Folder",
+        description="Local directory where verified .pc2 caches are copied before attaching",
+        subtype="DIR_PATH",
+        default="//nedo_cache",
+    )
+
+    active_job_id: StringProperty(
+        name="Active Job ID",
+        description="UUID of the most recently submitted or monitored NeDO job",
+        default="",
+    )
+
+    status_text: StringProperty(
+        name="Status",
+        description="Human-readable status of the current NeDO job",
+        default="Idle",
+    )
+
+    progress: FloatProperty(
+        name="Progress",
+        description="Normalized simulation progress (0.0 to 1.0)",
+        default=0.0,
+        min=0.0,
+        max=1.0,
+        subtype="FACTOR",
+    )
+
+    is_running: BoolProperty(
+        name="Job Running",
+        description="True while a background job watcher is active",
+        default=False,
+    )
+
+    last_preflight_ok: BoolProperty(
+        name="Pre-Flight Passed",
+        description="Result of the last pre-flight validation check",
+        default=False,
+    )
+
+    last_preflight_summary: StringProperty(
+        name="Pre-Flight Summary",
+        description="Summary of the last pre-flight validation check",
+        default="",
+    )
+
+    # Body and watertight proxy collider
+    body_object: PointerProperty(
+        name="Body Object",
+        description="Animated character body mesh used to generate the watertight proxy collider",
+        type=bpy.types.Object,
+        poll=_poll_mesh_object,
+        update=_on_body_object_update,
+    )
+
+    proxy_collider: PointerProperty(
+        name="Proxy Collider",
+        description="Closed manifold proxy collider bound to the animated body",
+        type=bpy.types.Object,
+        poll=_poll_mesh_object,
+    )
+
+    proxy_voxel_size: FloatProperty(
+        name="Proxy Voxel Size",
+        description="Voxel Remesh resolution (meters) for the watertight proxy collider (0.008 m recommended)",
+        default=0.008,
+        min=0.001,
+        max=0.05,
+        precision=4,
+        subtype="DISTANCE",
+    )
+
+    recess_mode: EnumProperty(
+        name="Recess Mode",
+        description="Algorithm used to recess the proxy collider beneath soft-body cages",
+        items=_items_recess_mode,
+        default=0,  # MONOTONIC_REMESH
+    )
+
+    recess_depth: FloatProperty(
+        name="Recess Depth",
+        description="Inward offset (meters) applied to the proxy collider under the soft-body recess region (0.024 m recommended)",
+        default=0.024,
+        min=0.0,
+        max=0.1,
+        soft_min=0.0,
+        soft_max=0.045,
+        precision=4,
+        subtype="DISTANCE",
+    )
+
+    recess_vgroup: StringProperty(
+        name="Recess Vertex Group",
+        description="Optional vertex group on Body Object where the proxy collider is recessed inward",
+        default="",
+    )
+
+    proxy_collider_scope: EnumProperty(
+        name="Collider Scope",
+        description="Which portion of Body Object is included in the watertight proxy collider",
+        items=_items_proxy_collider_scope,
+        default=0,  # FULL_BODY
+    )
+
+    proxy_collider_vgroup: StringProperty(
+        name="Collider Scope Vertex Group",
+        description="Vertex group used when Collider Scope is Include Selection/VG or Exclude Selection/VG",
+        default="",
+    )
+
+    proxy_z_min: FloatProperty(
+        name="Collider Height Min",
+        description="Lower normalized body height bound (0.0 = feet, 1.0 = crown) for HEIGHT_RANGE scope",
+        default=0.42,
+        min=0.0,
+        max=0.95,
+        subtype="FACTOR",
+        precision=2,
+    )
+
+    proxy_z_max: FloatProperty(
+        name="Collider Height Max",
+        description="Upper normalized body height bound (0.0 = feet, 1.0 = crown) for HEIGHT_RANGE scope",
+        default=0.88,
+        min=0.05,
+        max=1.0,
+        subtype="FACTOR",
+        precision=2,
+    )
+
+    proxy_surface_offset_mm: FloatProperty(
+        name="Collider Surface Offset (mm)",
+        description="Fine-tune proxy collider outward/inward offset in millimeters (-5 to +10 mm)",
+        default=0.0,
+        min=-5.0,
+        max=10.0,
+        precision=1,
+    )
+
+    selection_region_name: StringProperty(
+        name="Selection Region Name",
+        description="Label for soft-body cage(s) built from Edit-Mode selection",
+        default="Custom",
+    )
+
+    selection_split_lr: BoolProperty(
+        name="Auto Split L/R",
+        description="Automatically split a symmetric Edit-Mode selection crossing X=0 into L and R soft cages",
+        default=True,
+    )
+
+    last_report_json: StringProperty(
+        name="Last Report JSON",
+        description="Structured JSON report written by the latest NeDO operator for AI agents and scripts",
+        default="",
+    )
+
+    # One-click soft-body auto-builder settings
+    auto_cage_region: EnumProperty(
+        name="Auto Region",
+        description="Anatomical region to auto-detect for soft-body cage generation",
+        items=_items_auto_cage_region,
+        default=0,  # BUST_AUTO
+    )
+
+    auto_cage_vgroup_l: StringProperty(
+        name="Region VG (L / Primary)",
+        description="Primary (or Left) custom vertex group on Body Object",
+        default="",
+    )
+
+    auto_cage_vgroup_r: StringProperty(
+        name="Region VG (R Optional)",
+        description="Optional Right custom vertex group on Body Object",
+        default="",
+    )
+
+    auto_cage_rebuild_proxy: BoolProperty(
+        name="Rebuild Fold-Free Proxy",
+        description="Automatically rebuild the recessed fold-free proxy collider and strip soft-bone weights",
+        default=True,
+    )
+
+    auto_cage_voxel_size: FloatProperty(
+        name="Cage Voxel Size",
+        description="Watertight soft-body cage Voxel Remesh resolution (0.0065 m recommended)",
+        default=0.0065,
+        min=0.004,
+        max=0.030,
+        precision=4,
+        subtype="DISTANCE",
+    )
+
+    auto_cage_preset: EnumProperty(
+        name="Cage Stiffness",
+        description="Default tissue stiffness preset assigned to auto-built soft cages",
+        items=_items_auto_cage_preset,
+        default=0,  # FIRM_13KPA
+        update=_on_auto_cage_preset_update,
+    )
+
+    auto_cage_young_kpa: FloatProperty(
+        name="Softness (kPa)",
+        description="Default soft-body elasticity in kPa assigned to auto-built soft cages",
+        min=_SOFT_KPA_MIN,
+        max=_SOFT_KPA_MAX,
+        soft_min=2.0,
+        soft_max=30.0,
+        default=13.5,
+        precision=1,
+        step=50,
+        update=_on_auto_cage_kpa_update,
+    )
+
+    soft_mirror_sync: BoolProperty(
+        name="Mirror L/R Changes",
+        description="Automatically mirror softness, preset, and density edits between paired L/R soft regions",
+        default=True,
+    )
+
+    soft_cache_influence: FloatProperty(
+        name="Soft-Body Amplitude",
+        description="Live non-destructive playback amplitude (0.0 to 1.0) for NeDO_SoftBody MESH_CACHE modifiers",
+        min=0.0,
+        max=1.0,
+        default=1.0,
+        subtype="FACTOR",
+        update=_on_soft_influence_update,
+    )
+
+    # Cloth rest-pose penetration clearance settings
+    cloth_clearance_gap_mm: FloatProperty(
+        name="Clearance Gap (mm)",
+        description="Minimum rest-pose separation (mm) enforced between cloth and proxy/soft cages (2.5 mm recommended)",
+        default=2.5,
+        min=0.5,
+        max=25.0,
+        precision=1,
+    )
+
+    # Garments and soft-body cages
+    cloth_items: CollectionProperty(type=NedoClothItem)
+    cloth_active_index: IntProperty(name="Active Cloth Index", default=0)
+
+    soft_items: CollectionProperty(type=NedoSoftItem)
+    soft_active_index: IntProperty(name="Active Soft Index", default=0)
+
+    # Global solver settings
+    frame_start: IntProperty(
+        name="Frame Start",
+        description="First Blender frame exported to NeDO",
+        default=1,
+        min=0,
+    )
+
+    frame_end: IntProperty(
+        name="Frame End",
+        description="Last Blender frame exported to NeDO (inclusive)",
+        default=120,
+        min=1,
+    )
+
+    substeps: IntProperty(
+        name="Substeps",
+        description="Physics substeps per frame",
+        default=5,
+        min=1,
+        max=30,
+    )
+
+    pre_roll_seconds: FloatProperty(
+        name="Pre-Roll (s)",
+        description="Static gravity settle duration at frame 0 before animation begins (P0-7)",
+        default=0.6,
+        min=0.0,
+        max=5.0,
+        precision=2,
+    )
+
+    iterations: IntProperty(
+        name="Iterations",
+        description="NeDO neural optimizer iterations per substep (P0-2 requires >= 30 with DAT)",
+        default=30,
+        min=30,
+        max=200,
+    )
+
+    normalization_mode: EnumProperty(
+        name="Optimizer Mode",
+        description="Per-domain normalization avoids cloth gradients being drowned by soft-body mass (P0-4)",
+        items=_items_normalization_mode,
+        default=0,  # DUAL_DOMAIN
+    )
+
+    global_friction: FloatProperty(
+        name="Global Friction",
+        description="Global contact friction coefficient (upstream NeDO scalar)",
+        default=0.6,
+        min=0.0,
+        max=2.0,
+        precision=3,
+    )
+
+    global_poisson: FloatProperty(
+        name="Global Poisson",
+        description="Global tetrahedral Poisson ratio (upstream NeDO scalar)",
+        default=0.42,
+        min=0.05,
+        max=0.49,
+        precision=3,
+    )
+
+    body_contact_radius: FloatProperty(
+        name="Body Contact Radius",
+        description="Contact offset radius against the kinematic body proxy collider (meters)",
+        default=0.002,
+        min=0.0002,
+        max=0.02,
+        precision=4,
+    )
+
+    cloth_contact_radius: FloatProperty(
+        name="Cloth Contact Radius",
+        description="Contact radius for cloth-cloth and cloth-tet collision (meters)",
+        default=0.0015,
+        min=0.0002,
+        max=0.02,
+        precision=4,
+    )
+
+
+_CLASSES = (
+    NedoAddonPreferences,
+    NedoClothItem,
+    NedoSoftItem,
+    NedoSceneSettings,
+)
+
+
+def register() -> None:
+    for cls in _CLASSES:
+        if not getattr(cls, "is_registered", False):
+            bpy.utils.register_class(cls)
+    if not hasattr(bpy.types.Scene, "nedo_settings"):
+        bpy.types.Scene.nedo_settings = PointerProperty(type=NedoSceneSettings)
+
+
+def unregister() -> None:
+    if hasattr(bpy.types.Scene, "nedo_settings"):
+        try:
+            del bpy.types.Scene.nedo_settings
+        except Exception:
+            pass
+    for cls in reversed(_CLASSES):
+        if getattr(cls, "is_registered", False) or hasattr(cls, "bl_rna"):
+            try:
+                bpy.utils.unregister_class(cls)
+            except RuntimeError:
+                pass

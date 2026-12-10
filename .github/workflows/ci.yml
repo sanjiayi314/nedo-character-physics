@@ -1,0 +1,138 @@
+name: CI & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python-tests:
+    name: Python Unit Tests (${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install CPU PyTorch and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install -e ".[dev]"
+
+      - name: Run CPU and bridge unit tests
+        run: pytest -v -W error --ignore=tests/test_blender_headless.py
+
+  package-extension:
+    name: Package Standalone Blender Extension
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build single-zip extension archive
+        run: python scripts/build_release.py --output-dir dist
+
+      - name: Verify extension zip contents and manifest
+        run: |
+          python - <<'EOF'
+          from pathlib import Path
+          import sys
+          import tomllib
+          import zipfile
+
+          zips = sorted(Path("dist").glob("blender_nedo-*.zip"))
+          if len(zips) != 1:
+              sys.exit(f"Expected exactly 1 dist/blender_nedo-*.zip archive, found: {zips}")
+
+          archive = zips[0]
+          print(f"Inspecting archive: {archive} ({archive.stat().st_size} bytes)")
+
+          required = [
+              "blender_manifest.toml",
+              "_bundled_runtime/worker/local_runner.py",
+              "_bundled_runtime/nedo_hybrid/runner.py",
+          ]
+          forbidden_substrings = ("__pycache__/", ".pyc", ".pyo", ".blend", ".glb", ".pc2")
+
+          with zipfile.ZipFile(archive, "r") as zf:
+              names = zf.namelist()
+              if not names:
+                  sys.exit("Extension archive is empty.")
+
+              for req in required:
+                  matches = [n for n in names if n == req or n.endswith("/" + req)]
+                  if not matches:
+                      sys.exit(f"Missing required file in archive: {req}")
+                  print(f"  [OK] {req} -> {matches[0]}")
+
+              manifest_entry = next(
+                  n for n in names if n == "blender_manifest.toml" or n.endswith("/blender_manifest.toml")
+              )
+              manifest_data = tomllib.loads(zf.read(manifest_entry).decode("utf-8"))
+              assert manifest_data.get("id") == "blender_nedo", f"Unexpected manifest id: {manifest_data}"
+              assert "version" in manifest_data, "Missing version in blender_manifest.toml"
+              print(f"  [OK] blender_manifest.toml parsed (version={manifest_data['version']})")
+
+              bad = [n for n in names if any(tok in n for tok in forbidden_substrings)]
+              if bad:
+                  sys.exit(f"Forbidden build artifacts found in archive: {bad[:10]}")
+
+          print(f"Verified {len(names)} archived files cleanly.")
+          EOF
+
+      - name: Upload extension artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: blender-nedo-extension
+          path: dist/blender_nedo-*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [python-tests, package-extension]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download packaged extension
+        uses: actions/download-artifact@v4
+        with:
+          name: blender-nedo-extension
+          path: dist
+
+      - name: Attach release zip to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/blender_nedo-*.zip
+          generate_release_notes: true

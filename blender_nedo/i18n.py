@@ -1,0 +1,353 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Lightweight zero-dependency Chinese / English localization for blender_nedo UI.
+
+All EnumProperty item tuples are stored as immutable module-level constants so
+Blender's C RNA layer never sees garbage-collected Python strings.
+"""
+
+from __future__ import annotations
+
+import re
+
+import bpy
+
+
+def default_ui_language() -> str:
+    """Match Blender's active UI locale on first load (ZH for Chinese UI, else EN)."""
+    try:
+        locale = str(getattr(bpy.app.translations, "locale", "") or "").lower()
+        if locale.startswith("zh"):
+            return "ZH"
+    except Exception:
+        pass
+    return "EN"
+
+
+def get_lang(context: bpy.types.Context | None = None) -> str:
+    """Return active UI language code ('ZH' or 'EN')."""
+    ctx = context if context is not None else getattr(bpy, "context", None)
+    scene = getattr(ctx, "scene", None) if ctx is not None else None
+    settings = getattr(scene, "nedo_settings", None) if scene is not None else None
+    if settings is not None:
+        val = getattr(settings, "ui_language", "")
+        if val in ("ZH", "EN"):
+            return val
+    return default_ui_language()
+
+
+# ---------------------------------------------------------------------------
+# Static GC-safe EnumProperty item tables (index 0 is ALWAYS the default!)
+# ---------------------------------------------------------------------------
+
+_ENUMS_ZH: dict[str, tuple[tuple[str, str, str], ...]] = {
+    "execution_mode": (
+        ("GPUDOCK_DIRECT", "Colab 云端直连 (GPUDock)", "一键通过本机 GPUDock 自动申请 Colab 显卡求解并自动释放"),
+        ("FOLDER_SYNC", "同步目录 (Drive / 本地)", "将作业导出到 Google Drive 或本地同步目录，由远端手动监听求解"),
+        ("LOCAL_SOLVE", "本地 GPU / CPU 直算", "直接在本机 PyTorch GPU 或 CPU 求解，无需云端或同步目录"),
+    ),
+    "local_device": (
+        ("AUTO", "自动检测 (优先 CUDA)", "优先使用本机 NVIDIA CUDA 显卡，不可用时自动回退至 CPU"),
+        ("CUDA", "强制 CUDA 显卡", "强制使用本机 NVIDIA CUDA 显卡加速求解"),
+        ("CPU", "仅 CPU 模式", "强制使用 CPU 求解（适合无独显或本地测试）"),
+    ),
+    "recess_mode": (
+        ("MONOTONIC_REMESH", "无折叠单调重网格 (推荐)", "单调平整软体基底并二次重网格，彻底杜绝胸下/臀下折面穿模"),
+        ("RADIAL_NORMAL", "旧版法线内缩", "沿表面法线直接向内收缩（仅适合极浅内缩）"),
+    ),
+    "auto_cage_region": (
+        ("BUST_AUTO", "胸部（自动识别/无骨几何兜底）", "自动识别 UE4/Rigify/MMD/KKBP/VRoid 左右胸部；无胸骨时自动几何识别"),
+        ("AUTO_ALL", "全自动（胸+臀一键同建）", "一键自动识别并同时构建胸部与臀部（若存在）及累加防折叠代理"),
+        ("GLUTES_AUTO", "臀部（自动识别左右）", "自动识别左右臀部顶点组"),
+        ("FROM_SELECTION", "当前编辑选区（手动选面）", "直接根据身体网格在编辑模式下的选中区域生成软体笼"),
+        ("CUSTOM", "自定义顶点组", "手动指定 1 个或左右 2 个自定义软体顶点组"),
+    ),
+    "proxy_collider_scope": (
+        ("FULL_BODY", "全身水密代理 (默认)", "完整角色身体网格作为碰撞体"),
+        ("TORSO_AND_ARMS", "躯干与手臂 (上衣加速)", "自动裁剪保留骨盆至肩臂区间并封口，上衣/胸部碰撞更精细且更省算力"),
+        ("INCLUDE_VGROUP", "仅包含指定选区/顶点组", "只将指定顶点组（或编辑选区）生成水密碰撞体"),
+        ("EXCLUDE_VGROUP", "排除指定选区/顶点组", "从全身碰撞体中剔除指定区域（如头发/头部/饰品/手指）"),
+        ("HEIGHT_RANGE", "自定义高度区间 (Z%)", "按角色归一化身高比例 [Z_min, Z_max] 裁剪碰撞范围"),
+    ),
+    "auto_cage_preset": (
+        ("FIRM_13KPA", "真实自然 (13.5 kPa 推荐)", "M3 实测推荐弹性，既有自然晃动又不易甩过头"),
+        ("MEDIUM_8KPA", "偏软弹性 (8 kPa)", "明显柔和律动，适合慢速动作"),
+        ("SOFT_4KPA", "极软高弹 (4 kPa)", "非常柔软，大幅度舞蹈下垂与回弹较强"),
+        ("FIRM_15KPA", "紧实支撑 (15 kPa)", "更紧实克制的微弹效果"),
+        ("CUSTOM", "自定义弹性 (滑块)", "使用下方软硬弹性滑块指定的自定义 kPa 值"),
+    ),
+    "soft_preset": (
+        ("FIRM_13KPA", "真实自然 (13.5 kPa)", "M3 实测推荐弹性 (13.5 kPa)"),
+        ("MEDIUM_8KPA", "偏软弹性 (8 kPa)", "中等柔软度 (8 kPa)"),
+        ("SOFT_4KPA", "极软高弹 (4 kPa)", "极软组织 (4 kPa)"),
+        ("FIRM_15KPA", "紧实支撑 (15 kPa)", "紧实支撑 (15 kPa)"),
+        ("CUSTOM", "自定义物理参数", "手动填写杨氏模量与密度"),
+    ),
+    "cloth_preset": (
+        ("COTTON", "棉质日常 (Cotton)", "适中垂坠与挺括感，适合日常衣裙"),
+        ("SPANDEX", "紧身弹性 (Spandex)", "贴身抗拉伸面料，适合紧身衣/连衣裙上身"),
+        ("SILK", "真丝轻盈 (Silk)", "轻薄柔顺易飘动，适合纱裙/礼服裙摆"),
+        ("CUSTOM", "自定义面料", "手动填写克重、拉伸与抗弯参数"),
+    ),
+    "normalization_mode": (
+        ("DUAL_DOMAIN", "双域解耦 (推荐)", "布料与软体分别归一化，防止软体质量淹没布料梯度"),
+        ("UNIFIED", "统一归一化 (对比用)", "所有顶点共用单组统计量（仅用于 A/B 测试）"),
+    ),
+}
+
+_ENUMS_EN: dict[str, tuple[tuple[str, str, str], ...]] = {
+    "execution_mode": (
+        ("GPUDOCK_DIRECT", "Colab Direct (GPUDock)", "One-click Colab GPU solve via local gpudock-core with auto GPU release"),
+        ("FOLDER_SYNC", "Sync Folder (Drive / Local)", "Export inbox/outbox bundles to a shared Google Drive or local folder"),
+        ("LOCAL_SOLVE", "Local GPU / CPU Direct", "Solve directly on local PyTorch CUDA GPU or CPU without cloud sync"),
+    ),
+    "local_device": (
+        ("AUTO", "Auto (Prefer CUDA)", "Use local NVIDIA CUDA GPU if available, otherwise fall back to CPU"),
+        ("CUDA", "Force CUDA GPU", "Require local NVIDIA CUDA GPU acceleration"),
+        ("CPU", "CPU Only", "Run solver on CPU only (slower, works without discrete GPU)"),
+    ),
+    "recess_mode": (
+        ("MONOTONIC_REMESH", "Fold-Free Monotonic (Rec.)", "Monotonically flatten recess pocket + 2nd voxel remesh (0 overhang creases)"),
+        ("RADIAL_NORMAL", "Legacy Radial Normal", "Direct inward normal displacement (shallow recess only)"),
+    ),
+    "auto_cage_region": (
+        ("BUST_AUTO", "Bust (Auto + Boneless Fallback)", "Auto-detect bust vertex groups (UE4/Rigify/MMD/KKBP/VRoid) or geometric chest domes"),
+        ("AUTO_ALL", "Auto All (Bust + Glutes)", "Detect and build Bust + Glutes (if present) with one cumulative fold-free proxy"),
+        ("GLUTES_AUTO", "Glutes (Auto L/R)", "Auto-detect left/right glute vertex groups"),
+        ("FROM_SELECTION", "From Edit Selection", "Build soft cage(s) directly from active Edit-Mode selected faces/vertices"),
+        ("CUSTOM", "Custom Vertex Group", "Pick 1 or 2 custom vertex groups on Body Object"),
+    ),
+    "proxy_collider_scope": (
+        ("FULL_BODY", "Full Body (Default)", "Use entire character body mesh as watertight collider"),
+        ("TORSO_AND_ARMS", "Torso & Arms (Fast Upper)", "Crop and cap pelvis-to-shoulders + arms for finer/faster upper-body contact"),
+        ("INCLUDE_VGROUP", "Include Selection / VG Only", "Build watertight collider strictly from the selected region or vertex group"),
+        ("EXCLUDE_VGROUP", "Exclude Selection / VG", "Build full-body collider minus excluded regions (e.g. hair/head/accessories)"),
+        ("HEIGHT_RANGE", "Height Range (Z%)", "Crop collider cleanly between normalized body height Z_min and Z_max"),
+    ),
+    "auto_cage_preset": (
+        ("FIRM_13KPA", "Realistic (13.5 kPa Rec.)", "M3-verified realistic bounce without excessive whip"),
+        ("MEDIUM_8KPA", "Medium Soft (8 kPa)", "Softer bounce for gentle motion"),
+        ("SOFT_4KPA", "Very Soft (4 kPa)", "Very soft tissue with strong sag and bounce"),
+        ("FIRM_15KPA", "Firm Support (15 kPa)", "Subtle firm elastic support"),
+        ("CUSTOM", "Custom (Slider)", "Use custom kPa elasticity from the slider below"),
+    ),
+    "soft_preset": (
+        ("FIRM_13KPA", "Realistic (13.5 kPa)", "M3-verified realistic stiffness (13.5 kPa)"),
+        ("MEDIUM_8KPA", "Medium Soft (8 kPa)", "Medium softness (8 kPa)"),
+        ("SOFT_4KPA", "Very Soft (4 kPa)", "Very soft tissue (4 kPa)"),
+        ("FIRM_15KPA", "Firm Support (15 kPa)", "Firm support (15 kPa)"),
+        ("CUSTOM", "Custom Physics", "Manually set Young's modulus and density"),
+    ),
+    "cloth_preset": (
+        ("COTTON", "Cotton (Everyday)", "Balanced drape and stiffness"),
+        ("SPANDEX", "Spandex (Tight Elastic)", "High stretch resistance for form-fitting garments"),
+        ("SILK", "Silk (Light Flowing)", "Lightweight low-bending drape for dresses/skirts"),
+        ("CUSTOM", "Custom Fabric", "Manually set density, stretch, and bending"),
+    ),
+    "normalization_mode": (
+        ("DUAL_DOMAIN", "Dual-Domain (Rec.)", "Independent cloth & soft-body normalization sharing one 110K checkpoint"),
+        ("UNIFIED", "Unified (A/B Only)", "Single global normalization across all vertices"),
+    ),
+}
+
+
+def get_enum_items(key: str, context: bpy.types.Context | None) -> tuple[tuple[str, str, str], ...]:
+    table = _ENUMS_ZH if get_lang(context) == "ZH" else _ENUMS_EN
+    return table[key]
+
+
+# ---------------------------------------------------------------------------
+# UI Text Translations
+# ---------------------------------------------------------------------------
+
+_STRINGS: dict[str, tuple[str, str]] = {
+    # key: (ZH, EN)
+    "panel_title": ("NeDO 角色软体布料", "NeDO Character Physics"),
+    "lang_label": ("界面语言", "Language"),
+
+    # Step 1: Body & Soft-Body
+    "sec_1_title": ("1. 角色身体与软体部位", "1. Character & Soft-Body"),
+    "body_object": ("角色身体", "Body Mesh"),
+    "btn_smart_detect": ("智能识别角色", "Auto-Detect Scene"),
+    "auto_region": ("软体部位", "Soft Region"),
+    "sel_region_name": ("选区名称", "Region Name"),
+    "sel_split_lr": ("跨中线自动拆分为左右", "Auto Split L/R"),
+    "btn_build_sel_soft": ("从编辑选区生成软体笼", "Build Soft Cage from Selection"),
+    "collider_scope_box": ("碰撞体范围（自动 / 手动选区）", "Collider Range (Auto / Manual Selection)"),
+    "collider_scope": ("碰撞范围", "Collider Scope"),
+    "collider_vg": ("范围顶点组", "Scope VG"),
+    "collider_z_min": ("高度下限", "Z Min"),
+    "collider_z_max": ("高度上限", "Z Max"),
+    "collider_offset_mm": ("表面偏置 (mm)", "Surface Offset (mm)"),
+    "btn_edit_body": ("编辑选区", "Edit Body"),
+    "btn_exit_edit": ("完成选区", "Done Edit"),
+    "btn_sel_include": ("选区→包含", "Sel->Include"),
+    "btn_sel_exclude": ("选区→排除", "Sel->Exclude"),
+    "btn_sel_recess": ("选区→凹陷", "Sel->Recess"),
+    "btn_sel_clear": ("重置全身", "Reset Full"),
+    "vg_l": ("主/左顶点组", "VG (L / Primary)"),
+    "vg_r": ("右顶点组(可选)", "VG (R Optional)"),
+    "soft_stiffness": ("软硬弹性", "Stiffness"),
+    "soft_kpa_slider": ("弹性数值 (kPa)", "Elasticity (kPa)"),
+    "btn_auto_build": ("一键生成软体笼与碰撞体", "Auto-Build Soft Cages & Proxy"),
+    "btn_toggle_helpers": ("显示/隐藏软体笼与代理", "Show/Hide Cages & Proxy"),
+    "proxy_ready": ("碰撞代理已就绪", "Proxy Ready"),
+    "proxy_missing": ("尚未生成碰撞代理（点下方一键生成）", "No proxy yet (click Auto-Build below)"),
+    "soft_list_label": ("已配置软体区域", "Active Soft Regions"),
+    "no_soft_hint": (
+        "不需软体可跳过，直接在下方高级中仅生成碰撞代理",
+        "Optional: for cloth-only scenes, generate Proxy Collider under Advanced below",
+    ),
+    "soft_preset": ("软硬手感", "Softness"),
+    "soft_mirror_sync": ("左右对称同步修改", "Mirror L/R Changes"),
+    "soft_young": ("杨氏模量 (Pa)", "Young's Modulus (Pa)"),
+    "soft_density": ("体积密度 (kg/m³)", "Density (kg/m^3)"),
+    "soft_cage": ("软体笼物体", "Soft Cage"),
+    "soft_pin": ("背面固定组", "Cage Pin VG"),
+    "soft_target_body": ("回挂目标身体", "Target Body"),
+    "soft_target_vg": ("表面融合权重", "Target Skin VG"),
+
+    # Advanced Setup foldout
+    "adv_setup": ("高级：碰撞体与软体细节", "Advanced: Proxy & Cage Details"),
+    "proxy_collider": ("代理碰撞体", "Proxy Collider"),
+    "proxy_voxel": ("代理精度 (m)", "Proxy Voxel (m)"),
+    "recess_mode": ("内缩算法", "Recess Mode"),
+    "recess_vg": ("内缩顶点组", "Recess VG"),
+    "recess_depth": ("内缩深度 (m)", "Recess Depth (m)"),
+    "btn_gen_proxy": ("仅生成/重建代理碰撞体", "Generate Proxy Only"),
+    "cage_voxel": ("软体笼精度 (m)", "Cage Voxel (m)"),
+    "rebuild_proxy": ("建笼时同步重建防折叠代理", "Rebuild Fold-Free Proxy"),
+
+    # Step 2: Cloth Garments
+    "sec_2_title": ("2. 服装布料", "2. Cloth Garments"),
+    "cloth_obj": ("服装物体", "Garment Mesh"),
+    "cloth_preset": ("面料手感", "Fabric Preset"),
+    "cloth_pin": ("固定顶点组(可选)", "Pin Group (Opt.)"),
+    "cloth_density": ("面密度 (kg/m²)", "Density (kg/m^2)"),
+    "cloth_stretch": ("抗拉伸倍率", "Stretch Scale"),
+    "cloth_bend": ("抗弯刚度 ke", "Bending ke"),
+    "btn_clear_pen": ("一键消除布料初始穿模", "Clear Cloth Rest Penetration"),
+    "btn_repair_cloth": ("修复非流形接缝", "Repair Non-Manifold Seams"),
+    "unassigned": ("<未指定>", "<Unassigned>"),
+    "no_cage": ("<无笼>", "<No Cage>"),
+
+    # Step 3: Frame Range & Compute
+    "sec_3_title": ("3. 帧范围与算力后端", "3. Frame Range & Compute"),
+    "frame_start": ("起始帧", "Start"),
+    "frame_end": ("结束帧", "End"),
+    "btn_sync_frames": ("同步场景帧", "Sync Scene Frames"),
+    "exec_mode": ("运行方式", "Mode"),
+    "btn_check_gd": ("检测连接", "Check GPUDock"),
+    "btn_release_gd": ("紧急释放显卡", "Release GPU"),
+    "btn_check_local": ("检测本地环境", "Check Local Env"),
+    "local_device_lbl": ("计算设备", "Local Device"),
+    "gpu_order_lbl": ("显卡队列", "GPU Order"),
+    "sync_dir": ("同步目录", "Sync Folder"),
+
+    # Advanced Solver foldout
+    "adv_solver": ("高级：解算精度与缓存", "Advanced: Solver & Cache"),
+    "substeps": ("每帧子步数", "Substeps / Frame"),
+    "preroll": ("静息预卷 (秒)", "Pre-Roll (s)"),
+    "iterations": ("优化迭代次数", "Iterations"),
+    "opt_mode": ("优化器模式", "Optimizer Mode"),
+    "friction": ("全局摩擦力", "Global Friction"),
+    "poisson": ("软体泊松比", "Soft Poisson"),
+    "body_rad": ("身体碰撞厚度 (m)", "Body Contact (m)"),
+    "cloth_rad": ("布料碰撞厚度 (m)", "Cloth Contact (m)"),
+    "clear_gap": ("初始推离间隙 (mm)", "Clearance Gap (mm)"),
+    "cache_dir": ("本地缓存目录", "Local Cache Dir"),
+
+    # Step 4: Solve & Playback
+    "sec_4_title": ("4. 开始解算与回放", "4. Solve & Playback"),
+    "btn_solve_colab": ("一键云端解算 (Colab)", "Solve on Colab (GPUDock)"),
+    "btn_solve_local": ("开始本地 GPU/CPU 解算", "Solve Locally (GPU / CPU)"),
+    "btn_solve_sync": ("导出并等待解算", "Solve with NeDO"),
+    "btn_cancel": ("取消", "Cancel"),
+    "btn_preflight": ("导出前体检", "Pre-Flight"),
+    "btn_import": ("手动导入", "Import"),
+    "btn_clear_cache": ("清除缓存", "Clear"),
+    "soft_amplitude": ("软体回放幅度", "Soft-Body Amplitude"),
+    "preflight_lbl": ("体检结果", "Pre-Flight"),
+    "job_lbl": ("当前任务", "Job"),
+    "status_lbl": ("状态", "Status"),
+    "progress_lbl": ("进度", "Progress"),
+
+    # Preferences
+    "pref_local_box": ("本地 GPU / CPU 解算设置（留空自动检测）", "Local GPU / CPU Solve (Auto-Detected if Blank)"),
+    "pref_local_py": ("本地 Python 路径", "Local Python"),
+    "pref_local_device": ("计算设备", "Compute Device"),
+    "pref_gd_box": ("GPUDock 云端直连设置（通常留空自动识别）", "GPUDock Direct Colab (Auto-Detected if Blank)"),
+    "pref_sync_box": ("同步目录模式设置（可选）", "Folder Sync Mode (Optional)"),
+    "pref_gd_py": ("GPUDock Python 路径", "GPUDock Python"),
+    "pref_repo": ("NeDO 仓库目录", "NeDO Repo Folder"),
+    "pref_gpu_order": ("显卡申请顺序", "Colab GPU Priority"),
+    "pref_retry": ("排队重试间隔 (秒)", "Queue Retry (s)"),
+    "pref_wait": ("最长排队等待 (分)", "Max Wait (min)"),
+    "pref_total_timeout": ("最长解算超时 (分)", "Solve Timeout (min)"),
+    "pref_default_sync": ("默认同步目录", "Default Sync Dir"),
+}
+
+
+_ZH_STATUS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^Idle$"), "空闲"),
+    (re.compile(r"^Cancelled$"), "已取消"),
+    (re.compile(r"^Cancelled:\s*(.+)$"), r"已取消：\1"),
+    (re.compile(r"^Pre-flight:\s*(.+)$"), r"导出体检：\1"),
+    (re.compile(r"^OK\s*\((\d+)\s+warning\(s\)\)$"), r"通过（\1 条警告）"),
+    (
+        re.compile(r"^FAILED\s*\((\d+)\s+error\(s\),\s*(\d+)\s+warning\(s\)\)$"),
+        r"未通过（\1 个错误，\2 条警告）",
+    ),
+    (re.compile(r"^FAILED\s*\((\d+)\s+error\(s\)\)$"), r"未通过（\1 个错误）"),
+    (re.compile(r"^Done:\s*imported\s+(\d+)\s+cache\(s\)$"), r"完成：已导入 \1 个缓存"),
+    (re.compile(r"^Imported\s+(\d+)\s+cache\(s\)$"), r"已导入 \1 个缓存"),
+    (re.compile(r"^Cleared\s+(\d+)\s+cache\(s\)$"), r"已清除 \1 个缓存"),
+    (re.compile(r"^Built\s+(\d+)\s+soft cage\(s\)\s*\[anchor:\s*(.+)\]$"), r"已生成 \1 个软体笼 [锚定：\2]"),
+    (re.compile(r"^Built\s+(\d+)\s+selection cage\(s\)$"), r"已从选区生成 \1 个软体笼"),
+    (re.compile(r"^Proxy created:\s*(.+)$"), r"碰撞代理已生成：\1"),
+    (re.compile(r"^Cloth meshes already manifold$"), "布料网格均已流形"),
+    (re.compile(r"^Repaired\s+(\d+)\s+seam edge\(s\)\s*\(\+(\d+)v\)$"), r"已修复 \1 条非流形边（+\2 顶点）"),
+    (
+        re.compile(r"^Cloth clearance:\s*pushed\s+(\d+)v\s*\(min=([\-0-9.]+)mm,\s*pen=(\d+)\)$"),
+        r"布料穿模清理：推离 \1 顶点（最小间隙 \2mm，剩余穿模 \3）",
+    ),
+    (re.compile(r"^Detected body=(.+),\s*soft=(\d+)$"), r"已识别身体=\1，软体区=\2"),
+    (re.compile(r"^Collider\s+([A-Z]+):\s*(.+)$"), r"碰撞体范围 (\1)：\2"),
+    (re.compile(r"^Colab Direct\s*\((.+)\)$"), r"Colab 云端直连（\1）"),
+    (re.compile(r"^Local Solve\s*\((.+)\)$"), r"本地解算（\1）"),
+    (re.compile(r"^Queued\s*\((.+)\)$"), r"已排队（\1）"),
+    (re.compile(r"^Resuming\s*\((.+)\)$"), r"正在恢复任务（\1）"),
+    (re.compile(r"^Previous session ended — click Import or Solve$"), "上次会话已结束 — 请点击导入或重新解算"),
+    (re.compile(r"^Import failed:\s*(.+)$"), r"导入失败：\1"),
+    (re.compile(r"^Export failed:\s*(.+)$"), r"导出失败：\1"),
+    (re.compile(r"^Auto-build failed:\s*(.+)$"), r"一键建笼失败：\1"),
+    (re.compile(r"^Selection cage failed:\s*(.+)$"), r"选区建笼失败：\1"),
+    (re.compile(r"^GPUDock launch failed:\s*(.+)$"), r"GPUDock 启动失败：\1"),
+    (re.compile(r"^Local solve launch failed:\s*(.+)$"), r"本地解算启动失败：\1"),
+    (re.compile(r"^Failed:\s*(.+)$"), r"失败：\1"),
+)
+
+
+def localize_runtime_text(context: bpy.types.Context | None, text: str) -> str:
+    """Translate standard runtime status / preflight summaries into Chinese when ZH is active."""
+    raw = str(text or "")
+    if not raw or get_lang(context) != "ZH":
+        return raw
+    out = raw
+    for pat, repl in _ZH_STATUS_PATTERNS:
+        new_out, count = pat.subn(repl, out)
+        if count > 0:
+            out = new_out
+            # Allow nested "Pre-flight: OK (...)" / "Pre-flight: FAILED (...)" to translate both prefix and body
+            if out.startswith("导出体检："):
+                suffix = out[len("导出体检：") :]
+                out = "导出体检：" + localize_runtime_text(context, suffix)
+            return out
+    return out
+
+
+def tr(context: bpy.types.Context | None, key: str) -> str:
+    """Translate a UI string key into the active language ('ZH' or 'EN')."""
+    pair = _STRINGS.get(key)
+    if pair is None:
+        return key
+    return pair[0] if get_lang(context) == "ZH" else pair[1]

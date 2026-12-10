@@ -1,0 +1,11 @@
+# Apache-2.0 compatible extra dependencies for nedo_hybrid & Colab worker.
+# Upstream zhojyu/nedo (Apache-2.0) environment.yml pins:
+#   python=3.14.8, torch==2.14.1+cu126, warp-lang==1.18.0+cu12,
+#   numpy==2.5.3, scipy==1.18.1, PyYAML==6.0.3, trimesh==5.1.1
+#
+# Tetrahedralization libraries (chosen to avoid AGPL TetGen and GPL Gmsh):
+wildmeshing>=2.0.0   # MIT + BSD-3
+pytetwild>=0.4.2     # MPL-2.0 (cp312-abi3 wheel)
+
+# Test runner
+pytest>=8.0.0        # MIT

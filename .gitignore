@@ -1,0 +1,62 @@
+# Local / benchmark / non-distributable test directories
+m0-results/
+m2_*_test/
+m3_community_test/
+m3_*_test/
+m4_*_test/
+m4_multimodel_test/
+benchmarks_local/
+
+# 3D scene, mesh cache, and third-party character assets (never commit)
+*.blend
+*.blend1
+*.blend2
+*.pc2
+*.glb
+*.gltf
+*.fbx
+*.vrm
+*.pmx
+*.pmd
+
+# Build, packaging, and bundled extension runtime outputs
+dist/
+build/
+*.egg-info/
+*.zip
+blender_nedo/_bundled_runtime/
+
+# Python caches, test artifacts, and virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+env/
+
+# Optional interactive WebGL demo dependencies and user-exported assets
+demo_interactive/node_modules/
+demo_interactive/dist/
+demo_interactive/public/assets/*.glb
+demo_interactive/public/assets/*.gltf
+demo_interactive/public/assets/*.json
+
+# OS, IDE, logs, and local environment secrets
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.log
+.env
+.env.*
+
+# Explicitly track copyright-free procedural showcase renders
+!docs/images/
+!docs/images/*.png
+!docs/images/*.gif

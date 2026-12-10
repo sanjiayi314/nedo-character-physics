@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0e15'/%3E%3Crect x='16' y='5' width='15.5' height='15.5' rx='3' transform='rotate(45 16 5)' fill='%23d8b26e'/%3E%3C/svg%3E"
+    />
+    <title>NeDO 实时角色物理工作室</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <main class="stage-root">
+      <canvas
+        id="studio-canvas"
+        class="studio-canvas"
+        aria-label="NeDO 实时三维角色交互画布"
+        data-i18n-aria="canvasLabel"
+      ></canvas>
+
+      <!-- Cursor hover / drag floating part pill -->
+      <div id="hover-pill" class="hover-pill" hidden aria-hidden="true">
+        <span id="hover-pill-title" class="hover-pill-title"></span>
+        <span id="hover-pill-sub" class="hover-pill-sub" hidden></span>
+      </div>
+
+      <!-- Compact top bar (always accessible even when side rail is collapsed) -->
+      <header class="studio-topbar">
+        <div class="brand-cluster">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <h1 class="brand-title" data-i18n="brandTitle">NeDO Interactive Studio</h1>
+          <span class="fps-readout" aria-live="off">
+            <span id="fps-value" class="tabular-num">--</span>
+            <span data-i18n="fpsUnit">FPS</span>
+          </span>
+        </div>
+
+        <div class="topbar-actions">
+          <fieldset class="lang-switch" aria-label="界面语言" data-i18n-aria="languageGroup">
+            <label class="lang-option">
+              <input type="radio" name="studio-lang" value="zh" checked />
+              <span>中文</span>
+            </label>
+            <label class="lang-option">
+              <input type="radio" name="studio-lang" value="en" />
+              <span>EN</span>
+            </label>
+          </fieldset>
+
+          <button
+            id="btn-toggle-drawer"
+            type="button"
+            class="icon-action-btn"
+            aria-expanded="true"
+            aria-controls="studio-rail"
+            aria-label="收起控制面板"
+            data-i18n-aria="collapsePanel"
+          >
+            <svg class="icon-chevron" aria-hidden="true" viewBox="0 0 20 20" width="18" height="18" fill="none">
+              <path
+                d="M7.5 4.5L13 10L7.5 15.5"
+                stroke="currentColor"
+                stroke-width="1.75"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Floating Obsidian Glass Studio Rail -->
+      <aside
+        id="studio-rail"
+        class="studio-rail"
+        data-collapsed="false"
+        aria-label="交互工作室控制面板"
+        data-i18n-aria="controlsLandmark"
+      >
+        <div class="rail-scroll">
+          <!-- Section 1: Demo Actions -->
+          <section class="rail-section">
+            <h2 class="section-title" data-i18n="sectionDemo">演示动作</h2>
+            <fieldset class="mode-grid" aria-label="演示动作" data-i18n-aria="sectionDemo">
+              <label class="mode-tile">
+                <input type="radio" name="demo-mode" value="arm_bust" />
+                <span class="mode-tile-title" data-i18n="modeArmBust">抱胸防穿模</span>
+                <span class="mode-tile-sub" data-i18n="modeArmBustSub">Arm↔Bust 碰撞</span>
+              </label>
+              <label class="mode-tile">
+                <input type="radio" name="demo-mode" value="bounce" />
+                <span class="mode-tile-title" data-i18n="modeBounce">弹性跳动</span>
+                <span class="mode-tile-sub" data-i18n="modeBounceSub">软体惯性回弹</span>
+              </label>
+              <label class="mode-tile">
+                <input type="radio" name="demo-mode" value="spin" />
+                <span class="mode-tile-title" data-i18n="modeSpin">旋转摆裙</span>
+                <span class="mode-tile-sub" data-i18n="modeSpinSub">布料随动飘摆</span>
+              </label>
+              <label class="mode-tile">
+                <input type="radio" name="demo-mode" value="idle" checked />
+                <span class="mode-tile-title" data-i18n="modeIdle">自由待机</span>
+                <span class="mode-tile-sub" data-i18n="modeIdleSub">自然呼吸微动</span>
+              </label>
+            </fieldset>
+
+            <div class="demo-actions-stack">
+              <button
+                id="btn-soft-impulse"
+                type="button"
+                class="impulse-action-btn"
+                data-pulsing="false"
+                aria-label="施加软体物理推力（快捷键 I 或空格）"
+                data-i18n-aria="softImpulseAria"
+              >
+                <svg class="impulse-icon" aria-hidden="true" viewBox="0 0 20 20" width="16" height="16" fill="none">
+                  <path
+                    d="M2.5 10h3l2-5 3 10 2.1-5H17.5"
+                    stroke="currentColor"
+                    stroke-width="1.75"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+                <span class="impulse-label" data-i18n="softImpulse">软体推力</span>
+                <span id="soft-impulse-tag" class="impulse-mode-tag" hidden></span>
+                <kbd class="key-hint key-hint-accent" data-i18n="softImpulseShortcut">I</kbd>
+              </button>
+
+              <button id="btn-reset-pose" type="button" class="primary-reset-btn">
+                <svg aria-hidden="true" viewBox="0 0 20 20" width="16" height="16" fill="none">
+                  <path
+                    d="M4.5 9.5a5.5 5.5 0 1 1 1.4 3.7M4.5 5.5v4h4"
+                    stroke="currentColor"
+                    stroke-width="1.65"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+                <span data-i18n="resetPose">复位姿态与视角</span>
+                <kbd class="key-hint" data-i18n="resetShortcut">R</kbd>
+              </button>
+            </div>
+          </section>
+
+          <!-- Section 2: Drag Mode -->
+          <section class="rail-section">
+            <h2 class="section-title" data-i18n="sectionDragMode">拖拽模式</h2>
+            <fieldset class="segmented-control cols-2" aria-label="拖拽模式" data-i18n-aria="sectionDragMode">
+              <label class="segment-option">
+                <input type="radio" name="drag-mode" value="spring" checked />
+                <span data-i18n="dragSpring">松手回弹</span>
+              </label>
+              <label class="segment-option">
+                <input type="radio" name="drag-mode" value="hold" />
+                <span data-i18n="dragHold">保持姿势</span>
+              </label>
+            </fieldset>
+          </section>
+
+          <!-- Section 3: Soft-Body Stiffness -->
+          <section class="rail-section">
+            <div class="section-header-row">
+              <h2 class="section-title" data-i18n="sectionStiffness">软体弹性模量</h2>
+              <output id="stiffness-kpa-value" class="kpa-readout tabular-num" for="slider-stiffness-kpa">8.0 kPa</output>
+            </div>
+            <div class="kpa-slider-wrap">
+              <input
+                id="slider-stiffness-kpa"
+                class="kpa-slider"
+                type="range"
+                min="1.0"
+                max="30.0"
+                step="0.5"
+                value="8.0"
+                aria-label="软体弹性模量 (kPa)"
+                data-i18n-aria="stiffnessSliderAria"
+              />
+              <div class="kpa-slider-scale" aria-hidden="true">
+                <span>1 kPa</span>
+                <span data-i18n="stiffSoftHint">柔软</span>
+                <span data-i18n="stiffFirmHint">紧实</span>
+                <span>30 kPa</span>
+              </div>
+            </div>
+            <fieldset class="segmented-control cols-2" aria-label="软体弹性模量" data-i18n-aria="sectionStiffness">
+              <label class="segment-option">
+                <input type="radio" name="soft-stiffness" value="SOFT_4KPA" />
+                <span data-i18n="stiffSoft4">极软 4 kPa</span>
+              </label>
+              <label class="segment-option">
+                <input type="radio" name="soft-stiffness" value="MEDIUM_8KPA" checked />
+                <span data-i18n="stiffMed8">偏软 8 kPa</span>
+              </label>
+              <label class="segment-option">
+                <input type="radio" name="soft-stiffness" value="FIRM_13KPA" />
+                <span data-i18n="stiffFirm13">真实自然 13.5 kPa</span>
+              </label>
+              <label class="segment-option">
+                <input type="radio" name="soft-stiffness" value="FIRM_15KPA" />
+                <span data-i18n="stiffFirm15">紧实 15 kPa</span>
+              </label>
+            </fieldset>
+          </section>
+
+          <!-- Section 4: Outfit & Material -->
+          <section class="rail-section">
+            <h2 class="section-title" data-i18n="sectionOutfit">服饰与材质</h2>
+            <fieldset class="outfit-grid" aria-label="服饰与材质" data-i18n-aria="sectionOutfit">
+              <label class="outfit-option">
+                <input type="radio" name="outfit-preset" value="dark" />
+                <span class="swatch swatch-dark" aria-hidden="true"></span>
+                <span class="outfit-label" data-i18n="outfitDark">暗夜礼服</span>
+              </label>
+              <label class="outfit-option">
+                <input type="radio" name="outfit-preset" value="burgundy" checked />
+                <span class="swatch swatch-burgundy" aria-hidden="true"></span>
+                <span class="outfit-label" data-i18n="outfitBurgundy">酒红丝绒</span>
+              </label>
+              <label class="outfit-option">
+                <input type="radio" name="outfit-preset" value="ivory" />
+                <span class="swatch swatch-ivory" aria-hidden="true"></span>
+                <span class="outfit-label" data-i18n="outfitIvory">圣洁纯白</span>
+              </label>
+              <label class="outfit-option">
+                <input type="radio" name="outfit-preset" value="body_only" />
+                <span class="swatch swatch-body" aria-hidden="true"></span>
+                <span class="outfit-label" data-i18n="outfitBodyOnly">卸下外衣</span>
+              </label>
+            </fieldset>
+            <p id="outfit-note" class="outfit-note" hidden data-i18n="outfitBodyOnlyNote">
+              素体视图，便于观察手臂与软胸物理碰撞
+            </p>
+          </section>
+
+          <!-- Section 5: Physics & Viewport Toggles -->
+          <section class="rail-section">
+            <h2 class="section-title" data-i18n="sectionToggles">物理与视图选项</h2>
+            <div class="switch-list">
+              <label class="switch-row" for="toggle-cloth">
+                <span data-i18n="toggleCloth">实时布料裙摆</span>
+                <input id="toggle-cloth" type="checkbox" switch checked />
+              </label>
+              <label class="switch-row" for="toggle-gravity">
+                <span data-i18n="toggleGravity">重力模拟</span>
+                <input id="toggle-gravity" type="checkbox" switch checked />
+              </label>
+              <label class="switch-row" for="toggle-handles">
+                <span data-i18n="toggleHandles">显示拖拽手柄</span>
+                <input id="toggle-handles" type="checkbox" switch checked />
+              </label>
+              <label class="switch-row" for="toggle-colliders">
+                <span data-i18n="toggleColliders">显示碰撞体</span>
+                <input id="toggle-colliders" type="checkbox" switch />
+              </label>
+            </div>
+          </section>
+
+          <!-- Section 6: Live Telemetry -->
+          <section class="rail-section telemetry-section" aria-live="off">
+            <h2 class="section-title" data-i18n="sectionTelemetry">实时物理遥测</h2>
+
+            <dl class="telemetry-list">
+              <div class="telemetry-row">
+                <dt data-i18n="telemetryPartLabel">当前交互部位</dt>
+                <dd id="telemetry-part" data-i18n="telemetryPartNone">未选中</dd>
+              </div>
+
+              <div class="telemetry-row">
+                <dt data-i18n="telemetryContactLabel">手臂与软胸碰撞</dt>
+                <dd id="telemetry-contact" class="contact-state" data-active="false">
+                  <span class="contact-glyph" aria-hidden="true"></span>
+                  <span id="telemetry-contact-text" data-i18n="telemetryContactIdle">未触发接触</span>
+                  <span id="telemetry-contact-sides" class="contact-sides" hidden></span>
+                </dd>
+              </div>
+
+              <div class="telemetry-row">
+                <dt data-i18n="telemetryMutualLabel">双胸互挤碰撞</dt>
+                <dd id="telemetry-mutual" class="contact-state contact-state-mutual" data-active="false">
+                  <span class="contact-glyph" aria-hidden="true"></span>
+                  <span id="telemetry-mutual-text" data-i18n="telemetryMutualIdle">未接触</span>
+                </dd>
+              </div>
+
+              <div class="telemetry-row">
+                <dt data-i18n="telemetryCouplingLabel">布料↔软体耦合</dt>
+                <dd id="telemetry-coupling" class="contact-state" data-active="false">
+                  <span class="contact-glyph" aria-hidden="true"></span>
+                  <span id="telemetry-coupling-text" data-i18n="telemetryCouplingIdle">素体无布料</span>
+                </dd>
+              </div>
+
+              <div class="telemetry-row">
+                <dt data-i18n="telemetryDispLabel">软胸实时位移</dt>
+                <dd class="tabular-num">
+                  <span id="telemetry-disp">0.0</span>
+                  <span data-i18n="telemetryUnitMm">mm</span>
+                </dd>
+              </div>
+            </dl>
+
+            <div class="disp-meter" aria-hidden="true">
+              <div id="telemetry-disp-bar" class="disp-meter-fill"></div>
+            </div>
+
+            <div id="telemetry-tet-row" class="telemetry-footnote telemetry-tet-row" hidden>
+              <span data-i18n="telemetryTetLabel">XPBD 四面体</span>
+              <span id="telemetry-tet-count" class="tet-badge tabular-num">0 tets</span>
+            </div>
+
+            <div id="telemetry-cloth-row" class="telemetry-footnote" hidden>
+              <span data-i18n="telemetryClothLabel">布料解算顶点</span>
+              <span id="telemetry-cloth-verts" class="tabular-num">0</span>
+            </div>
+          </section>
+        </div>
+      </aside>
+
+      <!-- Bottom-center Quick Hint Pill -->
+      <div id="hint-pill" class="hint-pill">
+        <p class="hint-text" data-i18n="hintText">
+          左键拖拽交互 · 空白处旋转视角 · 滚轮缩放 · Shift 调深度 · I / Space 软体推力 · R 复位
+        </p>
+        <button
+          id="btn-dismiss-hint"
+          type="button"
+          class="hint-close-btn"
+          aria-label="关闭操作提示"
+          data-i18n-aria="dismissHint"
+        >
+          <svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="none">
+            <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+          </svg>
+        </button>
+      </div>
+
+      <!-- Initial Loading Overlay -->
+      <div id="loading-overlay" class="studio-overlay">
+        <div class="overlay-panel">
+          <h2 class="overlay-title" data-i18n="loadingTitle">正在准备交互舞台</h2>
+          <p id="loading-status" class="overlay-desc" data-i18n="loadingMeta">读取骨骼与碰撞配置…</p>
+          <div class="progress-wrap">
+            <progress id="loading-progress" class="studio-progress" value="0" max="100"></progress>
+            <span id="loading-percent" class="progress-percent tabular-num">0%</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Error Banner Overlay -->
+      <div id="error-overlay" class="studio-overlay" hidden>
+        <div class="overlay-panel error-panel" role="alert">
+          <div class="error-header">
+            <svg aria-hidden="true" viewBox="0 0 20 20" width="20" height="20" fill="none">
+              <circle cx="10" cy="10" r="8" stroke="currentColor" stroke-width="1.6" />
+              <path d="M10 6.2v4.6M10 13.7h.01" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+            </svg>
+            <h2 class="overlay-title" data-i18n="errorTitle">未能加载角色演示资源</h2>
+          </div>
+          <p id="error-message" class="overlay-desc" data-i18n="errorMissing">
+            未找到 /assets/character_demo.glb 或 /assets/rig_meta.json。请先运行 export_demo_glb.py 导出资源后再重试。
+          </p>
+          <button id="btn-retry-load" type="button" class="primary-reset-btn" data-i18n="retry">重新加载</button>
+        </div>
+      </div>
+    </main>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

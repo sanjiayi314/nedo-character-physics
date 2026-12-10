@@ -1,0 +1,720 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Pure-stdlib Blender client for local GPU/CPU solving and GPUDock Colab bridging.
+
+Zero external pip dependencies: Blender's embedded Python spawns either
+`worker/local_runner.py` (for Local GPU/CPU solving) or `worker/gpudock_bridge.py`
+(for GPUDock Colab Direct solving) as a background subprocess (with `CREATE_NO_WINDOW`
+on Windows) so Blender's UI remains responsive and isolated.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import bpy
+
+from .properties import get_addon_preferences
+
+
+def _subprocess_creationflags() -> int:
+    if sys.platform == "win32":
+        return int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+    return 0
+
+
+def resolve_gpudock_python(context: bpy.types.Context | None = None) -> str:
+    """Auto-detect the local `gpudock-core` Python executable."""
+    prefs = get_addon_preferences(context)
+    candidates: list[Path] = []
+
+    if prefs is not None:
+        raw = (getattr(prefs, "gpudock_python_path", "") or "").strip()
+        if raw:
+            candidates.append(Path(bpy.path.abspath(raw)))
+
+    env_py = os.environ.get("NEDO_GPUDOCK_PYTHON", "").strip()
+    if env_py:
+        candidates.append(Path(env_py))
+
+    home = Path.home()
+    if sys.platform == "win32":
+        candidates.extend(
+            [
+                home / "AppData" / "Roaming" / "uv" / "tools" / "gpudock-core" / "Scripts" / "python.exe",
+                home / "AppData" / "Local" / "uv" / "tools" / "gpudock-core" / "Scripts" / "python.exe",
+            ]
+        )
+    else:
+        candidates.extend(
+            [
+                home / ".local" / "share" / "uv" / "tools" / "gpudock-core" / "bin" / "python",
+                home / ".local" / "share" / "uv" / "tools" / "gpudock-core" / "bin" / "python3",
+            ]
+        )
+
+    for cli_name in ("gpudock-m0", "gpudock"):
+        found = shutil.which(cli_name)
+        if found:
+            cli_dir = Path(found).resolve().parent
+            for py_name in ("python.exe", "python", "python3"):
+                candidates.append(cli_dir / py_name)
+
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return str(cand.resolve())
+        except OSError:
+            continue
+    return ""
+
+
+def _is_valid_nedo_repo(path: Path) -> bool:
+    return (path / "worker" / "gpudock_bridge.py").is_file() and (
+        path / "nedo_hybrid" / "runner.py"
+    ).is_file()
+
+
+def resolve_nedo_repo_dir(context: bpy.types.Context | None = None) -> str:
+    """Locate the NeDO runtime root containing `worker/gpudock_bridge.py` and `nedo_hybrid/runner.py`.
+
+    Priority:
+    1. Explicit `NeDO Repo Folder` in Add-on Preferences.
+    2. `NEDO_REPO_DIR` environment variable.
+    3. Self-contained `_bundled_runtime` packaged inside the installed extension zip.
+    4. Source checkout parent directory (when running directly from a git clone).
+    5. Default user-home checkout (`~/nedo-character-physics`, legacy fallback `~/nedo_blender`).
+    """
+    prefs = get_addon_preferences(context)
+    candidates: list[Path] = []
+
+    if prefs is not None:
+        raw = (getattr(prefs, "nedo_repo_dir", "") or "").strip()
+        if raw:
+            candidates.append(Path(bpy.path.abspath(raw)))
+
+    env_repo = os.environ.get("NEDO_REPO_DIR", "").strip()
+    if env_repo:
+        candidates.append(Path(env_repo))
+
+    addon_dir = Path(__file__).resolve().parent
+    # Self-contained release zip runtime (no repo clone needed)
+    candidates.append(addon_dir / "_bundled_runtime")
+    # Running directly from source checkout
+    candidates.append(addon_dir.parent)
+    # Generic user-home fallbacks (new repo name first, legacy name supported)
+    candidates.append(Path.home() / "nedo-character-physics")
+    candidates.append(Path.home() / "nedo_blender")
+
+    for cand in candidates:
+        try:
+            if _is_valid_nedo_repo(cand):
+                return str(cand.resolve())
+        except OSError:
+            continue
+    return ""
+
+
+def _is_windows_store_python_stub(path: Path) -> bool:
+    if sys.platform != "win32":
+        return False
+    low = str(path).lower().replace("/", "\\")
+    return "\\microsoft\\windowsapps\\python" in low
+
+
+def resolve_local_python(context: bpy.types.Context | None = None) -> str:
+    """Resolve the local Python executable used for `LOCAL_SOLVE` mode.
+
+    Priority:
+    1. Explicit `local_python_path` in Add-on Preferences.
+    2. `NEDO_LOCAL_PYTHON` environment variable.
+    3. Active virtual / Conda environment (`VIRTUAL_ENV` / `CONDA_PREFIX`).
+    4. System PATH `python3` / `python` (skipping Windows Store app-alias stubs).
+    5. Blender's embedded `sys.executable` fallback.
+
+    Preserves virtualenv symlink paths (`os.path.abspath`, NOT `.resolve()`) so
+    Linux/macOS venvs retain their `pyvenv.cfg` site-packages.
+    """
+    prefs = get_addon_preferences(context)
+    candidates: list[Path] = []
+
+    if prefs is not None:
+        raw = (getattr(prefs, "local_python_path", "") or "").strip()
+        if raw:
+            candidates.append(Path(bpy.path.abspath(raw)))
+
+    env_py = os.environ.get("NEDO_LOCAL_PYTHON", "").strip()
+    if env_py:
+        candidates.append(Path(env_py))
+
+    for env_var in ("VIRTUAL_ENV", "CONDA_PREFIX"):
+        env_root = os.environ.get(env_var, "").strip()
+        if not env_root:
+            continue
+        root = Path(env_root)
+        if sys.platform == "win32":
+            candidates.extend([root / "Scripts" / "python.exe", root / "python.exe"])
+        else:
+            candidates.extend([root / "bin" / "python3", root / "bin" / "python"])
+
+    path_dirs = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    exe_names = ("python3.exe", "python.exe") if sys.platform == "win32" else ("python3", "python")
+    for exe_name in exe_names:
+        for pdir in path_dirs:
+            cand = Path(pdir) / exe_name
+            if _is_windows_store_python_stub(cand):
+                continue
+            candidates.append(cand)
+        found = shutil.which(exe_name)
+        if found:
+            cand = Path(found)
+            if not _is_windows_store_python_stub(cand):
+                candidates.append(cand)
+
+    if sys.executable:
+        candidates.append(Path(sys.executable))
+
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return os.path.abspath(str(cand))
+        except OSError:
+            continue
+    return ""
+
+
+def resolve_local_work_dir(context: bpy.types.Context, settings) -> str:
+    """Resolve an isolated local work root (`inbox/` + `outbox/`) for `LOCAL_SOLVE` mode."""
+    raw_cache = (getattr(settings, "cache_dir", "") or "").strip()
+    if raw_cache:
+        if raw_cache.startswith("//") and not bpy.data.filepath:
+            base = Path(tempfile.gettempdir()) / "nedo_local_work"
+        else:
+            base = Path(bpy.path.abspath(raw_cache)).resolve() / "_local_work"
+    else:
+        base = Path(tempfile.gettempdir()) / "nedo_local_work"
+    base.mkdir(parents=True, exist_ok=True)
+    return str(base)
+
+
+_LOCAL_PROBE_CODE = r"""
+import importlib.util, json, os, platform, sys
+from pathlib import Path
+
+def _pkg_ver(mod_name):
+    if importlib.util.find_spec(mod_name) is None:
+        return None
+    try:
+        mod = __import__(mod_name)
+        return str(getattr(mod, "__version__", "installed"))
+    except Exception:
+        return None
+
+def _find_local_weights():
+    env_w = os.environ.get("NEDO_WEIGHTS_PATH", "").strip()
+    if env_w:
+        cand = Path(env_w).expanduser()
+        if cand.is_file():
+            return str(cand.resolve())
+    search_dirs = []
+    up_dir = os.environ.get("NEDO_UPSTREAM_DIR", "").strip()
+    if up_dir:
+        search_dirs.append(Path(up_dir) / "checkpoints")
+    repo_dir = os.environ.get("NEDO_PROBE_REPO_DIR", "").strip()
+    if repo_dir:
+        search_dirs.append(Path(repo_dir) / "checkpoints")
+    search_dirs.append(Path.home() / "nedo" / "checkpoints")
+    for cdir in search_dirs:
+        if cdir.is_dir():
+            pts = sorted(cdir.glob("*.pt"), reverse=True)
+            if pts:
+                return str(pts[0].resolve())
+    return ""
+
+weights_path = _find_local_weights()
+info = {
+    "python": sys.executable,
+    "python_version": platform.python_version(),
+    "numpy": _pkg_ver("numpy"),
+    "scipy": _pkg_ver("scipy"),
+    "torch": None,
+    "cuda_available": False,
+    "gpu_name": "",
+    "cuda_version": None,
+    "pytetwild": _pkg_ver("pytetwild"),
+    "wildmeshing": _pkg_ver("wildmeshing"),
+    "warp": _pkg_ver("warp"),
+    "nedo": importlib.util.find_spec("nedo") is not None,
+    "has_weights": bool(weights_path),
+    "weights_path": weights_path,
+}
+try:
+    import torch
+    info["torch"] = str(getattr(torch, "__version__", "installed"))
+    info["cuda_version"] = getattr(getattr(torch, "version", None), "cuda", None)
+    cuda_ok = bool(torch.cuda.is_available())
+    info["cuda_available"] = cuda_ok
+    if cuda_ok:
+        try:
+            info["gpu_name"] = str(torch.cuda.get_device_name(0))
+        except Exception:
+            info["gpu_name"] = "CUDA GPU"
+except Exception:
+    pass
+
+print(json.dumps(info, ensure_ascii=False), flush=True)
+""".strip()
+
+
+def probe_local_env(
+    context: bpy.types.Context | None = None,
+    *,
+    timeout: float = 15.0,
+) -> tuple[bool, str, dict[str, object]]:
+    """Fast subprocess diagnostic of local Python (`torch`, CUDA, GPU, `numpy`, `scipy`, mesher)."""
+    py_exe = resolve_local_python(context)
+    repo_dir = resolve_nedo_repo_dir(context)
+    prefs = get_addon_preferences(context)
+    device_pref = (
+        str(getattr(prefs, "local_device", "AUTO") or "AUTO").strip().upper()
+        if prefs is not None
+        else "AUTO"
+    )
+
+    if not py_exe:
+        msg = "Local Python not found. Set 'Local Python' in NeDO Add-on Preferences."
+        return False, msg, {"ok": False, "error": msg, "requested_device": device_pref}
+
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUNBUFFERED"] = "1"
+    if repo_dir:
+        prev_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{repo_dir}{os.pathsep}{prev_pp}" if prev_pp else repo_dir
+        env["NEDO_PROBE_REPO_DIR"] = repo_dir
+
+    try:
+        proc = subprocess.run(
+            [py_exe, "-c", _LOCAL_PROBE_CODE],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+            creationflags=_subprocess_creationflags(),
+        )
+    except subprocess.TimeoutExpired:
+        msg = f"Local environment probe timed out after {timeout:.0f}s."
+        return False, msg, {"ok": False, "error": msg, "python_resolved": py_exe}
+    except Exception as exc:
+        msg = f"Failed to probe local Python: {exc}"
+        return False, msg, {"ok": False, "error": msg, "python_resolved": py_exe}
+
+    parsed: dict[str, object] | None = None
+    raw_out = (proc.stdout or "").strip()
+    if raw_out:
+        for line in reversed(raw_out.splitlines()):
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    data = json.loads(line)
+                    if isinstance(data, dict):
+                        parsed = data
+                        break
+                except json.JSONDecodeError:
+                    pass
+
+    if parsed is None:
+        err_tail = (proc.stderr or raw_out or f"exit code {proc.returncode}").strip()[:300]
+        msg = f"Local env probe failed: {err_tail}"
+        return False, msg, {"ok": False, "error": err_tail, "python_resolved": py_exe}
+
+    missing = [pkg for pkg in ("torch", "scipy", "numpy") if not parsed.get(pkg)]
+    has_cuda = bool(parsed.get("cuda_available"))
+    gpu_name = str(parsed.get("gpu_name") or "").strip()
+    mesher = (
+        "wildmeshing"
+        if parsed.get("wildmeshing")
+        else ("pytetwild" if parsed.get("pytetwild") else "scipy-tet")
+    )
+
+    has_nedo_gpu = bool(parsed.get("nedo") and parsed.get("warp") and parsed.get("has_weights"))
+    full_gpu_ready = bool(has_cuda and device_pref != "CPU" and has_nedo_gpu)
+
+    if missing:
+        ok = False
+        msg = f"Missing {', '.join(missing)} — pip install {' '.join(missing)} (or use Colab)"
+    elif device_pref == "CUDA" and not has_cuda:
+        ok = False
+        msg = "CUDA requested but unavailable — switch Device to Auto/CPU or use Colab"
+    elif full_gpu_ready:
+        ok = True
+        label = gpu_name or "CUDA GPU"
+        msg = f"CUDA NeDO Ready: {label} (NeDO Warp + .pt weights, {mesher})"
+    else:
+        ok = True
+        if has_cuda and device_pref != "CPU":
+            hw_tag = f"{gpu_name or 'CUDA GPU'}, {mesher}"
+        else:
+            reason = "CPU mode" if device_pref == "CPU" else "no CUDA"
+            hw_tag = f"{reason}, {mesher}"
+        msg = (
+            f"Preview/Mock Elastic Fallback ({hw_tag}; no local NeDO Warp/.pt weights "
+            "— use Colab Direct for full coupled contact)"
+        )
+
+    parsed["ok"] = ok
+    parsed["full_gpu_nedo"] = full_gpu_ready
+    parsed["solver_mode"] = "gpu_nedo" if full_gpu_ready else "preview_mock_fallback"
+    parsed["message"] = msg
+    parsed["missing"] = missing
+    parsed["requested_device"] = device_pref
+    parsed["python_resolved"] = py_exe
+    parsed["repo_dir"] = repo_dir
+    return ok, msg, parsed
+
+
+def spawn_local_solve_subprocess(
+    context: bpy.types.Context,
+    settings,
+    inbox_job_dir: Path,
+    outbox_job_dir: Path,
+    *,
+    device: str | None = None,
+    weights_path: str | Path | None = None,
+    mock_solve: bool = False,
+) -> tuple[subprocess.Popen, Path]:
+    """Launch `worker/local_runner.py` in a non-blocking background subprocess."""
+    repo_dir = resolve_nedo_repo_dir(context)
+    if not repo_dir:
+        raise RuntimeError(
+            "Cannot locate NeDO runtime (bundled runtime or repository containing worker/local_runner.py). "
+            "Reinstall the NeDO extension zip or set 'NeDO Repo Folder' in Add-on Preferences."
+        )
+
+    runner_py = Path(repo_dir) / "worker" / "local_runner.py"
+    if not runner_py.is_file():
+        raise RuntimeError(
+            f"Local solver runner not found at '{runner_py}'. "
+            "Update your NeDO extension package or repository checkout."
+        )
+
+    if mock_solve:
+        local_py = sys.executable
+    else:
+        local_py = resolve_local_python(context)
+        if not local_py:
+            raise RuntimeError(
+                "Local Python not found. Set 'Local Python' in Edit -> Preferences -> "
+                "Add-ons -> NeDO Character Physics."
+            )
+
+    prefs = get_addon_preferences(context)
+    raw_dev = (
+        device
+        if device is not None
+        else (getattr(prefs, "local_device", "AUTO") if prefs is not None else "AUTO")
+    )
+    device_arg = str(raw_dev or "auto").strip().lower()
+    if device_arg not in ("auto", "cuda", "cpu"):
+        device_arg = "auto"
+
+    outbox_job_dir.mkdir(parents=True, exist_ok=True)
+    log_path = outbox_job_dir / "local_solve.log"
+    cancel_flag = inbox_job_dir / "cancel.flag"
+
+    cmd = [
+        local_py,
+        str(runner_py),
+        "--job-dir",
+        str(inbox_job_dir.resolve()),
+        "--outbox-dir",
+        str(outbox_job_dir.resolve()),
+        "--device",
+        device_arg,
+        "--cancel-flag",
+        str(cancel_flag.resolve()),
+    ]
+    if weights_path is not None and str(weights_path).strip():
+        cmd.extend(["--weights", str(Path(weights_path).resolve())])
+    if mock_solve:
+        cmd.append("--mock-solve")
+
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUNBUFFERED"] = "1"
+
+    popen_kwargs: dict[str, object] = {
+        "cwd": repo_dir,
+        "env": env,
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = _subprocess_creationflags() | int(
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    log_handle = open(log_path, "w", encoding="utf-8")
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            **popen_kwargs,
+        )
+    except Exception:
+        log_handle.close()
+        raise
+    log_handle.close()
+    return proc, log_path
+
+
+def resolve_gpudock_work_dir(context: bpy.types.Context, settings) -> str:
+    """Resolve an isolated local work root (`inbox/` + `outbox/`) for GPUDock Direct mode.
+
+    Never reuses `settings.sync_dir` / `prefs.default_sync_dir` (which may be a Drive folder
+    monitored by a separate remote Notebook watcher).
+    """
+    raw_cache = (getattr(settings, "cache_dir", "") or "").strip()
+    if raw_cache:
+        if raw_cache.startswith("//") and not bpy.data.filepath:
+            base = Path(tempfile.gettempdir()) / "nedo_gpudock_work"
+        else:
+            base = Path(bpy.path.abspath(raw_cache)).resolve() / "_gpudock_work"
+    else:
+        base = Path(tempfile.gettempdir()) / "nedo_gpudock_work"
+    base.mkdir(parents=True, exist_ok=True)
+    return str(base)
+
+
+def read_unreleased_runtime(outbox_job_dir: Path | str | None) -> str:
+    """Read `outbox/<job_id>/runtime.json` and return `runtime_name` if unreleased or pending."""
+    if outbox_job_dir is None:
+        return ""
+    runtime_path = Path(outbox_job_dir) / "runtime.json"
+    if not runtime_path.is_file():
+        return ""
+    try:
+        data = json.loads(runtime_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    if bool(data.get("released", False)) and not bool(data.get("pending_create", False)):
+        return ""
+    return str(data.get("runtime_name") or data.get("runtime_id") or "").strip()
+
+
+def spawn_release_runtime_detached(
+    gpudock_py: str,
+    bridge_py: str,
+    runtime_name: str,
+    *,
+    sweep_seconds: float = 180.0,
+) -> None:
+    """Launch `--release-runtime <runtime_name> --sweep-seconds <sec>` detached from Blender."""
+    py_exe = str(gpudock_py or "").strip()
+    br_script = str(bridge_py or "").strip()
+    rt_name = str(runtime_name or "").strip()
+    if not py_exe or not br_script or not rt_name:
+        return
+
+    sweep = max(0.0, float(sweep_seconds))
+    cmd = [
+        py_exe,
+        br_script,
+        "--release-runtime",
+        rt_name,
+        "--sweep-seconds",
+        f"{sweep:.1f}",
+    ]
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUNBUFFERED"] = "1"
+
+    popen_kwargs: dict[str, object] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+        "env": env,
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = (
+            int(getattr(subprocess, "DETACHED_PROCESS", 0x00000008))
+            | int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
+            | int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    subprocess.Popen(cmd, **popen_kwargs)
+
+
+def _run_bridge_json_command(
+    context: bpy.types.Context | None,
+    flag: str,
+    *,
+    timeout: float = 25.0,
+) -> dict[str, object]:
+    gpudock_py = resolve_gpudock_python(context)
+    if not gpudock_py:
+        return {
+            "ok": False,
+            "error": (
+                "GPUDock Python not found. Set 'GPUDock Python' in NeDO Add-on Preferences "
+                "(e.g. uv/tools/gpudock-core/Scripts/python.exe)."
+            ),
+        }
+
+    repo_dir = resolve_nedo_repo_dir(context)
+    if not repo_dir:
+        return {
+            "ok": False,
+            "error": (
+                "nedo-character-physics repository not found. Set 'NeDO Repo Folder' in Add-on Preferences."
+            ),
+        }
+
+    bridge_py = Path(repo_dir) / "worker" / "gpudock_bridge.py"
+    try:
+        proc = subprocess.run(
+            [gpudock_py, str(bridge_py), flag],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            creationflags=_subprocess_creationflags(),
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": f"GPUDock bridge {flag} timed out after {timeout:.0f}s."}
+    except Exception as exc:
+        return {"ok": False, "error": f"Failed to run GPUDock bridge: {exc}"}
+
+    raw_out = (proc.stdout or "").strip()
+    if raw_out:
+        # Parse last JSON line in case libraries emitted warnings earlier
+        for line in reversed(raw_out.splitlines()):
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    data = json.loads(line)
+                    if isinstance(data, dict):
+                        return data
+                except json.JSONDecodeError:
+                    pass
+
+    err_tail = (proc.stderr or raw_out or f"exit code {proc.returncode}").strip()
+    return {"ok": False, "error": err_tail[:400]}
+
+
+def check_gpudock_status(
+    context: bpy.types.Context | None = None,
+    *,
+    timeout: float = 25.0,
+) -> dict[str, object]:
+    """Check GPUDock Colab auth, active runtimes, and eligible GPUs."""
+    return _run_bridge_json_command(context, "--check", timeout=timeout)
+
+
+def release_gpudock_runtimes(
+    context: bpy.types.Context | None = None,
+    *,
+    timeout: float = 35.0,
+) -> dict[str, object]:
+    """Emergency teardown of all active Colab runtimes for the authenticated user."""
+    return _run_bridge_json_command(context, "--release-all", timeout=timeout)
+
+
+def spawn_gpudock_bridge(
+    context: bpy.types.Context,
+    settings,
+    inbox_job_dir: Path,
+    outbox_job_dir: Path,
+    *,
+    mock_bridge: bool = False,
+) -> tuple[subprocess.Popen, Path]:
+    """Launch `worker/gpudock_bridge.py` in a non-blocking background subprocess."""
+    repo_dir = resolve_nedo_repo_dir(context)
+    if not repo_dir:
+        raise RuntimeError(
+            "Cannot locate nedo-character-physics repository (worker/gpudock_bridge.py). "
+            "Set 'NeDO Repo Folder' in Edit -> Preferences -> Add-ons -> NeDO Character Physics."
+        )
+
+    if mock_bridge:
+        # Offline mock-solve runs nedo_hybrid.runner locally (needs numpy, present in Blender's Python)
+        gpudock_py = sys.executable
+    else:
+        gpudock_py = resolve_gpudock_python(context)
+        if not gpudock_py:
+            raise RuntimeError(
+                "GPUDock Python not found. Install gpudock-core or set 'GPUDock Python' in "
+                "NeDO Add-on Preferences."
+            )
+
+    prefs = get_addon_preferences(context)
+    gpu_order = (
+        getattr(prefs, "gpudock_gpu_order", "L4,A100,T4") if prefs is not None else "L4,A100,T4"
+    )
+    retry_s = float(getattr(prefs, "gpudock_retry_seconds", 30.0) if prefs is not None else 30.0)
+    max_wait_m = float(
+        getattr(prefs, "gpudock_max_wait_minutes", 15.0) if prefs is not None else 15.0
+    )
+    total_timeout_m = float(
+        getattr(prefs, "gpudock_total_timeout_minutes", 90.0) if prefs is not None else 90.0
+    )
+    total_timeout_s = max(60.0, total_timeout_m * 60.0)
+
+    bridge_py = Path(repo_dir) / "worker" / "gpudock_bridge.py"
+    outbox_job_dir.mkdir(parents=True, exist_ok=True)
+    log_path = outbox_job_dir / "bridge.log"
+    cancel_flag = inbox_job_dir / "cancel.flag"
+
+    cmd = [
+        gpudock_py,
+        str(bridge_py),
+        "--inbox-dir",
+        str(inbox_job_dir.resolve()),
+        "--outbox-dir",
+        str(outbox_job_dir.resolve()),
+        "--repo-dir",
+        str(Path(repo_dir).resolve()),
+        "--gpu-order",
+        str(gpu_order or "L4,A100,T4"),
+        "--retry-interval",
+        f"{retry_s:.1f}",
+        "--max-wait-minutes",
+        f"{max_wait_m:.1f}",
+        "--total-timeout",
+        f"{total_timeout_s:.1f}",
+        "--cancel-flag",
+        str(cancel_flag.resolve()),
+    ]
+    if mock_bridge:
+        cmd.append("--mock-bridge")
+
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUNBUFFERED"] = "1"
+
+    log_handle = open(log_path, "w", encoding="utf-8")
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            cwd=repo_dir,
+            env=env,
+            creationflags=_subprocess_creationflags(),
+        )
+    except Exception:
+        log_handle.close()
+        raise
+    # Parent can safely close its duplicate file descriptor; child inherited the OS handle.
+    log_handle.close()
+    return proc, log_path

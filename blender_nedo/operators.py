@@ -1,0 +1,1994 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Blender 4.2+ / 5.x operators, Local/GPUDock solver lifecycles, and thread-safe job monitor."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import queue
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+import bpy
+from bpy.props import BoolProperty, EnumProperty, StringProperty
+
+from .exporter import export_job_bundle, run_preflight_checks, validate_job_id, verify_manifest
+from .gpudock_client import (
+    check_gpudock_status,
+    probe_local_env,
+    read_unreleased_runtime,
+    release_gpudock_runtimes,
+    resolve_gpudock_python,
+    resolve_gpudock_work_dir,
+    resolve_local_work_dir,
+    resolve_nedo_repo_dir,
+    spawn_gpudock_bridge,
+    spawn_local_solve_subprocess,
+    spawn_release_runtime_detached,
+)
+from .importer import clear_nedo_caches, import_job_result
+from .properties import _clamp_kpa, resolve_sync_dir
+from .proxy_collider import create_watertight_proxy, ensure_object_mode
+from .soft_cage_builder import (
+    auto_build_soft_cages,
+    build_soft_region_from_vertices,
+    enforce_cloth_rest_clearance,
+    repair_cloth_non_manifold_edges,
+    set_vgroup_weights,
+)
+
+
+def _store_report_json(settings, payload: dict[str, object]) -> None:
+    """Persist structured JSON summary onto settings.last_report_json for AI agents & scripts."""
+    if hasattr(settings, "last_report_json"):
+        try:
+            out = dict(payload)
+            op_val = out.get("op")
+            if isinstance(op_val, str) and "_OT_" in op_val:
+                prefix, suffix = op_val.split("_OT_", 1)
+                out["op"] = f"{prefix.lower()}.{suffix}"
+            settings.last_report_json = json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+        except Exception:
+            pass
+
+
+def _read_selected_vert_indices(body_obj: bpy.types.Object) -> list[int]:
+    """Read selected vertex indices from `body_obj` cleanly across Object Mode and Edit Mode."""
+    import bmesh  # noqa: PLC0415
+
+    if body_obj.mode == "EDIT":
+        bm = bmesh.from_edit_mesh(body_obj.data)
+        bm.verts.ensure_lookup_table()
+        return [v.index for v in bm.verts if v.select]
+    return [v.index for v in body_obj.data.vertices if v.select]
+
+
+# ---------------------------------------------------------------------------
+# Module-level watcher state (worker thread NEVER touches bpy)
+# ---------------------------------------------------------------------------
+
+
+class _JobWatcherState:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.thread: threading.Thread | None = None
+        self.stop_event = threading.Event()
+        self.event_queue: queue.Queue[dict[str, object]] = queue.Queue()
+        self.scene_name: str = ""
+        self.job_id: str = ""
+        self.execution_mode: str = ""
+        self.work_dir: str = ""
+        self.inbox_job_dir: Path | None = None
+        self.outbox_job_dir: Path | None = None
+        self.gpudock_py: str = ""
+        self.bridge_py: str = ""
+        self.bridge_proc: subprocess.Popen | None = None
+        self.bridge_log_path: str = ""
+
+
+_WATCHER = _JobWatcherState()
+
+
+def _write_cancel_flag(inbox_job_dir: Path | None) -> bool:
+    """Atomically write `<inbox_job_dir>/cancel.flag` so bridge/watcher tears down cleanly."""
+    if inbox_job_dir is None:
+        return False
+    inbox_dir = Path(inbox_job_dir)
+    if not inbox_dir.is_dir():
+        return False
+
+    cancel_flag = inbox_dir / "cancel.flag"
+    payload = f"cancelled {time.time():.3f}\n"
+    tmp_path = inbox_dir / f".cancel.flag.{os.getpid()}.{time.time_ns()}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, cancel_flag)
+        return True
+    except OSError:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        try:
+            with open(cancel_flag, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            return True
+        except OSError:
+            return False
+
+
+def _try_spawn_detached_release(
+    outbox_job_dir: Path | None,
+    gpudock_py: str,
+    bridge_py: str,
+) -> bool:
+    """Spawn detached `--release-runtime` if `outbox/runtime.json` still holds an active GPU."""
+    if outbox_job_dir is None:
+        return False
+    runtime_name = read_unreleased_runtime(outbox_job_dir)
+    if not runtime_name:
+        return False
+
+    py_exe = (gpudock_py or "").strip() or resolve_gpudock_python(None)
+    br_script = (bridge_py or "").strip()
+    if not br_script:
+        repo_dir = resolve_nedo_repo_dir(None)
+        if repo_dir:
+            br_script = str(Path(repo_dir) / "worker" / "gpudock_bridge.py")
+    if not py_exe or not br_script:
+        return False
+
+    try:
+        spawn_release_runtime_detached(py_exe, br_script, runtime_name)
+        return True
+    except Exception:
+        return False
+
+
+def _graceful_terminate_bridge(
+    proc: subprocess.Popen | None,
+    grace_seconds: float = 30.0,
+    *,
+    outbox_job_dir: Path | None = None,
+    gpudock_py: str = "",
+    bridge_py: str = "",
+    always_check_unreleased: bool = False,
+) -> None:
+    """Allow cancel.flag to trigger clean Colab GPU teardown before force-stopping.
+
+    Always inspects `outbox_job_dir/runtime.json` after waiting (even if `proc` exited cleanly,
+    e.g. after a failed `delete_runtime` or `pending_create: true`), and launches a detached
+    `--release-runtime --sweep-seconds` helper BEFORE calling `terminate()` / `kill()`.
+    """
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.wait(timeout=max(0.0, float(grace_seconds)))
+        except (subprocess.TimeoutExpired, Exception):
+            pass
+
+    still_alive = proc is not None and proc.poll() is None
+    _try_spawn_detached_release(outbox_job_dir, gpudock_py, bridge_py)
+
+    if not still_alive or proc is None:
+        return
+
+    try:
+        proc.terminate()
+        proc.wait(timeout=1.5 if always_check_unreleased else 5.0)
+        return
+    except Exception:
+        pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
+def _spawn_post_exit_release_check(
+    proc: subprocess.Popen | None,
+    outbox_job_dir: Path | None,
+    gpudock_py: str,
+    bridge_py: str,
+) -> None:
+    """If a bridge exited (or exits shortly) leaving an unreleased/pending runtime, spawn detached retry."""
+    if outbox_job_dir is None:
+        return
+    if proc is None or proc.poll() is not None:
+        _try_spawn_detached_release(outbox_job_dir, gpudock_py, bridge_py)
+        return
+
+    def _wait_and_check() -> None:
+        try:
+            proc.wait(timeout=30.0)
+        except Exception:
+            pass
+        _try_spawn_detached_release(outbox_job_dir, gpudock_py, bridge_py)
+
+    threading.Thread(
+        target=_wait_and_check,
+        name="nedo-bridge-postcheck",
+        daemon=True,
+    ).start()
+
+
+def _graceful_terminate_local_proc(
+    proc: subprocess.Popen | None,
+    grace_seconds: float = 5.0,
+) -> None:
+    """Allow cancel.flag to stop a local solver cleanly before terminating its process group."""
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.wait(timeout=max(0.0, float(grace_seconds)))
+        return
+    except (subprocess.TimeoutExpired, Exception):
+        pass
+
+    if proc.poll() is not None:
+        return
+
+    try:
+        if sys.platform != "win32":
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                proc.terminate()
+        else:
+            proc.terminate()
+        proc.wait(timeout=2.5)
+        return
+    except Exception:
+        pass
+
+    try:
+        if sys.platform != "win32":
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                proc.kill()
+        else:
+            proc.kill()
+    except Exception:
+        pass
+
+
+def _watch_outbox_worker(
+    outbox_job_dir_str: str,
+    job_id: str,
+    event_queue: "queue.Queue[dict[str, object]]",
+    stop_event: threading.Event,
+    poll_interval: float = 0.5,
+    bridge_proc: subprocess.Popen | None = None,
+    bridge_log_path: str = "",
+    worker_label: str = "GPUDock bridge",
+) -> None:
+    """Background watcher thread: ONLY stdlib filesystem & Popen reads, NEVER touches bpy."""
+    outbox_dir = Path(outbox_job_dir_str)
+    status_path = outbox_dir / "status.json"
+    done_flag = outbox_dir / "done.flag"
+    last_signature: tuple[object, ...] | None = None
+    done_seen_since: float | None = None
+    proc_exit_seen_since: float | None = None
+    manifest_grace_seconds = 30.0
+
+    while not stop_event.is_set():
+        try:
+            if status_path.is_file():
+                try:
+                    raw = status_path.read_text(encoding="utf-8")
+                    payload = json.loads(raw)
+                except (OSError, json.JSONDecodeError):
+                    payload = None
+
+                if isinstance(payload, dict):
+                    state = str(payload.get("state", "running"))
+                    stage = str(payload.get("stage", "") or "")
+                    progress = float(payload.get("progress", 0.0))
+                    progress = max(0.0, min(1.0, progress))
+                    message = str(payload.get("message", state))
+                    frame = payload.get("frame")
+                    total_frames = payload.get("total_frames")
+                    sig = (state, stage, round(progress, 4), message, frame, total_frames)
+                    if sig != last_signature:
+                        last_signature = sig
+                        display_state = stage if (state == "running" and stage) else state
+                        event_queue.put(
+                            {
+                                "kind": "status",
+                                "job_id": job_id,
+                                "state": display_state,
+                                "progress": progress,
+                                "message": message,
+                            }
+                        )
+                    if state == "failed":
+                        event_queue.put(
+                            {
+                                "kind": "error",
+                                "job_id": job_id,
+                                "message": message or "NeDO worker reported failure.",
+                            }
+                        )
+                        return
+                    if state == "cancelled":
+                        event_queue.put(
+                            {
+                                "kind": "cancelled",
+                                "job_id": job_id,
+                                "message": message or "Job cancelled by worker.",
+                            }
+                        )
+                        return
+
+            if done_flag.is_file():
+                # Guard against out-of-order cloud sync (done.flag arriving before .pc2):
+                # verify manifest SHA-256 purely via stdlib before signaling main thread.
+                try:
+                    verify_manifest(outbox_dir)
+                except ValueError as verify_exc:
+                    now = time.monotonic()
+                    if done_seen_since is None:
+                        done_seen_since = now
+                        event_queue.put(
+                            {
+                                "kind": "status",
+                                "job_id": job_id,
+                                "state": "syncing",
+                                "progress": 0.99,
+                                "message": "Waiting for synced files to pass SHA-256 verification...",
+                            }
+                        )
+                    elif (now - done_seen_since) >= manifest_grace_seconds:
+                        event_queue.put(
+                            {
+                                "kind": "error",
+                                "job_id": job_id,
+                                "message": f"Outbox manifest verification failed: {verify_exc}",
+                            }
+                        )
+                        return
+                else:
+                    event_queue.put(
+                        {
+                            "kind": "done",
+                            "job_id": job_id,
+                            "outbox_dir": str(outbox_dir),
+                        }
+                    )
+                    return
+
+            # Detect unexpected solver/bridge subprocess termination so Blender never hangs
+            if bridge_proc is not None:
+                rc = bridge_proc.poll()
+                if rc is not None:
+                    now = time.monotonic()
+                    if proc_exit_seen_since is None:
+                        proc_exit_seen_since = now
+                    elif (now - proc_exit_seen_since) >= 0.75:
+                        log_hint = f" (log: {bridge_log_path})" if bridge_log_path else ""
+                        event_queue.put(
+                            {
+                                "kind": "error",
+                                "job_id": job_id,
+                                "message": f"{worker_label} exited without done.flag (code={rc}){log_hint}",
+                            }
+                        )
+                        return
+        except Exception as exc:
+            event_queue.put(
+                {
+                    "kind": "error",
+                    "job_id": job_id,
+                    "message": f"Watcher error: {exc}",
+                }
+            )
+            return
+
+        stop_event.wait(poll_interval)
+
+
+def _tag_view3d_redraw() -> None:
+    wm = getattr(bpy.context, "window_manager", None)
+    if wm is None:
+        return
+    for window in wm.windows:
+        screen = window.screen
+        if screen is None:
+            continue
+        for area in screen.areas:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+
+
+def _poll_watcher_timer() -> float | None:
+    """Main-thread timer callback draining watcher queue and triggering PC2 import."""
+    with _WATCHER.lock:
+        event_queue = _WATCHER.event_queue
+        scene_name = _WATCHER.scene_name
+        stop_event = _WATCHER.stop_event
+
+    scene = bpy.data.scenes.get(scene_name) or getattr(bpy.context, "scene", None)
+    settings = getattr(scene, "nedo_settings", None) if scene is not None else None
+
+    keep_running = True
+    while True:
+        try:
+            msg = event_queue.get_nowait()
+        except queue.Empty:
+            break
+
+        # P1-6: Strictly discard any stale cross-job messages
+        if str(msg.get("job_id", "")) != _WATCHER.job_id:
+            continue
+
+        kind = str(msg.get("kind", ""))
+        if settings is None:
+            if kind in ("done", "error", "cancelled"):
+                keep_running = False
+            continue
+
+        if kind == "status":
+            state = str(msg.get("state", "running"))
+            text = str(msg.get("message", state))
+            settings.status_text = f"[{state}] {text}"
+            settings.progress = float(msg.get("progress", settings.progress))
+        elif kind == "done":
+            outbox_dir = Path(str(msg["outbox_dir"]))
+            try:
+                attached = import_job_result(bpy.context, settings, outbox_dir)
+                settings.progress = 1.0
+                settings.status_text = f"Done: imported {len(attached)} cache(s)"
+            except Exception as exc:
+                settings.status_text = f"Import failed: {exc}"
+            settings.is_running = False
+            stop_event.set()
+            with _WATCHER.lock:
+                done_proc = _WATCHER.bridge_proc
+                done_outbox = _WATCHER.outbox_job_dir
+                done_py = _WATCHER.gpudock_py
+                done_br = _WATCHER.bridge_py
+                done_mode = _WATCHER.execution_mode
+                if done_proc is not None and done_proc.poll() is not None:
+                    _WATCHER.bridge_proc = None
+            if done_proc is not None and done_mode != "LOCAL_SOLVE":
+                _spawn_post_exit_release_check(done_proc, done_outbox, done_py, done_br)
+            keep_running = False
+        elif kind == "error":
+            settings.status_text = f"Failed: {msg.get('message', 'unknown error')}"
+            settings.is_running = False
+            stop_event.set()
+            with _WATCHER.lock:
+                err_proc = _WATCHER.bridge_proc
+                err_outbox = _WATCHER.outbox_job_dir
+                err_py = _WATCHER.gpudock_py
+                err_br = _WATCHER.bridge_py
+                err_mode = _WATCHER.execution_mode
+                if err_proc is not None and err_proc.poll() is not None:
+                    _WATCHER.bridge_proc = None
+            if err_proc is not None and err_mode != "LOCAL_SOLVE":
+                _spawn_post_exit_release_check(err_proc, err_outbox, err_py, err_br)
+            keep_running = False
+        elif kind == "cancelled":
+            settings.status_text = f"Cancelled: {msg.get('message', '')}".strip(": ")
+            settings.is_running = False
+            stop_event.set()
+            with _WATCHER.lock:
+                can_proc = _WATCHER.bridge_proc
+                can_outbox = _WATCHER.outbox_job_dir
+                can_py = _WATCHER.gpudock_py
+                can_br = _WATCHER.bridge_py
+                can_mode = _WATCHER.execution_mode
+                if can_proc is not None and can_proc.poll() is not None:
+                    _WATCHER.bridge_proc = None
+            if can_proc is not None and can_mode != "LOCAL_SOLVE":
+                _spawn_post_exit_release_check(can_proc, can_outbox, can_py, can_br)
+            keep_running = False
+
+    _tag_view3d_redraw()
+
+    if not keep_running or stop_event.is_set() or _WATCHER.stop_event.is_set():
+        return None
+    return 0.25
+
+
+def stop_active_watcher(*, terminate_bridge: bool = False, sync_wait: bool = False) -> None:
+    """Stop any running background watcher thread, unregister timer, and optionally stop subprocess."""
+    with _WATCHER.lock:
+        _WATCHER.stop_event.set()
+        if bpy.app.timers.is_registered(_poll_watcher_timer):
+            bpy.app.timers.unregister(_poll_watcher_timer)
+        thread = _WATCHER.thread
+        _WATCHER.thread = None
+        old_queue = _WATCHER.event_queue
+        _WATCHER.event_queue = queue.Queue()
+        proc = _WATCHER.bridge_proc
+        exec_mode = _WATCHER.execution_mode
+        inbox_job_dir = _WATCHER.inbox_job_dir
+        outbox_job_dir = _WATCHER.outbox_job_dir
+        gpudock_py = _WATCHER.gpudock_py
+        bridge_py = _WATCHER.bridge_py
+        if terminate_bridge:
+            _WATCHER.bridge_proc = None
+            _WATCHER.execution_mode = ""
+            _WATCHER.inbox_job_dir = None
+            _WATCHER.outbox_job_dir = None
+            _WATCHER.gpudock_py = ""
+            _WATCHER.bridge_py = ""
+            _WATCHER.bridge_log_path = ""
+
+    # 1. Always write cancel.flag FIRST on every bridge/local teardown path!
+    if terminate_bridge and inbox_job_dir is not None:
+        if proc is not None or (
+            exec_mode != "LOCAL_SOLVE"
+            and sync_wait
+            and outbox_job_dir is not None
+            and bool(read_unreleased_runtime(outbox_job_dir))
+        ):
+            _write_cancel_flag(inbox_job_dir)
+
+    if thread is not None and thread.is_alive():
+        thread.join(timeout=1.5)
+    while True:
+        try:
+            old_queue.get_nowait()
+        except queue.Empty:
+            break
+
+    if terminate_bridge:
+        if exec_mode == "LOCAL_SOLVE":
+            if proc is not None and proc.poll() is None:
+                if sync_wait:
+                    _graceful_terminate_local_proc(proc, grace_seconds=2.0)
+                else:
+                    reaper = threading.Thread(
+                        target=_graceful_terminate_local_proc,
+                        args=(proc, 5.0),
+                        name="nedo-local-reaper",
+                        daemon=True,
+                    )
+                    reaper.start()
+        elif sync_wait:
+            if (proc is not None and proc.poll() is None) or (outbox_job_dir is not None):
+                _graceful_terminate_bridge(
+                    proc,
+                    grace_seconds=2.5,
+                    outbox_job_dir=outbox_job_dir,
+                    gpudock_py=gpudock_py,
+                    bridge_py=bridge_py,
+                    always_check_unreleased=True,
+                )
+        elif proc is not None and proc.poll() is None:
+            # Non-blocking 30s background reaper: gives bridge time to delete Colab GPU cleanly,
+            # falling back to detached --release-runtime BEFORE terminate/kill if still alive!
+            reaper = threading.Thread(
+                target=_graceful_terminate_bridge,
+                args=(proc, 30.0),
+                kwargs={
+                    "outbox_job_dir": outbox_job_dir,
+                    "gpudock_py": gpudock_py,
+                    "bridge_py": bridge_py,
+                    "always_check_unreleased": False,
+                },
+                name="nedo-bridge-reaper",
+                daemon=True,
+            )
+            reaper.start()
+        elif outbox_job_dir is not None:
+            # Bridge already exited: still trigger detached sweep if runtime.json remained unreleased/pending.
+            _try_spawn_detached_release(outbox_job_dir, gpudock_py, bridge_py)
+
+
+def _start_job_watcher(
+    scene_name: str,
+    job_id: str,
+    outbox_job_dir: Path,
+    *,
+    work_dir: str = "",
+    inbox_job_dir: Path | None = None,
+    bridge_proc: subprocess.Popen | None = None,
+    bridge_log_path: str = "",
+    gpudock_py: str = "",
+    bridge_py: str = "",
+    execution_mode: str = "",
+) -> None:
+    stop_active_watcher(terminate_bridge=True, sync_wait=False)
+
+    resolved_outbox = Path(outbox_job_dir)
+    resolved_inbox: Path | None = Path(inbox_job_dir) if inbox_job_dir is not None else None
+    if resolved_inbox is None:
+        if work_dir and job_id:
+            resolved_inbox = Path(work_dir).resolve() / "inbox" / job_id
+        elif resolved_outbox.parent.name == "outbox" and job_id:
+            resolved_inbox = resolved_outbox.parent.parent / "inbox" / job_id
+
+    resolved_gpudock_py = (gpudock_py or "").strip()
+    resolved_bridge_py = (bridge_py or "").strip()
+    if bridge_proc is not None and execution_mode != "LOCAL_SOLVE":
+        proc_args = getattr(bridge_proc, "args", None)
+        if isinstance(proc_args, (list, tuple)) and len(proc_args) >= 2:
+            if not resolved_gpudock_py:
+                resolved_gpudock_py = str(proc_args[0])
+            if not resolved_bridge_py:
+                resolved_bridge_py = str(proc_args[1])
+
+    worker_label = "Local solver" if execution_mode == "LOCAL_SOLVE" else "GPUDock bridge"
+
+    with _WATCHER.lock:
+        # P1-6: Allocate a brand-new queue per job so an orphaned old thread can NEVER pollute it.
+        new_queue: queue.Queue[dict[str, object]] = queue.Queue()
+        new_stop_event = threading.Event()
+        _WATCHER.stop_event = new_stop_event
+        _WATCHER.event_queue = new_queue
+        _WATCHER.scene_name = scene_name
+        _WATCHER.job_id = job_id
+        _WATCHER.execution_mode = execution_mode
+        _WATCHER.work_dir = work_dir
+        _WATCHER.inbox_job_dir = resolved_inbox
+        _WATCHER.outbox_job_dir = resolved_outbox
+        _WATCHER.gpudock_py = resolved_gpudock_py
+        _WATCHER.bridge_py = resolved_bridge_py
+        _WATCHER.bridge_proc = bridge_proc
+        _WATCHER.bridge_log_path = bridge_log_path
+        worker = threading.Thread(
+            target=_watch_outbox_worker,
+            args=(
+                str(resolved_outbox),
+                job_id,
+                new_queue,
+                new_stop_event,
+                0.5,
+                bridge_proc,
+                bridge_log_path,
+                worker_label,
+            ),
+            name=f"nedo-watcher-{job_id[:8]}",
+            daemon=True,
+        )
+        _WATCHER.thread = worker
+        worker.start()
+        if not bpy.app.timers.is_registered(_poll_watcher_timer):
+            bpy.app.timers.register(_poll_watcher_timer, first_interval=0.25, persistent=True)
+
+
+@bpy.app.handlers.persistent
+def _on_load_post(_dummy: object = None) -> None:
+    """Recover FOLDER_SYNC watchers or cleanly reset stale running state after opening a .blend."""
+    stop_active_watcher(terminate_bridge=True, sync_wait=False)
+    with _WATCHER.lock:
+        _WATCHER.scene_name = ""
+        _WATCHER.job_id = ""
+        _WATCHER.execution_mode = ""
+        _WATCHER.work_dir = ""
+
+    ctx = getattr(bpy, "context", None)
+    watcher_attached = False
+
+    for scene in list(bpy.data.scenes):
+        settings = getattr(scene, "nedo_settings", None)
+        if settings is None or not getattr(settings, "is_running", False):
+            continue
+
+        mode = str(getattr(settings, "execution_mode", ""))
+        job_id = str(getattr(settings, "active_job_id", "") or "").strip()
+
+        if mode == "FOLDER_SYNC" and job_id and not watcher_attached:
+            work_dir = ""
+            if ctx is not None:
+                try:
+                    work_dir = resolve_sync_dir(ctx, settings)
+                except Exception:
+                    work_dir = ""
+            else:
+                raw_sync = (getattr(settings, "sync_dir", "") or "").strip()
+                if raw_sync:
+                    work_dir = bpy.path.abspath(raw_sync)
+
+            valid_id = False
+            try:
+                validate_job_id(job_id)
+                valid_id = True
+            except ValueError:
+                valid_id = False
+
+            if work_dir and valid_id:
+                work_root = Path(work_dir).resolve()
+                outbox_dir = work_root / "outbox" / job_id
+                inbox_dir = work_root / "inbox" / job_id
+                if outbox_dir.is_dir() or inbox_dir.is_dir():
+                    status_state = ""
+                    status_msg = ""
+                    status_path = outbox_dir / "status.json"
+                    if status_path.is_file():
+                        try:
+                            payload = json.loads(status_path.read_text(encoding="utf-8"))
+                            if isinstance(payload, dict):
+                                status_state = str(payload.get("state", "")).strip().lower()
+                                status_msg = str(payload.get("message", "")).strip()
+                        except (OSError, json.JSONDecodeError):
+                            pass
+
+                    if status_state == "failed":
+                        settings.is_running = False
+                        settings.status_text = (
+                            f"Failed: {status_msg or 'Remote NeDO worker reported failure.'}"
+                        )
+                        continue
+                    if status_state == "cancelled":
+                        settings.is_running = False
+                        settings.status_text = f"Cancelled: {status_msg}".strip(": ")
+                        continue
+
+                    settings.status_text = f"Resuming ({job_id[:8]})"
+                    _start_job_watcher(
+                        scene.name,
+                        job_id,
+                        outbox_dir,
+                        work_dir=str(work_root),
+                        inbox_job_dir=inbox_dir,
+                        execution_mode="FOLDER_SYNC",
+                    )
+                    watcher_attached = True
+                    continue
+
+        settings.is_running = False
+        settings.status_text = "Previous session ended — click Import or Solve"
+
+
+def _resolve_active_work_dir(context: bpy.types.Context, settings) -> str:
+    mode = str(getattr(settings, "execution_mode", ""))
+    if mode == "GPUDOCK_DIRECT":
+        if _WATCHER.work_dir and _WATCHER.execution_mode in ("", "GPUDOCK_DIRECT"):
+            return _WATCHER.work_dir
+        return resolve_gpudock_work_dir(context, settings)
+    if mode == "LOCAL_SOLVE":
+        if _WATCHER.work_dir and _WATCHER.execution_mode in ("", "LOCAL_SOLVE"):
+            return _WATCHER.work_dir
+        return resolve_local_work_dir(context, settings)
+    return resolve_sync_dir(context, settings)
+
+
+# ---------------------------------------------------------------------------
+# Collection management operators
+# ---------------------------------------------------------------------------
+
+
+class NEDO_OT_cloth_add(bpy.types.Operator):
+    bl_idname = "nedo.cloth_add"
+    bl_label = "Add Cloth Item"
+    bl_description = "Add a cloth garment slot to the NeDO simulation"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        item = settings.cloth_items.add()
+        active = context.active_object
+        if active is not None and active.type == "MESH":
+            item.obj = active
+        settings.cloth_active_index = len(settings.cloth_items) - 1
+        _store_report_json(
+            settings,
+            {
+                "op": self.bl_idname,
+                "ok": True,
+                "count": len(settings.cloth_items),
+                "active_index": int(settings.cloth_active_index),
+                "obj": item.obj.name if item.obj is not None else None,
+            },
+        )
+        return {"FINISHED"}
+
+
+class NEDO_OT_cloth_remove(bpy.types.Operator):
+    bl_idname = "nedo.cloth_remove"
+    bl_label = "Remove Cloth Item"
+    bl_description = "Remove the selected cloth garment slot"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        idx = settings.cloth_active_index
+        removed = False
+        if 0 <= idx < len(settings.cloth_items):
+            settings.cloth_items.remove(idx)
+            settings.cloth_active_index = max(0, min(idx, len(settings.cloth_items) - 1))
+            removed = True
+        _store_report_json(
+            settings,
+            {
+                "op": self.bl_idname,
+                "ok": True,
+                "removed": removed,
+                "count": len(settings.cloth_items),
+                "active_index": int(settings.cloth_active_index),
+            },
+        )
+        return {"FINISHED"}
+
+
+class NEDO_OT_soft_add(bpy.types.Operator):
+    bl_idname = "nedo.soft_add"
+    bl_label = "Add Soft-Body Cage"
+    bl_description = "Add a tetrahedral soft-body cage slot to the NeDO simulation"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        item = settings.soft_items.add()
+        if settings.body_object is not None:
+            item.target_body_obj = settings.body_object
+        active = context.active_object
+        if active is not None and active.type == "MESH" and active != settings.body_object:
+            item.cage_obj = active
+        settings.soft_active_index = len(settings.soft_items) - 1
+        _store_report_json(
+            settings,
+            {
+                "op": self.bl_idname,
+                "ok": True,
+                "count": len(settings.soft_items),
+                "active_index": int(settings.soft_active_index),
+                "cage": item.cage_obj.name if item.cage_obj is not None else None,
+            },
+        )
+        return {"FINISHED"}
+
+
+class NEDO_OT_soft_remove(bpy.types.Operator):
+    bl_idname = "nedo.soft_remove"
+    bl_label = "Remove Soft-Body Cage"
+    bl_description = "Remove the selected soft-body cage slot"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        idx = settings.soft_active_index
+        removed = False
+        if 0 <= idx < len(settings.soft_items):
+            settings.soft_items.remove(idx)
+            settings.soft_active_index = max(0, min(idx, len(settings.soft_items) - 1))
+            removed = True
+        _store_report_json(
+            settings,
+            {
+                "op": self.bl_idname,
+                "ok": True,
+                "removed": removed,
+                "count": len(settings.soft_items),
+                "active_index": int(settings.soft_active_index),
+            },
+        )
+        return {"FINISHED"}
+
+
+# ---------------------------------------------------------------------------
+# GPUDock direct Colab management operators
+# ---------------------------------------------------------------------------
+
+
+class NEDO_OT_sync_scene_frames(bpy.types.Operator):
+    bl_idname = "nedo.sync_scene_frames"
+    bl_label = "Sync Scene Frames"
+    bl_description = "Copy the active scene timeline Start and End frames into NeDO Frame Start / End"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        scene = context.scene
+        settings = scene.nedo_settings
+        start = max(0, int(scene.frame_start))
+        end = max(max(1, start), int(scene.frame_end))
+        settings.frame_start = start
+        settings.frame_end = end
+        _store_report_json(
+            settings,
+            {"op": self.bl_idname, "ok": True, "frame_start": start, "frame_end": end},
+        )
+        self.report({"INFO"}, f"Synced NeDO frame range to scene timeline ({start}..{end}).")
+        return {"FINISHED"}
+
+
+class NEDO_OT_check_local_env(bpy.types.Operator):
+    bl_idname = "nedo.check_local_env"
+    bl_label = "Check Local Environment"
+    bl_description = "Inspect local Python for PyTorch, CUDA GPU, NumPy, SciPy, and tetrahedral meshers"
+    bl_options = {"REGISTER"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        ok, msg, info = probe_local_env(context)
+        if hasattr(settings, "local_status_text"):
+            settings.local_status_text = msg[:220]
+        _store_report_json(
+            settings,
+            {"op": self.bl_idname, "ok": bool(ok), "message": msg, "info": info},
+        )
+        if ok:
+            self.report({"INFO"}, f"Local Solve: {msg}")
+            return {"FINISHED"}
+        self.report({"WARNING"}, f"Local Solve: {msg}")
+        return {"CANCELLED"}
+
+
+class NEDO_OT_toggle_helpers(bpy.types.Operator):
+    bl_idname = "nedo.toggle_helpers"
+    bl_label = "Show/Hide Cages & Proxy"
+    bl_description = "Toggle viewport visibility for the NeDO proxy collider and all soft-body cages"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        helpers: list[bpy.types.Object] = []
+        proxy = getattr(settings, "proxy_collider", None)
+        if proxy is not None and proxy.name in bpy.data.objects:
+            helpers.append(proxy)
+        for s_item in settings.soft_items:
+            cage = getattr(s_item, "cage_obj", None)
+            if cage is not None and cage.name in bpy.data.objects and cage not in helpers:
+                helpers.append(cage)
+
+        if not helpers:
+            _store_report_json(
+                settings,
+                {"op": self.bl_idname, "ok": False, "error": "No helper meshes to toggle."},
+            )
+            self.report({"INFO"}, "No NeDO proxy collider or soft-body cages to toggle.")
+            return {"CANCELLED"}
+
+        any_visible = any(not obj.hide_viewport for obj in helpers)
+        if any_visible:
+            for obj in helpers:
+                obj.hide_viewport = True
+                obj.hide_render = True
+            self.report({"INFO"}, f"Hidden {len(helpers)} NeDO helper mesh(es).")
+        else:
+            for obj in helpers:
+                obj.hide_viewport = False
+                obj.hide_render = True
+                obj.display_type = "WIRE"
+                try:
+                    obj.hide_set(False)
+                except RuntimeError:
+                    pass
+            self.report({"INFO"}, f"Shown {len(helpers)} NeDO helper mesh(es) (wireframe).")
+
+        _store_report_json(
+            settings,
+            {
+                "op": self.bl_idname,
+                "ok": True,
+                "hidden": bool(any_visible),
+                "count": len(helpers),
+                "helpers": [o.name for o in helpers],
+            },
+        )
+        _tag_view3d_redraw()
+        return {"FINISHED"}
+
+
+class NEDO_OT_check_gpudock(bpy.types.Operator):
+    bl_idname = "nedo.check_gpudock"
+    bl_label = "Check GPUDock"
+    bl_description = "Check local gpudock-core auth, active Colab runtimes, and eligible GPUs"
+    bl_options = {"REGISTER"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        info = check_gpudock_status(context)
+        if info.get("ok"):
+            msg = str(info.get("message", "GPUDock ready"))
+            settings.gpudock_status_text = msg
+            _store_report_json(
+                settings,
+                {"op": self.bl_idname, "ok": True, "message": msg, "info": info},
+            )
+            self.report({"INFO"}, f"GPUDock: {msg}")
+            return {"FINISHED"}
+        err = str(info.get("error", "GPUDock check failed"))
+        settings.gpudock_status_text = f"Error: {err[:120]}"
+        _store_report_json(
+            settings,
+            {"op": self.bl_idname, "ok": False, "error": err, "info": info},
+        )
+        self.report({"WARNING"}, f"GPUDock check failed: {err}")
+        return {"CANCELLED"}
+
+
+class NEDO_OT_release_gpudock(bpy.types.Operator):
+    bl_idname = "nedo.release_gpudock"
+    bl_label = "Release GPU"
+    bl_description = "Emergency teardown of all active Colab GPU runtimes to stop billing"
+    bl_options = {"REGISTER"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        info = release_gpudock_runtimes(context)
+        if info.get("ok"):
+            msg = str(info.get("message", "Released Colab runtimes"))
+            settings.gpudock_status_text = msg
+            _store_report_json(
+                settings,
+                {"op": self.bl_idname, "ok": True, "message": msg, "info": info},
+            )
+            self.report({"INFO"}, f"GPUDock: {msg}")
+            return {"FINISHED"}
+        err = str(info.get("error", "Release failed"))
+        settings.gpudock_status_text = f"Release failed: {err[:100]}"
+        _store_report_json(
+            settings,
+            {"op": self.bl_idname, "ok": False, "error": err, "info": info},
+        )
+        self.report({"ERROR"}, f"GPUDock release failed: {err}")
+        return {"CANCELLED"}
+
+
+# ---------------------------------------------------------------------------
+# Geometry preparation operators (M3 one-click tools)
+# ---------------------------------------------------------------------------
+
+
+class NEDO_OT_smart_detect_scene(bpy.types.Operator):
+    bl_idname = "nedo.smart_detect_scene"
+    bl_label = "Auto-Detect Character"
+    bl_description = (
+        "Inspect the scene to auto-pick the animated character Body Mesh, detect cloth garments "
+        "and soft regions, and store a structured JSON report for humans and AI agents"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    assign_clothes: BoolProperty(
+        name="Auto-Add Detected Garments",
+        description="Also populate Cloth Garments if empty",
+        default=False,
+    )
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        from .api import inspect_scene  # noqa: PLC0415
+
+        settings = context.scene.nedo_settings
+        info = inspect_scene(context)
+        body_cands = info.get("candidate_bodies") or []
+        if settings.body_object is None and body_cands:
+            best_name = str(body_cands[0]["name"])
+            best_obj = bpy.data.objects.get(best_name)
+            if best_obj is not None:
+                settings.body_object = best_obj
+                info = inspect_scene(context)
+        if self.assign_clothes and len(settings.cloth_items) == 0:
+            for c_meta in info.get("candidate_clothes") or []:
+                c_obj = bpy.data.objects.get(str(c_meta["name"]))
+                if c_obj is not None and c_obj != settings.body_object:
+                    slot = settings.cloth_items.add()
+                    slot.obj = c_obj
+                    if "Pin" in c_obj.vertex_groups:
+                        slot.pin_vgroup = "Pin"
+            info = inspect_scene(context)
+
+        _store_report_json(settings, {"op": self.bl_idname, "ok": True, **info})
+        body_name = settings.body_object.name if settings.body_object is not None else "None"
+        detected = info.get("detected_soft_regions") or []
+        settings.status_text = f"Detected body={body_name}, soft={len(detected)}"
+        self.report({"INFO"}, f"Smart Detect: body={body_name}, soft_regions={detected}")
+        return {"FINISHED"}
+
+
+class NEDO_OT_toggle_body_edit_mode(bpy.types.Operator):
+    bl_idname = "nedo.toggle_body_edit_mode"
+    bl_label = "Edit Body Selection"
+    bl_description = "Switch Body Object between Object Mode and Edit Mode for direct manual range selection"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        body_obj = settings.body_object
+        if body_obj is None or body_obj.type != "MESH":
+            _store_report_json(
+                settings,
+                {"op": self.bl_idname, "ok": False, "error": "Assign a Body Object first."},
+            )
+            self.report({"ERROR"}, "Assign a Body Object first.")
+            return {"CANCELLED"}
+        try:
+            body_obj.hide_viewport = False
+            try:
+                body_obj.hide_set(False)
+            except RuntimeError:
+                pass
+            if context.view_layer.objects.active != body_obj:
+                if context.mode != "OBJECT":
+                    bpy.ops.object.mode_set(mode="OBJECT")
+                for o in context.selected_objects:
+                    o.select_set(False)
+                body_obj.select_set(True)
+                context.view_layer.objects.active = body_obj
+            if body_obj.mode == "EDIT":
+                bpy.ops.object.mode_set(mode="OBJECT")
+            else:
+                bpy.ops.object.mode_set(mode="EDIT")
+            _store_report_json(
+                settings,
+                {
+                    "op": self.bl_idname,
+                    "ok": True,
+                    "body": body_obj.name,
+                    "mode": str(body_obj.mode),
+                },
+            )
+            return {"FINISHED"}
+        except Exception as exc:
+            _store_report_json(settings, {"op": self.bl_idname, "ok": False, "error": str(exc)})
+            self.report({"ERROR"}, f"Could not toggle Edit Mode: {exc}")
+            return {"CANCELLED"}
+
+
+class NEDO_OT_set_collider_from_selection(bpy.types.Operator):
+    bl_idname = "nedo.set_collider_from_selection"
+    bl_label = "Set Collider Range from Selection"
+    bl_description = (
+        "Use selected vertices/faces on Body Object to define Collider Include, Exclude, or Recess range "
+        "and immediately rebuild the watertight proxy collider"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    action: EnumProperty(
+        name="Action",
+        items=[
+            ("INCLUDE", "Include Only", "Restrict watertight proxy collider strictly to the selected region"),
+            ("EXCLUDE", "Exclude Region", "Exclude the selected region from the proxy collider"),
+            ("RECESS", "Recess Region", "Recess the proxy collider inward under the selected region"),
+            ("CLEAR", "Reset Full Body", "Reset proxy collider scope back to Full Body"),
+        ],
+        default="INCLUDE",
+    )
+
+    rebuild_proxy: BoolProperty(
+        name="Rebuild Proxy Immediately",
+        default=True,
+    )
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        import numpy as np  # noqa: PLC0415
+
+        settings = context.scene.nedo_settings
+        body_obj = settings.body_object
+        if body_obj is None or body_obj.type != "MESH":
+            _store_report_json(
+                settings,
+                {"op": self.bl_idname, "ok": False, "action": str(self.action), "error": "Assign a Body Object first."},
+            )
+            self.report({"ERROR"}, "Assign a Body Object first.")
+            return {"CANCELLED"}
+
+        sel_idx: list[int] = []
+        if self.action != "CLEAR":
+            sel_idx = _read_selected_vert_indices(body_obj)
+            if len(sel_idx) < 4:
+                err_msg = (
+                    f"Select at least 4 vertices/faces on '{body_obj.name}' first (got {len(sel_idx)})."
+                )
+                _store_report_json(
+                    settings,
+                    {
+                        "op": self.bl_idname,
+                        "ok": False,
+                        "action": str(self.action),
+                        "selected_verts": len(sel_idx),
+                        "error": err_msg,
+                    },
+                )
+                self.report({"ERROR"}, err_msg)
+                return {"CANCELLED"}
+
+        # Always exit Edit Mode on body_obj (including CLEAR and multi-active scenes) before mutating vgroups/proxy
+        ensure_object_mode(context, [body_obj])
+
+        nv = len(body_obj.data.vertices)
+        w = np.zeros(nv, dtype=np.float32)
+        if sel_idx:
+            w[np.array(sel_idx, dtype=np.int64)] = 1.0
+
+        if self.action == "INCLUDE":
+            vg_name = "NeDO_Collider_Include"
+            set_vgroup_weights(body_obj, vg_name, w)
+            settings.proxy_collider_scope = "INCLUDE_VGROUP"
+            settings.proxy_collider_vgroup = vg_name
+        elif self.action == "EXCLUDE":
+            vg_name = "NeDO_Collider_Exclude"
+            set_vgroup_weights(body_obj, vg_name, w)
+            settings.proxy_collider_scope = "EXCLUDE_VGROUP"
+            settings.proxy_collider_vgroup = vg_name
+        elif self.action == "RECESS":
+            vg_name = "NeDO_Proxy_Recess_Manual"
+            set_vgroup_weights(body_obj, vg_name, w)
+            settings.recess_vgroup = vg_name
+        else:
+            settings.proxy_collider_scope = "FULL_BODY"
+            settings.proxy_collider_vgroup = ""
+            cur_recess = str(settings.recess_vgroup or "")
+            if cur_recess == "NeDO_Proxy_Recess_Manual" or (
+                cur_recess and cur_recess not in body_obj.vertex_groups
+            ):
+                settings.recess_vgroup = ""
+
+        proxy_name = ""
+        if self.rebuild_proxy:
+            try:
+                proxy_obj = create_watertight_proxy(
+                    context,
+                    body_obj,
+                    voxel_size=float(settings.proxy_voxel_size),
+                    recess_vgroup=str(settings.recess_vgroup or ""),
+                    recess_depth=float(settings.recess_depth),
+                    rest_frame=int(settings.frame_start),
+                    recess_mode=str(settings.recess_mode),
+                    collider_scope=str(settings.proxy_collider_scope),
+                    collider_vgroup=str(settings.proxy_collider_vgroup or ""),
+                    collider_z_min=float(settings.proxy_z_min),
+                    collider_z_max=float(settings.proxy_z_max),
+                    surface_offset_m=float(settings.proxy_surface_offset_mm) / 1000.0,
+                )
+                settings.proxy_collider = proxy_obj
+                proxy_name = proxy_obj.name
+            except Exception as exc:
+                _store_report_json(
+                    settings,
+                    {
+                        "op": self.bl_idname,
+                        "ok": False,
+                        "action": str(self.action),
+                        "error": str(exc),
+                    },
+                )
+                self.report({"ERROR"}, f"Collider range rebuild failed: {exc}")
+                return {"CANCELLED"}
+
+        payload = {
+            "op": self.bl_idname,
+            "ok": True,
+            "action": str(self.action),
+            "selected_verts": len(sel_idx),
+            "scope": str(settings.proxy_collider_scope),
+            "vgroup": str(settings.proxy_collider_vgroup),
+            "recess_vgroup": str(settings.recess_vgroup),
+            "proxy": proxy_name,
+        }
+        _store_report_json(settings, payload)
+        settings.status_text = f"Collider {self.action}: {settings.proxy_collider_scope} ({len(sel_idx)}v)"
+        self.report({"INFO"}, f"Collider range updated ({self.action}, {len(sel_idx)}v -> {proxy_name or 'configured'}).")
+        return {"FINISHED"}
+
+
+class NEDO_OT_build_soft_from_selection(bpy.types.Operator):
+    bl_idname = "nedo.build_soft_from_selection"
+    bl_label = "Build Soft Cage from Selection"
+    bl_description = (
+        "Build smooth feathered soft-body cage(s) + cumulative recessed proxy directly from selected "
+        "vertices/faces on Body Object (works on boneless meshes too)"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        body_obj = settings.body_object
+        if body_obj is None or body_obj.type != "MESH":
+            _store_report_json(
+                settings,
+                {"op": self.bl_idname, "ok": False, "error": "Assign a Body Object first."},
+            )
+            self.report({"ERROR"}, "Assign a Body Object first.")
+            return {"CANCELLED"}
+
+        sel_idx = _read_selected_vert_indices(body_obj)
+        if len(sel_idx) < 12:
+            err_msg = (
+                f"Select at least 12 vertices/faces on '{body_obj.name}' in Edit Mode first (got {len(sel_idx)})."
+            )
+            _store_report_json(
+                settings,
+                {
+                    "op": self.bl_idname,
+                    "ok": False,
+                    "selected_verts": len(sel_idx),
+                    "error": err_msg,
+                },
+            )
+            self.report({"ERROR"}, err_msg)
+            return {"CANCELLED"}
+
+        ensure_object_mode(context, [body_obj])
+
+        auto_kpa = _clamp_kpa(float(getattr(settings, "auto_cage_young_kpa", 13.5)))
+        try:
+            summary = build_soft_region_from_vertices(
+                context,
+                settings,
+                sel_idx,
+                region_name=str(getattr(settings, "selection_region_name", "Custom") or "Custom"),
+                auto_split_lr=bool(getattr(settings, "selection_split_lr", True)),
+                young_kpa=auto_kpa,
+            )
+        except Exception as exc:
+            settings.status_text = f"Selection cage failed: {exc}"
+            _store_report_json(settings, {"op": self.bl_idname, "ok": False, "error": str(exc)})
+            self.report({"ERROR"}, f"Build Soft Cage from Selection failed: {exc}")
+            return {"CANCELLED"}
+
+        cages = summary.get("cages", [])
+        built_names = {str(c.get("name", "")) for c in cages if isinstance(c, dict)}
+        for s_item in settings.soft_items:
+            if s_item.cage_obj is not None and s_item.cage_obj.name in built_names:
+                s_item.young_modulus_kpa = auto_kpa
+                s_item.young_modulus = auto_kpa * 1000.0
+
+        _store_report_json(settings, {"op": self.bl_idname, "ok": True, **summary})
+        settings.status_text = f"Built {len(cages)} selection cage(s)"
+        self.report({"INFO"}, f"Built {len(cages)} soft cage(s) from {len(sel_idx)} selected vertices.")
+        return {"FINISHED"}
+
+
+class NEDO_OT_generate_proxy(bpy.types.Operator):
+    bl_idname = "nedo.generate_proxy"
+    bl_label = "Generate Proxy Collider"
+    bl_description = (
+        "Generate a watertight Voxel Remesh proxy collider from Body Object "
+        "(respecting Collider Scope, Surface Offset, and fold-free monotonic recess)"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        if settings.body_object is None:
+            _store_report_json(
+                settings,
+                {"op": self.bl_idname, "ok": False, "error": "Assign a Body Object first."},
+            )
+            self.report({"ERROR"}, "Assign a Body Object first.")
+            return {"CANCELLED"}
+        ensure_object_mode(context, [settings.body_object])
+        try:
+            proxy_obj = create_watertight_proxy(
+                context,
+                settings.body_object,
+                voxel_size=float(settings.proxy_voxel_size),
+                recess_vgroup=str(settings.recess_vgroup or ""),
+                recess_depth=float(settings.recess_depth),
+                rest_frame=int(settings.frame_start),
+                recess_mode=str(settings.recess_mode),
+                collider_scope=str(getattr(settings, "proxy_collider_scope", "FULL_BODY") or "FULL_BODY"),
+                collider_vgroup=str(getattr(settings, "proxy_collider_vgroup", "") or ""),
+                collider_z_min=float(getattr(settings, "proxy_z_min", 0.0)),
+                collider_z_max=float(getattr(settings, "proxy_z_max", 1.0)),
+                surface_offset_m=float(getattr(settings, "proxy_surface_offset_mm", 0.0)) / 1000.0,
+            )
+            settings.proxy_collider = proxy_obj
+            meta = json.loads(str(proxy_obj.get("nedo_collider_meta_json", "{}") or "{}"))
+            _store_report_json(
+                settings,
+                {"op": self.bl_idname, "ok": True, "proxy": proxy_obj.name, "meta": meta},
+            )
+            settings.status_text = f"Proxy created: {proxy_obj.name} ({len(proxy_obj.data.vertices)}v)"
+            self.report({"INFO"}, f"Created watertight proxy collider '{proxy_obj.name}'.")
+            return {"FINISHED"}
+        except Exception as exc:
+            _store_report_json(settings, {"op": self.bl_idname, "ok": False, "error": str(exc)})
+            self.report({"ERROR"}, f"Proxy generation failed: {exc}")
+            return {"CANCELLED"}
+
+
+class NEDO_OT_auto_build_soft_cages(bpy.types.Operator):
+    bl_idname = "nedo.auto_build_soft_cages"
+    bl_label = "Auto-Build Soft Cages"
+    bl_description = (
+        "Auto-detect bust/glutes (or selection/custom) regions, build blunt-rim watertight cages, "
+        "zero-cliff smooth skinning weights, and fold-free recessed proxy in one click"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        if settings.body_object is None:
+            _store_report_json(
+                settings,
+                {"op": self.bl_idname, "ok": False, "error": "Assign a Body Object first."},
+            )
+            self.report({"ERROR"}, "Assign a Body Object first.")
+            return {"CANCELLED"}
+
+        if str(settings.auto_cage_region).upper() == "FROM_SELECTION":
+            return bpy.ops.nedo.build_soft_from_selection()
+
+        ensure_object_mode(context, [settings.body_object, settings.proxy_collider])
+
+        try:
+            summary = auto_build_soft_cages(context, settings)
+        except Exception as exc:
+            settings.status_text = f"Auto-build failed: {exc}"
+            _store_report_json(settings, {"op": self.bl_idname, "ok": False, "error": str(exc)})
+            self.report({"ERROR"}, f"Auto-Build Soft Cages failed: {exc}")
+            return {"CANCELLED"}
+
+        cages = summary.get("cages", [])
+        auto_kpa = getattr(settings, "auto_cage_young_kpa", None)
+        if auto_kpa is not None:
+            kpa_val = _clamp_kpa(float(auto_kpa))
+            pa_val = kpa_val * 1000.0
+            built_names = {
+                str(c.get("name", "")) for c in cages if isinstance(c, dict) and c.get("name")
+            }
+            for s_item in settings.soft_items:
+                if s_item.cage_obj is not None and s_item.cage_obj.name in built_names:
+                    if hasattr(s_item, "young_modulus_kpa"):
+                        s_item.young_modulus_kpa = kpa_val
+                    s_item.young_modulus = pa_val
+
+        _store_report_json(settings, {"op": self.bl_idname, "ok": True, **summary})
+        anchor = str(summary.get("anchor_bone", "") or "world")
+        details = ", ".join(
+            f"{c['name']}({c['verts']}v, ov={c.get('front_overhang_mm', 0.0)}mm, dih>={c['min_interior_dihedral_deg']}deg, out={c['max_skin_outside_mm']}mm)"
+            for c in cages  # type: ignore[union-attr]
+        )
+        settings.status_text = f"Built {len(cages)} soft cage(s) [anchor: {anchor}]"
+        self.report({"INFO"}, f"Auto-built {len(cages)} soft cage(s) (anchor={anchor}): {details}")
+        return {"FINISHED"}
+
+
+class NEDO_OT_clear_cloth_penetration(bpy.types.Operator):
+    bl_idname = "nedo.clear_cloth_penetration"
+    bl_label = "Clear Rest Penetration"
+    bl_description = (
+        "Push cloth garments gently outward at Frame Start to clear any initial penetration "
+        "against Proxy Collider and Soft-Body Cages"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    all_garments: BoolProperty(
+        name="All Assigned Garments",
+        description="Process every cloth garment in the Cloth Garments list (otherwise active item only)",
+        default=True,
+    )
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        targets: list[bpy.types.Object] = []
+        if self.all_garments:
+            for item in settings.cloth_items:
+                if item.obj is not None and item.obj.type == "MESH" and item.obj not in targets:
+                    targets.append(item.obj)
+        elif 0 <= settings.cloth_active_index < len(settings.cloth_items):
+            obj = settings.cloth_items[settings.cloth_active_index].obj
+            if obj is not None and obj.type == "MESH":
+                targets.append(obj)
+
+        if not targets:
+            _store_report_json(
+                settings,
+                {
+                    "op": self.bl_idname,
+                    "ok": False,
+                    "error": "Add and assign at least one Cloth Object first.",
+                },
+            )
+            self.report({"ERROR"}, "Add and assign at least one Cloth Object first.")
+            return {"CANCELLED"}
+
+        ensure_object_mode(
+            context,
+            [
+                *targets,
+                settings.body_object,
+                settings.proxy_collider,
+                *(s.cage_obj for s in settings.soft_items),
+            ],
+        )
+
+        min_gap_m = float(settings.cloth_clearance_gap_mm) / 1000.0
+        try:
+            reports = enforce_cloth_rest_clearance(
+                context,
+                settings,
+                targets,
+                min_gap_m=min_gap_m,
+                max_iters=10,
+            )
+        except Exception as exc:
+            _store_report_json(settings, {"op": self.bl_idname, "ok": False, "error": str(exc)})
+            self.report({"ERROR"}, f"Clear Rest Penetration failed: {exc}")
+            return {"CANCELLED"}
+
+        total_pushed = sum(int(r.get("pushed_verts", 0)) for r in reports.values())
+        total_pen = sum(int(r.get("pen_total", 0)) for r in reports.values())
+        min_mm = min((float(r.get("min_overall_mm", 0.0)) for r in reports.values()), default=0.0)
+        _store_report_json(
+            settings,
+            {
+                "op": self.bl_idname,
+                "ok": True,
+                "pushed_verts": total_pushed,
+                "pen_total": total_pen,
+                "min_overall_mm": round(min_mm, 2),
+                "reports": reports,
+            },
+        )
+        settings.status_text = (
+            f"Cloth clearance: pushed {total_pushed}v (min={min_mm:.1f}mm, pen={total_pen})"
+        )
+        self.report(
+            {"INFO"},
+            f"Cleared rest penetration on {len(reports)} garment(s): "
+            f"pushed {total_pushed} verts, min gap={min_mm:.2f} mm, remaining penetrations={total_pen}.",
+        )
+        return {"FINISHED"}
+
+
+class NEDO_OT_repair_cloth_manifold(bpy.types.Operator):
+    bl_idname = "nedo.repair_cloth_manifold"
+    bl_label = "Repair Non-Manifold Seams"
+    bl_description = (
+        "Split T-junction non-manifold cloth edges (>2 incident faces) cleanly while preserving "
+        "UVs, Vertex Groups, and Shape Keys"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        targets: list[bpy.types.Object] = []
+        for item in settings.cloth_items:
+            if item.obj is not None and item.obj.type == "MESH" and item.obj not in targets:
+                targets.append(item.obj)
+        if not targets:
+            _store_report_json(
+                settings,
+                {
+                    "op": self.bl_idname,
+                    "ok": False,
+                    "error": "Add and assign at least one Cloth Object first.",
+                },
+            )
+            self.report({"ERROR"}, "Add and assign at least one Cloth Object first.")
+            return {"CANCELLED"}
+
+        ensure_object_mode(context, targets)
+
+        total_fixed = 0
+        total_added = 0
+        total_left = 0
+        details: list[str] = []
+        per_cloth: dict[str, dict[str, int]] = {}
+        for c_obj in targets:
+            try:
+                res = repair_cloth_non_manifold_edges(c_obj)
+            except Exception as exc:
+                _store_report_json(
+                    settings,
+                    {"op": self.bl_idname, "ok": False, "cloth": c_obj.name, "error": str(exc)},
+                )
+                self.report({"ERROR"}, f"Repair failed on '{c_obj.name}': {exc}")
+                return {"CANCELLED"}
+            per_cloth[c_obj.name] = res
+            before = int(res["non_manifold_before"])
+            after = int(res["non_manifold_after"])
+            added = int(res["verts_added"])
+            total_fixed += max(0, before - after)
+            total_added += added
+            total_left += after
+            if before > 0:
+                details.append(f"{c_obj.name}: {before}->{after} (+{added}v)")
+
+        _store_report_json(
+            settings,
+            {
+                "op": self.bl_idname,
+                "ok": total_left == 0,
+                "repaired": total_fixed,
+                "verts_added": total_added,
+                "remaining": total_left,
+                "reports": per_cloth,
+            },
+        )
+        if total_fixed == 0 and total_left == 0:
+            settings.status_text = "Cloth meshes already manifold"
+            self.report({"INFO"}, "All assigned cloth meshes are already 100% manifold.")
+            return {"FINISHED"}
+
+        summary = "; ".join(details)
+        settings.status_text = f"Repaired {total_fixed} seam edge(s) (+{total_added}v)"
+        level = "WARNING" if total_left > 0 else "INFO"
+        self.report({level}, f"Cloth seam repair: {summary}")
+        return {"FINISHED"}
+
+
+# ---------------------------------------------------------------------------
+# Core NeDO solve / import operators
+# ---------------------------------------------------------------------------
+
+
+class NEDO_OT_preflight_check(bpy.types.Operator):
+    bl_idname = "nedo.preflight_check"
+    bl_label = "Run Pre-Flight Check"
+    bl_description = "Validate character scale, watertight proxy, cloth topology, and soft-body cages"
+    bl_options = {"REGISTER"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        ok, errors, warnings = run_preflight_checks(context, settings)
+        settings.last_preflight_ok = ok
+        _store_report_json(
+            settings,
+            {
+                "op": self.bl_idname,
+                "ok": bool(ok),
+                "errors": list(errors),
+                "warnings": list(warnings),
+            },
+        )
+        if ok:
+            summary = f"OK ({len(warnings)} warning(s))"
+            settings.last_preflight_summary = summary
+            settings.status_text = f"Pre-flight: {summary}"
+            for w in warnings:
+                self.report({"WARNING"}, w)
+            self.report({"INFO"}, f"NeDO Pre-Flight passed ({len(warnings)} warning(s)).")
+            return {"FINISHED"}
+
+        summary = f"FAILED ({len(errors)} error(s), {len(warnings)} warning(s))"
+        settings.last_preflight_summary = summary
+        settings.status_text = f"Pre-flight: {summary}"
+        for w in warnings:
+            self.report({"WARNING"}, w)
+        for e in errors:
+            self.report({"ERROR"}, e)
+        return {"CANCELLED"}
+
+
+class NEDO_OT_submit_solve(bpy.types.Operator):
+    bl_idname = "nedo.submit_solve"
+    bl_label = "Solve with NeDO"
+    bl_description = (
+        "Run pre-flight checks, export job bundle, and solve via Local GPU/CPU, "
+        "Colab Direct (GPUDock), or Sync Folder non-blockingly"
+    )
+    bl_options = {"REGISTER"}
+
+    mock_bridge: BoolProperty(
+        name="Mock Bridge",
+        description="Internal test flag: run gpudock_bridge.py / local_runner.py in offline mock mode",
+        default=False,
+        options={"HIDDEN", "SKIP_SAVE"},
+    )
+
+    mock_solve: BoolProperty(
+        name="Mock Solve",
+        description="Internal test flag: run local_runner.py with --mock-solve (zero torch/scipy requirement)",
+        default=False,
+        options={"HIDDEN", "SKIP_SAVE"},
+    )
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        mode = str(settings.execution_mode)
+        is_direct = mode == "GPUDOCK_DIRECT"
+        is_local = mode == "LOCAL_SOLVE"
+
+        if is_direct:
+            work_dir = resolve_gpudock_work_dir(context, settings)
+        elif is_local:
+            work_dir = resolve_local_work_dir(context, settings)
+        else:
+            work_dir = resolve_sync_dir(context, settings)
+            if not work_dir:
+                err_msg = "Sync Folder is empty. Set it in the NeDO panel or Add-on Preferences."
+                _store_report_json(
+                    settings,
+                    {"op": self.bl_idname, "ok": False, "execution_mode": mode, "error": err_msg},
+                )
+                self.report({"ERROR"}, err_msg)
+                return {"CANCELLED"}
+
+        ensure_object_mode(
+            context,
+            [
+                settings.body_object,
+                settings.proxy_collider,
+                *(c.obj for c in settings.cloth_items),
+                *(s.cage_obj for s in settings.soft_items),
+                *(s.target_body_obj for s in settings.soft_items),
+            ],
+        )
+
+        ok, errors, warnings = run_preflight_checks(context, settings)
+        settings.last_preflight_ok = ok
+        for w in warnings:
+            self.report({"WARNING"}, w)
+        if not ok:
+            settings.last_preflight_summary = f"FAILED ({len(errors)} error(s))"
+            _store_report_json(
+                settings,
+                {
+                    "op": self.bl_idname,
+                    "ok": False,
+                    "execution_mode": mode,
+                    "errors": list(errors),
+                    "warnings": list(warnings),
+                },
+            )
+            for e in errors:
+                self.report({"ERROR"}, e)
+            return {"CANCELLED"}
+
+        settings.last_preflight_summary = f"OK ({len(warnings)} warning(s))"
+        try:
+            job_id, inbox_job_dir = export_job_bundle(context, settings, work_dir)
+        except Exception as exc:
+            settings.status_text = f"Export failed: {exc}"
+            _store_report_json(
+                settings,
+                {"op": self.bl_idname, "ok": False, "execution_mode": mode, "error": str(exc)},
+            )
+            self.report({"ERROR"}, f"Export failed: {exc}")
+            return {"CANCELLED"}
+
+        outbox_job_dir = Path(work_dir).resolve() / "outbox" / job_id
+        bridge_proc: subprocess.Popen | None = None
+        bridge_log_str = ""
+
+        if is_direct:
+            try:
+                bridge_proc, log_path = spawn_gpudock_bridge(
+                    context,
+                    settings,
+                    inbox_job_dir,
+                    outbox_job_dir,
+                    mock_bridge=bool(self.mock_bridge),
+                )
+                bridge_log_str = str(log_path)
+            except Exception as exc:
+                settings.status_text = f"GPUDock launch failed: {exc}"
+                _store_report_json(
+                    settings,
+                    {
+                        "op": self.bl_idname,
+                        "ok": False,
+                        "execution_mode": mode,
+                        "job_id": job_id,
+                        "error": str(exc),
+                    },
+                )
+                self.report({"ERROR"}, f"GPUDock launch failed: {exc}")
+                return {"CANCELLED"}
+        elif is_local:
+            try:
+                bridge_proc, log_path = spawn_local_solve_subprocess(
+                    context,
+                    settings,
+                    inbox_job_dir,
+                    outbox_job_dir,
+                    mock_solve=bool(self.mock_solve or self.mock_bridge),
+                )
+                bridge_log_str = str(log_path)
+            except Exception as exc:
+                settings.status_text = f"Local solve launch failed: {exc}"
+                _store_report_json(
+                    settings,
+                    {
+                        "op": self.bl_idname,
+                        "ok": False,
+                        "execution_mode": mode,
+                        "job_id": job_id,
+                        "error": str(exc),
+                    },
+                )
+                self.report({"ERROR"}, f"Local solve launch failed: {exc}")
+                return {"CANCELLED"}
+
+        settings.active_job_id = job_id
+        settings.is_running = True
+        settings.progress = 0.0
+        if is_direct:
+            settings.status_text = f"Colab Direct ({job_id[:8]})"
+            mode_lbl = "GPUDock Direct Colab"
+        elif is_local:
+            settings.status_text = f"Local Solve ({job_id[:8]})"
+            mode_lbl = "Local GPU/CPU Direct"
+        else:
+            settings.status_text = f"Queued ({job_id[:8]})"
+            mode_lbl = f"Sync Folder ({work_dir})"
+
+        _start_job_watcher(
+            context.scene.name,
+            job_id,
+            outbox_job_dir,
+            work_dir=work_dir,
+            inbox_job_dir=inbox_job_dir,
+            bridge_proc=bridge_proc,
+            bridge_log_path=bridge_log_str,
+            execution_mode=mode,
+        )
+        _store_report_json(
+            settings,
+            {
+                "op": self.bl_idname,
+                "ok": True,
+                "job_id": job_id,
+                "execution_mode": mode,
+                "inbox_dir": str(inbox_job_dir),
+                "outbox_dir": str(outbox_job_dir),
+                "warnings": list(warnings),
+            },
+        )
+        self.report({"INFO"}, f"Submitted NeDO job {job_id} via {mode_lbl}.")
+        return {"FINISHED"}
+
+
+class NEDO_OT_cancel_job(bpy.types.Operator):
+    bl_idname = "nedo.cancel_job"
+    bl_label = "Cancel Job"
+    bl_description = (
+        "Write cancel.flag, stop job monitor, and cleanly stop local solver or Colab GPU runtime"
+    )
+    bl_options = {"REGISTER"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        work_dir = _resolve_active_work_dir(context, settings)
+        job_id = (settings.active_job_id or "").strip()
+
+        # Write cancel.flag FIRST so local_runner.py / gpudock_bridge.py / folder_watcher detects it immediately!
+        with _WATCHER.lock:
+            watcher_inbox = _WATCHER.inbox_job_dir
+            watcher_mode = _WATCHER.execution_mode
+        if watcher_inbox is not None:
+            _write_cancel_flag(watcher_inbox)
+
+        if work_dir and job_id:
+            try:
+                validate_job_id(job_id)
+                inbox_dir = Path(work_dir).resolve() / "inbox" / job_id
+                if inbox_dir != watcher_inbox:
+                    _write_cancel_flag(inbox_dir)
+            except Exception as exc:
+                self.report({"WARNING"}, f"Could not write cancel.flag: {exc}")
+
+        stop_active_watcher(terminate_bridge=True, sync_wait=False)
+        settings.is_running = False
+        settings.status_text = "Cancelled"
+        _store_report_json(settings, {"op": self.bl_idname, "ok": True, "job_id": job_id})
+        if watcher_mode == "LOCAL_SOLVE" or str(settings.execution_mode) == "LOCAL_SOLVE":
+            self.report({"INFO"}, "Cancelled active NeDO local solve.")
+        else:
+            self.report({"INFO"}, "Cancelled active NeDO job (GPU teardown triggered if active).")
+        return {"FINISHED"}
+
+
+class NEDO_OT_import_result(bpy.types.Operator):
+    bl_idname = "nedo.import_result"
+    bl_label = "Import Result"
+    bl_description = "Verify manifest/SHA-256 and attach PC2 MESH_CACHE modifiers from outbox"
+    bl_options = {"REGISTER", "UNDO"}
+
+    job_dir: StringProperty(
+        name="Outbox Job Directory",
+        description="Optional explicit outbox job directory; uses active_job_id if blank",
+        subtype="DIR_PATH",
+        default="",
+    )
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        explicit = (self.job_dir or "").strip()
+        if explicit:
+            outbox_dir = Path(bpy.path.abspath(explicit)).resolve()
+        else:
+            work_dir = _resolve_active_work_dir(context, settings)
+            job_id = (settings.active_job_id or "").strip()
+            if not work_dir or not job_id:
+                err_msg = "Set Work/Sync Folder and Active Job ID (or pass job_dir)."
+                _store_report_json(settings, {"op": self.bl_idname, "ok": False, "error": err_msg})
+                self.report({"ERROR"}, err_msg)
+                return {"CANCELLED"}
+            try:
+                validate_job_id(job_id)
+            except ValueError as exc:
+                _store_report_json(settings, {"op": self.bl_idname, "ok": False, "error": str(exc)})
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
+            outbox_dir = Path(work_dir).resolve() / "outbox" / job_id
+
+        try:
+            attached = import_job_result(context, settings, outbox_dir)
+        except Exception as exc:
+            settings.status_text = f"Import failed: {exc}"
+            _store_report_json(
+                settings,
+                {
+                    "op": self.bl_idname,
+                    "ok": False,
+                    "outbox_dir": str(outbox_dir),
+                    "error": str(exc),
+                },
+            )
+            self.report({"ERROR"}, f"Import failed: {exc}")
+            return {"CANCELLED"}
+
+        settings.is_running = False
+        settings.progress = 1.0
+        settings.status_text = f"Imported {len(attached)} cache(s)"
+        _store_report_json(
+            settings,
+            {
+                "op": self.bl_idname,
+                "ok": True,
+                "outbox_dir": str(outbox_dir),
+                "attached": list(attached),
+            },
+        )
+        self.report({"INFO"}, f"Imported {len(attached)} NeDO PC2 cache(s).")
+        return {"FINISHED"}
+
+
+class NEDO_OT_clear_caches(bpy.types.Operator):
+    bl_idname = "nedo.clear_caches"
+    bl_label = "Clear NeDO Caches"
+    bl_description = "Remove all NeDO_* MESH_CACHE modifiers from scene cloth and soft-body meshes"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        removed = clear_nedo_caches(context, settings)
+        settings.status_text = f"Cleared {len(removed)} cache(s)"
+        _store_report_json(settings, {"op": self.bl_idname, "ok": True, "removed": list(removed)})
+        self.report({"INFO"}, f"Removed {len(removed)} NeDO cache modifier(s).")
+        return {"FINISHED"}
+
+
+_CLASSES = (
+    NEDO_OT_cloth_add,
+    NEDO_OT_cloth_remove,
+    NEDO_OT_soft_add,
+    NEDO_OT_soft_remove,
+    NEDO_OT_sync_scene_frames,
+    NEDO_OT_check_local_env,
+    NEDO_OT_toggle_helpers,
+    NEDO_OT_check_gpudock,
+    NEDO_OT_release_gpudock,
+    NEDO_OT_smart_detect_scene,
+    NEDO_OT_toggle_body_edit_mode,
+    NEDO_OT_set_collider_from_selection,
+    NEDO_OT_build_soft_from_selection,
+    NEDO_OT_generate_proxy,
+    NEDO_OT_auto_build_soft_cages,
+    NEDO_OT_clear_cloth_penetration,
+    NEDO_OT_repair_cloth_manifold,
+    NEDO_OT_preflight_check,
+    NEDO_OT_submit_solve,
+    NEDO_OT_cancel_job,
+    NEDO_OT_import_result,
+    NEDO_OT_clear_caches,
+)
+
+
+def register() -> None:
+    for cls in _CLASSES:
+        if not getattr(cls, "is_registered", False):
+            bpy.utils.register_class(cls)
+    if _on_load_post not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_on_load_post)
+
+
+def unregister() -> None:
+    while _on_load_post in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_on_load_post)
+    stop_active_watcher(terminate_bridge=True, sync_wait=True)
+    for cls in reversed(_CLASSES):
+        if getattr(cls, "is_registered", False) or hasattr(cls, "bl_rna"):
+            try:
+                bpy.utils.unregister_class(cls)
+            except RuntimeError:
+                pass
