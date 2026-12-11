@@ -63,6 +63,8 @@
 
 ## 快速上手 · 四步 Blender 工作流
 
+第一次用？请看带图的 [新手教程](docs/GETTING_STARTED_CN.md)，一步步跑通第一次解算。
+
 在 3D 视口按 **`N`** 打开侧边栏，切换到 **`NeDO Physics`** 面板：
 
 1. **Step 1 · 身体、碰撞范围与软体区域**：
@@ -141,7 +143,7 @@ pip install -e ".[solver,meshing]"
   - **外部 AI 代理结构化接口（`blender_nedo.api` + [`docs/AI_AGENT_GUIDE.md`](docs/AI_AGENT_GUIDE.md)）**：提供确定性 JSON 接口（`inspect_scene`、`set_collider_range`、`build_soft_region` 支持顶点索引或 `frame_start` 姿态世界包围盒、`setup_character` 支持 `soft_mode="NONE"` 自动清理旧软体状态及碰撞范围参数、`get_last_report`），全部 22 个 `bpy.ops.nedo.*` 算子与 `api.*` 入口均自动回写规范化 `last_report_json`。
 - **贴肤紧身软体笼核心升级（`blender_nedo/soft_cage_builder.py`、`properties.py` — Blender 5.4 `23/23` 全量通过）**：
   - **消除空气浮隙，实现毫米级贴肤包裹**：软体笼前悬裕量 `front_overhang_mm` 从 `+21.4 mm` 压缩至 **`2.84–3.10 mm`**，刚性前移 `rigid_shift_mm` 从 `12.6 mm` 归零至 **`0.0 mm`**，默认参数同步校准为 **`recess_depth = 24 mm`**、**`auto_cage_voxel_size = 6.5 mm`**、**`cloth_clearance_gap_mm = 2.5 mm`**，彻底消除紧身衣悬空感。
-  - **高曲率尖端局部鼓包保护（`_apply_localized_apex_puff`）**：最多 6 轮重建 BVH 迭代，仅在突出尖端（如 `6–8 mm` 尖锐乳头）内深 `< 1.8 mm` 时局部触发（平滑曲面零改动），将尖端内深稳稳抬升至 `>= 2.25 mm`（权重 `w_tgt = 0.999`、`0` 笼外点、`ov = 2.46–3.10 mm`）。
+  - **高曲率尖端局部鼓包保护（`_apply_localized_apex_puff`）**：最多 6 轮重建 BVH 迭代，仅在突出尖端（如 `6–8 mm` 小而尖的凸起）内深 `< 1.8 mm` 时局部触发（平滑曲面零改动），将尖端内深稳稳抬升至 `>= 2.25 mm`（权重 `w_tgt = 0.999`、`0` 笼外点、`ov = 2.46–3.10 mm`）。
   - **厚度安全后壁精雕与零缺陷兜底**：引入法向平滑 `rear_mask` 与射线回退背平面二分（完整兼容 `RADIAL_NORMAL`、`recess_depth = 0.0` 与自定义代理）、对壁 BVH 最小厚度钳位（`>= 3.6 mm`）、切向等值面钝缘抛光 `_polish_blunt_rim` 及零缺陷重网格兜底，确保 `0` 自交与 `0` `<25°` 尖折（Blender 5.4 `test_blender_v030_headless.py` **`23/23`** 全过）。
 - **生产级加固（Blender 5.4 复测通过）**：
   - **拓扑修改器全量检测**：`TOPOLOGY_CHANGING_MODIFIER_TYPES` 补充覆盖 `MULTIRES`、`NODES`（几何节点）、`BOOLEAN`、`SKIN`、`SCREW`、`WIREFRAME`、`BUILD`，并在 `eval_bind_mesh_with_shapekeys` 中强制校验绑定网格顶点数一致。

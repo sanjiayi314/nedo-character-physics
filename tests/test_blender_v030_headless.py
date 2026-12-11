@@ -1635,7 +1635,7 @@ def _test_v040_review_regressions(
         assert float(c_stat["front_overhang_mm"]) <= 4.0
         assert float(c_stat["rigid_shift_mm"]) <= 0.1
     print(
-        "[PASS] 23. Tight-cage edge cases verified (7 mm sharp nipples, recess_depth=0.0, "
+        "[PASS] 23. Tight-cage edge cases verified (7 mm sharp tips, recess_depth=0.0, "
         "RADIAL_NORMAL 15/24 mm, coarse A-cup: 0 self-isects, >=25 deg, tight overhang)"
     )
 
