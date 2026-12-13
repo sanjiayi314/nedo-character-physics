@@ -16,6 +16,11 @@ import time
 import bpy
 from bpy.props import BoolProperty, EnumProperty, StringProperty
 
+from .bake_exporter import (
+    collect_baked_export_objects,
+    default_export_filepath,
+    export_baked_cache,
+)
 from .exporter import export_job_bundle, run_preflight_checks, validate_job_id, verify_manifest
 from .gpudock_client import (
     check_gpudock_status,
@@ -1680,6 +1685,24 @@ class NEDO_OT_submit_solve(bpy.types.Operator):
         if is_direct:
             work_dir = resolve_gpudock_work_dir(context, settings)
         elif is_local:
+            if not (self.mock_solve or self.mock_bridge):
+                env_ok, env_msg, env_info = probe_local_env(context, timeout=12.0)
+                if hasattr(settings, "local_status_text"):
+                    settings.local_status_text = env_msg[:220]
+                if not env_ok:
+                    settings.status_text = f"Local CUDA unavailable: {env_msg}"[:220]
+                    _store_report_json(
+                        settings,
+                        {
+                            "op": self.bl_idname,
+                            "ok": False,
+                            "execution_mode": mode,
+                            "error": env_msg,
+                            "env": env_info,
+                        },
+                    )
+                    self.report({"ERROR"}, env_msg)
+                    return {"CANCELLED"}
             work_dir = resolve_local_work_dir(context, settings)
         else:
             work_dir = resolve_sync_dir(context, settings)
@@ -1796,7 +1819,7 @@ class NEDO_OT_submit_solve(bpy.types.Operator):
             mode_lbl = "GPUDock Direct Colab"
         elif is_local:
             settings.status_text = f"Local Solve ({job_id[:8]})"
-            mode_lbl = "Local GPU/CPU Direct"
+            mode_lbl = "Local NVIDIA CUDA Direct"
         else:
             settings.status_text = f"Queued ({job_id[:8]})"
             mode_lbl = f"Sync Folder ({work_dir})"
@@ -1948,6 +1971,130 @@ class NEDO_OT_clear_caches(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class NEDO_OT_export_alembic(bpy.types.Operator):
+    bl_idname = "nedo.export_alembic"
+    bl_label = "Export Baked Alembic (.abc)"
+    bl_description = (
+        "Export baked NeDO character body and cloth caches as an Alembic (.abc) geometry cache "
+        "for Unreal Engine, Unity, Maya, or Houdini"
+    )
+    bl_options = {"REGISTER"}
+
+    filepath: StringProperty(
+        name="File Path",
+        description="Output Alembic (.abc) path",
+        subtype="FILE_PATH",
+        default="",
+    )
+    filter_glob: StringProperty(default="*.abc", options={"HIDDEN"})
+    include_uncached: BoolProperty(
+        name="Include Uncached Meshes",
+        description="Allow exporting configured body/cloth even before NeDO MESH_CACHE modifiers are attached",
+        default=False,
+        options={"SKIP_SAVE"},
+    )
+
+    def invoke(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
+        settings = context.scene.nedo_settings
+        if not self.include_uncached and not collect_baked_export_objects(context, settings):
+            msg = "No baked NeDO MESH_CACHE found — run Solve or Import before exporting Alembic."
+            _store_report_json(settings, {"op": self.bl_idname, "ok": False, "error": msg})
+            self.report({"ERROR"}, msg)
+            return {"CANCELLED"}
+        if not self.filepath:
+            self.filepath = default_export_filepath(context, settings, ".abc")
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        target_path = self.filepath or default_export_filepath(context, settings, ".abc")
+        try:
+            res = export_baked_cache(
+                context,
+                settings,
+                target_path,
+                export_format="ALEMBIC",
+                include_uncached=bool(self.include_uncached),
+            )
+        except Exception as exc:
+            settings.status_text = f"Alembic export failed: {exc}"[:220]
+            _store_report_json(settings, {"op": self.bl_idname, "ok": False, "error": str(exc)})
+            self.report({"ERROR"}, f"Alembic export failed: {exc}")
+            return {"CANCELLED"}
+
+        out_name = Path(str(res["filepath"])).name
+        settings.status_text = f"Exported Alembic: {out_name}"
+        _store_report_json(settings, {"op": self.bl_idname, **res})
+        self.report(
+            {"INFO"},
+            f"Exported Alembic ({len(res['objects'])} mesh(es), {int(res['size_bytes']):,} B): {res['filepath']}",
+        )
+        return {"FINISHED"}
+
+
+class NEDO_OT_export_usd(bpy.types.Operator):
+    bl_idname = "nedo.export_usd"
+    bl_label = "Export Baked USD (.usd)"
+    bl_description = (
+        "Export baked NeDO character body and cloth caches as an animated USD (.usd) file "
+        "for Unreal Engine, Unity, Maya, or Houdini"
+    )
+    bl_options = {"REGISTER"}
+
+    filepath: StringProperty(
+        name="File Path",
+        description="Output USD (.usd / .usda / .usdc) path",
+        subtype="FILE_PATH",
+        default="",
+    )
+    filter_glob: StringProperty(default="*.usd;*.usda;*.usdc;*.usdz", options={"HIDDEN"})
+    include_uncached: BoolProperty(
+        name="Include Uncached Meshes",
+        description="Allow exporting configured body/cloth even before NeDO MESH_CACHE modifiers are attached",
+        default=False,
+        options={"SKIP_SAVE"},
+    )
+
+    def invoke(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
+        settings = context.scene.nedo_settings
+        if not self.include_uncached and not collect_baked_export_objects(context, settings):
+            msg = "No baked NeDO MESH_CACHE found — run Solve or Import before exporting USD."
+            _store_report_json(settings, {"op": self.bl_idname, "ok": False, "error": msg})
+            self.report({"ERROR"}, msg)
+            return {"CANCELLED"}
+        if not self.filepath:
+            self.filepath = default_export_filepath(context, settings, ".usd")
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        target_path = self.filepath or default_export_filepath(context, settings, ".usd")
+        try:
+            res = export_baked_cache(
+                context,
+                settings,
+                target_path,
+                export_format="USD",
+                include_uncached=bool(self.include_uncached),
+            )
+        except Exception as exc:
+            settings.status_text = f"USD export failed: {exc}"[:220]
+            _store_report_json(settings, {"op": self.bl_idname, "ok": False, "error": str(exc)})
+            self.report({"ERROR"}, f"USD export failed: {exc}")
+            return {"CANCELLED"}
+
+        out_name = Path(str(res["filepath"])).name
+        settings.status_text = f"Exported USD: {out_name}"
+        _store_report_json(settings, {"op": self.bl_idname, **res})
+        self.report(
+            {"INFO"},
+            f"Exported USD ({len(res['objects'])} mesh(es), {int(res['size_bytes']):,} B): {res['filepath']}",
+        )
+        return {"FINISHED"}
+
+
 _CLASSES = (
     NEDO_OT_cloth_add,
     NEDO_OT_cloth_remove,
@@ -1971,6 +2118,8 @@ _CLASSES = (
     NEDO_OT_cancel_job,
     NEDO_OT_import_result,
     NEDO_OT_clear_caches,
+    NEDO_OT_export_alembic,
+    NEDO_OT_export_usd,
 )
 
 

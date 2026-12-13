@@ -1425,14 +1425,35 @@ def _strip_soft_bone_weights_on_recess(
     world_scale: float = 1.0,
     lateral_local: Vector | None = None,
     up_local: Vector | None = None,
+    deform_bone_names: set[str] | None = None,
 ) -> int:
-    """Reassign soft-bone weights inside the recessed pocket onto the rigid anchor bone."""
+    """Reassign soft-bone weights inside the recessed pocket onto the rigid anchor bone.
+
+    Non-bone selection masks (e.g. ``NeDO_Sel_*`` from ``BOUNDS`` / ``CUSTOM`` regions)
+    are strictly excluded via ``deform_bone_names`` so selection weights are never
+    converted into spurious bone weights on the proxy collider.
+    """
+    if deform_bone_names is None:
+        inferred_bones: set[str] = set()
+        for mod in proxy_obj.modifiers:
+            if mod.type == "ARMATURE" and mod.object is not None and mod.object.type == "ARMATURE":
+                inferred_bones.update(
+                    b.name for b in mod.object.data.bones if getattr(b, "use_deform", True)
+                )
+        if inferred_bones:
+            deform_bone_names = inferred_bones
+
     strip_ids = {
         proxy_obj.vertex_groups[n].index
         for n in strip_bone_vgroups
-        if n and n in proxy_obj.vertex_groups and n != anchor_bone
+        if n
+        and n in proxy_obj.vertex_groups
+        and n != anchor_bone
+        and (deform_bone_names is None or n in deform_bone_names)
     }
     if not strip_ids or not anchor_bone:
+        return 0
+    if deform_bone_names is not None and anchor_bone not in deform_bone_names:
         return 0
     if anchor_bone not in proxy_obj.vertex_groups:
         proxy_obj.vertex_groups.new(name=anchor_bone)
@@ -1871,6 +1892,12 @@ def create_watertight_proxy(
                     else []
                 )
             )
+            deform_bone_names: set[str] = set()
+            for src_am in arm_mods:
+                if src_am.object is not None and src_am.object.type == "ARMATURE":
+                    deform_bone_names.update(
+                        b.name for b in src_am.object.data.bones if getattr(b, "use_deform", True)
+                    )
             for p_spec in strip_entries:
                 p_strip = p_spec.get("strip_bone_vgroups") or []
                 p_anchor = str(p_spec.get("anchor_bone", "") or "")
@@ -1897,6 +1924,7 @@ def create_watertight_proxy(
                     world_scale=world_scale,
                     lateral_local=recess_lateral,
                     up_local=up_local,
+                    deform_bone_names=deform_bone_names or None,
                 )
 
             for idx_am, src_am in enumerate(arm_mods):

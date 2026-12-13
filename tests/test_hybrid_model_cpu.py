@@ -179,8 +179,12 @@ class _PureTorchLearnedOptimizer(nn.Module):
 
 
 def test_no_warp_or_triton_imported_on_cpu():
-    assert "warp" not in sys.modules
-    assert "triton" not in sys.modules
+    # This checks the import itself, independent of prior explicit Warp CPU solves.
+    subprocess.run(
+        [sys.executable, "-c", "import sys, nedo_hybrid.hybrid_model, nedo_hybrid.hybrid_solver, "
+         "nedo_hybrid.runner; assert not {'warp', 'triton'}.intersection(sys.modules)"],
+        cwd=Path(__file__).resolve().parents[1], check=True,
+    )
 
 
 def test_hybrid_model_builder_layout_p0_5_p1_5_p2_3():

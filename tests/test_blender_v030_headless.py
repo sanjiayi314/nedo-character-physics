@@ -319,19 +319,17 @@ def _test_sliders_presets_mirror_and_env(
 
     print("[PASS] 2. Bounded kPa slider, preset<->kPa sync, and L<->R mirror sync verified")
 
-    # 4. nedo.check_local_env operator & probe_local_env diagnostics (P1-5 honest fallback reporting)
+    # 4. nedo.check_local_env operator & probe_local_env diagnostics (no silent mock fallback)
     ok_env, msg_env, info_env = gd_mod.probe_local_env(bpy.context)
     res_env = bpy.ops.nedo.check_local_env()
     assert settings.local_status_text, "local_status_text must be populated by nedo.check_local_env"
     assert info_env.get("python_resolved"), f"Expected resolved local python: {info_env}"
     if ok_env:
         assert "FINISHED" in res_env
-        if not info_env.get("full_gpu_nedo"):
-            assert "Preview/Mock Elastic Fallback" in msg_env, (
-                f"Expected explicit Preview/Mock Elastic Fallback message without NeDO Warp/.pt weights, got: {msg_env!r}"
-            )
+        assert info_env.get("full_gpu_nedo") is True
     else:
         assert "CANCELLED" in res_env
+        assert "Colab" in msg_env, f"Expected Colab Direct guidance when local CUDA/NeDO unavailable, got: {msg_env!r}"
     print(f"[PASS] 3. nedo.check_local_env verified (ok={ok_env}, msg={msg_env!r})")
 
 
@@ -502,7 +500,8 @@ def _test_showcase_character_local_solve_e2e(
         assert len(cfg["softs"]) == 2
         assert all(abs(float(s["young_modulus"]) - 6500.0) < 1e-1 for s in cfg["softs"])
 
-        # 7. Execute REAL `worker/local_runner.py` (NO `--mock-solve` flag!)
+        # 7a. Verify `worker/local_runner.py --device auto` WITHOUT `--mock-solve` fails fast
+        #     on non-CUDA / weights-missing hosts instead of silently returning fake mock output.
         repo_dir = gd_mod.resolve_nedo_repo_dir(bpy.context)
         assert repo_dir, "resolve_nedo_repo_dir() returned empty"
         runner_py = Path(repo_dir) / "worker" / "local_runner.py"
@@ -511,22 +510,53 @@ def _test_showcase_character_local_solve_e2e(
         local_py = gd_mod.resolve_local_python(bpy.context)
         assert local_py, "resolve_local_python() returned empty"
 
-        outbox_job_dir = work_dir / "outbox" / job_id
-        t0 = time.monotonic()
+        ok_local_gpu, _, _ = gd_mod.probe_local_env(bpy.context)
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUNBUFFERED"] = "1"
+        if not ok_local_gpu:
+            guard_outbox = work_dir / "outbox" / f"{job_id}_guard"
+            proc_guard = subprocess.run(
+                [
+                    local_py,
+                    str(runner_py),
+                    "--job-dir",
+                    str(inbox_job_dir),
+                    "--outbox-dir",
+                    str(guard_outbox),
+                    "--device",
+                    "auto",
+                ],
+                cwd=repo_dir,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                env=env,
+            )
+            assert proc_guard.returncode == 1, (
+                f"Expected fail-fast rc=1 without CUDA/NeDO weights, got {proc_guard.returncode}"
+            )
+            assert not (guard_outbox / "done.flag").exists()
+            guard_st = json.loads((guard_outbox / "status.json").read_text(encoding="utf-8"))
+            assert guard_st["state"] == "failed" and "Colab Direct" in guard_st["message"]
+
+        # 7b. Execute explicit `--mock-solve` (or real GPU when full local CUDA stack is installed)
+        outbox_job_dir = work_dir / "outbox" / job_id
+        t0 = time.monotonic()
+        run_cmd = [
+            local_py,
+            str(runner_py),
+            "--job-dir",
+            str(inbox_job_dir),
+            "--outbox-dir",
+            str(outbox_job_dir),
+            "--device",
+            "auto" if ok_local_gpu else "cpu",
+        ]
+        if not ok_local_gpu:
+            run_cmd.append("--mock-solve")
         proc = subprocess.run(
-            [
-                local_py,
-                str(runner_py),
-                "--job-dir",
-                str(inbox_job_dir),
-                "--outbox-dir",
-                str(outbox_job_dir),
-                "--device",
-                "auto",
-            ],
+            run_cmd,
             cwd=repo_dir,
             capture_output=True,
             text=True,

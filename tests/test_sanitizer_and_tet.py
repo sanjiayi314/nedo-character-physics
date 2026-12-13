@@ -909,3 +909,49 @@ def test_body_attachments_pseudonormal_on_convex_ridge():
     np.testing.assert_allclose(targets[1], tet_verts[1], atol=1e-5)
     # Interior pin pushed cleanly outside +X face to x = 0.2 + 0.0035
     np.testing.assert_allclose(targets[2], [0.2035, 0.10, 0.10], atol=1e-5)
+
+
+def test_build_soft_body_tets_recovers_from_wildmeshing_sliver_flake(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Auto backend retries/falls back cleanly if wildmeshing emits a single borderline sliver."""
+    cube_v, cube_f = _make_unit_cube_surface(origin=(0.0, 0.0, 0.0), size=0.2)
+    ref_tv, ref_tets = tetrahedralize_cage(cube_v, cube_f, edge_length_r=0.35, backend="numpy")
+
+    # Append a tiny 1.1-deg boundary sliver onto one cube face so wildmeshing trips strict_quality.
+    sliver_v = np.vstack((ref_tv, np.array([[0.10, 0.2015, 0.10]], dtype=np.float32)))
+    top_idx = [int(i) for i in range(len(ref_tv)) if abs(float(ref_tv[i, 1]) - 0.2) < 1e-5]
+    # Pick 3 non-collinear top-face vertices
+    a, b, c = top_idx[0], top_idx[1], top_idx[2]
+    sliver_t = np.vstack((ref_tets, np.array([[a, b, c, len(ref_tv)]], dtype=np.int64)))
+
+    flaky_wm = types.ModuleType("wildmeshing")
+    flaky_wm.tetrahedralize = lambda _v, _f, **_kw: (sliver_v.copy(), sliver_t.copy())  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "wildmeshing", flaky_wm)
+
+    body_v = np.array(
+        [[-0.5, -0.01, -0.5], [0.5, -0.01, -0.5], [0.5, -0.01, 0.5], [-0.5, -0.01, 0.5]],
+        dtype=np.float32,
+    )
+    body_f = np.array([[3, 2, 1], [3, 1, 0]], dtype=np.int64)
+    pin_mask = cube_v[:, 1] <= 1e-6
+    target_v = np.array([[0.10, 0.10, 0.10]], dtype=np.float32)
+    target_mask = np.array([True], dtype=bool)
+
+    with pytest.warns(RuntimeWarning, match="retrying with backend"):
+        res = build_soft_body_tets(
+            cube_v,
+            cube_f,
+            pin_mask,
+            body_v,
+            body_f,
+            target_v,
+            target_mask,
+            edge_length_r=0.35,
+            min_normal_offset=0.0035,
+            strict_quality=True,
+            backend="auto",
+        )
+    assert res.quality_stats["passed"] is True
+    assert res.quality_stats["sliver_count"] == 0
+    assert res.quality_stats["backend"] in {"scipy", "numpy"}

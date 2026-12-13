@@ -1,0 +1,490 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Optional material actuation, timed split seams and Y-up ground contact.
+
+All seam indices refer to *original* Blender vertices. Sanitation maps those to
+simulation vertices and bind() applies the current Morton permutation. Events
+are a function of job time, not mutable counters or edits to the topology.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import hashlib
+import json
+import math
+
+import numpy as np
+
+from .sanitizer import sanitize_cloth_mesh
+
+
+def _pairs(item, count):
+    raw = item.get("seam_pairs")
+    if raw is None or len(raw) == 0:
+        if int(item.get("seam_open_frame") or 0) > 0:
+            raise ValueError("seam_open_frame requires pre-split seam_pairs")
+        return np.empty((0, 2), dtype=np.int64)
+    pairs = np.asarray(raw)
+    if pairs.ndim != 2 or pairs.shape[1] != 2 or pairs.dtype.kind not in "ui":
+        raise ValueError("seam_pairs must be a list of integer vertex pairs")
+    if pairs.min() < 0 or pairs.max() >= count or len(np.unique(pairs)) != pairs.size:
+        raise ValueError("Seam vertices must be distinct, paired once, and in range")
+    return pairs.astype(np.int64, copy=False)
+
+
+def sanitize_garment(rest, faces, item):
+    """Never weld the two lips of a seam back into a continuous loop."""
+    pairs = _pairs(item, len(rest))
+    if not len(pairs):
+        return sanitize_cloth_mesh(rest, faces, on_non_manifold="split")
+    protected = np.zeros(len(rest), dtype=bool)
+    protected[pairs] = True
+    mesh = sanitize_cloth_mesh(rest, faces, protected_vertices=protected, on_non_manifold="raise")
+    mapped = mesh.sim_to_orig[pairs]
+    edges = np.concatenate([mesh.faces[:, [a, b]] for a, b in ((0, 1), (1, 2), (2, 0))])
+    unique, counts = np.unique(np.sort(edges, axis=1), axis=0, return_counts=True)
+    boundary = np.unique(unique[counts == 1])
+    if not np.isin(mapped, boundary).all():
+        raise ValueError("Each seam endpoint must be on a split boundary of the cloth mesh")
+    left, right = (np.isin(unique, side) for side in mapped.T)
+    if np.any(left.any(axis=1) & right.any(axis=1)):
+        raise ValueError("Faces still join both seam sides. Split the garment along the seam first.")
+    return mesh
+
+
+@dataclass(frozen=True)
+class _Ramp:
+    ratio: float
+    start: int
+    end: int
+
+    def at(self, time):
+        phase = min(1.0, max(0.0, (time - self.start) / (self.end - self.start)))
+        return 1.0 + (self.ratio - 1.0) * phase
+
+
+def _direction_matrix(dm_inv, corner_u):
+    """Return Dm^-1 (d d^T), with d the unit material gradient in the rest tangent basis."""
+    import torch
+
+    gradient = torch.bmm((corner_u[:, 1:] - corner_u[:, :1])[:, None], dm_inv)
+    norm = gradient.norm(dim=-1, keepdim=True)
+    if not torch.isfinite(norm).all() or (norm < 1e-8).any():
+        raise ValueError("Every actuated triangle needs a nonconstant, finite material coordinate")
+    unit = gradient / norm
+    return dm_inv @ (unit.transpose(1, 2) @ unit)
+
+
+def _stitch_filters(model, pairs, rings, short_tet_keys=None):
+    """Compute exclusion keys as if active endpoint pairs were welded.
+
+    Mesh connectivity, numbering, positions and masses stay unchanged. Only
+    the incidence calculation uses the shared representative. Copy its VT
+    keys to the other endpoint so queries from either side agree.
+    Optional short-tet keys are merged back in; they default to the model's own.
+    """
+    import torch
+    from .hybrid_model import _merge_short_tet_keys, contact_filter_keys
+
+    n, nf = len(model.rest), len(model.faces)
+    representatives = torch.arange(n, device=pairs.device)
+    representatives[pairs[:, 1]] = pairs[:, 0]
+    vt, ee = contact_filter_keys(
+        representatives[model.faces], representatives[model.edges], n, rings
+    )
+    partner = torch.full_like(representatives, -1)
+    partner[pairs[:, 0]] = pairs[:, 1]
+    mate = partner[vt // nf]
+    linked = mate >= 0
+    duplicate = mate[linked] * nf + vt[linked] % nf
+    vt = torch.cat((vt, duplicate)).sort().values
+    extra = short_tet_keys if short_tet_keys is not None else getattr(model, "_short_tet_keys", None)
+    return _merge_short_tet_keys(vt, ee, extra)
+
+
+def ground_project(proposed, free, level):
+    """Clip the proposed end of each free cloth trajectory *before* DAT.
+
+    The admissible half-space is convex. DAT may shorten this motion without
+    introducing a ground crossing. No post-step teleport can bypass self-contact.
+    """
+    import torch
+
+    projected = proposed.clone()
+    height = projected[:len(free), 1]
+    height.copy_(torch.where(free, height.clamp_min(level), height))
+    return projected
+
+
+def ground_friction(positions, inertial, current, mass, free, level, mu, dt, gravity, epsilon):
+    """Smoothed Coulomb dissipation and its gradient for a lagged normal load.
+
+    The free-flight displacement stopped by the plane measures the normal
+    impulse. Dividing by dt gives the lagged load. Smoothing uses a slip
+    *velocity* threshold converted to distance in the current substep.
+    """
+    import torch
+
+    n = len(free)
+    stop = (level - inertial[:n, 1] + gravity * dt * dt).clamp_min(0)
+    load = free * mass[:n] * (mu / (dt * dt)) * stop
+    delta = positions[:n] - current[:n]
+    slip = delta * delta.new_tensor([1., 0., 1.])
+    distance = slip.norm(dim=-1)
+    eps = max(epsilon * dt, 1e-12)
+    density = torch.where(distance < eps, 0.5 * distance.square() / eps, distance - 0.5 * eps)
+    gradient = slip * (load / distance.clamp_min(eps))[:, None]
+    return (load * density).sum(), gradient
+
+
+class _GroundDAT:
+    def __init__(self, dat, free, level):
+        self.dat, self.free, self.level = dat, free, level
+
+    def __getattr__(self, name):
+        if name == "dat" or (name.startswith("project") and name != "project"):
+            raise AttributeError(f"_GroundDAT does not wrap {name!r}")
+        return getattr(self.dat, name)
+
+    def project(self, snapshot, proposed, current, **kwargs):
+        return self.dat.project(snapshot, ground_project(proposed, self.free, self.level), current, **kwargs)
+
+
+def _ground_tol(level: float) -> float:
+    return max(1e-6, 8.0 * float(np.finfo(np.float32).eps) * abs(float(level)))
+
+
+def _apply_ground_kkt(gradient, candidate, free, level):
+    """Exact KKT complementarity for y >= level on the assembled total gradient.
+
+    Only free vertices touching the floor (y <= level + tol) may have downward
+    forces (dE/dy > 0) canceled by the upward floor reaction. Mid-air vertices
+    retain full internal elastic forces (preserving Newton's 3rd law).
+    """
+    import torch
+
+    y = candidate[:len(free), 1]
+    normal = gradient[:len(free), 1]
+    contact_tol = max(1e-5, _ground_tol(level))
+    on_floor = free & (y <= level + contact_tol)
+    normal.copy_(torch.where(on_floor, normal.clamp_max(0.0), normal))
+    return gradient
+
+
+def _reject_unwrapped_energy_attr(wrapper_name: str, name: str) -> None:
+    if name == "base" or (
+        name.startswith(("evaluate", "gradient", "value", "hessian"))
+        and name not in ("evaluate", "gradient")
+    ):
+        raise AttributeError(f"{wrapper_name} does not wrap {name!r}")
+
+
+class _GroundEnergy:
+    def __init__(self, base, model, free, level, mu, *, apply_kkt: bool = True):
+        self.base = base
+        self.apply_kkt = bool(apply_kkt)
+        physics = model.config
+        self.args = (model.vertex_mass, free, level, mu, physics.dt, physics.gravity, physics.friction_eps)
+
+    def __getattr__(self, name):
+        _reject_unwrapped_energy_attr("_GroundEnergy", name)
+        return getattr(self.base, name)
+
+    def evaluate(self, candidate, inertial, current, *args, **kwargs):
+        value, terms = self.base.evaluate(candidate, inertial, current, *args, **kwargs)
+        friction, _ = ground_friction(candidate, inertial, current, *self.args)
+        terms["ground_friction"] = friction
+        return value + friction, terms
+
+    def gradient(self, candidate, inertial, current, *args, **kwargs):
+        gradient = self.base.gradient(candidate, inertial, current, *args, **kwargs)
+        _, friction = ground_friction(candidate, inertial, current, *self.args)
+        gradient[:len(friction)] += friction
+        if self.apply_kkt:
+            _, free, level, _, _, _, _ = self.args
+            _apply_ground_kkt(gradient, candidate, free, level)
+        return gradient
+
+
+class _GroundComplementarity:
+    """Outermost KKT projection when closed seams wrap _GroundEnergy."""
+
+    def __init__(self, base, free, level):
+        self.base = base
+        self.free = free
+        self.level = float(level)
+
+    def __getattr__(self, name):
+        _reject_unwrapped_energy_attr("_GroundComplementarity", name)
+        return getattr(self.base, name)
+
+    def evaluate(self, candidate, inertial, current, *args, **kwargs):
+        return self.base.evaluate(candidate, inertial, current, *args, **kwargs)
+
+    def gradient(self, candidate, inertial, current, *args, **kwargs):
+        gradient = self.base.gradient(candidate, inertial, current, *args, **kwargs)
+        return _apply_ground_kkt(gradient, candidate, self.free, self.level)
+
+
+def _triangle_gap_lower_bound(points, face_sets, previous=None):
+    """Every linearly swept triangle lies inside the AABB of its six endpoints."""
+    import torch
+
+    def bounds(faces):
+        triangles = points[faces]
+        if previous is not None:
+            triangles = torch.cat((previous[faces], triangles), dim=1)
+        return triangles.amin(1), triangles.amax(1)
+
+    (lo_a, hi_a), (lo_b, hi_b) = (bounds(f) for f in face_sets)
+    if len(lo_a) == 0 or len(lo_b) == 0:
+        return points.new_full((), float("inf"))
+    # Bound temporary memory even for two high-resolution garments.
+    low = points.new_full((), float("inf"))
+    for start in range(0, len(lo_a), 262144 // len(lo_b) or 1):
+        sl = slice(start, start + max(1, 262144 // len(lo_b)))
+        sep = torch.maximum(lo_a[sl, None] - hi_b, lo_b - hi_a[sl, None])
+        low = torch.minimum(low, sep.clamp_min_(0).square_().sum(2).amin())
+    return low.sqrt()
+
+
+class ClothControls:
+    """Bind once per solver epoch, then call before_step for every animation substep."""
+
+    def __init__(self, config, cloths):
+        cfg = config.get("solver") or {}
+        self.ground = bool(cfg.get("ground_enabled", False))
+        self.z = float(cfg.get("ground_z", 0.0))
+        self.mu = float(cfg.get("ground_friction", 0.6))
+        self.stiffness = float(cfg.get("stitch_stiffness", 1000.0))
+        self.measure = bool(cfg.get("measure_cloth_gap", False))
+        if self.measure and len(cloths) != 2:
+            raise ValueError("measure_cloth_gap requires exactly two garments")
+        if self.ground and (not cloths or not math.isfinite(self.z) or not math.isfinite(self.mu) or self.mu < 0):
+            raise ValueError("Ground requires cloth, a finite height and nonnegative finite friction")
+        self._min_gap = None
+        self._min_gap_bound = None
+        self._previous = None
+        self._samples = 0
+        self._garments = [cloth.vert_slice for cloth in cloths]
+        if self.measure:
+            self._local_faces = [c.sanitize.faces for c in cloths]
+        self._ramps = []
+        self._groups = []
+        digest = hashlib.sha256()
+        for item, cloth in zip(config.get("cloths") or [], cloths, strict=True):
+            mesh = cloth.sanitize
+            n = len(mesh.sim_to_orig)
+            ratio = float(item.get("shrink_ratio", 1.0))
+            if not 0 < ratio <= 1:
+                raise ValueError("Cloth shrink_ratio must be in (0, 1]")
+            if ratio < 1:
+                ramp = _Ramp(ratio, int(item.get("shrink_start_frame", 0)), int(item["shrink_end_frame"]))
+                if ramp.end <= ramp.start:
+                    raise ValueError("shrink_end_frame must be later than shrink_start_frame")
+                u = np.asarray(cloth.material_u, dtype=np.float32)
+                if u.shape != (n,) or not np.isfinite(u).all():
+                    raise ValueError(f"cloth_{cloth.index}_u must be finite with shape ({n},)")
+                self._ramps.append((cloth.vert_slice, u[mesh.orig_to_sim], ramp))
+                digest.update(u.tobytes())
+            pairs = _pairs(item, n)
+            if len(pairs):
+                opening = item.get("seam_open_frame")
+                opening = None if opening is None or int(opening) < 0 else int(opening)
+                self._groups.append((mesh.sim_to_orig[pairs] + cloth.vert_slice.start, opening))
+            if len(pairs) or ratio < 1:
+                digest.update(json.dumps(item, sort_keys=True, allow_nan=False).encode())
+                digest.update(mesh.faces.tobytes())
+                digest.update(mesh.vertices.tobytes())
+        if self._groups and (self.stiffness <= 0 or not math.isfinite(self.stiffness)):
+            raise ValueError("stitch_stiffness must be finite and positive")
+        self.active = bool(self._ramps or self._groups or self.ground or self.measure)
+        self.metadata = {}
+        if self.active:
+            digest.update(json.dumps([self.ground, self.z, self.mu, self.stiffness, self.measure]).encode())
+            self.metadata["cloth_controls_sha256"] = digest.hexdigest()
+
+    def initial_contact_faces(self, positions, faces, inv_perm):
+        """Classify exactly coincident, sewn endpoints as adjacent at preflight.
+
+        This is a separate index view only for the intersection test. Neither
+        actual faces nor any coordinate may change as part of this check.
+        """
+        if not self._groups:
+            return faces
+        import torch
+
+        representatives = torch.arange(len(positions), device=positions.device)
+        for pairs, opening in self._groups:
+            if opening == 0:
+                continue
+            ids = inv_perm[torch.as_tensor(pairs, dtype=torch.long, device=inv_perm.device)]
+            a, b = ids.T
+            same = (positions[a] == positions[b]).all(dim=1)
+            representatives[b[same]] = a[same]
+        return representatives[faces]
+
+    def bind(self, solver, inv_perm, *, positions=None, check_initial_ground=False):
+        """Rebuild from the unactuated rest state after construction or pin release."""
+        if not self.active:
+            return
+        import torch
+
+        self._solver = solver
+        model = solver.model
+        self._indices = [inv_perm[sl] for sl in self._garments]
+        if self.measure:
+            self._faces = [
+                ids[torch.as_tensor(faces, dtype=torch.long, device=ids.device)]
+                for ids, faces in zip(self._indices, self._local_faces)
+            ]
+            self._previous = None
+        nc = sum(len(ids) for ids in self._indices)
+        self._materials = []
+        for sl, u, ramp in self._ramps:
+            coords = model.rest.new_zeros(len(model.rest))
+            ids = inv_perm[sl]
+            coords[ids] = torch.as_tensor(u, device=ids.device)
+            mask = torch.zeros(len(model.rest), device=ids.device, dtype=torch.bool)
+            mask[ids] = True
+            rows = mask[model.faces[:, 0]].nonzero().flatten()
+            dm_inv = model.dm_inverse[rows].clone()
+            direction = _direction_matrix(dm_inv, coords[model.faces[rows]])
+            self._materials.append((rows, dm_inv, direction, ramp))
+        self._update_metrics(0.0)
+
+        self._ground_state = None
+        if self.ground:
+            if solver.dat is None:
+                raise ValueError("Ground contact requires DAT")
+            # The optional plane uses the ordinary step path, including during
+            # preroll. Never dispatch a captured kernel without the constraint.
+            solver.config = replace(solver.config, cuda_graph=False)
+            solver.iteration_graph = None
+            level = self.z + model.config.cloth_contact_radius
+            free = ~model.pinned[:nc]
+            self._ground_state = (free, level, nc)
+            if positions is not None or check_initial_ground:
+                self.validate_ground_positions(model.rest if positions is None else positions)
+            solver.dat = _GroundDAT(solver.dat, free, level)
+            solver.energy = _GroundEnergy(solver.energy, model, free, level, self.mu, apply_kkt=True)
+        self._base = solver.energy
+        self._closed = ()
+        self._ordered_groups = [
+            (inv_perm[torch.as_tensor(pairs, dtype=torch.long, device=inv_perm.device)], opening)
+            for pairs, opening in self._groups
+        ]
+        self._sync_seams(None, 0)
+
+    def validate_ground_positions(self, positions, *, label: str = "starts") -> None:
+        """Fail fast if any free cloth vertex lies below the ground contact level."""
+        if not self.ground or self._ground_state is None:
+            return
+        free, level, nc = self._ground_state
+        tol = _ground_tol(level)
+        if free.any() and bool((positions[:nc][free, 1] < level - tol).any()):
+            min_y = float(positions[:nc][free, 1].min().item())
+            raise ValueError(
+                f"A free cloth vertex {label} below the ground contact level {level:.6g} "
+                f"(min_y={min_y:.6g}, ground_z + cloth_contact_radius). Raise the garment or lower ground_z."
+            )
+
+    def _sync_seams(self, state, frame):
+        import torch
+
+        closed = tuple(i for i, (_, when) in enumerate(self._ordered_groups) if when is None or frame < when)
+        if closed == self._closed:
+            return
+        solver = self._solver
+        model = solver.model
+        # SurfaceDetector remaps and caches its own filters. Reconstruct the
+        # detector, rather than just replacing keys on the original model.
+        if isinstance(self._base, _GroundEnergy):
+            self._base.apply_kkt = not bool(closed)
+        solver.energy = self._base
+        solver.iteration_graph = None
+        if state is not None:
+            state.collision_snapshot = None
+        if closed:
+            pairs = torch.cat([self._ordered_groups[i][0] for i in closed])
+            extra = getattr(solver, "short_tet_keys", None)
+            if extra is None:
+                extra = getattr(getattr(solver, "domain_info", None), "short_tet_keys", None)
+            if extra is None:
+                extra = getattr(model, "_short_tet_keys", None)
+            vt, ee = _stitch_filters(model, pairs, solver.config.filter_rings, short_tet_keys=extra)
+            model = replace(model, vertex_triangle_filter=vt, edge_edge_filter=ee)
+            # NeDO's stitch is point-to-edge. An endpoint ratio of zero and a
+            # repeated second index implement a vertex pair exactly.
+            indices = pairs[:, [0, 1, 1]].contiguous()
+            solver.attach_stitch_energy(
+                indices, model.rest.new_zeros(len(indices)), self.stiffness, indices.new_empty(0), 0.0
+            )
+            if getattr(self, "_ground_state", None) is not None:
+                free, level, _ = self._ground_state
+                solver.energy = _GroundComplementarity(solver.energy, free, level)
+        solver.detector = type(solver.detector)(model, solver.config)
+        self._closed = closed
+
+    def _update_metrics(self, time):
+        for rows, initial, direction, ramp in self._materials:
+            # Dm' = (I + (s-1) d d^T) Dm. Update the inverse IN PLACE:
+            # Warp keeps its original device pointer for the whole solve.
+            # This does not change the actual masses or stretch stiffness.
+            value = initial + direction * (1.0 / ramp.at(time) - 1.0)
+            self._solver.model.dm_inverse.index_copy_(0, rows, value)
+
+    def before_step(self, state, f, alpha):
+        if self.active:
+            if self.measure:
+                self._previous = state.positions.detach().clone()
+            self._sync_seams(state, f)
+            self._update_metrics(f - 1.0 + alpha)
+
+    def after_step(self, state):
+        if self.measure:
+            import torch
+
+            a, b = (state.positions[ids, 1] for ids in self._indices)
+            gap = torch.maximum(a.amin() - b.amax(), b.amin() - a.amax())
+            self._min_gap = gap if self._min_gap is None else torch.minimum(self._min_gap, gap)
+            # Extremal vertices need not share an azimuth. If projections overlap,
+            # use the actual triangles' boxes to retain a conservative 3D bound.
+            bound = _triangle_gap_lower_bound(state.positions, self._faces, self._previous)
+            self._min_gap_bound = (bound if self._min_gap_bound is None
+                                   else torch.minimum(self._min_gap_bound, bound))
+            self._samples += 1
+
+    def checkpoint(self):
+        if not self.measure:
+            return {}
+        return {"cloth_gap_samples": self._samples,
+                "cloth_gap_bound_m": None if self._min_gap_bound is None else float(self._min_gap_bound.item()),
+                "cloth_gap_min_m": None if self._min_gap is None else float(self._min_gap.item())}
+
+    def restore(self, metadata, resume_frame, substeps):
+        """Restore diagnostic reductions. Seam state and metrics derive from absolute time."""
+        if not self.measure:
+            return
+        count = max(0, resume_frame - 1) * substeps
+        value = metadata.get("cloth_gap_min_m")
+        bound = metadata.get("cloth_gap_bound_m")
+        if (metadata.get("cloth_gap_samples") != count or
+                (count and (bound is None or not math.isfinite(bound) or bound < 0)) or
+                (count and (value is None or not math.isfinite(value))) or
+                (not count and value is not None)):
+            raise ValueError("Incomplete or invalid intercloth gap checkpoint")
+        self._samples = count
+        self._min_gap = self._solver.model.rest.new_tensor(value) if count else None
+        self._min_gap_bound = self._solver.model.rest.new_tensor(bound) if count else None
+
+    def metrics(self):
+        result = {}
+        if self.ground:
+            result.update(ground_z=self.z, ground_friction=self.mu, ground_cuda_graph=False)
+        if self.measure:
+            result["intercloth_gap_samples"] = self._samples
+            result["min_intercloth_gap_bound_m"] = (
+                None if self._min_gap_bound is None else float(self._min_gap_bound.item()))
+            result["min_intercloth_y_gap_m"] = None if self._min_gap is None else float(self._min_gap.item())
+        return result

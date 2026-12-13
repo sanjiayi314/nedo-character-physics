@@ -1752,6 +1752,75 @@ def evaluate_attachment_targets(
     return np.ascontiguousarray(base + shift, dtype=np.float32)
 
 
+def _try_polish_interior_slivers(
+    tet_verts: np.ndarray,
+    tets: np.ndarray,
+    tet_pin_mask: np.ndarray,
+    *,
+    min_dihedral_deg: float,
+    max_radius_edge: float,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    """Apply boundary- & pin-preserving interior smoothing and 2-3/3-2 flips to cure slivers."""
+    qa0 = check_tet_quality(
+        tet_verts, tets, min_dihedral_deg=min_dihedral_deg, max_radius_edge=max_radius_edge
+    )
+    if qa0["passed"] and qa0["sliver_count"] == 0 and qa0["min_volume"] > 0.0:
+        return tet_verts, tets, qa0
+    if min_dihedral_deg > 15.0:
+        return tet_verts, tets, qa0
+
+    movable_hint = ~np.asarray(tet_pin_mask, dtype=bool)
+    v_work = np.asarray(tet_verts, dtype=np.float64)
+    t_work = np.asarray(tets, dtype=np.int64)
+    tgt_dih = max(float(min_dihedral_deg) + 1.0, 4.0)
+    tgt_re = min(float(max_radius_edge), 14.5)
+
+    try:
+        v_work = _smooth_interior_slivers(
+            v_work,
+            t_work,
+            movable_hint,
+            target_dihedral_deg=tgt_dih,
+            max_radius_edge=tgt_re,
+        )
+        qa_mid = check_tet_quality(
+            v_work.astype(np.float32),
+            t_work,
+            min_dihedral_deg=min_dihedral_deg,
+            max_radius_edge=max_radius_edge,
+        )
+        if qa_mid["sliver_count"] > 0:
+            t_work = _flip_interior_slivers(
+                v_work,
+                t_work,
+                sliver_dihedral_deg=max(float(min_dihedral_deg) + 0.5, 2.5),
+                max_radius_edge=tgt_re,
+            )
+            v_work = _smooth_interior_slivers(
+                v_work,
+                t_work,
+                movable_hint,
+                target_dihedral_deg=tgt_dih,
+                max_radius_edge=tgt_re,
+            )
+        v_cand = np.ascontiguousarray(v_work, dtype=np.float32)
+        t_cand = np.ascontiguousarray(ensure_positive_tet_volumes(v_cand, t_work), dtype=np.int64)
+        qa_new = check_tet_quality(
+            v_cand, t_cand, min_dihedral_deg=min_dihedral_deg, max_radius_edge=max_radius_edge
+        )
+        if qa_new["min_volume"] > 0.0 and (
+            qa_new["sliver_count"] < qa0["sliver_count"]
+            or (
+                qa_new["sliver_count"] == qa0["sliver_count"]
+                and qa_new["min_dihedral_deg"] > qa0["min_dihedral_deg"] + 1e-4
+            )
+        ):
+            return v_cand, t_cand, qa_new
+    except Exception:
+        pass
+    return tet_verts, tets, qa0
+
+
 def build_soft_body_tets(
     cage_verts: np.ndarray,
     cage_faces: np.ndarray,
@@ -1783,102 +1852,183 @@ def build_soft_body_tets(
     if pin_match_tol < 0.0 or not np.isfinite(pin_match_tol):
         raise ValueError(f"pin_match_tol must be finite and >= 0, got {pin_match_tol}")
 
-    tet_verts, tets, used_backend = _tetrahedralize_cage_with_backend(
-        cage_v, cage_faces, edge_length_r=edge_length_r, backend=backend
-    )
-    boundary_faces = extract_tet_boundary_faces(tets)
-
-    # Transfer cage pin_mask onto generated tet vertices (handles remeshed tet verts too).
-    tet_pin_mask = np.zeros(len(tet_verts), dtype=bool)
-    pinned_cage_pts = cage_v[cage_pin]
-    if len(pinned_cage_pts) > 0:
-        tol2 = float(pin_match_tol) ** 2
-        tv64 = tet_verts.astype(np.float64)
-        chunk = max(1, 65536 // max(len(pinned_cage_pts), 1))
-        for start in range(0, len(tv64), chunk):
-            sub = tv64[start : start + chunk]
-            diff = sub[:, None, :] - pinned_cage_pts[None, :, :]
-            d2 = np.einsum("ijk,ijk->ij", diff, diff)
-            tet_pin_mask[start : start + chunk] = d2.min(axis=1) <= tol2
-
-        # Also catch remeshed boundary vertices lying on all-pinned cage triangles.
-        cage_f = np.asarray(cage_faces, dtype=np.int64)
-        pinned_face_mask = np.all(cage_pin[cage_f], axis=1)
-        if np.any(pinned_face_mask) and len(boundary_faces) > 0:
-            pinned_cage_faces = cage_f[pinned_face_mask]
-            b_vert_ids = np.unique(boundary_faces.ravel())
-            unpinned_b = b_vert_ids[~tet_pin_mask[b_vert_ids]]
-            if len(unpinned_b) > 0:
-                _, _, _, dists = _query_closest_mesh_numpy(
-                    tv64[unpinned_b], cage_v, pinned_cage_faces
-                )
-                tet_pin_mask[unpinned_b[dists <= float(pin_match_tol)]] = True
-
-    if bool(cage_pin.any()) and not bool(tet_pin_mask.any()):
-        raise ValueError(
-            f"cage_pin_mask has {int(cage_pin.sum())} pinned cage vertices, but 0 generated "
-            f"tet vertices matched within pin_match_tol={pin_match_tol:g} m. Increase "
-            "pin_match_tol or verify the cage pin vertex group."
+    def _run_attempt(
+        req_backend: str, req_edge_r: float
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        dict[str, Any],
+        str,
+    ]:
+        tv, t_idx, u_backend = _tetrahedralize_cage_with_backend(
+            cage_v, cage_faces, edge_length_r=req_edge_r, backend=req_backend
         )
+        b_faces = extract_tet_boundary_faces(t_idx)
 
-    att_body_ids, att_bary, att_offsets = compute_body_attachments(
-        tet_verts,
-        tet_pin_mask,
-        body_verts,
-        body_faces,
-        min_normal_offset=min_normal_offset,
-    )
+        # Transfer cage pin_mask onto generated tet vertices (handles remeshed tet verts too).
+        t_pin = np.zeros(len(tv), dtype=bool)
+        pinned_cage_pts = cage_v[cage_pin]
+        if len(pinned_cage_pts) > 0:
+            tol2 = float(pin_match_tol) ** 2
+            tv64 = tv.astype(np.float64)
+            chunk = max(1, 65536 // max(len(pinned_cage_pts), 1))
+            for start in range(0, len(tv64), chunk):
+                sub = tv64[start : start + chunk]
+                diff = sub[:, None, :] - pinned_cage_pts[None, :, :]
+                d2 = np.einsum("ijk,ijk->ij", diff, diff)
+                t_pin[start : start + chunk] = d2.min(axis=1) <= tol2
 
-    # P1: Align rest pinned tet vertices with P0-3 clamped frame-0 attachment targets
-    # BEFORE barycentric skinning so frame-0 starts with zero rest-pin jump.
-    max_pin_jump = 0.0
-    if bool(tet_pin_mask.any()):
-        targets0 = evaluate_attachment_targets(
-            body_verts, att_body_ids, att_bary, att_offsets
-        )
-        jumps = np.linalg.norm(
-            targets0.astype(np.float64) - tet_verts[tet_pin_mask].astype(np.float64),
-            axis=1,
-        )
-        max_pin_jump = float(jumps.max())
-        if max_pin_jump > float(max_pin_snap):
+            # Also catch remeshed boundary vertices lying on all-pinned cage triangles.
+            cage_f = np.asarray(cage_faces, dtype=np.int64)
+            pinned_face_mask = np.all(cage_pin[cage_f], axis=1)
+            if np.any(pinned_face_mask) and len(b_faces) > 0:
+                pinned_cage_faces = cage_f[pinned_face_mask]
+                b_vert_ids = np.unique(b_faces.ravel())
+                unpinned_b = b_vert_ids[~t_pin[b_vert_ids]]
+                if len(unpinned_b) > 0:
+                    _, _, _, dists = _query_closest_mesh_numpy(
+                        tv64[unpinned_b], cage_v, pinned_cage_faces
+                    )
+                    t_pin[unpinned_b[dists <= float(pin_match_tol)]] = True
+
+        if bool(cage_pin.any()) and not bool(t_pin.any()):
             raise ValueError(
-                f"P0-3 pin clearance snap exceeds max_pin_snap={max_pin_snap * 1000:.2f} mm "
-                f"(max jump={max_pin_jump * 1000:.2f} mm across {int(tet_pin_mask.sum())} "
-                f"pinned tet vertices). Recess the proxy collider behind the entire soft-body "
-                f"cage footprint so pinned cage vertices sit >= {min_normal_offset * 1000:.2f} mm "
-                "outside the collider at rest."
+                f"cage_pin_mask has {int(cage_pin.sum())} pinned cage vertices, but 0 generated "
+                f"tet vertices matched within pin_match_tol={pin_match_tol:g} m. Increase "
+                "pin_match_tol or verify the cage pin vertex group."
             )
-        if max_pin_jump > 1e-7:
-            snapped = tet_verts.copy()
-            snapped[tet_pin_mask] = targets0.astype(np.float32)
-            snapped_f64 = snapped.astype(np.float64)
-            used_verts = snapped_f64[np.unique(tets.ravel())]
-            diag = float(np.linalg.norm(used_verts.max(axis=0) - used_verts.min(axis=0)))
-            vol_floor = max(float(np.finfo(np.float32).tiny), 1e-12 * (diag**3))
-            post_vols = _signed_tet_volumes(snapped_f64, tets)
-            invalid_mask = ~(np.isfinite(post_vols) & (post_vols > vol_floor))
-            if np.any(invalid_mask):
-                inverted = int(invalid_mask.sum())
+
+        a_ids, a_bary, a_off = compute_body_attachments(
+            tv,
+            t_pin,
+            body_verts,
+            body_faces,
+            min_normal_offset=min_normal_offset,
+        )
+
+        # P1: Align rest pinned tet vertices with P0-3 clamped frame-0 attachment targets
+        # BEFORE barycentric skinning so frame-0 starts with zero rest-pin jump.
+        max_jump = 0.0
+        if bool(t_pin.any()):
+            targets0 = evaluate_attachment_targets(body_verts, a_ids, a_bary, a_off)
+            jumps = np.linalg.norm(
+                targets0.astype(np.float64) - tv[t_pin].astype(np.float64),
+                axis=1,
+            )
+            max_jump = float(jumps.max())
+            if max_jump > float(max_pin_snap):
                 raise ValueError(
-                    f"P0-3 pin clearance snap inverts {inverted} tetrahedra "
-                    f"(max jump={max_pin_jump * 1000:.2f} mm, min volume={float(post_vols.min()):.3e}); "
-                    "thicken the cage near pins or recess the proxy collider further."
+                    f"P0-3 pin clearance snap exceeds max_pin_snap={max_pin_snap * 1000:.2f} mm "
+                    f"(max jump={max_jump * 1000:.2f} mm across {int(t_pin.sum())} "
+                    f"pinned tet vertices). Recess the proxy collider behind the entire soft-body "
+                    f"cage footprint so pinned cage vertices sit >= {min_normal_offset * 1000:.2f} mm "
+                    "outside the collider at rest."
                 )
-            tet_verts = snapped
+            if max_jump > 1e-7:
+                snapped = tv.copy()
+                snapped[t_pin] = targets0.astype(np.float32)
+                snapped_f64 = snapped.astype(np.float64)
+                used_verts = snapped_f64[np.unique(t_idx.ravel())]
+                diag = float(np.linalg.norm(used_verts.max(axis=0) - used_verts.min(axis=0)))
+                vol_floor = max(float(np.finfo(np.float32).tiny), 1e-12 * (diag**3))
+                post_vols = _signed_tet_volumes(snapped_f64, t_idx)
+                invalid_mask = ~(np.isfinite(post_vols) & (post_vols > vol_floor))
+                if np.any(invalid_mask):
+                    inverted = int(invalid_mask.sum())
+                    raise ValueError(
+                        f"P0-3 pin clearance snap inverts {inverted} tetrahedra "
+                        f"(max jump={max_jump * 1000:.2f} mm, min volume={float(post_vols.min()):.3e}); "
+                        "thicken the cage near pins or recess the proxy collider further."
+                    )
+                tv = snapped
 
-    quality_stats = check_tet_quality(
-        tet_verts, tets, min_dihedral_deg=min_dihedral_deg, max_radius_edge=max_radius_edge
-    )
-    quality_stats["num_pinned"] = int(tet_pin_mask.sum())
-    quality_stats["max_pin_jump_mm"] = float(max_pin_jump * 1000.0)
-    quality_stats["backend"] = used_backend
+        tv, t_idx, qa = _try_polish_interior_slivers(
+            tv,
+            t_idx,
+            t_pin,
+            min_dihedral_deg=min_dihedral_deg,
+            max_radius_edge=max_radius_edge,
+        )
+        qa["num_pinned"] = int(t_pin.sum())
+        qa["max_pin_jump_mm"] = float(max_jump * 1000.0)
+        qa["backend"] = u_backend
+        return tv, t_idx, b_faces, t_pin, a_ids, a_bary, a_off, qa, u_backend
 
-    if strict_quality and (
-        not quality_stats["passed"]
-        or quality_stats["sliver_count"] > 0
-        or quality_stats["min_volume"] <= 0.0
+    (
+        tet_verts,
+        tets,
+        boundary_faces,
+        tet_pin_mask,
+        att_body_ids,
+        att_bary,
+        att_offsets,
+        quality_stats,
+        used_backend,
+    ) = _run_attempt(backend, float(edge_length_r))
+
+    def _qa_failed(qa: dict[str, Any]) -> bool:
+        return (
+            not qa["passed"]
+            or qa["sliver_count"] > 0
+            or qa["min_volume"] <= 0.0
+        )
+
+    # Remeshing backends (e.g. multi-threaded fTetWild/wildmeshing) can occasionally emit
+    # 1-2 borderline corner slivers (<2 deg). Under backend="auto" with strict_quality=True,
+    # automatically retry with a slightly finer edge length and then deterministic scipy
+    # Delaunay before aborting the job.
+    if (
+        strict_quality
+        and _qa_failed(quality_stats)
+        and backend == "auto"
+        and used_backend in {"wildmeshing", "pytetwild"}
+        and min_dihedral_deg <= 15.0
     ):
+        retry_plan = [
+            (used_backend, float(edge_length_r) * 0.80),
+            ("scipy", float(edge_length_r)),
+        ]
+        for retry_backend, retry_r in retry_plan:
+            warnings.warn(
+                f"Tetrahedralizer backend {used_backend!r} left "
+                f"sliver_count={quality_stats['sliver_count']} "
+                f"(min_dihedral_deg={quality_stats['min_dihedral_deg']:.3f}); "
+                f"retrying with backend={retry_backend!r}, edge_length_r={retry_r:.4g}.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            try:
+                cand = _run_attempt(retry_backend, retry_r)
+            except Exception:
+                continue
+            cand_qa = cand[7]
+            if not _qa_failed(cand_qa) or (
+                cand_qa["sliver_count"] < quality_stats["sliver_count"]
+                or (
+                    cand_qa["sliver_count"] == quality_stats["sliver_count"]
+                    and cand_qa["min_dihedral_deg"] > quality_stats["min_dihedral_deg"]
+                )
+            ):
+                (
+                    tet_verts,
+                    tets,
+                    boundary_faces,
+                    tet_pin_mask,
+                    att_body_ids,
+                    att_bary,
+                    att_offsets,
+                    quality_stats,
+                    used_backend,
+                ) = cand
+            if not _qa_failed(quality_stats):
+                break
+
+    if strict_quality and _qa_failed(quality_stats):
         raise ValueError(
             f"Tetrahedral mesh failed quality gate (backend={used_backend}): "
             f"sliver_count={quality_stats['sliver_count']}, "

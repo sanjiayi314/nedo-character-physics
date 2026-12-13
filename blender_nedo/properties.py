@@ -346,6 +346,10 @@ def _items_cloth_preset(self, context):
     return get_enum_items("cloth_preset", context)
 
 
+def _items_pin_mode(self, context):
+    return get_enum_items("pin_mode", context)
+
+
 def _items_normalization_mode(self, context):
     return get_enum_items("normalization_mode", context)
 
@@ -442,7 +446,7 @@ class NedoAddonPreferences(bpy.types.AddonPreferences):
     local_python_path: StringProperty(
         name="Local Python",
         description=(
-            "Optional path to a local Python executable with PyTorch installed for Local GPU/CPU mode. "
+            "Optional path to a local Python executable with NVIDIA CUDA PyTorch + NeDO installed. "
             "Leave blank to auto-detect."
         ),
         subtype="FILE_PATH",
@@ -451,7 +455,7 @@ class NedoAddonPreferences(bpy.types.AddonPreferences):
 
     local_device: EnumProperty(
         name="Compute Device",
-        description="Compute device preference for Local GPU / CPU solve mode",
+        description="Compute device setting for Local NVIDIA CUDA solve mode (real physics requires CUDA)",
         items=_items_local_device,
         default=0,  # AUTO
     )
@@ -490,7 +494,7 @@ class NedoAddonPreferences(bpy.types.AddonPreferences):
 
 
 class NedoClothItem(bpy.types.PropertyGroup):
-    """Per-garment cloth settings. Friction is global only (per P1-5)."""
+    """Per-garment cloth settings (contact friction is configured globally)."""
 
     obj: PointerProperty(
         name="Cloth Object",
@@ -518,10 +522,11 @@ class NedoClothItem(bpy.types.PropertyGroup):
 
     stretch_scale: FloatProperty(
         name="Stretch Scale",
-        description="Per-garment membrane stretch stiffness multiplier applied after true-area mass",
+        description="Per-garment membrane stretch stiffness multiplier applied after true-area mass (use 150-500 for inextensible woven ribbons/straps)",
         default=1.0,
         min=0.05,
-        max=20.0,
+        soft_max=20.0,
+        max=1000.0,
         precision=3,
     )
 
@@ -539,6 +544,25 @@ class NedoClothItem(bpy.types.PropertyGroup):
         description="Optional vertex group on cloth object whose vertices follow animation",
         default="",
     )
+
+    pin_release_frame: IntProperty(
+        name="Pin Release Frame",
+        description=(
+            "1-based Blender frame at which this garment's Pin vertices are released to fall freely "
+            "(-1 = keep pinned for the entire solve)"
+        ),
+        default=-1,
+        min=-1,
+    )
+
+
+    shrink_ratio: FloatProperty(name="Final length ratio", default=1.0, min=0.01, max=1.0)
+    shrink_start_frame: IntProperty(name="Contraction start", default=1)
+    shrink_end_frame: IntProperty(name="Contraction end", default=37)
+    shrink_group: StringProperty(name="Material U group", default="")
+    seam_group_a: StringProperty(name="Seam A group", default="")
+    seam_group_b: StringProperty(name="Seam B group", default="")
+    seam_open_frame: IntProperty(name="Open seam (-1 keeps closed)", default=-1, min=-1)
 
 
 class NedoSoftItem(bpy.types.PropertyGroup):
@@ -936,7 +960,7 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
 
     pre_roll_seconds: FloatProperty(
         name="Pre-Roll (s)",
-        description="Static gravity settle duration at frame 0 before animation begins (P0-7)",
+        description="Static gravity settle duration at frame 0 before animation begins",
         default=0.6,
         min=0.0,
         max=5.0,
@@ -945,15 +969,34 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
 
     iterations: IntProperty(
         name="Iterations",
-        description="NeDO neural optimizer iterations per substep (P0-2 requires >= 30 with DAT)",
+        description="NeDO neural optimizer iterations per substep (requires >= 30 with DAT contact)",
         default=30,
         min=30,
         max=200,
     )
 
+    sparse_target_transfer: BoolProperty(name="Sparse transfer (same computer)", default=False)
+    fixed_baseline: BoolProperty(name="Reuse fixed mesh baseline", default=False)
+    fixed_baseline_path: StringProperty(
+        name="Previous fixed_baseline.zip", subtype="FILE_PATH", default="",
+        description="Leave blank on the first run. Select a previous fixed_baseline.zip for a new GPU worker",
+    )
+    cage_diagnostics: BoolProperty(name="Per-cage diagnostic guard", default=False)
+    relative_damping: BoolProperty(name="Rigid-frame soft damping", default=False)
+    short_tet_contact_filter: BoolProperty(
+        name="Filter short tet diagonals",
+        default=False,
+        description="Exclude sub-radius interior tet diagonals on the same soft cage from self-contact",
+    )
+    pin_mode: EnumProperty(name="Dynamic attachments", default=0, items=_items_pin_mode)
+    stitch_stiffness: FloatProperty(name="Stitch stiffness", default=1000.0, min=0.0)
+    ground_enabled: BoolProperty(name="Ground contact", default=False)
+    ground_z: FloatProperty(name="Ground Z", default=0.0, subtype="DISTANCE")
+    ground_friction: FloatProperty(name="Ground friction", default=0.6, min=0.0)
+
     normalization_mode: EnumProperty(
         name="Optimizer Mode",
-        description="Per-domain normalization avoids cloth gradients being drowned by soft-body mass (P0-4)",
+        description="Per-domain normalization avoids cloth gradients being drowned by soft-body mass",
         items=_items_normalization_mode,
         default=0,  # DUAL_DOMAIN
     )

@@ -136,6 +136,93 @@ _GLUTE_EXACT_TOKENS: frozenset[str] = frozenset(
 )
 _GLUTE_CJK_KEYWORDS = ("尻", "臀")
 
+_ABDOMEN_EXACT_TOKENS: frozenset[str] = frozenset(
+    {
+        "abdomen",
+        "belly",
+        "stomach",
+        "tummy",
+        "midriff",
+        "hara",
+        "onaka",
+    }
+)
+_ABDOMEN_CJK_KEYWORDS = ("腹", "肚", "胃")
+
+_THIGH_EXACT_TOKENS: frozenset[str] = frozenset(
+    {
+        "thigh",
+        "thighs",
+        "upleg",
+        "upperleg",
+        "femur",
+        "quad",
+        "quads",
+        "hamstring",
+        "futomomo",
+    }
+)
+_THIGH_EXCLUDE_TOKENS: frozenset[str] = frozenset(
+    {
+        "calf",
+        "shin",
+        "knee",
+        "ankle",
+        "foot",
+        "feet",
+        "toe",
+        "toes",
+        "ik",
+        "pole",
+        "target",
+        "ctrl",
+        "mch",
+        "org",
+    }
+)
+_THIGH_CJK_KEYWORDS = ("大腿", "太もも")
+_THIGH_CJK_EXCLUDES = ("足首", "足先", "ひざ", "膝", "ふくらはぎ", "小腿", "脚踝", "脚尖")
+
+_ARM_EXACT_TOKENS: frozenset[str] = frozenset(
+    {
+        "upperarm",
+        "bicep",
+        "biceps",
+        "tricep",
+        "triceps",
+        "humerus",
+        "ninoude",
+    }
+)
+_ARM_EXCLUDE_TOKENS: frozenset[str] = frozenset(
+    {
+        "fore",
+        "forearm",
+        "lower",
+        "lowerarm",
+        "elbow",
+        "wrist",
+        "hand",
+        "finger",
+        "thumb",
+        "index",
+        "middle",
+        "ring",
+        "pinky",
+        "clavicle",
+        "collar",
+        "shoulder",
+        "ik",
+        "pole",
+        "target",
+        "ctrl",
+        "mch",
+        "org",
+    }
+)
+_ARM_CJK_KEYWORDS = ("上臂", "二の腕")
+_ARM_CJK_EXCLUDES = ("前腕", "小臂", "ひじ", "肘", "手首", "手", "指", "肩")
+
 _LEFT_RE = re.compile(
     r"(?:^|[._\-\s])(?:l|left)(?:$|[._\-\s0-9])|(?:^|[._\-\s])j_sec_l_|左",
     re.IGNORECASE,
@@ -145,31 +232,8 @@ _RIGHT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Bones that must NEVER be chosen as a rigid torso/pelvis anchor for bust/glute cages
-_BAD_ANCHOR_TOKENS = (
-    "arm",
-    "hand",
-    "finger",
-    "thumb",
-    "index",
-    "middle",
-    "ring",
-    "pinky",
-    "clavicle",
-    "shoulder",
-    "collar",
-    "elbow",
-    "wrist",
-    "thigh",
-    "calf",
-    "shin",
-    "foot",
-    "toe",
-    "head",
-    "neck",
-    "hair",
-    "eye",
-    "jaw",
+# Secondary soft-tissue & fine-extremity bones that must NEVER serve as a rigid anchor
+_SECONDARY_SOFT_ANCHOR_TOKENS = (
     "breast",
     "bust",
     "boob",
@@ -183,18 +247,63 @@ _BAD_ANCHOR_TOKENS = (
     "siri",
     "shiri",
     "oshiri",
+    "hair",
+    "eye",
+    "jaw",
+    "finger",
+    "thumb",
+    "index",
+    "middle",
+    "ring",
+    "pinky",
+    "toe",
     "胸",
     "乳",
     "尻",
     "臀",
+    "指",
+    "髪",
+)
+
+# Bones that must NEVER be chosen as a rigid torso/pelvis anchor for bust/glute/abdomen cages
+_BAD_ANCHOR_TOKENS = (
+    "arm",
+    "hand",
+    "clavicle",
+    "shoulder",
+    "collar",
+    "elbow",
+    "wrist",
+    "thigh",
+    "calf",
+    "shin",
+    "foot",
+    "head",
+    "neck",
     "腕",
     "肩",
     "手",
-    "指",
     "足",
     "頭",
     "首",
-    "髪",
+) + _SECONDARY_SOFT_ANCHOR_TOKENS
+
+_ABDOMEN_FALLBACK_ANCHORS = (
+    "spine_01",
+    "DEF-spine.001",
+    "spine.001",
+    "cf_j_spine01",
+    "cf_j_waist01",
+    "J_Bip_C_Spine",
+    "mixamorig:Spine",
+    "Spine",
+    "spine",
+    "腰",
+    "上半身",
+    "pelvis",
+    "Pelvis",
+    "hips",
+    "Hips",
 )
 
 _BUST_FALLBACK_ANCHORS = (
@@ -334,11 +443,47 @@ def _matches_region_keywords(name: str, preset: str) -> bool:
         if any(kw in low for kw in _BUST_SUBSTR_KEYWORDS):
             return True
         return any(tok in ("pec", "pecs", "nip", "nips") or tok.startswith("pector") for tok in tokens)
-    # GLUTES_AUTO: match whole token 'butt'/'buttock(s)', 'glute*' tokens, or CJK glute terms.
-    # Never match facial 'cheek' or clothing 'button'.
-    if any(kw in low for kw in _GLUTE_CJK_KEYWORDS):
-        return True
-    return any(tok in _GLUTE_EXACT_TOKENS or tok.startswith("glute") for tok in tokens)
+    if preset == "GLUTES_AUTO":
+        # Match whole token 'butt'/'buttock(s)', 'glute*' tokens, or CJK glute terms.
+        # Never match facial 'cheek' or clothing 'button'.
+        if any(kw in low for kw in _GLUTE_CJK_KEYWORDS):
+            return True
+        return any(tok in _GLUTE_EXACT_TOKENS or tok.startswith("glute") for tok in tokens)
+    if preset == "ABDOMEN_AUTO":
+        if any(kw in low for kw in _ABDOMEN_CJK_KEYWORDS):
+            return True
+        return any(tok in _ABDOMEN_EXACT_TOKENS or tok.startswith("abdom") for tok in tokens)
+    if preset == "THIGHS_AUTO":
+        if any(ex in low for ex in _THIGH_CJK_EXCLUDES) or any(t in _THIGH_EXCLUDE_TOKENS for t in tokens):
+            return False
+        if any(kw in low for kw in _THIGH_CJK_KEYWORDS):
+            return True
+        if name in ("左足", "右足") or low in ("左足d", "右足d"):
+            return True
+        if any(tok in _THIGH_EXACT_TOKENS for tok in tokens):
+            return True
+        return ("upper" in tokens or "up" in tokens) and "leg" in tokens
+    if preset == "ARMS_AUTO":
+        if any(ex in low for ex in _ARM_CJK_EXCLUDES) or any(t in _ARM_EXCLUDE_TOKENS for t in tokens):
+            return False
+        if any(kw in low for kw in _ARM_CJK_KEYWORDS):
+            return True
+        if name in ("左腕", "右腕"):
+            return True
+        if any(tok in _ARM_EXACT_TOKENS for tok in tokens):
+            return True
+        if ("upper" in tokens or "up" in tokens) and "arm" in tokens:
+            return True
+        # Mixamo (`mixamorig:LeftArm`), KKBP (`cf_j_arm00_L`), etc.
+        if "arm" in tokens:
+            return True
+        return False
+    return False
+
+
+def _is_secondary_soft_vg(name: str) -> bool:
+    """Return True if vertex group represents a dedicated secondary soft-tissue bone (bust/glutes)."""
+    return _matches_region_keywords(name, "BUST_AUTO") or _matches_region_keywords(name, "GLUTES_AUTO")
 
 
 def _world_scale_and_up_local(obj: bpy.types.Object) -> tuple[float, Vector]:
@@ -569,6 +714,215 @@ def _detect_bust_geometric_fallback(
     return side_specs if len(side_specs) == 2 else None
 
 
+def _detect_anterior_dir_np(
+    pts: np.ndarray,
+    *,
+    world_scale: float,
+    up_local: Vector,
+    lat_axis: Vector,
+    lat_mid: float,
+) -> tuple[np.ndarray, float]:
+    """Return unit local anterior (front-facing) vector and torso core offset along it."""
+    up_np = np.array([up_local.x, up_local.y, up_local.z], dtype=np.float64)
+    lat_np = np.array([lat_axis.x, lat_axis.y, lat_axis.z], dtype=np.float64)
+    fwd_cand = np.cross(up_np, lat_np)
+    fnorm = float(np.linalg.norm(fwd_cand))
+    if fnorm < 1.0e-6:
+        fwd_np = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    else:
+        fwd_np = fwd_cand / fnorm  # Blender Z-up X-right: up x lat = +Y (back)
+
+    z_vals = pts @ up_np
+    z_min = float(z_vals.min())
+    height = max(float(z_vals.max() - z_min), 1.0e-6)
+    z_norm = (z_vals - z_min) / height
+    lat_vals = (pts @ lat_np) - lat_mid
+    if height * world_scale >= 1.15:
+        chest_band = (z_norm >= 0.65) & (z_norm <= 0.79) & (np.abs(lat_vals) <= 0.17 / world_scale)
+        waist_band = (z_norm >= 0.55) & (z_norm <= 0.63) & (np.abs(lat_vals) <= 0.15 / world_scale)
+    else:
+        chest_band = (z_norm >= 0.18) & (z_norm <= 0.85) & (np.abs(lat_vals) <= 0.17 / world_scale)
+        waist_band = (z_norm >= 0.06) & (z_norm <= 0.30) & (np.abs(lat_vals) <= 0.15 / world_scale)
+
+    f_vals = pts @ fwd_np
+    ref_mask = waist_band if int(np.sum(waist_band)) >= 16 else (chest_band if int(np.sum(chest_band)) >= 16 else np.ones(len(pts), dtype=bool))
+    f_center = float(np.median(f_vals[ref_mask]))
+    if int(np.sum(chest_band)) >= 16:
+        f_rel = f_vals[chest_band] - f_center
+        pos_ext = float(np.percentile(f_rel, 98))
+        neg_ext = float(-np.percentile(f_rel, 2))
+        if neg_ext >= pos_ext:
+            return -fwd_np, -f_center
+        return fwd_np, f_center
+    return -fwd_np, -f_center
+
+
+def _detect_abdomen_geometric_fallback(
+    body_obj: bpy.types.Object,
+    coords: np.ndarray,
+    *,
+    world_scale: float,
+    up_local: Vector,
+    lat_axis: Vector,
+    lat_mid: float,
+) -> list[SoftRegionSpec] | None:
+    """Geometry-only front abdomen (belly) detector for standard humanoid meshes."""
+    nv = len(coords)
+    if nv < 200:
+        return None
+    pts = coords.astype(np.float64)
+    up_np = np.array([up_local.x, up_local.y, up_local.z], dtype=np.float64)
+    lat_np = np.array([lat_axis.x, lat_axis.y, lat_axis.z], dtype=np.float64)
+    z_vals = pts @ up_np
+    z_min = float(z_vals.min())
+    height = float(z_vals.max() - z_min)
+    height_m = height * world_scale
+    if height_m < 0.35:
+        return None
+    z_norm = (z_vals - z_min) / max(height, 1.0e-6)
+    lat_vals = (pts @ lat_np) - lat_mid
+
+    ant_np, ant_center = _detect_anterior_dir_np(
+        pts, world_scale=world_scale, up_local=up_local, lat_axis=lat_axis, lat_mid=lat_mid
+    )
+    ant_vals = (pts @ ant_np) - ant_center
+
+    if height_m >= 1.15:
+        z_lo, z_hi = 0.52, 0.65
+    else:
+        z_lo, z_hi = 0.12, 0.45
+
+    belly_band = (
+        (z_norm >= z_lo)
+        & (z_norm <= z_hi)
+        & (np.abs(lat_vals) <= 0.145 / world_scale)
+        & (ant_vals > 0.015 / world_scale)
+    )
+    if int(np.sum(belly_band)) < 16:
+        return None
+
+    b_idx = np.flatnonzero(belly_band)
+    z_mid = float(np.median(z_vals[b_idx]))
+    z_rad = max(0.055 / world_scale, 0.48 * float(z_vals[b_idx].max() - z_vals[b_idx].min()))
+    lat_rad = max(0.085 / world_scale, 0.85 * float(np.percentile(np.abs(lat_vals[b_idx]), 92)))
+    ant_peak = float(np.percentile(ant_vals[b_idx], 95))
+
+    ellip = np.sqrt(
+        ((z_vals - z_mid) / max(z_rad, 1.0e-5)) ** 2
+        + (lat_vals / max(lat_rad, 1.0e-5)) ** 2
+    )
+    w = (1.0 - _smoothstep_arr(0.30, 1.05, ellip)).astype(np.float32)
+    ant_cut = max(0.005 / world_scale, ant_peak - 0.075 / world_scale)
+    w *= _smoothstep_arr(ant_cut, ant_cut + 0.025 / world_scale, ant_vals).astype(np.float32)
+    w[w < 0.02] = 0.0
+    if int(np.sum(w >= 0.12)) < 16:
+        return None
+
+    vg_name = "NeDO_GeoSeed_Abdomen"
+    set_vgroup_weights(body_obj, vg_name, w)
+    return [
+        SoftRegionSpec(
+            label="Abdomen",
+            side="SINGLE",
+            source_vgroups=[vg_name],
+            seed_weights=w,
+            cage_name="NeDO_Cage_Abdomen",
+            target_vgroup_name="NeDO_Soft_Abdomen",
+        )
+    ]
+
+
+def _extract_fleshy_limb_patch(
+    coords: np.ndarray,
+    raw_weights: np.ndarray,
+    *,
+    preset: str,
+    side: str,
+    world_scale: float,
+    up_local: Vector,
+    lat_axis: Vector,
+    lat_mid: float,
+) -> np.ndarray:
+    """Filter a 360-degree cylindrical limb weight group to a directional fleshy cushion dome.
+
+    Prevents full-cylinder wraparound so monotonic proxy recess and blunt-rimmed soft cage
+    generation remain watertight and fold-free while preserving the limb bone shaft.
+    """
+    active = raw_weights >= 0.15
+    if int(np.sum(active)) < 16:
+        return raw_weights
+
+    pts = coords.astype(np.float64)
+    up_np = np.array([up_local.x, up_local.y, up_local.z], dtype=np.float64)
+    lat_np = np.array([lat_axis.x, lat_axis.y, lat_axis.z], dtype=np.float64)
+    ant_np, _ = _detect_anterior_dir_np(
+        pts, world_scale=world_scale, up_local=up_local, lat_axis=lat_axis, lat_mid=lat_mid
+    )
+    side_sign = 1.0 if side == "L" else (-1.0 if side == "R" else 0.0)
+    if preset == "THIGHS_AUTO":
+        # Anterior-lateral fleshy thigh cushion (cleanly away from opposite thigh midline)
+        out_dir = ant_np * 0.78 + (lat_np * side_sign) * 0.62
+    else:
+        # ARMS_AUTO: posterior-inferior tricep flesh cushion (cleanly away from ribcage)
+        out_dir = (-ant_np) * 0.75 + (-up_np) * 0.66
+    onorm = float(np.linalg.norm(out_dir))
+    out_dir = (out_dir / onorm) if onorm > 1.0e-8 else ant_np
+
+    idx = np.flatnonzero(active)
+    sub_pts = pts[idx]
+    center = sub_pts.mean(axis=0)
+    centered = sub_pts - center[None, :]
+
+    # Principal limb axis via SVD (aligned cleanly along thigh or upper-arm shaft)
+    try:
+        _, _, vt = np.linalg.svd(centered, full_matrices=False)
+        limb_axis = vt[0]
+    except Exception:
+        limb_axis = up_np if preset == "THIGHS_AUTO" else lat_np
+    limb_axis = limb_axis / max(float(np.linalg.norm(limb_axis)), 1.0e-8)
+
+    # Orthogonalize outward direction against the limb shaft axis
+    out_perp = out_dir - limb_axis * float(np.dot(out_dir, limb_axis))
+    op_norm = float(np.linalg.norm(out_perp))
+    if op_norm > 1.0e-6:
+        out_perp = out_perp / op_norm
+    else:
+        out_perp = out_dir
+
+    # Restrict along limb shaft to mid-flesh band [0.14, 0.86] away from hip/knee or shoulder/elbow creases
+    t_all = (pts - center[None, :]) @ limb_axis
+    t_sub = t_all[idx]
+    t_lo = float(np.percentile(t_sub, 4))
+    t_hi = float(np.percentile(t_sub, 96))
+    t_span = max(t_hi - t_lo, 1.0e-5)
+    t_norm = (t_all - t_lo) / t_span
+
+    axial_w = (
+        _smoothstep_arr(0.10, 0.24, t_norm) * (1.0 - _smoothstep_arr(0.76, 0.90, t_norm))
+    ).astype(np.float32)
+
+    # Radial offset perpendicular to limb centerline along `out_perp`
+    all_c = pts - center[None, :]
+    radial_vec = all_c - np.outer(t_all, limb_axis)
+    r_proj = radial_vec @ out_perp
+    r_sub = r_proj[idx]
+    r_med = float(np.median(r_sub))
+    r_max = float(np.percentile(r_sub, 96))
+    r_span = max(r_max - r_med, 0.015 / world_scale)
+
+    # Keep the outward fleshy ~150-degree cap cleanly feathered to zero before centerline
+    dir_w = _smoothstep_arr(r_med + 0.05 * r_span, r_med + 0.45 * r_span, r_proj).astype(np.float32)
+
+    w_out = (raw_weights.astype(np.float32) * axial_w * dir_w).astype(np.float32)
+    w_out[w_out < 0.02] = 0.0
+    if int(np.sum(w_out >= 0.12)) < 16:
+        # Relax threshold slightly for low-poly test limbs
+        dir_w_relax = _smoothstep_arr(r_med - 0.10 * r_span, r_med + 0.28 * r_span, r_proj).astype(np.float32)
+        w_out = (raw_weights.astype(np.float32) * axial_w * dir_w_relax).astype(np.float32)
+        w_out[w_out < 0.02] = 0.0
+    return w_out if int(np.sum(w_out >= 0.12)) >= 12 else raw_weights
+
+
 def detect_anatomical_vgroups(
     body_obj: bpy.types.Object,
     region_preset: str,
@@ -581,9 +935,11 @@ def detect_anatomical_vgroups(
     """Detect or resolve anatomical soft-body regions on `body_obj`.
 
     Supports:
-    - `BUST_AUTO`: UE4/Rigify/MMD/VRoid/CC4 breast vertex groups (merges multi-bone chains per side,
-      or splits a single un-sided breast group along X=0).
+    - `BUST_AUTO`: UE4/Rigify/MMD/VRoid/CC4 breast vertex groups (or geometric chest domes).
     - `GLUTES_AUTO`: glute/butt vertex groups (L/R merge or X=0 split).
+    - `ABDOMEN_AUTO`: abdomen/belly vertex group or front-belly geometric detector.
+    - `THIGHS_AUTO`: left/right thigh vertex groups filtered to fleshy anterior-lateral cushions.
+    - `ARMS_AUTO`: left/right upper-arm vertex groups filtered to fleshy posterior tricep cushions.
     - `CUSTOM`: user-picked `custom_vg_l` (and optional `custom_vg_r`).
     """
     if body_obj is None or body_obj.type != "MESH":
@@ -598,10 +954,11 @@ def detect_anatomical_vgroups(
         coords = bind_coords
 
     preset = str(region_preset or "BUST_AUTO").upper().strip()
-    if preset not in {"BUST_AUTO", "GLUTES_AUTO", "CUSTOM"}:
+    valid_presets = {"BUST_AUTO", "GLUTES_AUTO", "ABDOMEN_AUTO", "THIGHS_AUTO", "ARMS_AUTO", "CUSTOM"}
+    if preset not in valid_presets:
         raise ValueError(
             f"Unsupported region_preset {region_preset!r}; "
-            "expected one of 'BUST_AUTO', 'GLUTES_AUTO', 'CUSTOM'."
+            f"expected one of {sorted(valid_presets)}."
         )
 
     if preset == "CUSTOM":
@@ -654,7 +1011,13 @@ def detect_anatomical_vgroups(
             )
         return specs
 
-    prefix = "Bust" if preset == "BUST_AUTO" else "Glutes"
+    prefix = {
+        "BUST_AUTO": "Bust",
+        "GLUTES_AUTO": "Glutes",
+        "ABDOMEN_AUTO": "Abdomen",
+        "THIGHS_AUTO": "Thigh",
+        "ARMS_AUTO": "UpperArm",
+    }[preset]
     world_scale, up_local = _world_scale_and_up_local(body_obj)
     up_np = np.array([up_local.x, up_local.y, up_local.z], dtype=np.float64)
     z_vals = coords.astype(np.float64) @ up_np
@@ -699,6 +1062,16 @@ def detect_anatomical_vgroups(
                         continue
                     if preset == "BUST_AUTO" and z_centroid < z_min + 0.35 * height:
                         continue
+                    if preset == "ABDOMEN_AUTO" and (
+                        z_centroid < z_min + 0.42 * height or z_centroid > z_min + 0.72 * height
+                    ):
+                        continue
+                    if preset == "THIGHS_AUTO" and (
+                        z_centroid < z_min + 0.18 * height or z_centroid > z_min + 0.58 * height
+                    ):
+                        continue
+                    if preset == "ARMS_AUTO" and z_centroid < z_min + 0.48 * height:
+                        continue
         side = _classify_vg_side(name)
         if side == "L":
             left_vgs.append(name)
@@ -721,11 +1094,56 @@ def detect_anatomical_vgroups(
                 neutral_vgs.append(name)
 
     specs = []
+    if preset == "ABDOMEN_AUTO":
+        abd_vgs = left_vgs + right_vgs + neutral_vgs
+        if abd_vgs:
+            w_all = np.zeros(nv, dtype=np.float32)
+            for name in abd_vgs:
+                w_all = np.clip(w_all + get_vgroup_weights(body_obj, name), 0.0, 1.0)
+            if int(np.sum(w_all >= 0.12)) >= 12:
+                return [
+                    SoftRegionSpec(
+                        label="Abdomen",
+                        side="SINGLE",
+                        source_vgroups=abd_vgs,
+                        seed_weights=w_all,
+                        cage_name="NeDO_Cage_Abdomen",
+                        target_vgroup_name="NeDO_Soft_Abdomen",
+                    )
+                ]
+        if allow_geometric_fallback:
+            geo_abd = _detect_abdomen_geometric_fallback(
+                body_obj,
+                coords,
+                world_scale=world_scale,
+                up_local=up_local,
+                lat_axis=lat_axis,
+                lat_mid=lat_mid,
+            )
+            if geo_abd:
+                return geo_abd
+        raise ValueError(
+            f"No abdomen vertex group or front belly band detected on '{body_obj.name}'. "
+            "Select belly vertices in Edit Mode and use 'Build Soft Cage from Selection'."
+        )
+
+    is_limb_preset = preset in {"THIGHS_AUTO", "ARMS_AUTO"}
     if left_vgs or right_vgs:
         if left_vgs:
             wl = np.zeros(nv, dtype=np.float32)
             for name in left_vgs:
                 wl = np.clip(wl + get_vgroup_weights(body_obj, name), 0.0, 1.0)
+            if is_limb_preset:
+                wl = _extract_fleshy_limb_patch(
+                    coords,
+                    wl,
+                    preset=preset,
+                    side="L",
+                    world_scale=world_scale,
+                    up_local=up_local,
+                    lat_axis=lat_axis,
+                    lat_mid=lat_mid,
+                )
             specs.append(
                 SoftRegionSpec(
                     label=f"{prefix}_L",
@@ -740,6 +1158,17 @@ def detect_anatomical_vgroups(
             wr = np.zeros(nv, dtype=np.float32)
             for name in right_vgs:
                 wr = np.clip(wr + get_vgroup_weights(body_obj, name), 0.0, 1.0)
+            if is_limb_preset:
+                wr = _extract_fleshy_limb_patch(
+                    coords,
+                    wr,
+                    preset=preset,
+                    side="R",
+                    world_scale=world_scale,
+                    up_local=up_local,
+                    lat_axis=lat_axis,
+                    lat_mid=lat_mid,
+                )
             specs.append(
                 SoftRegionSpec(
                     label=f"{prefix}_R",
@@ -841,13 +1270,22 @@ def detect_anchor_bone(
         return ""
 
     preset_upper = str(region_preset or "BUST_AUTO").upper()
+    torso_only_anchor = preset_upper in {"BUST_AUTO", "GLUTES_AUTO", "ABDOMEN_AUTO"}
     bones_map = rig_obj.data.bones
     bone_names = set(bones_map.keys())
     bone_names_by_lower = {bname.lower(): bname for bname in bone_names}
     body_vg_names = set(body_obj.vertex_groups.keys())
     excluded_list = list(exclude_vgs)
-    excluded_lower = {str(n).lower() for n in excluded_list}
+    # Only exclude secondary soft-tissue bones (bust/glutes) or explicit bust/glute source groups;
+    # structural limb/spine bones (thighs, upper arms, custom selections) ARE valid anchors!
+    skip_vgs_for_anchor = [
+        str(n)
+        for n in excluded_list
+        if preset_upper in {"BUST_AUTO", "GLUTES_AUTO"} or _is_secondary_soft_vg(str(n))
+    ]
+    excluded_lower = {n.lower() for n in skip_vgs_for_anchor}
     bust_avoid = ("pelvis", "hip", "下半身", "root") if preset_upper == "BUST_AUTO" else ()
+    banned_tokens = _BAD_ANCHOR_TOKENS if torso_only_anchor else _SECONDARY_SOFT_ANCHOR_TOKENS
 
     def _is_deform_bone(bname: str) -> bool:
         bone = bones_map.get(bname)
@@ -866,15 +1304,34 @@ def detect_anchor_bone(
         low = vg_name.lower()
         if low in excluded_lower or _is_excluded_vg(vg_name):
             return False
-        if any(tok in low for tok in _BAD_ANCHOR_TOKENS):
+        if any(tok in low for tok in banned_tokens):
             return False
         if not allow_lower_body and bust_avoid and any(tok in low for tok in bust_avoid):
             return False
         return True
 
+    # For limb/custom/abdomen presets where a source VG itself is a valid structural deform bone
+    # (e.g. `thigh_l`, `DEF-upper_arm.R`, `spine_01`), prefer the highest-weight structural bone
+    # directly inside the region before walking parent hierarchies.
+    if not preset_upper in {"BUST_AUTO", "GLUTES_AUTO"}:
+        direct_cands = [
+            str(n) for n in excluded_list if _is_valid_anchor(str(n), require_body_vg=True)
+        ]
+        if direct_cands:
+            best_direct = max(
+                direct_cands,
+                key=lambda bname: float(
+                    np.dot(
+                        np.clip(combined_seed[: len(body_obj.data.vertices)], 0.0, 1.0),
+                        get_vgroup_weights(body_obj, bname)[: len(combined_seed)],
+                    )
+                ),
+            )
+            return best_direct
+
     def _walk_parent_votes(*, require_body_vg: bool) -> dict[str, int]:
         votes: dict[str, int] = {}
-        for src_name in excluded_list:
+        for src_name in skip_vgs_for_anchor:
             bone = bones_map.get(src_name)
             while bone is not None and bone.parent is not None:
                 bone = bone.parent
@@ -896,13 +1353,16 @@ def detect_anchor_bone(
     if parent_votes:
         return max(parent_votes.items(), key=lambda kv: kv[1])[0]
 
-    # Tier 2: Vote by vertex weights across soft base transition ring + 1-ring border (deform only)
+    # Tier 2: Vote by vertex weights across the soft region base & transition ring (deform only).
+    # For abdomen/limbs/custom selections, include the interior patch too so the directly supporting
+    # spine/thigh/arm bone wins cleanly.
     active = combined_seed >= 0.08
     n_seed = len(combined_seed)
     n_verts = len(body_obj.data.vertices)
     n_lim = min(n_seed, n_verts)
+    hi_weight_cap = 0.85 if preset_upper in {"BUST_AUTO", "GLUTES_AUTO"} else 1.01
     sample_verts: set[int] = {
-        i for i in range(n_lim) if 0.01 <= float(combined_seed[i]) <= 0.85
+        i for i in range(n_lim) if 0.01 <= float(combined_seed[i]) <= hi_weight_cap
     }
     for e in body_obj.data.edges:
         u, v = int(e.vertices[0]), int(e.vertices[1])
@@ -929,9 +1389,12 @@ def detect_anchor_bone(
         return max(parent_votes_deform.items(), key=lambda kv: kv[1])[0]
 
     # Tier 3: Fallback canonical spine/pelvis deform bone list
-    fallbacks = (
-        _GLUTE_FALLBACK_ANCHORS if preset_upper == "GLUTES_AUTO" else _BUST_FALLBACK_ANCHORS
-    )
+    if preset_upper == "GLUTES_AUTO":
+        fallbacks = _GLUTE_FALLBACK_ANCHORS
+    elif preset_upper == "ABDOMEN_AUTO":
+        fallbacks = _ABDOMEN_FALLBACK_ANCHORS
+    else:
+        fallbacks = _BUST_FALLBACK_ANCHORS
     for cand in fallbacks:
         if _is_deform_bone(cand) and cand in body_vg_names:
             return cand
@@ -2550,13 +3013,14 @@ def auto_build_soft_cages(
         sk_coords, bm_bind = eval_bind_mesh_with_shapekeys(context, body_obj)
         try:
             region_preset = str(settings.auto_cage_region)
+            preset_u = region_preset.upper().strip()
             regions = detect_anatomical_vgroups(
                 body_obj,
                 region_preset,
                 custom_vg_l=str(settings.auto_cage_vgroup_l or ""),
                 custom_vg_r=str(settings.auto_cage_vgroup_r or ""),
                 bind_coords=sk_coords,
-                allow_geometric_fallback=(region_preset.upper() == "BUST_AUTO"),
+                allow_geometric_fallback=(preset_u in {"BUST_AUTO", "ABDOMEN_AUTO"}),
             )
 
             combined_seed = np.zeros(len(sk_coords), dtype=np.float32)
@@ -2565,17 +3029,50 @@ def auto_build_soft_cages(
                 combined_seed = np.maximum(combined_seed, reg.seed_weights)
                 all_source_vgs.extend(reg.source_vgroups)
 
-            outward_dir = _infer_region_outward_dir(
+            shared_outward = _infer_region_outward_dir(
                 bm_bind, combined_seed, region_preset, body_obj=body_obj
             )
+            use_per_region_geometry = preset_u not in {"BUST_AUTO", "GLUTES_AUTO"}
+            per_region_outward: list[Vector] = []
+            for reg in regions:
+                if use_per_region_geometry:
+                    per_region_outward.append(
+                        _infer_region_outward_dir(
+                            bm_bind, reg.seed_weights, region_preset, body_obj=body_obj
+                        )
+                    )
+                else:
+                    per_region_outward.append(shared_outward)
         finally:
             bm_bind.free()
 
         rig_obj = _find_body_armature(body_obj)
-        anchor_bone = detect_anchor_bone(body_obj, region_preset, combined_seed, all_source_vgs)
+        per_region_anchors: list[str] = []
+        per_region_strip_vgs: list[list[str]] = []
+        if use_per_region_geometry:
+            for reg in regions:
+                reg_anchor = detect_anchor_bone(
+                    body_obj, region_preset, reg.seed_weights, reg.source_vgroups
+                )
+                per_region_anchors.append(reg_anchor)
+                # Never strip structural limb/spine deform bones from the rigid proxy collider!
+                per_region_strip_vgs.append(
+                    [
+                        vgn
+                        for vgn in reg.source_vgroups
+                        if vgn != reg_anchor and _is_secondary_soft_vg(vgn)
+                    ]
+                )
+            anchor_bone = per_region_anchors[0] if per_region_anchors else ""
+            outward_dir = per_region_outward[0] if per_region_outward else shared_outward
+        else:
+            anchor_bone = detect_anchor_bone(body_obj, region_preset, combined_seed, all_source_vgs)
+            outward_dir = shared_outward
+            per_region_anchors = [anchor_bone for _ in regions]
+            per_region_strip_vgs = [list(all_source_vgs) for _ in regions]
 
         # Cumulative multi-region proxy recess: preserve previously recessed active regions
-        # (e.g. Bust -Y + Glutes +Y) so adding Glutes never un-recesses Bust or floats cages!
+        # (e.g. Bust -Y + Glutes +Y + Abdomen + Thighs L/R) so adding new regions never un-recesses old ones!
         region_key = str(region_preset or "BUST_AUTO").upper()
         if region_key == "CUSTOM":
             custom_tag = re.sub(
@@ -2584,8 +3081,62 @@ def auto_build_soft_cages(
                 str(settings.auto_cage_vgroup_l or settings.auto_cage_vgroup_r or "Custom"),
             ).strip("_") or "Custom"
             region_key = f"CUSTOM_{custom_tag}"
-        region_recess_vg = f"NeDO_Proxy_Recess_{region_key}"
-        set_vgroup_weights(body_obj, region_recess_vg, np.clip(combined_seed, 0.0, 1.0))
+
+        # Cap recess depth conservatively on slender limbs/abdomen so default deep bust settings
+        # never collapse an upper-arm or thigh proxy shaft.
+        eff_recess_depth = float(settings.recess_depth)
+        if preset_u == "ARMS_AUTO":
+            eff_recess_depth = min(eff_recess_depth, 0.015)
+        elif preset_u == "THIGHS_AUTO":
+            eff_recess_depth = min(eff_recess_depth, 0.022)
+        elif preset_u == "ABDOMEN_AUTO":
+            eff_recess_depth = min(eff_recess_depth, 0.020)
+
+        new_pass_entries: list[dict[str, object]] = []
+        new_pass_keys: set[str] = set()
+        if use_per_region_geometry and len(regions) > 1:
+            for reg, r_out, r_anc, r_strip in zip(
+                regions, per_region_outward, per_region_anchors, per_region_strip_vgs
+            ):
+                side_tag = re.sub(r"[^A-Za-z0-9_]+", "_", reg.label).strip("_") or reg.side
+                if preset_u == "CUSTOM":
+                    p_key = f"CUSTOM_{side_tag}".upper()
+                else:
+                    p_key = f"{region_key}_{side_tag}".upper()
+                raw_p_vg = f"NeDO_Recess_{p_key}"[:60]
+                vg_obj = set_vgroup_weights(body_obj, raw_p_vg, np.clip(reg.seed_weights, 0.0, 1.0))
+                p_vg = str(vg_obj.name)
+                new_pass_keys.add(p_key)
+                new_pass_entries.append(
+                    {
+                        "region_key": p_key,
+                        "recess_vgroup": p_vg,
+                        "recess_depth": eff_recess_depth,
+                        "outward_dir": r_out,
+                        "strip_bone_vgroups": list(r_strip),
+                        "anchor_bone": r_anc,
+                    }
+                )
+        else:
+            raw_region_vg = f"NeDO_Proxy_Recess_{region_key}"[:60]
+            vg_obj = set_vgroup_weights(body_obj, raw_region_vg, np.clip(combined_seed, 0.0, 1.0))
+            region_recess_vg = str(vg_obj.name)
+            new_pass_keys.add(region_key)
+            combined_strip: list[str] = []
+            for sv in per_region_strip_vgs:
+                for n in sv:
+                    if n not in combined_strip:
+                        combined_strip.append(n)
+            new_pass_entries.append(
+                {
+                    "region_key": region_key,
+                    "recess_vgroup": region_recess_vg,
+                    "recess_depth": eff_recess_depth,
+                    "outward_dir": outward_dir,
+                    "strip_bone_vgroups": combined_strip,
+                    "anchor_bone": anchor_bone,
+                }
+            )
 
         # Load prior recessed regions on the existing proxy for this body (only active ones)
         prior_regions: dict[str, dict[str, object]] = {}
@@ -2619,9 +3170,17 @@ def auto_build_soft_cages(
                             not settings.auto_cage_rebuild_proxy
                             or (rk_u == "BUST_AUTO" and any("bust" in n.lower() for n in active_cage_names))
                             or (rk_u == "GLUTES_AUTO" and any("glute" in n.lower() for n in active_cage_names))
+                            or (rk_u.startswith("ABDOMEN_AUTO") and any("abdomen" in n.lower() for n in active_cage_names))
+                            or (rk_u.startswith("THIGHS_AUTO") and any("thigh" in n.lower() for n in active_cage_names))
+                            or (rk_u.startswith("ARMS_AUTO") and any("arm" in n.lower() for n in active_cage_names))
                             or (
                                 rk_u.startswith("CUSTOM_")
-                                and any(rk_u[7:].lower() in n.lower() for n in active_cage_names)
+                                and any(
+                                    tok in n.lower()
+                                    for n in active_cage_names
+                                    for tok in (rk_u[7:].lower(), rk_u.rsplit("_", 1)[-1].lower())
+                                    if len(tok) >= 3
+                                )
                             )
                         )
                         if still_active:
@@ -2631,7 +3190,7 @@ def auto_build_soft_cages(
         recess_passes: list[dict[str, object]] = []
         combined_recess = np.clip(combined_seed, 0.0, 1.0).copy()
         for rk, rmeta in prior_regions.items():
-            if rk == region_key:
+            if rk in new_pass_keys:
                 continue
             pvg = str(rmeta.get("recess_vgroup", ""))
             combined_recess = np.maximum(combined_recess, get_vgroup_weights(body_obj, pvg))
@@ -2645,16 +3204,7 @@ def auto_build_soft_cages(
                     "anchor_bone": str(rmeta.get("anchor_bone", "") or ""),
                 }
             )
-        recess_passes.append(
-            {
-                "region_key": region_key,
-                "recess_vgroup": region_recess_vg,
-                "recess_depth": float(settings.recess_depth),
-                "outward_dir": outward_dir,
-                "strip_bone_vgroups": list(all_source_vgs),
-                "anchor_bone": anchor_bone,
-            }
-        )
+        recess_passes.extend(new_pass_entries)
 
         recess_vg_name = "NeDO_Proxy_Recess"
         set_vgroup_weights(body_obj, recess_vg_name, np.clip(combined_recess, 0.0, 1.0))
@@ -2665,7 +3215,7 @@ def auto_build_soft_cages(
         need_proxy_rebuild = bool(
             settings.auto_cage_rebuild_proxy
             or settings.proxy_collider is None
-            or region_key not in prior_regions
+            or not new_pass_keys.issubset(set(prior_regions.keys()))
         )
         if need_proxy_rebuild:
             proxy_obj = create_watertight_proxy(
@@ -2677,7 +3227,7 @@ def auto_build_soft_cages(
                 rest_frame=rest_frame,
                 recess_mode=str(settings.recess_mode),
                 outward_dir=outward_dir,
-                strip_bone_vgroups=all_source_vgs,
+                strip_bone_vgroups=new_pass_entries[0]["strip_bone_vgroups"],  # type: ignore[arg-type]
                 anchor_bone=anchor_bone,
                 prefer_armature_bind=(rig_obj is not None),
                 recess_passes=recess_passes,
@@ -2701,16 +3251,16 @@ def auto_build_soft_cages(
         cage_preset = str(settings.auto_cage_preset)
 
         built_reports: list[dict[str, object]] = []
-        for reg in regions:
+        for reg, reg_out, reg_anchor in zip(regions, per_region_outward, per_region_anchors):
             cage_obj, stats = build_soft_cage_from_weights(
                 context,
                 body_obj,
                 proxy_obj,
                 proxy_bvh_bind,
                 reg,
-                outward_dir=outward_dir,
+                outward_dir=reg_out,
                 rig_obj=rig_obj,
-                anchor_bone=anchor_bone,
+                anchor_bone=reg_anchor,
                 voxel_size=cage_vox,
                 min_proxy_clearance_m=min_proxy_clearance,
                 rest_frame=rest_frame,
@@ -2750,6 +3300,9 @@ def auto_build_soft_cages(
             "proxy": proxy_obj.name,
             "proxy_name": proxy_obj.name,
             "anchor_bone": anchor_bone,
+            "anchor_bones": {
+                reg.cage_name: reg_anchor for reg, reg_anchor in zip(regions, per_region_anchors)
+            },
             "outward_dir": [
                 round(float(outward_dir.x), 3),
                 round(float(outward_dir.y), 3),

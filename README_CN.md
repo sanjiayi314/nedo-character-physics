@@ -1,4 +1,4 @@
-# NeDO Character Physics (`nedo-character-physics` v0.4.1)
+# NeDO Character Physics (`nedo-character-physics` v0.5.0)
 
 [English](README.md) | **简体中文**
 
@@ -21,12 +21,12 @@
 
 ## 演示
 
-| 深酒红细织带深勒再松开 | 丝巾自由落到柔软胸像上 |
-| :---: | :---: |
-| ![深酒红细织带深勒与回弹](docs/images/demo_strap_squeeze.gif) | ![丝巾落到软体胸像上](docs/images/demo_cloth_drop.gif) |
-| 窄织带横勒进胸部中部，压出明显凹槽与上下两瓣鼓肉；松开后迅速弹性回弹。 | 丝巾落下压住胸部，顺着曲面滑落，胸部再弹回来。 |
+| 深酒红细织带深勒再松开 | 丝巾自由落到柔软胸像上 | 双环错峰解扣（`Cloth→Soft→Cloth` 间接地传力） |
+| :---: | :---: | :---: |
+| ![深酒红细织带深勒与回弹](docs/images/demo_strap_squeeze.gif) | ![丝巾落到软体胸像上](docs/images/demo_cloth_drop.gif) | ![双环错峰解扣双向耦合演示](docs/images/demo_double_ring.gif) |
+| 窄织带横勒进胸部中部，压出明显凹槽与上下两瓣鼓肉；松开后迅速弹性回弹。 | 丝巾落下压住胸部，顺着曲面滑落，胸部再弹回来。 | 两圈互不接触的弹力带（间距 `>= 5.12 mm`）将 `2.5 kPa` 软体手臂深勒出 `14.41 / 12.25 mm` 凹槽与明显鼓肉；仅解开红环时，蓝环在软组织体积回弹驱动下向外弹开 `+1.192 mm`。 |
 
-所有演示都是在 Google Colab NVIDIA GPU（A100 / L4）上真实解算的结果，没有加隐形推力。具体测量数字见 [技术细节](#技术细节)。
+所有演示都是在 Google Colab NVIDIA GPU（A100 / L4 / T4）上真实解算的结果，没有加隐形推力。具体测量数字见 [技术细节](#技术细节)。
 
 ---
 
@@ -42,21 +42,21 @@
 
 无需克隆仓库，支持 Windows / macOS / Linux 上的 **Blender 4.2 LTS – 5.x**。
 
-1. 前往 [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases) 下载最新版 `blender_nedo-0.4.1.zip`。
-2. 在 Blender 中打开 **`编辑 > 偏好设置 > 获取扩展（Edit > Preferences > Get Extensions）`**，点击右上角下拉菜单选择 **`从磁盘安装...（Install from Disk...）`**，选中 `blender_nedo-0.4.1.zip`。
+1. 前往 [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases) 下载最新版 `blender_nedo-0.5.0.zip`。
+2. 在 Blender 中打开 **`编辑 > 偏好设置 > 获取扩展（Edit > Preferences > Get Extensions）`**，点击右上角下拉菜单选择 **`从磁盘安装...（Install from Disk...）`**，选中 `blender_nedo-0.5.0.zip`。
 3. 或使用命令行一键安装并启用：
 
    - **Windows (PowerShell)**：
      ```powershell
-     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.4.1.zip
+     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.5.0.zip
      ```
    - **macOS**：
      ```bash
-     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.4.1.zip
+     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.5.0.zip
      ```
    - **Linux**：
      ```bash
-     blender --command extension install-file -r user_default --enable blender_nedo-0.4.1.zip
+     blender --command extension install-file -r user_default --enable blender_nedo-0.5.0.zip
      ```
 
 ---
@@ -73,11 +73,11 @@
 2. **Step 2 · 服装布料与清穿模**：
    - 将服装网格加入 **布料列表（Cloth Items）**，指定可选固定顶点组 `Pin`（留空即可解算 0-Pin 自由落布）与分件布料参数；若存在 T 型非流形接缝可点击 **`修复非流形接缝`**（完整保留形态键与 UV），再点击 **`一键清理布料静息穿模`** 确保初始帧零穿插。
 3. **Step 3 · 选择算力后端**：
-   - 按需选择 **Colab 一键直连（GPUDock）**、**Google Drive / 本地文件夹同步** 或 **本地 GPU / CPU 直算**，并点击对应的连接/环境检测按钮（若本地缺少完整 NeDO Warp 或 `.pt` 权重，检测将明确提示 `Preview/Mock Elastic Fallback` 并建议使用 Colab 直连）。
-4. **Step 4 · 体检、求解与无损回放**：
+   - 按需选择 **Colab 一键直连（GPUDock）**、**Google Drive / 本地文件夹同步** 或 **本地 NVIDIA CUDA 直算**，并点击对应的连接/环境检测按钮（真实 NeDO 物理需要 NVIDIA CUDA 与权重；若本机无 N 卡或缺少权重，本地直算会直接拦截并引导切换至 Colab 直连，不再静默产出假结果）。
+4. **Step 4 · 体检、求解、回放与导出**：
    - 点击 **`运行导出前体检`** 核验角色尺寸（半身胸像 `[0.20, 1.2) m` 仅提示警告不阻塞）、代理水密性与布料流形质量。
    - 点击 **`开始解算`**；求解完成后插件自动通过 SHA-256 校验并挂载 `MESH_CACHE`（`.pc2`）修改器（自动排在骨骼后变形修改器之后并保留导出 `frame_start`）。
-   - 时间轴流畅 60 fps 预览，拖动 **`软体回放幅度`** 滑块（`0.0–1.0`）无损微调幅度。
+   - 时间轴流畅 60 fps 预览，拖动 **`软体回放幅度`** 滑块（`0.0–1.0`）无损微调幅度；需要导入 Unreal Engine / Unity / Maya / Houdini 时，直接点击 **`导出 Alembic (.abc)`** 或 **`导出 USD (.usd)`** 一键导出烘焙动画。
 
 ---
 
@@ -87,9 +87,9 @@
 | --- | --- | --- |
 | **Colab 一键直连（`GPUDOCK_DIRECT`）** *（本机算力不足推荐）* | 轻薄本/无独显/本机算力不足时，在 Blender 内一键排队 Colab L4/A100/T4 完成高模解算并自动回导释放 | 本机已安装并登录 Colab 的 `gpudock-core` Python 环境 |
 | **文件夹 / Drive 同步（`FOLDER_SYNC`）** | 本机算力不足且希望直接在浏览器跑 Colab Notebook，或接入共享目录算力节点 | [`notebooks/nedo_colab_worker.ipynb`](notebooks/nedo_colab_worker.ipynb) + 本地同步目录（如 Google Drive 桌面版） |
-| **本地 GPU / CPU（`LOCAL_SOLVE`）** | 本机配备 NVIDIA CUDA 独显且已配置 NeDO Warp + `.pt` 权重（缺少时明确回退为 `Preview/Mock Elastic Fallback`） | Python 3.11+，`torch`、`scipy`、`numpy`（完整接触需 `wildmeshing`/`pytetwild`、上游 `nedo`、`warp-lang` 与 `.pt` 权重） |
+| **本地 NVIDIA CUDA（`LOCAL_SOLVE`）** | 本机配备 NVIDIA CUDA 独显且已配置 NeDO Warp + `.pt` 权重（缺少时直接拦截并引导切至 Colab，绝不静默出假结果） | Python 3.11+、NVIDIA CUDA 版 `torch`、`scipy`、`numpy`、`wildmeshing`/`pytetwild`、上游 `nedo`、`warp-lang` 与 `.pt` 权重 |
 
-### 1. 本地 GPU / CPU 直算（`LOCAL_SOLVE`）
+### 1. 本地 NVIDIA CUDA 直算（`LOCAL_SOLVE`）
 
 ```bash
 python -m venv .venv
@@ -99,7 +99,7 @@ python -m venv .venv
 pip install -e ".[solver,meshing]"
 ```
 
-在 Blender `偏好设置 > 插件 > NeDO Character Physics > Local GPU / CPU` 中指定本地 Python 路径（留空则自动探测）与计算设备（`AUTO` / `CUDA` / `CPU`），回到面板 Step 3 点击 **`检测本地环境`** 即可确认能力状态。若本机未安装上游 NeDO Warp 或 `.pt` 权重，检测将明确提示 **`Preview/Mock Elastic Fallback`**——需要真实布料-软体接触解算时，请切换至 **Colab 一键直连（`GPUDOCK_DIRECT`）** 或 **文件夹同步（`FOLDER_SYNC`）**。
+在 Blender `偏好设置 > 插件 > NeDO Character Physics > 本地 NVIDIA CUDA 解算设置` 中指定本地 Python 路径（留空则自动探测），回到面板 Step 3 点击 **`检测本地环境`** 即可确认就绪状态。真实 NeDO 耦合物理依赖 NVIDIA CUDA 与预训练 `.pt` 权重；若本机缺少 CUDA 或权重，插件将明确拦截并引导切换至 **Colab 一键直连（`GPUDOCK_DIRECT`）** 或 **文件夹同步（`FOLDER_SYNC`）**，避免静默产出假动画。
 
 ### 2. Colab 一键直连（`GPUDOCK_DIRECT`）
 
@@ -125,13 +125,27 @@ pip install -e ".[solver,meshing]"
 
 ### 真实 Colab NVIDIA GPU 纯物理双向耦合演示（`0` 隐形外力）
 
-| Demo A · 纯 `Cloth→Soft→Cloth` 深酒红细织带勒陷与上下双鼓 | Demo B · `0-Pin` 自由丝巾空降压陷、滑脱与弹性回弹（`6.0 kPa`） |
-| :---: | :---: |
-| **90 帧（动图 `F01–F73`）· `7.5 kPa`（`ν=0.475`、`damping=14.0/s`）· `12` 后系带固定点（`98.55%` 自由）· `0` 外力**<br>纯靠后系带直线拉紧释放（`2.6 cm` 深酒红细织带、`stretch_scale=420`、`friction=0.64`）配合 240 Hz 逐子步粘弹阻尼：峰值勒压（`F51`）在胸峰中部平稳压出深邃水平凹槽 **`indent = -21.55 mm`**（`max = 28.73 mm`、`RMS = 12.36 mm`，保持期抖动 `< 0.05 mm`），清晰挤出上下两瓣软肉（**`upper_bulge = +3.34 mm`**、**`lower_bulge = +7.12 mm`**）；释放后柔和单次回弹 **`+16.43 mm`**（`F58`）即稳稳静止，无持续乱颤。**`0`** 布-四面体/布-布穿插、**`0.0 mm`** 身体穿透、**`0.0 mm`** 固定点漂移（全 90 帧 `min_sd = +2.21 mm`）。 | **105 帧 · `6.0 kPa` · `0` 固定点（`100%` 自由）· `pre_roll=0.0` · `0.33×` 慢放**<br>双视角（**3/4 落布特写** \| **纯侧轮廓 + 静息基准虚线 `DASH=REST`**）呈现 `44×44`（`1,936` 顶点）翡翠金纹方形丝巾（`density=0.45`、`friction=0.12`）自由空降至静止暖白石膏软体胸像：撞击（`F11`）使双峰向下压陷 **`-16.67 mm`**、向内 **`+6.29 mm`**（`max = 19.45 mm`），顺曲面丝滑滑落并于 `F22` 越峰脱落后触发 **`+5.64 mm`** 向上弹起与阻尼余震。**`0`** 布-四面体穿插、**`0.0 mm`** 身体穿透。 |
+| Demo A · 纯 `Cloth→Soft→Cloth` 深酒红细织带勒陷与上下双鼓 | Demo B · `0-Pin` 自由丝巾空降压陷、滑脱与弹性回弹（`6.0 kPa`） | Demo C · 双环错峰解扣（`Cloth→Soft→Cloth` 软组织间接反向传力） |
+| :---: | :---: | :---: |
+| **90 帧（动图 `F01–F73`）· `7.5 kPa`（`ν=0.475`、`damping=14.0/s`）· `12` 后系带固定点（`98.55%` 自由）· `0` 外力**<br>纯靠后系带直线拉紧释放（`2.6 cm` 深酒红细织带、`stretch_scale=420`、`friction=0.64`）配合 240 Hz 逐子步粘弹阻尼：峰值勒压（`F51`）在胸峰中部平稳压出深邃水平凹槽 **`indent = -21.55 mm`**（`max = 28.73 mm`、`RMS = 12.36 mm`，保持期抖动 `< 0.05 mm`），清晰挤出上下两瓣软肉（**`upper_bulge = +3.34 mm`**、**`lower_bulge = +7.12 mm`**）；释放后柔和单次回弹 **`+16.43 mm`**（`F58`）即稳稳静止，无持续乱颤。**`0`** 布-四面体/布-布穿插、**`0.0 mm`** 身体穿透、**`0.0 mm`** 固定点漂移（全 90 帧 `min_sd = +2.21 mm`）。 | **105 帧 · `6.0 kPa` · `0` 固定点（`100%` 自由）· `pre_roll=0.0` · `0.33×` 慢放**<br>双视角（**3/4 落布特写** \| **纯侧轮廓 + 静息基准虚线 `DASH=REST`**）呈现 `44×44`（`1,936` 顶点）翡翠金纹方形丝巾（`density=0.45`、`friction=0.12`）自由空降至静止暖白石膏软体胸像：撞击（`F11`）使双峰向下压陷 **`-16.67 mm`**、向内 **`+6.29 mm`**（`max = 19.45 mm`），顺曲面丝滑滑落并于 `F22` 越峰脱落后触发 **`+5.64 mm`** 向上弹起与阻尼余震。**`0`** 布-四面体穿插、**`0.0 mm`** 身体穿透。 | **120 帧（960 子步）· Colab T4 `gpu_nedo` · `2.5 kPa` · `shrink_ratio=0.72` + `seam_open_frame` · `0` 外力**<br>三组严格对照（刚体 / 软体耦合 / 保持对照，同网格同权重）：红环（勒陷 `14.41 mm`）与蓝环（勒陷 `12.25 mm`，中点 `11.55 mm`）全 960 子步最小间距 **`>= 5.12 mm`**（大于 `2× contact_radius = 3.0 mm`，零直接接触）。`F55` 仅解开红环时，未触碰的蓝环于 `F56` 被回弹软组织向外顶出 **`+1.192 mm`**（保持对照波动仅 `0.089 mm`，信噪比 `13.4×`）；`F85` 蓝环解开后软体残余位移平滑归零至 **`0.008 mm`**。 |
 
 ---
 
-## `v0.4.1` 核心亮点
+## `v0.5.0` 核心亮点
+
+- **分笼多域归一化 + 短四面体接触过滤（`nedo_hybrid/hybrid_solver.py`、`hybrid_model.py`、`runner.py`）**：
+  - **`normalization_mode="per_cage"`（`K = 1 + S` 独立归一化域）**：共享上游预训练 `LearnedOptimizer` 权重的同时，为布料与每个独立软体笼分别维护 `(rms, pool, log_scale, history)`，消除多软体角色中胸、臀、大腿体量差异导致的跨笼梯度淹没。
+  - **`short_tet_contact_filter`（Colab Tesla T4 实测 A/B 验收）**：对极短四面体边跨度精确计算接触排除对（`short_tet_excluded_vt` / `short_tet_excluded_ee`），根治 6 笼实拍算例 `F6` 边长拉爆（`3.599× -> 2.63×` 稳定），8/8 帧零翻转、`0.000 mm` 六笼零穿透、零布-四面体与布-布穿插、零丢接触（预热后 `~2.05 s/帧`）。
+- **布料收缩、错峰解扣与 KKT 地面接触（`nedo_hybrid/cloth_controls.py`、`blender_nedo/cloth_controls.py`、`dynamic_pins.py`）**：
+  - **静息边长收缩（`shrink_ratio`）与指定帧解缝（`seam_open_frame`）**：支持闭合织带/束带随时间自动勒紧软体并在指定帧瞬间崩断/解扣，Demo C 在 Colab T4 上实测证明了 `2.5 kPa` 软体 `14.41 / 12.25 mm` 深勒变形与纯经软组织传递的 `+1.192 mm` 跨布料反向耦合。
+  - **精确 KKT 地面接触（`ground_enabled`、`ground_z`、`ground_friction`）**：仅对触地自由顶点（`y <= level + contact_tol`）执行法向互补截断（与闭合缝线共存时包裹于最外层），彻底杜绝高刚度织带在半空中被截断内力引发的向上窜飞，让崩断/掉落的服装平稳落于地面并带有库仑摩擦。
+  - **定时脱锚（`dynamic_pins.py`）与锚点相对阻尼（`relative_damping.py`）**：支持分件布料定时松开 Pin 锚点，并通过 Tikhonov 稳定的锚点相对粘弹阻尼在不拖累角色大范围位移的前提下消除软体高频颤动。
+- **稀疏目标传输与生产诊断体系（`nedo_hybrid/sparse_transport.py`、`stability.py`、`baseline.py`）**：
+  - **`sparse_target_transfer` 稀疏打包**：仅导出/回传受软体笼影响的 `active_target_indices` 而非整身全量网格帧（405 帧 6 笼角色作业包从 `160.4 MB` 降至 `39.34 MB`，压缩 **`4.08×`**），Blender 5.4 实测 `.sparse.pc2` 无损还原误差 **`0.000 mm`**。
+  - **失效现场快照与运动学基底翻转分离（`stability.py`）**：`CageMonitor` 自动区分由骨骼挤压造成的 `>= 3` 锚定凹折基底翻转（记入 `pinned_base_inversions`）与求解器自由顶点翻转，并支持 `cage_diagnostics` 逐子步诊断快照、`fixed_baseline` 基准锁定及可复现 `scripts/double_ring_demo.py` 验收工具。
+- **单包 `.zip` 独立安装**：直接下载 `blender_nedo-0.5.0.zip` 安装至 Blender 4.2 LTS – 5.x（内置 `_bundled_runtime/`，无需克隆代码仓库）。
+
+### 底层核心基础（`v0.4.x`）
 
 - **四面体 Neo-Hookean 软体 + 布料统一耦合求解 (`nedo_hybrid`)**：
   - **`DualDomainOptimizer` 双域解耦 + Float32 步长下溢防锁死（`SAFE_MIN_LOG_SCALE = -11.0`）**：共享上游预训练 `LearnedOptimizer` 权重，独立维护布料与四面体的 `(rms, pool, log_scale, history)` 统计量；彻底消除 70–250× 顶点质量比导致的布料梯度淹没，以及静止保持/预卷后接高速旋转时 `log_scale` 下溢造成的 float32 更新死锁（完全兼容 CUDA Graph，零侵入上游 `nedo` 代码）。
@@ -150,14 +164,15 @@ pip install -e ".[solver,meshing]"
   - **编辑模式全链路安全（`ensure_object_mode`）**：所有修改几何/顶点组的算子（含 `CLEAR`）、布料静息清穿模、非流形修复、导出器与 `api.*` 均统一安全切回对象模式，消除 `VertexGroup.add()`/`to_mesh()` 崩溃与 `BMEditMesh` 静默丢弃清穿模结果的隐患。
   - **重网格前表面偏置防自交**：将 `proxy_surface_offset_mm` 移至体素重网格与凹陷通道**之前**执行，配合 BVH 内向中轴钳位与凹陷领口过渡——在 `Showcase_Body` 上实测 `0.0`、`+8.0`、`-5.0 mm` 均达到 **`0`** 对非相邻自交三角形且无软体笼前漂。
   - **半身胸像 / 裁切躯干原生支持**：导出前体检对 `[0.20, 1.2) m` 半身胸像（及 `(2.2, 3.5] m` 超大角色）改为非阻塞警告而非硬报错，无骨胸丘检测下探至 `0.25 m`。
-  - **本地算力诚实能力探测**：`probe_local_env` 与 `worker/local_runner.py` 实检本机 NeDO Warp 与 `.pt` 权重，缺失时明确提示 **`Preview/Mock Elastic Fallback（本地无完整 NeDO 权重，完整耦合接触请使用 Colab 直连）`**，不再误报完整 CUDA NeDO 就绪。
+  - **扩展软体部位（腹部 / 大腿 / 上臂）+ 选区单侧独立骨骼锚定**：在胸、臀之外新增 **`ABDOMEN_AUTO`**（前腹几何兜底）、**`THIGHS_AUTO`**（左右大腿前外侧软肉独立锚定左右大腿骨）、**`ARMS_AUTO`**（左右上臂后侧独立锚定左右上臂骨），并升级编辑选区与自定义顶点组按单侧自动匹配真实四肢/脊柱骨骼且不剥离代理碰撞体骨架权重。
+  - **一键导出 Alembic（`.abc`）与 USD（`.usd`）烘焙缓存（`blender_nedo/bake_exporter.py`、`api.export_baked_cache`）**：Step 4 新增一键导出按钮，自动仅导出带 `NeDO_*` `MESH_CACHE` 的角色本体与服装（自动排除辅助笼与代理体），直接对接 Unreal Engine / Unity / Maya / Houdini。
+  - **本地无 CUDA 严格拦截（杜绝静默假结果）**：`probe_local_env`、`nedo.submit_solve` 与 `worker/local_runner.py` 在缺少 NVIDIA CUDA 或 NeDO Warp/`.pt` 权重时直接报错拦截并引导使用 Colab 直连，不再静默回退至假下垂（`--mock-solve` 仅保留给开发者离线测试）。
   - **修改器顺序、起始帧与界面细节完善**：`NeDO_SoftBody_Cache` 精准挂载于骨骼后变形修改器（如 `CORRECTIVE_SMOOTH`）之后、拓扑修改器之前；导入自动还原 `outbox/metrics.json`/`job.npz` 记录的导出 `frame_start`；建笼后自动隐藏 Step 1 顶部冗余软硬滑块；统一 `1–100 kPa`（`1,000–100,000 Pa`）边界同步；补全中文代理范围与运行状态本地化。
 - **多骨架实战鲁棒性加固**：
   - 支持 **胸（`-Y`）+ 臀（`+Y`）** 累加无折叠代理凹陷、**Rigify / UE4 / MMD / VRoid / Mixamo / Koikatsu (KKBP)** 多骨链截断权重累加（`clip(sum, 0, 1)`）、高曲率尖端防漏保护（`0` 笼外点、`0` 左右重叠），以及保形态键/UV 的一键 **`修复非流形接缝`**。
 - **四步中英双语 N-Panel 与三大算力后端**：
   - `1.0–100.0 kPa` 有界弹性滑块与预设双向同步、**左右镜像同步**、Step 4 无损 **`软体回放幅度`**（`0.0–1.0`）、一键显隐辅助体。
-  - **Colab 一键直连（`GPUDOCK_DIRECT`）**（自动排队 `L4,A100,T4`、SHA-256 校验、`finally:` 无条件释放 GPU）、**文件夹 / Drive 同步（`FOLDER_SYNC`）**、**本地 GPU / CPU 直算（`LOCAL_SOLVE`）**。
-- **单包 `.zip` 独立安装**：直接下载 `blender_nedo-0.4.1.zip` 安装至 Blender 4.2 LTS – 5.x（内置 `_bundled_runtime/`，无需克隆代码仓库）。
+  - **Colab 一键直连（`GPUDOCK_DIRECT`）**（自动排队 `L4,A100,T4`、SHA-256 校验、`finally:` 无条件释放 GPU）、**文件夹 / Drive 同步（`FOLDER_SYNC`）**、**本地 NVIDIA CUDA 直算（`LOCAL_SOLVE`）**。
 
 ### 真实 Colab NVIDIA A100 GPU 同勒压刚度梯度对照（`刚体 0.0 mm` / `偏软 7.5 kPa: -21.6 mm` / `偏硬 22.0 kPa: -11.2 mm`）
 
@@ -233,7 +248,7 @@ python scripts/build_release.py --output-dir dist
 python scripts/build_release.py --output-dir dist --blender /path/to/blender
 ```
 
-随后通过偏好设置或 `--command extension install-file` 安装 `dist/blender_nedo-0.4.1.zip`。
+随后通过偏好设置或 `--command extension install-file` 安装 `dist/blender_nedo-0.5.0.zip`。
 
 ---
 
@@ -242,29 +257,38 @@ python scripts/build_release.py --output-dir dist --blender /path/to/blender
 ```text
 nedo-character-physics/
 ├── blender_nedo/                  # 零外部依赖 Blender 4.2–5.x 扩展插件（内部扩展 ID: blender_nedo）
-│   ├── blender_manifest.toml      # 扩展清单（v0.4.1, blender_version_min = "4.2.0"）
+│   ├── blender_manifest.toml      # 扩展清单（v0.5.0, blender_version_min = "4.2.0"）
 │   ├── properties.py              # 场景与软体属性（kPa 滑块、L/R 镜像、幅度滑块、多后端模式）
 │   ├── ui.py / i18n.py            # 四步中英双语 N-Panel 界面
-│   ├── operators.py               # 自动建笼、选区工具、一键显隐、本地/GPUDock/同步求解与取消
-│   ├── soft_cage_builder.py       # 胸/臀/选区自动建笼 + 无骨几何兜底 + 零悬崖蒙皮 + 清穿模
+│   ├── operators.py               # 自动建笼、选区工具、一键显隐、求解与 Alembic/USD 导出
+│   ├── soft_cage_builder.py       # 胸/臀/腹/大腿/上臂/选区自动建笼 + 独立骨骼锚定 + 清穿模
 │   ├── proxy_collider.py          # 5 种范围水密代理碰撞体（重网格前偏置、自动封口与累加凹陷）
+│   ├── bake_exporter.py           # Step 4 一键 Alembic (.abc) / USD (.usd) 烘焙缓存导出
+│   ├── cloth_controls.py          # 分件布料收缩、指定帧解缝与地面接触界面/导出控制
+│   ├── sparse_transport.py        # 活跃软体目标稀疏打包与 .sparse.pc2 无损还原导入
 │   ├── api.py                     # 面向 AI 代理与无头脚本的确定性 JSON 公开接口
-│   ├── gpudock_client.py          # 内置运行时探测 + 诚实本地/GPUDock 子进程客户端
+│   ├── gpudock_client.py          # 内置运行时探测 + 本地 CUDA / GPUDock 子进程客户端
 │   ├── exporter.py / importer.py  # 导出前体检、job.npz 打包与 SHA-256 校验 PC2 回灌
 ├── nedo_hybrid/                   # 四面体软体 + 布料混合耦合求解核心库
 │   ├── coords.py / pc2.py         # Z-up <-> Y-up 坐标变换与纯 NumPy .pc2 读写
 │   ├── manifest.py / sanitizer.py # SHA-256 清单、无 pickle NPZ 与无损网格清洗
 │   ├── tet_builder.py             # wildmeshing/pytetwild 四面体化与重心蒙皮
-│   ├── hybrid_model.py            # HybridModelBuilder ([Cloth|Tet]) 与分域 Morton 重排
-│   ├── hybrid_solver.py           # DualDomainOptimizer、HybridSolver、预卷与断点检查点
+│   ├── hybrid_model.py            # HybridModelBuilder ([Cloth|Tet])、Morton 重排与短四面体过滤
+│   ├── hybrid_solver.py           # 分笼/双域归一化优化器、HybridSolver、预卷与断点检查点
+│   ├── cloth_controls.py          # 静息边长收缩、指定帧解缝与 KKT 地面接触能量封装
+│   ├── relative_damping.py        # Tikhonov 稳定的锚点相对软体粘弹阻尼
+│   ├── stability.py / baseline.py # CageMonitor、运动学基底翻转分离、失效快照与基准锁
+│   ├── dynamic_pins.py / sparse_transport.py  # 定时脱锚与稀疏目标编解码器
 │   └── runner.py                  # 端到端作业入口（GPU NeDO + soft_external_accel + 0-pin + mock-solve）
 ├── worker/
-│   ├── local_runner.py            # 本地 GPU / CPU 直算桥接脚本
+│   ├── local_runner.py            # 本地 NVIDIA CUDA 直算桥接脚本（无 CUDA/权重直接拦截）
 │   ├── gpudock_bridge.py          # GPUDock Colab 直连桥接器（finally 无条件释放 GPU）
 │   ├── folder_watcher.py          # Google Drive / 本地文件夹两段式监听守护进程
 │   └── requirements-extra.txt     # Apache-2.0 兼容增量依赖清单
 ├── scripts/
 │   ├── build_release.py                 # 单包独立发布扩展打包脚本
+│   ├── double_ring_demo.py              # 可复现三组对照双环反向耦合 GPU 基准与验收工具
+│   ├── render_double_ring.py            # Demo C 三联对照与细部测量条渲染脚本
 │   ├── build_torso_interaction_demo.py  # 静态 CC0 石膏胸像束带勒压与 0-Pin 落巾构建脚本
 │   ├── render_torso_demos.py            # 静态胸像演示定量审计与演播室渲染脚本
 │   ├── build_cc0_showcase.py            # CC0 写实全身角色 + 露背罗纹毛衣演示构建脚本
@@ -280,6 +304,7 @@ nedo-character-physics/
 │       ├── showcase_pipeline.png      # 真实 Colab GPU 贴肤四联展示图（深酒红细织带勒陷 + 落巾）
 │       ├── demo_strap_squeeze.gif     # 双视角纯 Cloth->Soft->Cloth 深酒红细织带勒陷与回弹动图
 │       ├── demo_cloth_drop.gif        # 双视角（3/4 + 纯侧面）6.0 kPa 软体 0-Pin 丝巾落压动图
+│       ├── demo_double_ring.gif       # Colab T4 三组对照双环错峰解扣（2.5 kPa、14.41 mm 深勒、+1.192 mm 软体反传）
 │       ├── showcase_motion.gif        # demo_strap_squeeze.gif 同步主展示别名
 │       └── stiffness_comparison.png   # 真实 Colab A100 GPU 刚体 0.0 vs 7.5 kPa vs 22.0 kPa 勒陷对照
 ├── demo_interactive/              # 可选独立 Three.js 浏览器交互演示沙盒

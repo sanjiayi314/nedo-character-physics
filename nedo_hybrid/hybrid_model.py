@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, replace
+from functools import cached_property
 import warnings
 
 import numpy as np
@@ -304,6 +305,23 @@ class HybridDomainInfo:
     num_tet_all_edges: int
     cloth_edges: torch.Tensor
     tet_graph_edges: torch.Tensor
+    tet_cage_ids: torch.Tensor | None = None
+    short_tet_keys: tuple[torch.Tensor, torch.Tensor] | None = None
+    short_tet_added_counts: tuple[int, int] = (0, 0)
+
+    @cached_property
+    def cage_ids(self) -> tuple[int, ...]:
+        """Stable history order, independent of which vertex Morton sorting visits first."""
+        if self.tet_cage_ids is None:
+            return ()
+        return tuple(torch.unique(self.tet_cage_ids, sorted=True).tolist())
+
+    @property
+    def per_cage_order(self) -> tuple[str, ...]:
+        if self.num_tet_verts and self.tet_cage_ids is None:
+            raise ValueError("per_cage mode requires a stable tet_cage_ids mapping")
+        cloth = ("cloth",) if self.num_cloth_verts else ()
+        return cloth + tuple(f"cage:{i}" for i in self.cage_ids)
 
     @property
     def num_total_verts(self) -> int:
@@ -323,6 +341,7 @@ class HybridModelBundle:
     - ``tet_rest`` has shape ``(Nt, 3)``; ``tets`` and ``skin_tets`` index ``[0, Nt)``.
     - ``pin_mask`` has shape ``(Nc + Nt,)`` over the merged ``[cloth | tet]`` layout.
     - ``attachment_ids`` indexes global merged vertices in ``[0, Nc + Nt)``.
+    - Optional ``tet_cage_ids`` has one stable nonnegative cage index per tet vertex.
     """
 
     cloth_rest: torch.Tensor
@@ -341,6 +360,7 @@ class HybridModelBundle:
     skin_tets: torch.Tensor | None = None
     skin_weights: torch.Tensor | None = None
     pin_slot_perm: torch.Tensor | None = None
+    tet_cage_ids: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         self.cloth_rest = self.cloth_rest.detach().to(dtype=torch.float32).reshape(-1, 3).contiguous()
@@ -359,6 +379,17 @@ class HybridModelBundle:
         if len(self.tets) > 0:
             if int(self.tets.min()) < 0 or int(self.tets.max()) >= nt:
                 raise ValueError(f"tets indices must be local to tet_rest in [0, {nt})")
+
+        if self.tet_cage_ids is not None:
+            ids = self.tet_cage_ids
+            if ids.shape != (nt,) or ids.dtype not in (torch.int32, torch.int64):
+                raise ValueError("tet_cage_ids must contain one integer per tet vertex")
+            ids = ids.detach().to(device=device, dtype=torch.long).contiguous()
+            if (ids < 0).any():
+                raise ValueError("tet_cage_ids must be nonnegative")
+            if len(self.tets) and (ids[self.tets[:, 1:]] != ids[self.tets[:, :1]]).any():
+                raise ValueError("A tetrahedron cannot span multiple cages")
+            self.tet_cage_ids = ids
 
         if self.cloth_positions is not None:
             self.cloth_positions = self.cloth_positions.detach().to(device=device, dtype=torch.float32).reshape(nc, 3).contiguous()
@@ -478,6 +509,7 @@ class HybridModelBundle:
             skin_tets=_c(self.skin_tets),
             skin_weights=_c(self.skin_weights),
             pin_slot_perm=_c(self.pin_slot_perm),
+            tet_cage_ids=_c(self.tet_cage_ids),
         )
 
 
@@ -519,6 +551,8 @@ def reorder_hybrid(bundle: HybridModelBundle) -> tuple[torch.Tensor, torch.Tenso
     if nt > 0:
         perm_t, inv_perm_t, tet_order = morton_mesh_permutation(bundle.tet_rest, bundle.tets)
         bundle.tet_rest = bundle.tet_rest[perm_t].contiguous()
+        if bundle.tet_cage_ids is not None:
+            bundle.tet_cage_ids = bundle.tet_cage_ids[perm_t].contiguous()
         if bundle.tet_positions is not None:
             bundle.tet_positions = bundle.tet_positions[perm_t].contiguous()
         if len(bundle.tets) > 0:
@@ -557,6 +591,81 @@ def reorder_hybrid(bundle: HybridModelBundle) -> tuple[torch.Tensor, torch.Tenso
     return perm, inv_perm
 
 
+# Refuse pathological high-valence input before forming any incident-edge products.
+_MAX_SHORT_TET_KEYS = 1_000_000
+
+
+def _short_tet_keys(geometry, info, radius):
+    """Add only missing one-hop exclusions across sub-radius solid diagonals.
+
+    A short pair must be an actual tetrahedron edge with *both* endpoints on
+    the same cage's boundary, not merely two surface points nearby in space.
+    Build once at model creation, before SurfaceDetector compacts VT rows.
+    Never form vertex-by-face, edge-by-edge or vertex-by-vertex arrays.
+    """
+    if not np.isfinite(radius) or radius < 0:
+        raise ValueError("short_tet_contact_filter requires a finite nonnegative cloth_contact_radius")
+    if not info.num_tet_all_edges or radius == 0:
+        return None
+    if info.tet_cage_ids is None:
+        raise ValueError("short_tet_contact_filter requires tet_cage_ids")
+    nc = info.num_cloth_verts
+    rest = geometry["rest"].detach().cpu().numpy()
+    faces = geometry["faces"].detach().cpu().numpy()
+    edges = geometry["edges"].detach().cpu().numpy()
+    links = info.tet_graph_edges.detach().cpu().numpy()
+    cages = info.tet_cage_ids.detach().cpu().numpy()
+    surface = np.zeros(len(rest), dtype=bool)
+    surface[faces[info.num_cloth_faces:]] = True
+    a, b = links.T
+    links = links[surface[a] & surface[b] & (cages[a - nc] == cages[b - nc])]
+    delta = rest[links[:, 0]].astype(np.float64) - rest[links[:, 1]]
+    links = links[np.linalg.norm(delta, axis=1) < radius]
+    if not len(links):
+        return None
+
+    # The builder sorts the two endpoints of both tet edge tables.
+    boundary = edges[info.num_cloth_edges:]
+    codes = boundary[:, 0] * len(rest) + boundary[:, 1]
+    links = links[~np.isin(links[:, 0] * len(rest) + links[:, 1], codes)]
+    if not len(links):
+        return None
+
+    marked = np.zeros(len(rest), dtype=bool)
+    marked[links] = True
+
+    def incidence(primitives):
+        rows = defaultdict(list)
+        for i in np.flatnonzero(marked[primitives].any(axis=1)):
+            for v in primitives[i]:
+                if marked[v]:
+                    rows[int(v)].append(int(i))
+        return rows
+
+    vf, ve = incidence(faces), incidence(edges)
+    vt, ee = [], []
+    for a, b in links:
+        raw = len(vf[a]) + len(vf[b]) + 2 * len(ve[a]) * len(ve[b])
+        if len(vt) + len(ee) + raw > _MAX_SHORT_TET_KEYS:
+            raise ValueError("short_tet_contact_filter exceeded sparse key budget; inspect cage topology")
+        vt.extend(int(a) * len(faces) + f for f in vf[b])
+        vt.extend(int(b) * len(faces) + f for f in vf[a])
+        for i in ve[a]:
+            for j in ve[b]:
+                if i != j:
+                    ee.extend((i * len(edges) + j, j * len(edges) + i))
+
+    return tuple(torch.tensor(keys, dtype=torch.long, device=geometry["rest"].device)
+                 for keys in (vt, ee))
+
+
+def _merge_short_tet_keys(vt, ee, extra):
+    if extra is None:
+        return vt, ee
+    return tuple(torch.cat((base, more)).unique(sorted=True)
+                 for base, more in zip((vt, ee), extra))
+
+
 class HybridModelBuilder:
     """Build a unified NeDO ``Model`` for coupled ``[Cloth | Tet]`` simulation.
 
@@ -586,6 +695,7 @@ class HybridModelBuilder:
         config: PhysicsConfig | None = None,
         *,
         filter_rings: int = 2,
+        short_tet_contact_filter: bool = False,
         global_friction: float | None = None,
     ) -> tuple[Model, HybridDomainInfo]:
         cloth_material = cloth_material or Material()
@@ -626,7 +736,20 @@ class HybridModelBuilder:
                 len(geometry["rest"]),
                 filter_rings,
             )
-        vt_filter, ee_filter = self._filters[filter_rings]
+        base_vt, base_ee = self._filters[filter_rings]
+        vt_filter, ee_filter = base_vt, base_ee
+        # Do not cache radius-dependent additions in the shared topology cache.
+        if not isinstance(short_tet_contact_filter, bool):
+            raise ValueError("short_tet_contact_filter must be a boolean")
+        extra = None
+        added_counts = (0, 0)
+        if short_tet_contact_filter and filter_rings >= 2:
+            extra = _short_tet_keys(geometry, domain_info, config.cloth_contact_radius)
+            vt_filter, ee_filter = _merge_short_tet_keys(base_vt, base_ee, extra)
+            if extra is not None:
+                added_counts = (int(len(vt_filter) - len(base_vt)), int(len(ee_filter) - len(base_ee)))
+        if extra is not None or added_counts != (0, 0):
+            domain_info = replace(domain_info, short_tet_keys=extra, short_tet_added_counts=added_counts)
 
         b = self.bundle
         device = b.device
@@ -699,6 +822,9 @@ class HybridModelBuilder:
         )
         # Non-invasive metadata tag for HybridSolver (ignored safely by dataclasses.replace).
         model.hybrid_info = domain_info
+        if extra is not None:
+            # Seam changes rebuild the detector from this base model.
+            model._short_tet_keys = extra
         self.last_domain_info = domain_info
         return model, domain_info
 
@@ -709,6 +835,7 @@ class HybridModelBuilder:
         config: PhysicsConfig | None = None,
         *,
         filter_rings: int = 2,
+        short_tet_contact_filter: bool = False,
         global_friction: float | None = None,
     ) -> Model:
         model, _ = self.build_with_info(
@@ -716,6 +843,7 @@ class HybridModelBuilder:
             tet_material=tet_material,
             config=config,
             filter_rings=filter_rings,
+            short_tet_contact_filter=short_tet_contact_filter,
             global_friction=global_friction,
         )
         return model
@@ -863,6 +991,7 @@ class HybridModelBuilder:
             num_tet_all_edges=len(tet_all_edges),
             cloth_edges=cloth_edges,
             tet_graph_edges=tet_all_edges,
+            tet_cage_ids=b.tet_cage_ids,
         )
 
         geometry = {

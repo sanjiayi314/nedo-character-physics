@@ -60,7 +60,7 @@ def test_manifest_and_pyproject_v030_consistency() -> None:
 
     assert manifest["id"] == "blender_nedo"
     assert manifest["name"] == "NeDO Character Physics"
-    assert manifest["version"] == "0.4.1"
+    assert manifest["version"] == "0.5.0"
     assert manifest["blender_version_min"] == "4.2.0"
     assert manifest["type"] == "add-on"
     assert manifest["license"] == ["SPDX:Apache-2.0"]
@@ -69,7 +69,7 @@ def test_manifest_and_pyproject_v030_consistency() -> None:
 
     project = pyproject["project"]
     assert project["name"] == "nedo-character-physics"
-    assert project["version"] == manifest["version"] == "0.4.1"
+    assert project["version"] == manifest["version"] == "0.5.0"
     assert project["license"]["text"] == "Apache-2.0"
 
     # Required open-source release documents & showcase media
@@ -84,6 +84,7 @@ def test_manifest_and_pyproject_v030_consistency() -> None:
         ".github/workflows/ci.yml",
         "docs/images/showcase_pipeline.png",
         "docs/images/showcase_motion.gif",
+        "docs/images/demo_double_ring.gif",
         "docs/images/stiffness_comparison.png",
         "docs/images/webgl_studio_preview.png",
         "docs/AI_AGENT_GUIDE.md",
@@ -143,6 +144,8 @@ def test_addon_ui_operator_property_i18n_contracts() -> None:
     assert ui_ops.issubset(registered_idnames), f"Missing operators: {sorted(ui_ops - registered_idnames)}"
     assert "nedo.toggle_helpers" in registered_idnames
     assert "nedo.check_local_env" in registered_idnames
+    assert "nedo.export_alembic" in registered_idnames
+    assert "nedo.export_usd" in registered_idnames
 
     # All PropertyGroup & AddonPreferences fields
     props_tree = ast.parse(props_src)
@@ -170,7 +173,7 @@ def test_addon_ui_operator_property_i18n_contracts() -> None:
             }[var_name]
             assert prop_name in prop_fields[cls_name], f"{fname}: {var_name}.{prop_name} missing from {cls_name}"
 
-    for fname in ("operators.py", "gpudock_client.py", "importer.py", "exporter.py"):
+    for fname in ("operators.py", "gpudock_client.py", "importer.py", "exporter.py", "bake_exporter.py"):
         src = (addon_dir / fname).read_text(encoding="utf-8")
         s_attrs = set(re.findall(r"\bsettings\.([a-zA-Z_][a-zA-Z0-9_]*)", src))
         s_attrs |= set(re.findall(r"getattr\(\s*settings\s*,\s*['\"]([a-zA-Z_][a-zA-Z0-9_]*)['\"]", src))
@@ -203,6 +206,9 @@ def test_addon_ui_operator_property_i18n_contracts() -> None:
     assert "LOCAL_SOLVE" in [x[0] for x in enums_en["execution_mode"]]
     assert [x[0] for x in enums_en["local_device"]] == ["AUTO", "CUDA", "CPU"]
     assert "CUSTOM" in [x[0] for x in enums_en["auto_cage_preset"]]
+    region_ids = [x[0] for x in enums_en["auto_cage_region"]]
+    for expected_reg in ("BUST_AUTO", "AUTO_ALL", "GLUTES_AUTO", "ABDOMEN_AUTO", "THIGHS_AUTO", "ARMS_AUTO", "FROM_SELECTION", "CUSTOM"):
+        assert expected_reg in region_ids, f"Missing auto_cage_region: {expected_reg}"
 
     for fname in ("ui.py", "properties.py"):
         src = (addon_dir / fname).read_text(encoding="utf-8")
@@ -220,7 +226,7 @@ def test_build_release_pure_python_zip(tmp_path: Path) -> None:
     proc = _run_py([str(BUILD_SCRIPT), "--output-dir", str(tmp_path)])
     assert proc.returncode == 0, f"build_release failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
-    zip_path = tmp_path / "blender_nedo-0.4.1.zip"
+    zip_path = tmp_path / "blender_nedo-0.5.0.zip"
     assert zip_path.is_file()
     assert zip_path.stat().st_size > 20_000
 
@@ -231,6 +237,7 @@ def test_build_release_pure_python_zip(tmp_path: Path) -> None:
         required = [
             "blender_manifest.toml",
             "__init__.py",
+            "bake_exporter.py",
             "gpudock_client.py",
             "operators.py",
             "properties.py",
@@ -254,7 +261,7 @@ def test_build_release_pure_python_zip(tmp_path: Path) -> None:
 
         manifest_data = tomllib.loads(zf.read("blender_manifest.toml").decode("utf-8"))
         assert manifest_data["id"] == "blender_nedo"
-        assert manifest_data["version"] == "0.4.1"
+        assert manifest_data["version"] == "0.5.0"
         assert manifest_data["blender_version_min"] == "4.2.0"
 
 
@@ -304,6 +311,65 @@ def test_local_runner_missing_deps_guard(tmp_path: Path, monkeypatch: pytest.Mon
     assert "pip install" in status["message"]
 
 
+def test_local_runner_fails_fast_without_cuda_no_silent_mock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify local_runner refuses to silently downgrade to mock solve when CUDA is unavailable."""
+    from types import SimpleNamespace
+    from worker import local_runner
+
+    inbox_dir = tmp_path / "inbox" / "job_no_cuda"
+    outbox_dir = tmp_path / "outbox" / "job_no_cuda"
+    inbox_dir.mkdir(parents=True)
+
+    monkeypatch.setattr(local_runner, "_check_missing_packages", lambda _req: [])
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(is_available=lambda: False, get_device_name=lambda _idx: "None")
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    local_runner._ABORT_EVENT.clear()
+
+    # Both --device auto and --device cpu must fail fast without --mock-solve
+    for req_dev in ("auto", "cpu", "cuda"):
+        ob = tmp_path / f"outbox_{req_dev}"
+        rc = local_runner.run_local_job(inbox_dir, ob, device=req_dev, mock_solve=False)
+        assert rc == 1, f"Expected rc=1 for device={req_dev} without CUDA"
+        assert not (ob / "done.flag").exists(), f"Mock done.flag must not be written for {req_dev}"
+        st = json.loads((ob / "status.json").read_text(encoding="utf-8"))
+        assert st["state"] == "failed"
+        assert st["stage"] == "preflight"
+        assert "Colab Direct" in st["message"]
+
+
+def test_local_runner_fails_fast_when_cuda_missing_nedo_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify local_runner fails fast on CUDA machines missing upstream nedo/warp/.pt weights."""
+    from types import SimpleNamespace
+    from worker import local_runner
+
+    inbox_dir = tmp_path / "inbox" / "job_missing_weights"
+    outbox_dir = tmp_path / "outbox" / "job_missing_weights"
+    inbox_dir.mkdir(parents=True)
+
+    monkeypatch.setattr(local_runner, "_check_missing_packages", lambda _req: [])
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(is_available=lambda: True, get_device_name=lambda _idx: "RTX 4090")
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setattr(local_runner.importlib.util, "find_spec", lambda _name: None)
+    monkeypatch.setattr(local_runner, "_discover_local_weights", lambda _explicit: None)
+    local_runner._ABORT_EVENT.clear()
+
+    rc = local_runner.run_local_job(inbox_dir, outbox_dir, device="auto", mock_solve=False)
+    assert rc == 1
+    assert not (outbox_dir / "done.flag").exists()
+    st = json.loads((outbox_dir / "status.json").read_text(encoding="utf-8"))
+    assert st["state"] == "failed"
+    assert "RTX 4090" in st["message"]
+    assert "Colab Direct" in st["message"]
+
+
 def test_local_runner_cancel_flag_before_start(tmp_path: Path) -> None:
     inbox_dir = tmp_path / "inbox" / "job_cancelled"
     outbox_dir = tmp_path / "outbox" / "job_cancelled"
@@ -339,7 +405,7 @@ def test_bundled_runtime_local_runner_standalone_from_extracted_zip(tmp_path: Pa
     assert proc_build.returncode == 0, proc_build.stderr
 
     extract_dir = tmp_path / "installed_addon"
-    with zipfile.ZipFile(dist_dir / "blender_nedo-0.4.1.zip", "r") as zf:
+    with zipfile.ZipFile(dist_dir / "blender_nedo-0.5.0.zip", "r") as zf:
         zf.extractall(extract_dir)
 
     bundled_runner = extract_dir / "_bundled_runtime" / "worker" / "local_runner.py"

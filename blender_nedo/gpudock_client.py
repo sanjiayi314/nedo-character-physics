@@ -342,34 +342,53 @@ def probe_local_env(
         else ("pytetwild" if parsed.get("pytetwild") else "scipy-tet")
     )
 
-    has_nedo_gpu = bool(parsed.get("nedo") and parsed.get("warp") and parsed.get("has_weights"))
+    has_nedo_pkg = bool(parsed.get("nedo"))
+    has_warp_pkg = bool(parsed.get("warp"))
+    has_weights = bool(parsed.get("has_weights"))
+    has_nedo_gpu = bool(has_nedo_pkg and has_warp_pkg and has_weights)
     full_gpu_ready = bool(has_cuda and device_pref != "CPU" and has_nedo_gpu)
 
     if missing:
         ok = False
-        msg = f"Missing {', '.join(missing)} — pip install {' '.join(missing)} (or use Colab)"
-    elif device_pref == "CUDA" and not has_cuda:
+        solver_mode = "missing_deps"
+        msg = f"Missing {', '.join(missing)} — pip install {' '.join(missing)} (or use Colab Direct)"
+    elif device_pref == "CPU":
         ok = False
-        msg = "CUDA requested but unavailable — switch Device to Auto/CPU or use Colab"
+        solver_mode = "cpu_unsupported"
+        msg = (
+            "CPU cannot run real NeDO physics (requires NVIDIA CUDA + Warp/Triton) "
+            "— switch Mode to Colab Direct (GPUDock)"
+        )
+    elif not has_cuda:
+        ok = False
+        solver_mode = "cuda_unavailable"
+        msg = (
+            "No NVIDIA CUDA GPU detected — real NeDO physics requires CUDA "
+            "(switch Mode to Colab Direct in Step 3)"
+        )
     elif full_gpu_ready:
         ok = True
+        solver_mode = "gpu_nedo"
         label = gpu_name or "CUDA GPU"
         msg = f"CUDA NeDO Ready: {label} (NeDO Warp + .pt weights, {mesher})"
     else:
-        ok = True
-        if has_cuda and device_pref != "CPU":
-            hw_tag = f"{gpu_name or 'CUDA GPU'}, {mesher}"
-        else:
-            reason = "CPU mode" if device_pref == "CPU" else "no CUDA"
-            hw_tag = f"{reason}, {mesher}"
+        ok = False
+        solver_mode = "missing_nedo_stack"
+        missing_gpu_parts: list[str] = []
+        if not has_nedo_pkg:
+            missing_gpu_parts.append("upstream nedo")
+        if not has_warp_pkg:
+            missing_gpu_parts.append("warp-lang")
+        if not has_weights:
+            missing_gpu_parts.append("weights .pt")
         msg = (
-            f"Preview/Mock Elastic Fallback ({hw_tag}; no local NeDO Warp/.pt weights "
-            "— use Colab Direct for full coupled contact)"
+            f"CUDA ({gpu_name or 'GPU'}) missing {', '.join(missing_gpu_parts)} "
+            "— install locally or use Colab Direct (GPUDock)"
         )
 
     parsed["ok"] = ok
     parsed["full_gpu_nedo"] = full_gpu_ready
-    parsed["solver_mode"] = "gpu_nedo" if full_gpu_ready else "preview_mock_fallback"
+    parsed["solver_mode"] = solver_mode
     parsed["message"] = msg
     parsed["missing"] = missing
     parsed["requested_device"] = device_pref

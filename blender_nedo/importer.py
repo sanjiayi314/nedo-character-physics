@@ -26,6 +26,7 @@ from .proxy_collider import ensure_object_mode
 PC2_MAGIC = b"POINTCACHE2\x00"
 PC2_HEADER_STRUCT = struct.Struct("<12siiffi")
 PC2_HEADER_SIZE = PC2_HEADER_STRUCT.size  # 32 bytes
+RESULT_REPORTS = {"run_identity.json", "cage_diagnostics.json", "dynamic_pins.json", "fixed_baseline.zip"}
 
 
 def read_pc2_header(path: str | Path) -> dict[str, object]:
@@ -194,6 +195,7 @@ def _configure_mesh_cache_modifier(
 def _copy_and_verify_outbox_locally(
     outbox_dir: Path,
     cache_root: Path,
+    settings=None,
 ) -> tuple[dict, Path, dict[str, Path], dict[str, dict[str, object]]]:
     """Copy manifest + listed files to local cache FIRST, then verify SHA-256 & PC2 locally.
 
@@ -233,6 +235,11 @@ def _copy_and_verify_outbox_locally(
             raise ValueError(f"Manifest file missing: {rel}")
         rel_names.append(rel)
 
+    from .sparse_transport import baseline_root, expand_verified
+    sparse = (any(name.endswith(".sparse.pc2") for name in rel_names)
+              or (baseline_root() / job_id / "targets.json").is_file())
+    if sparse and outbox_dir.parent.name == "outbox" and cache_root.is_relative_to(outbox_dir.parent.parent):
+        cache_root = baseline_root().parent / "cache"
     cache_root.mkdir(parents=True, exist_ok=True)
     staging_dir = (cache_root / f".staging_{job_id}_{uuid.uuid4().hex[:8]}").resolve()
     staging_dir.mkdir(parents=True, exist_ok=False)
@@ -256,6 +263,9 @@ def _copy_and_verify_outbox_locally(
                 f"verified {sorted(verified_names)}"
             )
 
+        if sparse:
+            return expand_verified(staging_dir, cache_root, manifest, settings)
+
         # Validate every local PC2 payload strictly before promoting or mutating Blender scene
         pc2_headers: dict[str, dict[str, object]] = {}
         for rel in rel_names:
@@ -267,7 +277,7 @@ def _copy_and_verify_outbox_locally(
         local_job_cache.mkdir(parents=True, exist_ok=True)
         final_paths: dict[str, Path] = {}
         for rel in rel_names:
-            if rel.lower().endswith(".pc2") or rel == "metrics.json":
+            if rel.lower().endswith(".pc2") or rel == "metrics.json" or rel in RESULT_REPORTS:
                 src_staged = (staging_dir / rel).resolve()
                 dst_final = (local_job_cache / rel).resolve()
                 dst_final.relative_to(local_job_cache)
@@ -341,7 +351,7 @@ def import_job_result(
     cache_root = _resolve_local_cache_root(settings, outbox_dir)
 
     manifest, _local_job_cache, copied_paths, pc2_headers = _copy_and_verify_outbox_locally(
-        outbox_dir, cache_root
+        outbox_dir, cache_root, settings
     )
 
     # Pre-validate all target objects, vertex counts, and vertex groups BEFORE mutating scene
@@ -362,6 +372,17 @@ def import_job_result(
             )
         cloth_plan.append((k, c_obj, pc2_name, copied_paths[pc2_name]))
 
+    combined_soft_keys: set[str] = set()
+    metrics_fp = copied_paths.get("metrics.json")
+    if metrics_fp is not None and metrics_fp.is_file():
+        try:
+            m_data = json.loads(metrics_fp.read_text(encoding="utf-8"))
+            cst = m_data.get("combined_soft_targets")
+            if isinstance(cst, dict):
+                combined_soft_keys = {str(k) for k in cst.keys()}
+        except Exception:
+            pass
+
     soft_plan: list[tuple[int, bpy.types.Object, str, str, Path]] = []
     for j, item in enumerate(settings.soft_items):
         pc2_name = f"soft_{j}_body.pc2"
@@ -377,11 +398,13 @@ def import_job_result(
                 f"PC2 vertex count mismatch for target body '{tgt_obj.name}': "
                 f"PC2 has {actual_nv}, Blender mesh has {expected_nv}."
             )
-        if item.target_vgroup and item.target_vgroup not in tgt_obj.vertex_groups:
+        is_combined = str(j) in combined_soft_keys
+        if not is_combined and item.target_vgroup and item.target_vgroup not in tgt_obj.vertex_groups:
             raise ValueError(
                 f"Target vertex group '{item.target_vgroup}' missing on '{tgt_obj.name}'."
             )
-        soft_plan.append((j, tgt_obj, str(item.target_vgroup or ""), pc2_name, copied_paths[pc2_name]))
+        vg_use = "" if is_combined else str(item.target_vgroup or "")
+        soft_plan.append((j, tgt_obj, vg_use, pc2_name, copied_paths[pc2_name]))
 
     # Clear stale NeDO_* MESH_CACHE modifiers on all objects being updated so
     # previously stacked caches (e.g. NeDO_SoftBody_1_Cache) never linger.

@@ -20,6 +20,7 @@ import bpy
 import numpy as np
 from mathutils import Vector
 
+from .bake_exporter import export_baked_cache as _export_baked_cache_impl
 from .exporter import run_preflight_checks
 from .properties import _clamp_kpa
 from .proxy_collider import (
@@ -148,7 +149,7 @@ def inspect_scene(context: bpy.types.Context | None = None) -> dict[str, object]
     active_body = settings.body_object
     detected_soft_regions: list[str] = []
     if active_body is not None and active_body.type == "MESH":
-        for preset in ("BUST_AUTO", "GLUTES_AUTO"):
+        for preset in ("BUST_AUTO", "GLUTES_AUTO", "ABDOMEN_AUTO", "THIGHS_AUTO", "ARMS_AUTO"):
             try:
                 regs = detect_anatomical_vgroups(
                     active_body, preset, allow_geometric_fallback=False
@@ -438,12 +439,20 @@ def build_soft_region(
                     settings.auto_cage_region = "CUSTOM"
                     settings.auto_cage_vgroup_l = str(vgroup_l or "")
                     settings.auto_cage_vgroup_r = str(vgroup_r or "")
-                elif mode_u in {"AUTO_ALL", "BUST_AUTO", "GLUTES_AUTO"}:
+                elif mode_u in {
+                    "AUTO_ALL",
+                    "BUST_AUTO",
+                    "GLUTES_AUTO",
+                    "ABDOMEN_AUTO",
+                    "THIGHS_AUTO",
+                    "ARMS_AUTO",
+                }:
                     settings.auto_cage_region = mode_u
                 else:
                     raise ValueError(
                         f"Unsupported build_soft_region mode {mode!r}; expected one of "
-                        "'AUTO_ALL', 'BUST_AUTO', 'GLUTES_AUTO', 'CUSTOM', 'VGROUPS', 'VERTICES', 'SELECTION', 'BOUNDS'."
+                        "'AUTO_ALL', 'BUST_AUTO', 'GLUTES_AUTO', 'ABDOMEN_AUTO', 'THIGHS_AUTO', "
+                        "'ARMS_AUTO', 'CUSTOM', 'VGROUPS', 'VERTICES', 'SELECTION', 'BOUNDS'."
                     )
                 res = auto_build_soft_cages(ctx, settings)
             finally:
@@ -463,6 +472,98 @@ def build_soft_region(
         return _store_last_report(settings, {"op": "api.build_soft_region", "ok": True, **res})
     except Exception as exc:
         _store_last_report(settings, {"op": "api.build_soft_region", "ok": False, "error": str(exc)})
+        raise
+
+
+def setup_soft_region(mode: str = "AUTO_ALL", **kwargs) -> dict[str, object]:
+    """Alias of :func:`build_soft_region` (e.g. ``setup_soft_region(mode="THIGHS_AUTO")``)."""
+    return build_soft_region(mode=mode, **kwargs)
+
+
+def _normalize_pin_release_frame(value: int | None) -> int:
+    """Map ``None``/negative/zero to ``-1`` (never) and keep positive 1-based frames."""
+    if value is None:
+        return -1
+    iv = int(value)
+    return iv if iv >= 1 else -1
+
+
+def add_cloth(
+    cloth_name: str,
+    *,
+    pin_vgroup: str | None = None,
+    pin_release_frame: int = -1,
+    context: bpy.types.Context | None = None,
+) -> dict[str, object]:
+    """Register one cloth mesh (appending to ``settings.cloth_items``).
+
+    ``pin_vgroup`` defaults to ``"Pin"`` when such a vertex group exists. ``pin_release_frame``
+    is a 1-based Blender frame (``-1`` = never release): the garment's Pin vertices follow the
+    animation up to ``pin_release_frame - 1`` and are free from ``pin_release_frame`` on.
+    """
+    ctx = _resolve_context(context)
+    settings = ctx.scene.nedo_settings
+    try:
+        c_obj = bpy.data.objects.get(str(cloth_name))
+        if c_obj is None or c_obj.type != "MESH":
+            raise ValueError(f"Cloth mesh '{cloth_name}' not found.")
+        slot = settings.cloth_items.add()
+        slot.obj = c_obj
+        if pin_vgroup is not None:
+            slot.pin_vgroup = str(pin_vgroup)
+        elif "Pin" in c_obj.vertex_groups:
+            slot.pin_vgroup = "Pin"
+        slot.pin_release_frame = _normalize_pin_release_frame(pin_release_frame)
+        settings.cloth_active_index = len(settings.cloth_items) - 1
+        return _store_last_report(
+            settings,
+            {
+                "op": "api.add_cloth",
+                "ok": True,
+                "cloth": c_obj.name,
+                "index": len(settings.cloth_items) - 1,
+                "pin_vgroup": str(slot.pin_vgroup),
+                "pin_release_frame": int(slot.pin_release_frame),
+            },
+        )
+    except Exception as exc:
+        _store_last_report(settings, {"op": "api.add_cloth", "ok": False, "error": str(exc)})
+        raise
+
+
+def configure_cloth(
+    cloth_name: str,
+    *,
+    pin_vgroup: str | None = None,
+    pin_release_frame: int | None = None,
+    context: bpy.types.Context | None = None,
+) -> dict[str, object]:
+    """Update an already-registered cloth item (only the arguments that are not ``None``)."""
+    ctx = _resolve_context(context)
+    settings = ctx.scene.nedo_settings
+    try:
+        slot = next(
+            (it for it in settings.cloth_items if it.obj is not None and it.obj.name == str(cloth_name)),
+            None,
+        )
+        if slot is None:
+            raise ValueError(f"Cloth '{cloth_name}' is not registered; call add_cloth first.")
+        if pin_vgroup is not None:
+            slot.pin_vgroup = str(pin_vgroup)
+        if pin_release_frame is not None:
+            slot.pin_release_frame = _normalize_pin_release_frame(pin_release_frame)
+        return _store_last_report(
+            settings,
+            {
+                "op": "api.configure_cloth",
+                "ok": True,
+                "cloth": str(cloth_name),
+                "pin_vgroup": str(slot.pin_vgroup),
+                "pin_release_frame": int(slot.pin_release_frame),
+            },
+        )
+    except Exception as exc:
+        _store_last_report(settings, {"op": "api.configure_cloth", "ok": False, "error": str(exc)})
         raise
 
 
@@ -600,6 +701,34 @@ def setup_character(
         )
     except Exception as exc:
         _store_last_report(settings, {"op": "api.setup_character", "ok": False, "error": str(exc)})
+        raise
+
+
+def export_baked_cache(
+    filepath: str,
+    *,
+    export_format: str = "ALEMBIC",
+    frame_start: int | None = None,
+    frame_end: int | None = None,
+    include_uncached: bool = False,
+    context: bpy.types.Context | None = None,
+) -> dict[str, object]:
+    """Export baked NeDO character body & cloth caches to Alembic (.abc) or USD (.usd)."""
+    ctx = _resolve_context(context)
+    settings = ctx.scene.nedo_settings
+    try:
+        res = _export_baked_cache_impl(
+            ctx,
+            settings,
+            filepath,
+            export_format=export_format,
+            frame_start=frame_start,
+            frame_end=frame_end,
+            include_uncached=include_uncached,
+        )
+        return _store_last_report(settings, {"op": "api.export_baked_cache", **res})
+    except Exception as exc:
+        _store_last_report(settings, {"op": "api.export_baked_cache", "ok": False, "error": str(exc)})
         raise
 
 

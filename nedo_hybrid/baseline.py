@@ -1,0 +1,135 @@
+"""Immutable geometry for controlled reruns, separate from resumable solver state."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import zipfile
+import numpy as np
+
+from .manifest import load_job_npz, save_job_npz, sha256_file
+
+
+def signature(obj):
+    return hashlib.sha256(json.dumps(obj, ensure_ascii=False, sort_keys=True,
+                                     separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def array_digest(*arrays):
+    h = hashlib.sha256()
+    for a in arrays:
+        a = np.ascontiguousarray(a)
+        h.update(str((a.dtype.str, a.shape)).encode("ascii"))
+        if a.size:
+            h.update(memoryview(a).cast("B"))
+    return h.hexdigest()
+
+
+def geometry_key(cloths, soft_hashes):
+    # Material, release timing, optimizer and job id intentionally are not mesh inputs.
+    return signature({"format": 1, "soft": list(soft_hashes.items()),
+                      "cloth": [(c.index, array_digest(c.sanitize.vertices, c.sanitize.faces,
+                                                       c.sim_pin_mask, c.sanitize.sim_to_orig))
+                                for c in cloths]})
+
+
+def geometry_digest(cloths, softs):
+    return geometry_key(cloths, {s.index: array_digest(
+        s.tet_result.vertices, s.tet_result.tets, s.tet_result.pin_mask,
+        s.tet_result.boundary_faces, s.tet_result.attachment_body_ids,
+        s.tet_result.attachment_barycentric, s.tet_result.attachment_offsets,
+        s.tet_result.skin_tets, s.tet_result.skin_weights) for s in softs})
+
+
+def implementation_digest():
+    root = Path(__file__).parent
+    return signature({p.name: sha256_file(p) for p in sorted(root.glob("*.py"))})
+
+
+def baseline_root(checkpoint_dir, outbox_dir):
+    return (Path(checkpoint_dir) if checkpoint_dir else Path(outbox_dir).parent.parent) / "baselines"
+
+
+def pin_ordering(root, mesh_digest, released, perm, inv_perm, pin_slot_perm):
+    """Each release epoch has its own compact pin ordering. Never replace an incompatible one."""
+    arrays = {k: v.detach().cpu().numpy() for k, v in
+              (("perm", perm), ("inv_perm", inv_perm), ("pin_slots", pin_slot_perm)) if v is not None}
+    key = signature([mesh_digest, sorted(released)])
+    file = root / f"{key}.order.npz"
+    if file.is_file():
+        meta, old = load_job_npz(file)
+        if (meta.get("mesh") != mesh_digest or set(arrays) != set(old)
+                or any(not np.array_equal(a, old[k]) for k, a in arrays.items())):
+            raise ValueError(f"Ordering differs from fixed baseline {file}. Use a separate baseline directory.")
+    else:
+        save_job_npz(file, arrays, {"mesh": mesh_digest, "released": sorted(released)})
+    return key
+
+
+def run_identity(config, inbox_path, weights_path, mesh_digest):
+    return {
+        "mesh_sha256": mesh_digest,
+        "input_sha256": sha256_file(inbox_path),
+        "weights_sha256": sha256_file(weights_path) if weights_path else None,
+        "implementation_sha256": implementation_digest(),
+        "configuration_sha256": signature(config),
+        "solver": config.get("solver", {}),
+    }
+
+
+class PortableBaseline:
+    """Carry only this job's frozen mesh and release permutations across ephemeral GPU workers."""
+    def __init__(self, root, outbox, source=None):
+        self.root = Path(root)
+        self.source = source
+        self.files = {}
+        self.destination = Path(outbox) / "fixed_baseline.zip"
+        self.source_names = set()
+        if source is not None:
+            # Isolate imported files from automatically generated caches.
+            self.root /= sha256_file(source)
+            with zipfile.ZipFile(source) as archive:
+                info = archive.infolist()
+                if (not info or len(info) > 1024 or sum(m.file_size for m in info) > 512_000_000
+                        or any(not re.fullmatch(r"[a-f0-9]{64}\.(mesh|order)\.npz", m.filename) for m in info)):
+                    raise ValueError("Invalid fixed baseline archive")
+                self.source_names = set(archive.namelist())
+                if len(info) != len(self.source_names):
+                    raise ValueError("Duplicate baseline payload")
+
+    def require(self, name):
+        if self.source is None:
+            return
+        if name not in self.source_names:
+            raise ValueError(f"Fixed baseline does not match the requested geometry: {name}")
+        self.root.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(self.source) as archive:
+            data = archive.read(name)
+        path = self.root / name
+        if path.is_file():
+            if sha256_file(path) != hashlib.sha256(data).hexdigest():
+                raise ValueError(f"Imported baseline mismatch: {name}")
+            return
+        with tempfile.NamedTemporaryFile(dir=self.root, delete=False) as tmp:
+            tmp.write(data)
+        os.replace(tmp.name, path)
+
+    def record(self, name):
+        self.files[name] = self.root / name
+        # Refresh after every release. A failure in the next step must not lose the mesh.
+        self.destination.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=self.destination.parent, delete=False) as tmp:
+            with zipfile.ZipFile(tmp, "w") as zf:
+                for arcname, path in self.files.items():
+                    zf.write(path, arcname)
+        os.replace(tmp.name, self.destination)
+
+    def check_order(self, digest, released, perm, inv_perm, pin_slots):
+        name = signature([digest, sorted(released)]) + ".order.npz"
+        if name in self.source_names:
+            self.require(name)
+        pin_ordering(self.root, digest, released, perm, inv_perm, pin_slots)
+        self.record(name)

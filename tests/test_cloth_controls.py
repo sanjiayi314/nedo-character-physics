@@ -1,0 +1,451 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Control integration through the real garment sanitizer, bundle and Morton ordering."""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from nedo_hybrid.cloth_controls import ClothControls, ground_friction, ground_project, sanitize_garment
+from nedo_hybrid.hybrid_model import HybridModelBuilder, reorder_hybrid
+from nedo_hybrid.hybrid_solver import default_hybrid_solver_config
+from nedo_hybrid.runner import _prepare_job_meshes, _build_hybrid_bundle_torch
+
+
+class _Detector:
+    def __init__(self, model, config):
+        self.model = model
+
+
+class _Solver:
+    """Isolate stitch installation and DAT calls without importing CUDA."""
+    def __init__(self, model):
+        self.model = model
+        self.config = default_hybrid_solver_config()
+        self.detector = _Detector(model, self.config)
+        self.energy = object()
+        self.dat = SimpleNamespace(project=lambda snapshot, proposed, current, **kw: proposed)
+        self.iteration_graph = object()
+
+    def attach_stitch_energy(self, indices, ratios, stiffness, attachment_ids, attachment_stiffness):
+        assert not ratios.any() and not len(attachment_ids) and stiffness > 0
+        self.energy = SimpleNamespace(indices=indices, base=self.energy)
+
+
+def _ring():
+    angles = np.linspace(0., 2 * np.pi - 0.002, 9)
+    rest = np.array([[.1*np.cos(a), y, .1*np.sin(a)] for a in angles for y in (0., .02)], np.float32)
+    faces = np.array([tri for i in range(0, 16, 2) for tri in ((i,i+2,i+3),(i,i+3,i+1))], np.int32)
+    return rest, faces
+
+
+def _setup(tmp_path, count=1, **options):
+    config = {"cloths": [], "num_frames": 8, "solver": options}
+    arrays = {"body_frames": np.zeros((8, 0, 3)), "body_faces": np.empty((0, 3), dtype=np.int32)}
+    for k in range(count):
+        rest, faces = _ring()
+        rest[:, 1] += k * .1 + .5
+        arrays[f"cloth_{k}_rest"] = rest
+        arrays[f"cloth_{k}_faces"] = faces
+        arrays[f"cloth_{k}_frames"] = np.repeat(rest[None], 8, axis=0)
+        arrays[f"cloth_{k}_pin_mask"] = np.zeros(len(rest), bool)
+        arrays[f"cloth_{k}_inv_world"] = np.repeat(np.eye(4)[None], 8, axis=0)
+        arrays[f"cloth_{k}_u"] = np.repeat(np.linspace(0., 1., 9), 2)
+        config["cloths"].append(dict(index=k, shrink_ratio=.8, shrink_start_frame=0,
+                                     shrink_end_frame=2, seam_pairs=[[0,16],[1,17]], seam_open_frame=3+k))
+    prepared = _prepare_job_meshes(config, arrays, tmp_path, None)
+    cloths = prepared[0]
+    bundle, _ = _build_hybrid_bundle_torch(*prepared, torch.device("cpu"))
+    _, inverse = reorder_hybrid(bundle)
+    solver = _Solver(HybridModelBuilder(bundle).build())
+    state = SimpleNamespace(positions=bundle.initial_positions, velocity=bundle.initial_positions * 2,
+                            collision_snapshot=object())
+    return config, cloths, solver, inverse, state
+
+
+def test_swept_separation_is_conservative_when_axial_projection_overlaps():
+    from nedo_hybrid.cloth_controls import _triangle_gap_lower_bound
+    a = torch.tensor([[0., 0., 0.], [.01, .01, 0.], [.01, .01, .01]])
+    x = torch.cat((a, a + torch.tensor([.05, .0, .0])))
+    faces = (torch.tensor([[0,1,2]]), torch.tensor([[3,4,5]]))
+    bound = _triangle_gap_lower_bound(x, faces, x)
+    assert float(bound) == pytest.approx(.04)
+    # Frame endpoints are clear, but the triangles cross half-way.
+    assert float(_triangle_gap_lower_bound(x, faces, x.roll(3, 0))) == 0
+
+
+def test_repeated_seam_endpoints_survive_weld_but_unrelated_duplicates_do_not():
+    rest, faces = _ring()
+    rest[-2:] = rest[:2]
+    rest = np.vstack([rest, rest[3]])
+    faces[0, 2] = 18
+    mesh = sanitize_garment(rest, faces, {"seam_pairs": [[0,16],[1,17]]})
+    assert mesh.duplicate_verts_welded == 1
+    assert mesh.sim_to_orig[18] == mesh.sim_to_orig[3]
+    assert mesh.sim_to_orig[0] != mesh.sim_to_orig[16]
+    with pytest.raises(ValueError, match="Split"):
+        sanitize_garment(rest, faces, {"seam_pairs": [[0,2]]})
+    for bad in ([[0,0]], [[0,99]], [[1,2],[1,3]], [[0.5,1]]):
+        with pytest.raises(ValueError):
+            sanitize_garment(rest, faces, {"seam_pairs": bad})
+
+
+def test_substep_shrink_changes_only_material_length_and_keeps_warp_pointer(tmp_path):
+    cfg, cloths, solver, inverse, state = _setup(tmp_path)
+    model = solver.model
+    initial, mass = model.dm_inverse.clone(), model.vertex_mass.clone()
+    pointer = model.dm_inverse.data_ptr()
+    controls = ClothControls(cfg, cloths)
+    controls.bind(solver, inverse)
+    assert torch.equal(initial, model.dm_inverse)
+    for f, alpha, ratio in [(1,.5,.95), (2,1,.8), (6,1,.8), (1,1,.9)]:
+        controls.before_step(state, f, alpha)
+        form = torch.linalg.inv(model.dm_inverse) @ initial
+        singular = torch.linalg.svdvals(form)
+        torch.testing.assert_close(singular, singular.new_tensor([1., ratio]).expand_as(singular))
+        assert torch.equal(mass, model.vertex_mass)
+        assert pointer == model.dm_inverse.data_ptr()
+    cloths[0].material_u[:] = 0
+    with pytest.raises(ValueError, match="material coordinate"):
+        ClothControls(cfg, cloths).bind(solver, inverse)
+
+
+def test_preflight_only_coalesces_exactly_coincident_active_seam(tmp_path):
+    from nedo_hybrid.hybrid_solver import count_domain_intersections
+
+    config, cloths, solver, inverse, state = _setup(tmp_path)
+    controls = ClothControls(config, cloths)
+    faces = solver.model.faces.clone()
+    assert torch.equal(controls.initial_contact_faces(state.positions, faces, inverse), faces)
+    mapping = cloths[0].sanitize.sim_to_orig
+    a, b = inverse[torch.as_tensor(mapping[[[0,1],[16,17]]], dtype=torch.long)]
+    state.positions[b] = state.positions[a]
+    checked = controls.initial_contact_faces(state.positions, faces, inverse)
+    assert not torch.equal(checked, faces)
+    assert count_domain_intersections(state.positions, checked, np.empty((0, 3))) == (0, 0)
+    assert torch.equal(solver.model.faces, faces)
+    config["cloths"][0]["seam_open_frame"] = 0
+    opened = ClothControls(config, cloths)
+    assert torch.equal(opened.initial_contact_faces(state.positions, faces, inverse), faces)
+
+
+def test_detach_stages_reenable_contact_and_do_not_move_vertices(tmp_path):
+    cfg, cloths, solver, inverse, state = _setup(tmp_path, 2, measure_cloth_gap=True)
+    initial = solver.energy
+    x, v = state.positions.clone(), state.velocity.clone()
+    controls = ClothControls(cfg, cloths)
+    controls.bind(solver, inverse)
+    assert len(solver.energy.indices) == 4
+    model = solver.model
+    a, b = inverse[torch.as_tensor(cloths[0].sanitize.sim_to_orig[[0, 16]], dtype=torch.long)]
+    face = (model.faces == b).any(dim=1).nonzero().flatten()[0]
+    key = a * len(model.faces) + face
+    assert key in solver.detector.model.vertex_triangle_filter
+    assert key not in model.vertex_triangle_filter
+    solver.iteration_graph = object()
+    controls.before_step(state, 3, .25)
+    assert len(solver.energy.indices) == 2 and state.collision_snapshot is None
+    assert key not in solver.detector.model.vertex_triangle_filter
+    assert solver.iteration_graph is None
+    controls.after_step(state)
+    state.collision_snapshot = marker = object()
+    controls.before_step(state, 3, 1.)
+    assert state.collision_snapshot is marker
+    controls.before_step(state, 4, .25)
+    assert solver.energy is initial and solver.detector.model is model
+    assert torch.equal(state.positions, x) and torch.equal(state.velocity, v)
+    assert controls.metrics()["min_intercloth_y_gap_m"] == pytest.approx(.08)
+    assert controls.metrics()["min_intercloth_gap_bound_m"] == pytest.approx(.08)
+    # Resume after both seams opened. No event counter or pose reset is needed.
+    cfg2, cloths2, solver2, inverse2, state2 = _setup(tmp_path, 2, measure_cloth_gap=True)
+    resumed = ClothControls(cfg2, cloths2)
+    assert resumed.metadata == controls.metadata
+    resumed.bind(solver2, inverse2)
+    resumed.restore(controls.checkpoint(), resume_frame=2, substeps=1)
+    assert controls.metrics() == resumed.metrics()
+    with pytest.raises(ValueError, match="gap checkpoint"):
+        resumed.restore(controls.checkpoint(), resume_frame=4, substeps=2)
+    resumed.before_step(state2, 6, .5)
+    assert solver2.detector.model is solver2.model
+    assert torch.equal(solver2.model.dm_inverse, model.dm_inverse)
+    cfg2["cloths"][0]["seam_open_frame"] = 5
+    assert ClothControls(cfg2, cloths2).metadata != controls.metadata
+
+
+def test_no_controls_leave_old_solver_and_checkpoint_untouched(tmp_path):
+    cfg, cloths, solver, inverse, state = _setup(tmp_path)
+    cfg["cloths"] = [{}]
+    control = ClothControls(cfg, cloths)
+    original = solver.__dict__.copy()
+    dm = solver.model.dm_inverse.clone()
+    control.bind(solver, inverse)
+    control.before_step(state, 2, .5)
+    assert not control.active and not control.metadata and not control.metrics()
+    assert solver.__dict__ == original and torch.equal(dm, solver.model.dm_inverse)
+
+
+def test_ground_is_y_up_and_clips_before_dat_even_at_high_speed(tmp_path):
+    cfg, cloths, solver, inverse, state = _setup(tmp_path, ground_enabled=True, ground_z=.1)
+    controls = ClothControls(cfg, cloths)
+    controls.bind(solver, inverse)
+    trial = state.positions.clone()
+    trial[:, 1] -= 10
+    projected = solver.dat.project(None, trial, state.positions)
+    assert projected[:, 1].min().item() == pytest.approx(.1 + solver.model.config.cloth_contact_radius)
+    assert torch.equal(projected[:, [0,2]], trial[:, [0,2]])
+    assert not solver.config.cuda_graph
+    # Pins and the contiguous tet domain are not clamped.
+    mask = torch.tensor([True, False])
+    z = ground_project(trial, mask, .1)
+    assert torch.equal(z[1:], trial[1:]) and z[0, 1] == pytest.approx(.1)
+
+
+def test_ground_sliding_friction_gradient_cap_and_no_air_drag():
+    dt, gravity, mu = .01, 9.81, .5
+    x = torch.tensor([[0.,0.,0.], [0.,.1,0.], [0.,0.,0.]], dtype=torch.double)
+    mass = torch.tensor([.2,.3,.4], dtype=torch.double)
+    free = torch.tensor([True, True, False])
+    moving = (x + torch.tensor([.002, 0., .003])).requires_grad_()
+    value, gradient = ground_friction(moving, x, x, mass, free, 0., mu, dt, gravity, .01)
+    torch.testing.assert_close(torch.autograd.grad(value, moving)[0], gradient)
+    assert gradient[0].norm().item() == pytest.approx(mu * gravity * mass[0].item())
+    assert not gradient[1:].any()
+    _, resting = ground_friction(x, x, x, mass, free, 0., mu, dt, gravity, .01)
+    assert torch.isfinite(resting).all() and not resting.any()
+
+
+def test_ground_energy_preserves_midair_internal_forces_and_clamps_floor_contact():
+    from nedo_hybrid.cloth_controls import _GroundEnergy
+
+    # Vertices 0,1 are 1.0 m in mid-air with equal-and-opposite stiff elastic forces (+200, -200).
+    # Vertex 2 rests on the floor (y=level) with downward load (+5.0) -> must clamp to 0.0.
+    # Vertex 3 rests on the floor (y=level) with upward pull (-3.0) -> must stay -3.0.
+    # Vertex 4 is pinned on the floor with downward load (+5.0) -> must stay +5.0.
+    level = 0.0085
+    raw_grad = torch.tensor([
+        [0.0,  200.0, 0.0],
+        [0.0, -200.0, 0.0],
+        [0.0,    5.0, 0.0],
+        [0.0,   -3.0, 0.0],
+        [0.0,    5.0, 0.0],
+    ], dtype=torch.float32)
+    base = SimpleNamespace(gradient=lambda *a, **k: raw_grad.clone())
+    model = SimpleNamespace(
+        vertex_mass=torch.full((5,), 1e-5, dtype=torch.float32),
+        config=SimpleNamespace(dt=1.0 / 180.0, gravity=9.81, friction_eps=0.01),
+    )
+    free = torch.tensor([True, True, True, True, False])
+    energy = _GroundEnergy(base, model, free, level, mu=0.6)
+    pos = torch.tensor([
+        [0.0, 1.00, 0.0],
+        [0.0, 1.01, 0.0],
+        [0.0, level, 0.0],
+        [0.0, level, 0.0],
+        [0.0, level, 0.0],
+    ], dtype=torch.float32)
+    g = energy.gradient(pos, pos, pos)
+    # Mid-air stiff pair obeys Newton's 3rd law exactly (no upward rocket thrust!).
+    assert g[0, 1].item() == pytest.approx(200.0)
+    assert g[1, 1].item() == pytest.approx(-200.0)
+    assert (g[0, 1] + g[1, 1]).item() == pytest.approx(0.0)
+    # Floor-contact KKT complementarity:
+    assert g[2, 1].item() == pytest.approx(0.0)
+    assert g[3, 1].item() == pytest.approx(-3.0)
+    assert g[4, 1].item() == pytest.approx(5.0)
+
+
+def test_ground_with_timed_seam_forwards_base_attributes_through_stitch_wrapper(tmp_path):
+    from nedo_hybrid.cloth_controls import _GroundComplementarity, _GroundEnergy
+
+    cfg, cloths, solver, inverse, state = _setup(tmp_path, ground_enabled=True, ground_z=.1)
+    solver.energy = SimpleNamespace(custom_flag=7)
+    controls = ClothControls(cfg, cloths)
+    controls.bind(solver, inverse)
+    # Seams are closed at bind: KKT complementarity sits outermost over StitchEnergy -> _GroundEnergy.
+    assert isinstance(solver.energy, _GroundComplementarity)
+    stitch = solver.energy.base
+    assert isinstance(stitch.base, _GroundEnergy) and not stitch.base.apply_kkt
+    assert torch.equal(solver.energy.indices, stitch.indices)
+    assert stitch.base.custom_flag == 7
+    physical = solver.energy
+    while hasattr(physical, "base"):
+        physical = physical.base
+    assert physical.custom_flag == 7
+    for bad in ("not_an_attribute", "value_and_gradient", "hessian_diag"):
+        with pytest.raises(AttributeError):
+            getattr(stitch.base, bad)
+        with pytest.raises(AttributeError):
+            getattr(solver.energy, bad)
+    # Opening the seam restores the bare ground wrapper with internal KKT re-enabled.
+    controls.before_step(state, 4, 1.)
+    assert isinstance(solver.energy, _GroundEnergy) and solver.energy.apply_kkt and solver.energy.custom_flag == 7
+
+
+def test_ground_complementarity_projects_assembled_base_plus_stitch_gradient():
+    from nedo_hybrid.cloth_controls import _GroundComplementarity, _GroundEnergy
+
+    # On floor (y=level): base=+10 N, stitch=-2 N -> net +8 N downward -> KKT must project to 0 N (not -2 N!).
+    # On floor (y=level): base=+10 N, stitch=-15 N -> net -5 N upward -> KKT must preserve -5 N liftoff.
+    level = 0.0085
+    base_grad = torch.tensor([[0.0, 10.0, 0.0], [0.0, 10.0, 0.0]], dtype=torch.float32)
+    stitch_grad = torch.tensor([[0.0, -2.0, 0.0], [0.0, -15.0, 0.0]], dtype=torch.float32)
+    base = SimpleNamespace(gradient=lambda *a, **k: base_grad.clone())
+    model = SimpleNamespace(
+        vertex_mass=torch.full((2,), 1e-4, dtype=torch.float32),
+        config=SimpleNamespace(dt=1.0 / 180.0, gravity=9.81, friction_eps=0.01),
+    )
+    free = torch.tensor([True, True])
+    inner = _GroundEnergy(base, model, free, level, mu=0.6, apply_kkt=False)
+    stitched = SimpleNamespace(base=inner, gradient=lambda *a, **k: inner.gradient(*a, **k) + stitch_grad)
+    outer = _GroundComplementarity(stitched, free, level)
+    pos = torch.tensor([[0.0, level, 0.0], [0.0, level, 0.0]], dtype=torch.float32)
+    g = outer.gradient(pos, pos, pos)
+    assert g[0, 1].item() == pytest.approx(0.0)
+    assert g[1, 1].item() == pytest.approx(-5.0)
+
+
+def test_ground_dat_rejects_unwrapped_project_variants(tmp_path):
+    from nedo_hybrid.cloth_controls import _GroundDAT
+
+    calls = []
+    dat = SimpleNamespace(project=lambda *a, **k: calls.append(a) or a[1],
+                          project_batch=lambda *a, **k: calls.append("batch"), gamma=.85)
+    wrapped = _GroundDAT(dat, torch.tensor([True]), .1)
+    with pytest.raises(AttributeError, match="project_batch"):
+        wrapped.project_batch
+    assert not hasattr(wrapped, "project_other")
+    assert wrapped.gamma == .85
+    proposed = torch.tensor([[0., -1., 0.]])
+    wrapped.project(None, proposed, proposed)
+    assert calls[0][1][0, 1].item() == pytest.approx(.1)
+
+
+def test_initial_ground_check_rejects_free_vertices_below_floor(tmp_path):
+    cfg, cloths, solver, inverse, _ = _setup(tmp_path, ground_enabled=True, ground_z=1.)
+    nc = len(solver.model.rest)
+    low = float(solver.model.rest[:nc, 1].min())
+    with pytest.raises(ValueError, match="below the ground"):
+        ClothControls(cfg, cloths).bind(solver, inverse, check_initial_ground=True)
+    # Actual posed/transferred positions take precedence over model.rest.
+    cfg, cloths, solver, inverse, _ = _setup(tmp_path, ground_enabled=True, ground_z=0.1)
+    posed_low = solver.model.rest.clone()
+    posed_low[:, 1] = 0.05
+    with pytest.raises(ValueError, match="below the ground"):
+        ClothControls(cfg, cloths).bind(solver, inverse, positions=posed_low)
+    posed_high = solver.model.rest.clone()
+    posed_high[:, 1] = 2.0
+    cfg, cloths, solver, inverse, _ = _setup(tmp_path, ground_enabled=True, ground_z=1.)
+    ClothControls(cfg, cloths).bind(solver, inverse, positions=posed_high)
+    # Without positions/check_initial_ground, bind does not run the check.
+    cfg, cloths, solver, inverse, _ = _setup(tmp_path, ground_enabled=True, ground_z=1.)
+    ClothControls(cfg, cloths).bind(solver, inverse)
+    # Strict float32 ULP epsilon (1e-6): 5e-7 below level passes, 5e-5 below level fails.
+    radius = solver.model.config.cloth_contact_radius
+    cfg, cloths, solver, inverse, _ = _setup(tmp_path, ground_enabled=True, ground_z=low + 5e-7 - radius)
+    ClothControls(cfg, cloths).bind(solver, inverse, check_initial_ground=True)
+    cfg, cloths, solver, inverse, _ = _setup(tmp_path, ground_enabled=True, ground_z=low + 5e-5 - radius)
+    with pytest.raises(ValueError, match="below the ground"):
+        ClothControls(cfg, cloths).bind(solver, inverse, check_initial_ground=True)
+    # Pinned vertices are exempt.
+    cfg, cloths, solver, inverse, _ = _setup(tmp_path, ground_enabled=True, ground_z=1.)
+    solver.model.pinned[:] = True
+    ClothControls(cfg, cloths).bind(solver, inverse, check_initial_ground=True)
+
+
+def test_triangle_gap_bound_is_infinite_for_empty_face_sets():
+    from nedo_hybrid.cloth_controls import _triangle_gap_lower_bound
+
+    x = torch.rand(6, 3)
+    empty = torch.empty((0, 3), dtype=torch.long)
+    full = torch.tensor([[0, 1, 2]])
+    for faces in ((empty, full), (full, empty), (empty, empty)):
+        for previous in (None, x):
+            assert float(_triangle_gap_lower_bound(x, faces, previous)) == float("inf")
+
+
+@pytest.fixture(scope="module")
+def cloth_runtime():
+    """Optional, same local weights and NeDO checkout as test_cpu_reference.py."""
+    import os
+    from nedo_hybrid.cpu_reference import CpuRuntime
+
+    root, weights = os.getenv("NEDO_CPU_ROOT"), os.getenv("NEDO_CPU_WEIGHTS")
+    if not root or not weights:
+        pytest.skip("Provide NEDO_CPU_ROOT and NEDO_CPU_WEIGHTS for CPU cloth tests")
+    return CpuRuntime(root, weights)
+
+
+def test_real_cpu_opening_against_held_seam(cloth_runtime, tmp_path):
+    from dataclasses import replace
+    from nedo_hybrid.cpu_reference import CpuReferenceSolver
+
+    def gaps(opening):
+        cfg, cloths, stub, inverse, _ = _setup(tmp_path)
+        cfg["cloths"][0].update(seam_open_frame=opening, shrink_end_frame=4, shrink_ratio=.92)
+        model = stub.model
+        model.config = replace(model.config, gravity=0.)
+        solver = CpuReferenceSolver(cloth_runtime, model)
+        state = solver.make_initial_state()
+        drive = ClothControls(cfg, cloths)
+        drive.bind(solver, inverse)
+        empty = torch.empty((0, 3))
+        control = cloth_runtime.state.Control(empty, empty, empty)
+        mapping = cloths[0].sanitize.sim_to_orig
+        a, b = inverse[torch.as_tensor(mapping[[[0, 1], [16, 17]]], dtype=torch.long)]
+        result = []
+        for f in range(1, 14):
+            drive.before_step(state, f, 1.)
+            terms = solver.step(state, control, compute_energy=True)
+            assert ("stitch" in terms) == (opening is None or f < opening)
+            result.append((state.positions[a] - state.positions[b]).norm(dim=1).mean().item())
+        return np.asarray(result)
+
+    opened, held = gaps(5), gaps(None)
+    np.testing.assert_allclose(opened[:4], held[:4], atol=1e-6)
+    print(f"Final CPU seam gap: open={opened[-1]*1000:.5f} mm, held={held[-1]*1000:.5f} mm")
+    assert max(held) < .0002 and opened[-1] > .003
+
+
+def test_real_cpu_ground_sliding_and_two_layer_impact(cloth_runtime):
+    from nedo_hybrid.cpu_reference import CpuReferenceSolver
+    from nedo_hybrid.hybrid_model import HybridModelBundle, PhysicsConfig
+
+    def run(mu, speed, fall, layers):
+        corners = ((-.012, -.012), (.012, -.012), (.012, .012), (-.012, .012))
+        x = np.array([(sx, .003 + layer * .003, sz) for layer in range(layers)
+                      for sx, sz in corners], dtype=np.float32)
+        faces = np.array([[a + offset, b + offset, c + offset] for offset in range(0, len(x), 4)
+                          for a, b, c in ((0, 1, 2), (2, 3, 0))])
+        mesh = sanitize_garment(x, faces, {})
+        garment = SimpleNamespace(vert_slice=slice(0, len(x)), index=0, sanitize=mesh)
+        bundle = HybridModelBundle(torch.tensor(mesh.vertices), torch.tensor(mesh.faces),
+                                   torch.empty((0, 3)), torch.empty((0, 4)))
+        model = HybridModelBuilder(bundle).build(config=PhysicsConfig(dt=1/300))
+        solver = CpuReferenceSolver(cloth_runtime, model)
+        state = solver.make_initial_state()
+        state.velocity[:, 0] = speed
+        state.velocity[:, 1] = -fall
+        opts = {"ground_enabled": True, "ground_friction": mu}
+        controls = ClothControls({"cloths": [{}], "solver": opts}, [garment])
+        controls.bind(solver, torch.arange(len(x)))
+        empty = torch.empty((0, 3))
+        control = cloth_runtime.state.Control(empty, empty, empty)
+        min_gap = float("inf")
+        for f in range(1, 36):
+            controls.before_step(state, f, 1.)
+            solver.step(state, control)
+            y = state.positions[:, 1]
+            assert y.min().item() >= model.config.cloth_contact_radius - 1e-7
+            if layers == 2:
+                min_gap = min(min_gap, (y[4:].min() - y[:4].max()).item())
+        assert y.min().item() < model.config.cloth_contact_radius + 1e-5
+        return state.velocity[:, 0].mean().item(), min_gap
+
+    slide, _ = run(.6, .1, 0., 1)
+    smooth, _ = run(0., .1, 0., 1)
+    _, gap = run(.6, 0., 2., 2)
+    print(f"Ground at 35 substeps: friction={slide:.6f} m/s, smooth={smooth:.6f} m/s, min gap={gap*1e3:.4f} mm")
+    assert abs(slide) < .01
+    assert abs(smooth - .1) < .01
+    assert gap > .001

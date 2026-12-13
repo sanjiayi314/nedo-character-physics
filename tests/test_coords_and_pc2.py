@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import struct
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -40,8 +41,12 @@ def test_cpu_only_import_does_not_require_gpu_libs():
     assert hasattr(nedo_hybrid, "verify_manifest")
     assert hasattr(nedo_hybrid, "sanitize_cloth_mesh")
     assert hasattr(nedo_hybrid, "tetrahedralize_cage")
-    for forbidden in ("warp", "triton"):
-        assert forbidden not in sys.modules
+    # Exercise a fresh interpreter. Other tests may explicitly load the optional CPU backend.
+    subprocess.run(
+        [sys.executable, "-c", "import sys, nedo_hybrid; "
+         "assert not {'warp', 'torch', 'triton'}.intersection(sys.modules)"],
+        cwd=Path(__file__).resolve().parents[1], check=True,
+    )
     with pytest.raises(AttributeError):
         getattr(nedo_hybrid, "nonexistent_symbol_xyz")
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Local GPU / CPU Direct Solver Bridge for NeDO Hybrid Physics.
+"""Local NVIDIA CUDA bridge with an opt-in experimental CPU reference path.
 
 Standalone CLI script runnable directly from a source checkout OR from the
 self-contained `blender_nedo/_bundled_runtime` directory packaged in release zips:
@@ -7,14 +7,21 @@ self-contained `blender_nedo/_bundled_runtime` directory packaged in release zip
     python worker/local_runner.py \
         --job-dir <inbox/job_id> \
         --outbox-dir <outbox/job_id> \
-        --device auto|cuda|cpu
+        --device auto|cuda
+
+For small development comparisons only, replace the device option with:
+
+    --device cpu --experimental-cpu-checkout <trusted-upstream> --weights <checkpoint.pt>
 
 Design invariants:
 - Pure Python stdlib at import time so `--help` works in any Python interpreter
   and missing solver packages (`torch`, `scipy`, `numpy`) produce crisp, actionable
   errors in `<outbox>/status.json` instead of raw tracebacks.
-- Resolves compute device (`cuda` when available under `auto`, otherwise `cpu` with
-  a clear notice in `status.json`).
+- The default production path requires an NVIDIA CUDA GPU together with upstream
+  `nedo`, `warp`, and a `.pt` checkpoint (upstream spatial-hash and fused
+  optimizer kernels rely on CUDA/Triton). When any requirement is missing,
+  `run_local_job(..., mock_solve=False)` fails fast instead of silently returning
+  deterministic mock output.
 - Handles `SIGTERM` / `SIGINT` cleanly by writing `cancel.flag` so `nedo_hybrid.runner`
   exits cooperatively with `state="cancelled"`.
 - Executes the exact same `nedo_hybrid.runner` solver + SHA-256 `manifest.json` +
@@ -187,6 +194,30 @@ def _check_missing_packages(required: tuple[str, ...]) -> list[str]:
     return missing
 
 
+def _experimental_cpu_inputs(
+    checkout: Path, weights: Path | None, inbox: Path,
+) -> tuple[Path, Path]:
+    """Use only operator-selected inputs. CpuRuntime imports executable checkout code."""
+    if weights is None:
+        raise ValueError("Experimental CPU requires explicit --weights <checkpoint.pt>.")
+    root = Path(checkout).expanduser().resolve()
+    checkpoint = Path(weights).expanduser().resolve()
+    source = (root / "nedo").resolve()
+    if any(path.is_relative_to(inbox) for path in (root, source, checkpoint)):
+        raise ValueError("Choose a trusted checkout and weights outside the submitted job directory.")
+    if not (source / "nn" / "network.py").is_file():
+        raise ValueError("--experimental-cpu-checkout must point to a trusted NeDO source checkout.")
+    if not checkpoint.is_file() or checkpoint.suffix.lower() != ".pt" or not checkpoint.stat().st_size:
+        raise ValueError("Experimental CPU requires an existing, nonempty --weights .pt file.")
+    missing = _check_missing_packages(("torch", "scipy", "numpy", "warp", "yaml", "trimesh"))
+    if missing:
+        raise ValueError(
+            f"Experimental CPU missing dependencies: {', '.join(missing)}. "
+            "Install torch, scipy, numpy, warp-lang, PyYAML and trimesh in the selected Python environment."
+        )
+    return root, checkpoint
+
+
 def _install_signal_handlers() -> None:
     def _on_signal(_signum: int, _frame: Any) -> None:
         _ABORT_EVENT.set()
@@ -211,6 +242,7 @@ def run_local_job(
     checkpoint_dir: Path | None = None,
     cancel_flag_path: Path | None = None,
     mock_solve: bool = False,
+    experimental_cpu_checkout: Path | None = None,
 ) -> int:
     """Execute one local NeDO job from `job_dir` into `outbox_dir`."""
     global _ACTIVE_CANCEL_FLAG
@@ -257,7 +289,26 @@ def run_local_job(
         )
 
         # 1. Dependency guard
-        if mock_solve:
+        if experimental_cpu_checkout is not None:
+            try:
+                if req_device != "cpu" or mock_solve:
+                    raise ValueError(
+                        "--experimental-cpu-checkout requires --device cpu and cannot use --mock-solve."
+                    )
+                experimental_cpu_checkout, found_weights = _experimental_cpu_inputs(
+                    experimental_cpu_checkout, weights_path, inbox,
+                )
+            except (ValueError, OSError, RuntimeError) as exc:
+                err_msg = str(exc)
+                write_local_status(
+                    outbox, job_id, "failed", stage="preflight", device=req_device,
+                    message=err_msg, error=err_msg,
+                )
+                print(f"[local_runner] ERROR: {err_msg}", file=sys.stderr, flush=True)
+                return 1
+            device_name = "CPU (experimental)"
+            device_notice = "Experimental NeDO CPU reference for small comparisons; CUDA parity unverified."
+        elif mock_solve:
             missing = _check_missing_packages(("numpy",))
             if missing:
                 err_msg = (
@@ -278,7 +329,7 @@ def run_local_job(
                 return 1
             resolved_device = "cpu"
             device_name = "CPU (mock)"
-            use_gpu_nedo = False
+            found_weights = None
             device_notice = "Local CPU mock-solve"
         else:
             missing = _check_missing_packages(("torch", "scipy", "numpy"))
@@ -304,17 +355,19 @@ def run_local_job(
             import torch
 
             cuda_available = bool(torch.cuda.is_available())
-            if req_device == "cuda" and not cuda_available:
+            if req_device == "cpu":
                 err_msg = (
-                    "CUDA device requested (--device cuda), but torch.cuda.is_available() is False. "
-                    "Switch Local Device to Auto/CPU, install CUDA PyTorch, or use Colab Direct."
+                    "Local production NeDO physics requires NVIDIA CUDA + Triton. "
+                    "Switch Mode to 'Colab Direct (GPUDock)' "
+                    "in Step 3, or pass --mock-solve explicitly for offline pipeline verification."
                 )
                 write_local_status(
                     outbox,
                     job_id,
                     "failed",
                     stage="preflight",
-                    device="cuda",
+                    device="cpu",
+                    device_name="CPU",
                     progress=0.0,
                     message=err_msg,
                     error=err_msg,
@@ -322,45 +375,65 @@ def run_local_job(
                 print(f"[local_runner] ERROR: {err_msg}", file=sys.stderr, flush=True)
                 return 1
 
-            has_nedo_gpu_stack = (
-                importlib.util.find_spec("nedo") is not None
-                and importlib.util.find_spec("warp") is not None
-            )
+            if not cuda_available:
+                err_msg = (
+                    "No NVIDIA CUDA GPU available locally (torch.cuda.is_available() is False). "
+                    "Real NeDO physics requires CUDA — switch Mode to 'Colab Direct (GPUDock)' in Step 3 "
+                    "for free/Pro cloud NVIDIA GPUs (or pass --mock-solve explicitly for offline tests)."
+                )
+                write_local_status(
+                    outbox,
+                    job_id,
+                    "failed",
+                    stage="preflight",
+                    device=req_device,
+                    device_name="CPU",
+                    progress=0.0,
+                    message=err_msg,
+                    error=err_msg,
+                )
+                print(f"[local_runner] ERROR: {err_msg}", file=sys.stderr, flush=True)
+                return 1
+
+            resolved_device = "cuda"
+            try:
+                device_name = str(torch.cuda.get_device_name(0))
+            except Exception:
+                device_name = "CUDA GPU"
+
+            has_nedo_pkg = importlib.util.find_spec("nedo") is not None
+            has_warp_pkg = importlib.util.find_spec("warp") is not None
             found_weights = _discover_local_weights(weights_path)
 
-            if req_device in ("auto", "cuda") and cuda_available:
-                resolved_device = "cuda"
-                try:
-                    device_name = str(torch.cuda.get_device_name(0))
-                except Exception:
-                    device_name = "CUDA GPU"
-                if has_nedo_gpu_stack and found_weights is not None:
-                    use_gpu_nedo = True
-                    device_notice = f"CUDA GPU ({device_name})"
-                else:
-                    use_gpu_nedo = False
-                    missing_gpu_parts: list[str] = []
-                    if not has_nedo_gpu_stack:
-                        missing_gpu_parts.append("upstream nedo/warp")
-                    if found_weights is None:
-                        missing_gpu_parts.append("weights .pt")
-                    device_notice = (
-                        f"Preview/Mock Elastic Fallback ({device_name}; missing local "
-                        f"{', '.join(missing_gpu_parts)} — use Colab Direct for full coupled contact)"
-                    )
-            else:
-                resolved_device = "cpu"
-                device_name = "CPU"
-                use_gpu_nedo = False
-                if req_device == "auto":
-                    device_notice = (
-                        "Preview/Mock Elastic Fallback (no CUDA / no local NeDO Warp+.pt weights "
-                        "— use Colab Direct for full coupled contact)"
-                    )
-                else:
-                    device_notice = (
-                        "Preview/Mock Elastic Fallback (CPU mode — use Colab Direct for full coupled contact)"
-                    )
+            missing_gpu_parts: list[str] = []
+            if not has_nedo_pkg:
+                missing_gpu_parts.append("upstream nedo")
+            if not has_warp_pkg:
+                missing_gpu_parts.append("warp-lang")
+            if found_weights is None:
+                missing_gpu_parts.append("weights .pt")
+
+            if missing_gpu_parts:
+                err_msg = (
+                    f"Local CUDA GPU ({device_name}) detected, but missing local NeDO runtime "
+                    f"component(s): {', '.join(missing_gpu_parts)}. Install them locally or switch "
+                    "Mode to 'Colab Direct (GPUDock)' in Step 3 (pass --mock-solve explicitly for offline tests)."
+                )
+                write_local_status(
+                    outbox,
+                    job_id,
+                    "failed",
+                    stage="preflight",
+                    device="cuda",
+                    device_name=device_name,
+                    progress=0.0,
+                    message=err_msg,
+                    error=err_msg,
+                )
+                print(f"[local_runner] ERROR: {err_msg}", file=sys.stderr, flush=True)
+                return 1
+
+            device_notice = f"CUDA GPU ({device_name})"
 
         if not inbox.is_dir():
             err_msg = f"Input job directory does not exist: {inbox}"
@@ -434,10 +507,9 @@ def run_local_job(
             res = nedo_runner.run_job_dir(
                 inbox_job_dir=inbox,
                 outbox_job_dir=outbox,
-                weights_path=(
-                    _discover_local_weights(weights_path) if use_gpu_nedo else None
-                ),
-                mock_solve=(not use_gpu_nedo),
+                weights_path=found_weights,
+                mock_solve=mock_solve,
+                experimental_cpu_checkout=experimental_cpu_checkout,
                 checkpoint_dir=checkpoint_dir,
                 cancel_flag_path=cancel_flag,
             )
@@ -520,7 +592,7 @@ def run_local_job(
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python worker/local_runner.py",
-        description="Run a NeDO Hybrid Physics job locally on GPU (CUDA) or CPU.",
+        description="Run NeDO locally on CUDA, an experimental CPU reference, or explicit offline mock.",
     )
     parser.add_argument(
         "--job-dir",
@@ -541,13 +613,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default="auto",
         choices=("auto", "cuda", "cpu"),
-        help="Compute device selection: auto (CUDA if available, else CPU), cuda, or cpu.",
+        help="auto/cuda require NVIDIA CUDA; cpu requires --experimental-cpu-checkout or --mock-solve.",
+    )
+    parser.add_argument(
+        "--experimental-cpu-checkout",
+        type=Path,
+        help="Trusted local upstream NeDO checkout (executes Python code). For small development "
+             "comparisons only; requires --device cpu and explicit --weights. CUDA parity unverified.",
     )
     parser.add_argument(
         "--weights",
         type=Path,
         default=None,
-        help="Optional path to upstream NeDO LearnedOptimizer checkpoint (.pt) for full CUDA solving.",
+        help="NeDO LearnedOptimizer checkpoint (.pt); required for experimental CPU, optional for CUDA.",
     )
     parser.add_argument(
         "--checkpoint-dir",
@@ -580,6 +658,7 @@ def main(argv: list[str] | None = None) -> int:
         checkpoint_dir=args.checkpoint_dir,
         cancel_flag_path=args.cancel_flag,
         mock_solve=bool(args.mock_solve),
+        experimental_cpu_checkout=args.experimental_cpu_checkout,
     )
 
 

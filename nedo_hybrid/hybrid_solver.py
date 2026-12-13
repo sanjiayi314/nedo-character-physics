@@ -7,6 +7,8 @@ Design invariants:
   and ``[Nc..N)`` (tet) into two ``FusedOptimizer`` instances sharing the exact same
   110K ``LearnedOptimizer`` weights, with independent ``(rms, pool, log_scale, history)``
   and ``history.log_scale`` shape ``(1, 2, 3)`` compatible with ``graph.py:_accept``.
+- ``per_cage`` keeps one shared physical solve, with a separate optimizer history
+  slot for cloth (if present) and for each stable tet cage ID.
 - Enforces ``SolverConfig(dat=True, vt_buffer_size=None, ee_buffer_size=None,
   rest_exclusion_radius=0.0, iterations=30)`` with explicit runtime assertions (P0-2/P2-1).
 - Sets ``solver.energy.base.has_cloth_elasticity = True`` (ZERO custom Warp kernels, P0-5);
@@ -19,6 +21,7 @@ Design invariants:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -34,6 +37,10 @@ from .hybrid_model import HybridDomainInfo, Model
 # upstream MIN_LOG_SCALE=-20.0 (2e-9 m) from quantizing `proposal - current` to exact 0.0
 # during static pose holds and deadlocking the domain permanently on subsequent motion.
 SAFE_MIN_LOG_SCALE: float = -11.0
+# Upper bound on LearnedOptimizer log_scale:
+# exp(-6.5) ~= 1.50 mm/iter (~60 mm/substep at 40 iters), ample for fast dance motion while
+# preventing a single transient gradient spike from inflating tet step sizes into runaway blowup.
+SAFE_MAX_LOG_SCALE: float = -6.5
 
 
 @dataclass(frozen=True)
@@ -240,16 +247,23 @@ def infer_domain_info(model: Model, num_cloth_verts: int | None = None) -> Hybri
 class _SafeScaleOptimizer:
     """CUDA-graph-safe wrapper enforcing `log_scale >= min_log_scale` for single-domain/unified runs."""
 
-    def __init__(self, inner: Any, *, min_log_scale: float = SAFE_MIN_LOG_SCALE):
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        min_log_scale: float = SAFE_MIN_LOG_SCALE,
+        max_log_scale: float = SAFE_MAX_LOG_SCALE,
+    ):
         self.inner = inner
         self.min_log_scale = float(min_log_scale)
+        self.max_log_scale = float(max_log_scale)
 
     def __call__(self, *, gradient: torch.Tensor, history: Any, pinned: torch.Tensor, graph: Any = None):
         hist_cls = type(history)
         safe_hist = hist_cls(
             history.last_gradient,
             history.last_update,
-            history.log_scale.clamp_min(self.min_log_scale).contiguous(),
+            history.log_scale.clamp(self.min_log_scale, self.max_log_scale).contiguous(),
         )
         update, next_hist = self.inner(
             gradient=gradient,
@@ -258,10 +272,96 @@ class _SafeScaleOptimizer:
             history=safe_hist,
         )
         raw_ls = next_hist.log_scale
-        clamped_ls = raw_ls.clamp_min(self.min_log_scale)
+        clamped_ls = raw_ls.clamp(self.min_log_scale, self.max_log_scale)
         scale_fix = torch.exp(clamped_ls - raw_ls)
         safe_update = update * scale_fix
         return safe_update, hist_cls(next_hist.last_gradient, safe_update, clamped_ls)
+
+
+def _fused_optimizer_class(net, device, use_fused):
+    if use_fused is not False and device.type == "cuda":
+        try:
+            from nedo.nn.fused import FusedOptimizer
+
+            if FusedOptimizer.supports(net):
+                return FusedOptimizer
+        except ImportError:
+            if use_fused is True:
+                raise
+    if use_fused is True:
+        raise RuntimeError("use_fused=True requires CUDA and FusedOptimizer-compatible network")
+    return None
+
+
+class PerCageOptimizer:
+    """Run the same learned optimizer separately on cloth and each soft cage.
+
+    All gather, inverse and local adjacency maps are built once outside graph
+    capture. The solver still evaluates one joint energy and projects the entire
+    proposed displacement through DAT. No contact terms are split or discarded.
+    """
+
+    def __init__(self, net, info: HybridDomainInfo, *, use_fused: bool | None = None):
+        self.network = net
+        self.domain_order = info.per_cage_order
+        if not self.domain_order:
+            raise ValueError("per_cage requires at least one nonempty domain")
+        self.n = info.num_total_verts
+        nc = info.num_cloth_verts
+        device = info.cloth_edges.device
+        fused_cls = _fused_optimizer_class(net, device, use_fused)
+        self.is_fused = fused_cls is not None
+        self.domains = []
+
+        def add(indices, edges):
+            graph = _build_domain_graph(edges, len(indices), device)
+            inner = net if fused_cls is None else fused_cls(net, graph, len(indices))
+            self.domains.append((indices, graph, _SafeScaleOptimizer(inner)))
+
+        if nc:
+            add(torch.arange(nc, device=device), info.cloth_edges)
+        if info.num_tet_verts:
+            ids = info.tet_cage_ids
+            edges = info.tet_graph_edges - nc  # global -> tet-local
+            if ids.shape != (info.num_tet_verts,) or (ids < 0).any():
+                raise ValueError("Invalid per-vertex tet_cage_ids")
+            if len(edges) and (int(edges.min()) < 0 or int(edges.max()) >= len(ids)):
+                raise ValueError("tet_graph_edges must use global vertex indices")
+            edge_ids = ids[edges[:, 0]]
+            if (edge_ids != ids[edges[:, 1]]).any():
+                raise ValueError("Optimizer graph edge spans multiple cages")
+            local = torch.empty_like(ids, dtype=torch.long)
+            for cage_id in info.cage_ids:
+                indices = (ids == cage_id).nonzero().flatten()
+                local[indices] = torch.arange(len(indices), device=device)
+                add(indices + nc, local[edges[edge_ids == cage_id]])
+        self.restore = torch.cat([idx for idx, _, _ in self.domains]).argsort()
+
+    def __call__(self, *, gradient: torch.Tensor, history: Any, pinned: torch.Tensor, graph=None):
+        if gradient.shape != (1, self.n, 3) or pinned.shape != (self.n,):
+            raise ValueError(f"per_cage expects (1, {self.n}, 3) gradients and ({self.n},) pins")
+        if history.log_scale.shape != (1, len(self.domains), 3):
+            raise ValueError(f"Invalid per_cage history.log_scale for {self.domain_order}")
+        hist_cls = type(history)
+        updates, gradients, scales = [], [], []
+        for slot, (indices, local_graph, opt) in enumerate(self.domains):
+            local_history = hist_cls(
+                history.last_gradient.index_select(1, indices),
+                history.last_update.index_select(1, indices),
+                history.log_scale[:, slot:slot + 1],
+            )
+            update, h = opt(
+                gradient=gradient.index_select(1, indices),
+                history=local_history,
+                pinned=pinned.index_select(0, indices),
+                graph=None if self.is_fused else local_graph,
+            )
+            updates.append(update)
+            gradients.append(h.last_gradient)
+            scales.append(h.log_scale)
+        update = torch.cat(updates, dim=1).index_select(1, self.restore)
+        next_gradient = torch.cat(gradients, dim=1).index_select(1, self.restore)
+        return update, hist_cls(next_gradient, update, torch.cat(scales, dim=1))
 
 
 class DualDomainOptimizer:
@@ -288,6 +388,7 @@ class DualDomainOptimizer:
         *,
         use_fused: bool | None = None,
         min_log_scale: float = SAFE_MIN_LOG_SCALE,
+        max_log_scale: float = SAFE_MAX_LOG_SCALE,
     ):
         if nc <= 0 or nt <= 0:
             raise ValueError(f"DualDomainOptimizer requires nc > 0 and nt > 0, got nc={nc}, nt={nt}")
@@ -296,6 +397,7 @@ class DualDomainOptimizer:
         self.device = torch.device(device)
         self.network = net
         self.min_log_scale = float(min_log_scale)
+        self.max_log_scale = float(max_log_scale)
 
         local_edges_t = edges_t.to(device=self.device, dtype=torch.long)
         if len(local_edges_t) > 0:
@@ -314,24 +416,12 @@ class DualDomainOptimizer:
         self.graph_c = _build_domain_graph(local_edges_c, self.nc, self.device)
         self.graph_t = _build_domain_graph(local_edges_t, self.nt, self.device)
 
-        fused_cls = None
-        if use_fused is not False and self.device.type == "cuda":
-            try:
-                from nedo.nn.fused import FusedOptimizer
-
-                if FusedOptimizer.supports(net):
-                    fused_cls = FusedOptimizer
-            except ImportError:
-                if use_fused is True:
-                    raise
-
+        fused_cls = _fused_optimizer_class(net, self.device, use_fused)
         if fused_cls is not None:
             self.c = fused_cls(net, self.graph_c, self.nc)
             self.t = fused_cls(net, self.graph_t, self.nt)
             self.is_fused = True
         else:
-            if use_fused is True:
-                raise RuntimeError("use_fused=True requires CUDA and FusedOptimizer-compatible network")
             self.c = None
             self.t = None
             self.is_fused = False
@@ -349,12 +439,12 @@ class DualDomainOptimizer:
         h_c = hist_cls(
             history.last_gradient[:, :n].contiguous(),
             history.last_update[:, :n].contiguous(),
-            history.log_scale[:, 0:1].clamp_min(self.min_log_scale).contiguous(),
+            history.log_scale[:, 0:1].clamp(self.min_log_scale, self.max_log_scale).contiguous(),
         )
         h_t = hist_cls(
             history.last_gradient[:, n:].contiguous(),
             history.last_update[:, n:].contiguous(),
-            history.log_scale[:, 1:2].clamp_min(self.min_log_scale).contiguous(),
+            history.log_scale[:, 1:2].clamp(self.min_log_scale, self.max_log_scale).contiguous(),
         )
         g_c = gradient[:, :n].contiguous()
         g_t = gradient[:, n:].contiguous()
@@ -368,8 +458,8 @@ class DualDomainOptimizer:
             uc, hc = self.network(gradient=g_c, pinned=p_c, graph=self.graph_c, history=h_c)
             ut, ht = self.network(gradient=g_t, pinned=p_t, graph=self.graph_t, history=h_t)
 
-        hc_ls = hc.log_scale.clamp_min(self.min_log_scale)
-        ht_ls = ht.log_scale.clamp_min(self.min_log_scale)
+        hc_ls = hc.log_scale.clamp(self.min_log_scale, self.max_log_scale)
+        ht_ls = ht.log_scale.clamp(self.min_log_scale, self.max_log_scale)
         uc = uc * torch.exp(hc_ls - hc.log_scale)
         ut = ut * torch.exp(ht_ls - ht.log_scale)
 
@@ -746,7 +836,7 @@ def save_checkpoint(
     pre_roll_done: bool = True,
     metadata: dict[str, Any] | None = None,
 ) -> Path:
-    """Atomically save solver ``State`` + ``History`` (including ``(1, 2, 3)`` ``log_scale``) for Drive resume (P1-8)."""
+    """Atomically save solver state and history with one log-scale vector per domain."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.with_name(f"{target.name}.tmp.{os.getpid()}")
@@ -808,13 +898,22 @@ def validate_checkpoint_metadata(
     state = loaded.get("state")
     if state is None:
         raise ValueError("Checkpoint missing reconstructed state")
-    if expected_num_verts is not None and tuple(state.positions.shape) != (int(expected_num_verts), 3):
-        raise ValueError(
-            f"Checkpoint positions shape {tuple(state.positions.shape)} != ({int(expected_num_verts)}, 3)"
-        )
+    if expected_num_verts is not None:
+        if tuple(state.positions.shape) != (int(expected_num_verts), 3):
+            raise ValueError(
+                f"Checkpoint positions shape {tuple(state.positions.shape)} != ({int(expected_num_verts)}, 3)"
+            )
+        for name in ("velocity", "previous_velocity"):
+            tensor = getattr(state, name, None)
+            if tensor is not None and tensor.shape != state.positions.shape:
+                raise ValueError(f"Checkpoint {name} shape does not match positions")
+        if state.history is not None:
+            for name in ("last_gradient", "last_update"):
+                if getattr(state.history, name).shape != (1, int(expected_num_verts), 3):
+                    raise ValueError(f"Checkpoint history.{name} shape does not match vertices")
     if expected_log_scale_domains is not None and state.history is not None:
         ls_shape = tuple(state.history.log_scale.shape)
-        if len(ls_shape) < 2 or ls_shape[-2] != int(expected_log_scale_domains):
+        if ls_shape != (1, int(expected_log_scale_domains), 3):
             raise ValueError(
                 f"Checkpoint history.log_scale shape {ls_shape} does not match "
                 f"expected domains={int(expected_log_scale_domains)}"
@@ -833,6 +932,19 @@ def load_checkpoint(
     raw = torch.load(Path(path), map_location="cpu", weights_only=True)
     if not isinstance(raw, dict) or raw.get("schema_version") != 1:
         raise ValueError(f"Unsupported checkpoint schema in {path}")
+
+    # Validate before uploading to a fused inference path. Unvalidated reads
+    # remain available for inspecting a failed run's diagnostic snapshot.
+    if expected_num_verts is not None:
+        tensors = {key: raw[key] for key in ("positions", "velocity")}
+        if raw.get("previous_velocity") is not None:
+            tensors["previous_velocity"] = raw["previous_velocity"]
+        if raw.get("history") is not None:
+            for key in ("last_gradient", "last_update", "log_scale"):
+                tensors[f"history.{key}"] = raw["history"][key]
+        for name, tensor in tensors.items():
+            if not isinstance(tensor, torch.Tensor) or tensor.dtype != torch.float32 or not torch.isfinite(tensor).all():
+                raise ValueError(f"Checkpoint {name} must contain finite float32 values")
 
     target_device = torch.device("cpu") if device is None else torch.device(device)
     StateCls, HistoryCls = _get_state_and_history_cls()
@@ -873,6 +985,68 @@ def load_checkpoint(
 _BOUND_SOLVER_CACHE: dict[type, type] = {}
 
 
+def remap_vertex_array(values: torch.Tensor, old_inv_perm: torch.Tensor, new_perm: torch.Tensor) -> torch.Tensor:
+    """Re-order a per-vertex array from an old Morton ordering to a new one.
+
+    ``reorder_hybrid`` guarantees ``old_values == old_ordered[old_inv_perm]`` and
+    ``new_ordered == old_values[new_perm]``, so the composition is
+    ``old_ordered[old_inv_perm[new_perm]]``. Both orderings must cover the same
+    ``N`` vertices (pin masks change, topology does not).
+    """
+    old_inv_perm = old_inv_perm.to(device=values.device, dtype=torch.long)
+    new_perm = new_perm.to(device=values.device, dtype=torch.long)
+    if values.shape[0] != old_inv_perm.shape[0] or old_inv_perm.shape != new_perm.shape:
+        raise ValueError(
+            f"Vertex count mismatch: values={tuple(values.shape)}, "
+            f"old_inv_perm={tuple(old_inv_perm.shape)}, new_perm={tuple(new_perm.shape)}"
+        )
+    return values[old_inv_perm[new_perm]].contiguous()
+
+
+def transfer_state_to_new_ordering(
+    new_solver: Any,
+    old_state: Any,
+    old_inv_perm: torch.Tensor,
+    new_perm: torch.Tensor,
+    *,
+    old_solver: Any = None,
+) -> Any:
+    """Carry ``(positions, velocity)`` across a pin-mask change that re-assembles the model.
+
+    Legacy modes reset optimizer memory. With a matching per-cage solver, retain
+    history only for domains whose pins have not changed. Always preserve the
+    frame counter and previous velocity when available.
+    """
+    new_pos = remap_vertex_array(old_state.positions.detach(), old_inv_perm, new_perm)
+    new_vel = remap_vertex_array(old_state.velocity.detach(), old_inv_perm, new_perm)
+    new_state = new_solver.make_initial_state(new_pos, new_vel)
+    if old_solver is not None and getattr(new_solver, "is_per_cage", False) and old_state.history is not None:
+        if old_solver.domain_order != new_solver.domain_order:
+            raise ValueError("Optimizer domain order changed during pin release")
+        nc = new_solver.domain_info.num_cloth_verts
+        if old_solver.domain_info.num_cloth_verts != nc:
+            raise ValueError("Cloth vertex count changed during pin release")
+        if new_solver.domain_info.num_tet_verts:
+            old_ids = old_solver.domain_info.tet_cage_ids
+            mapped = old_ids[old_inv_perm[new_perm[nc:]] - nc]
+            if not torch.equal(mapped, new_solver.domain_info.tet_cage_ids):
+                raise ValueError("Cage vertex mapping changed during pin release")
+        old_pins = remap_vertex_array(old_solver.model.pinned, old_inv_perm, new_perm)
+        history, previous = new_state.history, old_state.history
+        for slot, (idx, _, _) in enumerate(new_solver.inference_network().domains):
+            if torch.equal(old_pins[idx], new_solver.model.pinned[idx]):
+                src = old_inv_perm[new_perm[idx]]
+                history.last_gradient[:, idx] = previous.last_gradient[:, src]
+                history.last_update[:, idx] = previous.last_update[:, src]
+                history.log_scale[:, slot] = previous.log_scale[:, slot]
+    pv = getattr(old_state, "previous_velocity", None)
+    if pv is not None:
+        new_state.previous_velocity = remap_vertex_array(pv.detach(), old_inv_perm, new_perm)
+    if hasattr(old_state, "frame"):
+        new_state.frame = old_state.frame
+    return new_state
+
+
 def _bind_upstream_solver(cls: type) -> type:
     if cls in _BOUND_SOLVER_CACHE:
         return _BOUND_SOLVER_CACHE[cls]
@@ -892,8 +1066,7 @@ class HybridSolver:
     Enforces:
     - ``SolverConfig(dat=True, vt_buffer_size=None, ee_buffer_size=None,
       rest_exclusion_radius=0.0, iterations=30)`` (P0-2 & P2-1).
-    - ``DualDomainOptimizer`` as default normalization mode (P0-4), with ``"unified"``
-      kept as an explicit A/B ablation toggle.
+    - Default dual-domain normalization, with per-cage and unified modes for comparison.
     - ``solver.energy.base.has_cloth_elasticity = True`` (zero custom Warp kernels, P0-5).
     - ``StitchEnergy`` strictly outermost when attached (preserving ``graph.py:163``).
     - Pre-Roll Settle (P0-7), domain diagnostics, and atomic checkpointing (P1-8).
@@ -915,9 +1088,9 @@ class HybridSolver:
         domain_info: HybridDomainInfo | None = None,
         num_cloth_verts: int | None = None,
     ):
-        if normalization_mode not in ("dual_domain", "unified"):
+        if normalization_mode not in ("dual_domain", "unified", "per_cage"):
             raise ValueError(
-                f"normalization_mode must be 'dual_domain' or 'unified', got {normalization_mode!r}"
+                f"normalization_mode must be 'dual_domain', 'per_cage' or 'unified', got {normalization_mode!r}"
             )
         cfg = default_hybrid_solver_config() if config is None else config
         validate_hybrid_solver_config(cfg)
@@ -925,9 +1098,23 @@ class HybridSolver:
         self.normalization_mode = normalization_mode
         self.domain_info = domain_info or infer_domain_info(model, num_cloth_verts=num_cloth_verts)
         self.is_dual_domain = normalization_mode == "dual_domain" and self.domain_info.is_hybrid
+        self.is_per_cage = normalization_mode == "per_cage"
+        self.domain_order = ("cloth", "tet") if self.is_dual_domain else ("unified",)
+        if self.is_per_cage:
+            if network.training:
+                raise ValueError("per_cage requires inference mode (network.eval())")
+            self.domain_order = self.domain_info.per_cage_order
+            ids = self.domain_info.tet_cage_ids
+            mapping = b"" if ids is None else ids.detach().cpu().numpy().tobytes()
+            self._cage_digest = hashlib.sha256(mapping).hexdigest()
 
         # Upstream Solver.__init__ invokes self.inference_network() at line 78,
         # so domain_info and is_dual_domain MUST be initialized before super().__init__.
+        # Short-tet contact keys may be carried on model or domain_info. Keep them on
+        # the solver so they survive dataclasses.replace() / Model.to() before or after init.
+        self.short_tet_keys = getattr(model, "_short_tet_keys", None)
+        if self.short_tet_keys is None:
+            self.short_tet_keys = getattr(self.domain_info, "short_tet_keys", None)
         super().__init__(
             model,
             network,
@@ -935,11 +1122,28 @@ class HybridSolver:
             config=cfg,
             prescribe_pins=prescribe_pins,
         )
+        if self.short_tet_keys is not None and getattr(self.model, "_short_tet_keys", None) is None:
+            self.model._short_tet_keys = self.short_tet_keys
 
         # P0-5: Enable cloth stretching + bending on base Energy without any custom Warp kernels.
         # Tet boundary faces have face_area == 0.0 and dm_inverse == eye(2), so stretching() is exact 0.
         if self.domain_info.num_cloth_verts > 0 and self.domain_info.num_cloth_faces > 0:
             self._base_physical_energy().has_cloth_elasticity = True
+
+    def enable_relative_damping(self, softs, nc, perm, rate):
+        from .relative_damping import RelativeDamping
+
+        self._relative_damping = RelativeDamping.build(softs, nc, perm, self.model.config.dt, rate)
+        self.iteration_graph = None
+
+    def predict(self, state, control, *, inertial_out=None, target_out=None):
+        inertial, target = super().predict(
+            state, control, inertial_out=inertial_out, target_out=target_out
+        )
+        damping = getattr(self, "_relative_damping", None)
+        if damping is not None:
+            damping.apply(state, inertial, target)
+        return inertial, target
 
     def _base_physical_energy(self):
         energy = self.energy
@@ -974,11 +1178,16 @@ class HybridSolver:
                 raise AssertionError("Base physical energy lost has_cloth_elasticity=True")
 
     def clamp_log_scale(self, log_scale: torch.Tensor) -> torch.Tensor:
-        out = log_scale.clamp_min(SAFE_MIN_LOG_SCALE)
+        out = log_scale.clamp(SAFE_MIN_LOG_SCALE, SAFE_MAX_LOG_SCALE)
         return out if self.max_log_scale is None else out.clamp_max(self.max_log_scale)
 
     def inference_network(self):
         version = (id(self.network), tuple(p._version for p in self.network.parameters()))
+        if self.is_per_cage:
+            if self._fused_cache is None or self._fused_cache[0] != version:
+                self._fused_cache = (version, PerCageOptimizer(self.network, self.domain_info))
+                self.iteration_graph = None
+            return self._fused_cache[1]
         if not self.is_dual_domain:
             if self._fused_cache is None or self._fused_cache[0] != version or not isinstance(self._fused_cache[1], _SafeScaleOptimizer):
                 base_opt = super().inference_network()
@@ -1002,11 +1211,11 @@ class HybridSolver:
         return self._fused_cache[1]
 
     def initial_history(self, positions_batched: torch.Tensor):
-        """Build initial ``History`` with ``(1, 2, 3)`` ``log_scale`` in dual_domain mode."""
+        """Allocate one log-scale vector per nonempty optimizer domain."""
         _, HistoryCls = _get_state_and_history_cls()
-        if self.is_dual_domain:
+        if self.is_dual_domain or self.is_per_cage:
             log_scale = positions_batched.new_full(
-                (positions_batched.shape[0], 2, 3),
+                (positions_batched.shape[0], len(self.domain_order), 3),
                 math.log(self.network.initial_scale),
             )
             return HistoryCls(
@@ -1032,9 +1241,9 @@ class HybridSolver:
     def prepare(self, state, control):
         if state.history is None:
             state.history = self.initial_history(state.positions[None])
-        elif self.is_dual_domain and state.history.log_scale.shape[1] != 2:
+        elif state.history.log_scale.shape != (1, len(self.domain_order), 3):
             raise ValueError(
-                f"dual_domain mode requires state.history.log_scale shape (1, 2, 3), "
+                f"{self.normalization_mode} requires state.history.log_scale shape (1, {len(self.domain_order)}, 3), "
                 f"got {tuple(state.history.log_scale.shape)}"
             )
         return super().prepare(state, control)
@@ -1057,7 +1266,9 @@ class HybridSolver:
         Resets ``state.frame = 0`` afterwards while keeping settled ``(positions, velocity, history)``
         so frame 0 output starts smoothly without collapse snap.
         """
-        from nedo.state import Control
+        Control = getattr(self, "control_type", None)
+        if Control is None:
+            from nedo.state import Control
 
         dt = float(self.model.config.dt)
         n_steps = int(round(max(float(pre_roll_seconds), 0.0) / dt))
@@ -1135,6 +1346,7 @@ class HybridSolver:
 
         if state.history is not None:
             row["log_scale"] = state.history.log_scale[0].detach().cpu().tolist()
+            row["optimizer_domain_order"] = list(self.domain_order)
 
         if terms is not None:
             row["energy"] = dict(terms)
@@ -1177,6 +1389,9 @@ class HybridSolver:
         meta.setdefault("normalization_mode", self.normalization_mode)
         meta.setdefault("num_cloth_verts", self.domain_info.num_cloth_verts)
         meta.setdefault("num_tet_verts", self.domain_info.num_tet_verts)
+        if self.is_per_cage:
+            meta["optimizer_domain_order"] = list(self.domain_order)
+            meta["optimizer_cage_map_sha256"] = self._cage_digest
         return save_checkpoint(
             path,
             state,
@@ -1204,7 +1419,10 @@ class HybridSolver:
             if expected_metadata:
                 expected.update(expected_metadata)
             expected_verts = self.domain_info.num_total_verts
-            expected_domains = 2 if self.is_dual_domain else 1
+            expected_domains = len(self.domain_order)
+            if self.is_per_cage:
+                expected["optimizer_domain_order"] = list(self.domain_order)
+                expected["optimizer_cage_map_sha256"] = self._cage_digest
 
         ckpt = load_checkpoint(
             path,
@@ -1213,6 +1431,8 @@ class HybridSolver:
             expected_num_verts=expected_verts,
             expected_log_scale_domains=expected_domains,
         )
+        if validate and self.is_per_cage and ckpt["state"].history is None:
+            raise ValueError("Missing per_cage optimizer history")
         if self.iteration_graph is not None:
             self.iteration_graph.resident = None
             self.iteration_graph.snapshot_source = None

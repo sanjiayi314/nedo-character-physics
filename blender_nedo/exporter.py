@@ -9,12 +9,15 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import uuid
+import zipfile
 
 import bmesh
 import bpy
 import numpy as np
 
+from .cloth_controls import export_cloth_controls, export_solver_controls
 from .proxy_collider import (
     TOPOLOGY_CHANGING_MODIFIER_TYPES,
     disable_export_modifiers,
@@ -59,6 +62,21 @@ def nedo_to_bl(pts: np.ndarray) -> np.ndarray:
     out[..., 1] = -arr[..., 2]
     out[..., 2] = arr[..., 1]
     return out
+
+
+def pin_release_frame_to_job(pin_release_frame: int | None, frame_start: int) -> int | None:
+    """Convert a 1-based Blender ``pin_release_frame`` to the 0-based exported frame index.
+
+    ``None``, ``-1`` (and ``0``) mean "never release" and export ``None``. Otherwise returns
+    ``max(0, pin_release_frame - frame_start)`` so a release at/before the first exported frame
+    frees the cloth from frame 0 (matches ``nedo_hybrid.runner`` semantics).
+    """
+    if pin_release_frame is None:
+        return None
+    value = int(pin_release_frame)
+    if value <= 0:
+        return None
+    return max(0, value - int(frame_start))
 
 
 def validate_safe_relpath(name: str) -> str:
@@ -614,6 +632,7 @@ def export_job_bundle(
     ensure_object_mode(context, [proxy_obj, *objects_to_sanitize])
     orig_frame = scene.frame_current
     saved_modifiers = _disable_export_modifiers(objects_to_sanitize)
+    sparse = None
     try:
         fps = float(scene.render.fps) / float(scene.render.fps_base or 1.0)
 
@@ -665,13 +684,22 @@ def export_job_bundle(
                     "stretch_scale": float(item.stretch_scale),
                     "bending_ke": float(item.bending_ke),
                     "pin_vgroup": str(item.pin_vgroup or ""),
+                    "pin_release_frame": pin_release_frame_to_job(
+                        getattr(item, "pin_release_frame", -1), frame_start
+                    ),
                     "num_vertices": int(nc),
                     "num_faces": int(c_faces.shape[0]),
+                    **export_cloth_controls(item, c_obj, k, arrays, frame_start, num_frames),
                 }
             )
 
         soft_configs: list[dict[str, object]] = []
-        soft_target_buffers: list[tuple[bpy.types.Object, np.ndarray, np.ndarray]] = []
+        if soft_items and getattr(settings, "sparse_target_transfer", False):
+            from .sparse_transport import SparseExport
+            sparse = SparseExport(job_id, sync_root, frame_start, frame_end)
+        # Gather all regions before allocating per-target animation buffers.
+        unique_target_buffers: list[tuple[int, bpy.types.Object, np.ndarray, np.ndarray]] = []
+        target_slots: dict[int, list[int]] = {}
         min_normal_offset = float(settings.body_contact_radius) + 0.0015
         for j, item in enumerate(soft_items):
             cage_obj = item.cage_obj
@@ -681,12 +709,8 @@ def export_job_bundle(
                 cage_obj, depsgraph, require_orig_vert_count=True, extract_tris=True
             )
             assert cage_faces is not None
-            tgt_v0, tgt_inv0, _ = _eval_object_world_nedo(
-                tgt_obj, depsgraph, require_orig_vert_count=True, extract_tris=False
-            )
-
             ns = cage_v0.shape[0]
-            nt = tgt_v0.shape[0]
+            nt = len(tgt_obj.data.vertices)
             pin_mask = _extract_vgroup_weights(cage_obj, item.pin_vgroup) > 0.0
             if not np.any(pin_mask):
                 raise ValueError(
@@ -699,33 +723,48 @@ def export_job_bundle(
                     "has 0 weighted vertices."
                 )
 
-            tgt_frames = np.empty((num_frames, nt, 3), dtype=np.float32)
-            tgt_invs = np.empty((num_frames, 4, 4), dtype=np.float32)
-            tgt_frames[0] = tgt_v0
-            tgt_invs[0] = tgt_inv0
+            slots = target_slots.setdefault(tgt_obj.as_pointer(), [])
+            slots.append(j)
+            ref_j = slots[0]
 
             arrays[f"soft_{j}_cage_rest"] = cage_v0.copy()
             arrays[f"soft_{j}_cage_faces"] = cage_faces.astype(np.int32)
             arrays[f"soft_{j}_pin_mask"] = pin_mask.astype(bool)
             arrays[f"soft_{j}_target_weights"] = tgt_weights.astype(np.float32)
-            soft_target_buffers.append((tgt_obj, tgt_frames, tgt_invs))
-            soft_configs.append(
-                {
-                    "index": j,
-                    "cage_name": cage_obj.name,
-                    "target_body_name": tgt_obj.name,
-                    "target_vgroup": str(item.target_vgroup),
-                    "pin_vgroup": str(item.pin_vgroup),
-                    "output_pc2": f"soft_{j}_body.pc2",
-                    "preset": str(item.preset),
-                    "young_modulus": float(item.young_modulus),
-                    "density": float(item.density),
-                    "min_normal_offset": float(min_normal_offset),
-                    "num_cage_vertices": int(ns),
-                    "num_cage_faces": int(cage_faces.shape[0]),
-                    "num_target_vertices": int(nt),
-                }
+            s_cfg_entry: dict[str, object] = {
+                "index": j,
+                "cage_name": cage_obj.name,
+                "target_body_name": tgt_obj.name,
+                "target_vgroup": str(item.target_vgroup),
+                "pin_vgroup": str(item.pin_vgroup),
+                "output_pc2": f"soft_{j}_body.pc2",
+                "preset": str(item.preset),
+                "young_modulus": float(item.young_modulus),
+                "density": float(item.density),
+                "min_normal_offset": float(min_normal_offset),
+                "num_cage_vertices": int(ns),
+                "num_cage_faces": int(cage_faces.shape[0]),
+                "num_target_vertices": int(nt),
+            }
+            if ref_j != j:
+                s_cfg_entry["target_frames_ref"] = int(ref_j)
+            soft_configs.append(s_cfg_entry)
+
+        for slots in target_slots.values():
+            ref_j = slots[0]
+            tgt_obj = soft_items[ref_j].target_body_obj
+            tgt_v0, tgt_inv0, _ = _eval_object_world_nedo(
+                tgt_obj, depsgraph, require_orig_vert_count=True
             )
+            nt = len(tgt_v0)
+            if sparse is not None:
+                nt = sparse.add_target(ref_j, tgt_obj, slots, soft_configs, arrays)
+                tgt_v0 = sparse.append(ref_j, tgt_v0, tgt_inv0)
+            tgt_frames = np.empty((num_frames, nt, 3), dtype=np.float32)
+            tgt_invs = np.empty((num_frames, 4, 4), dtype=np.float32)
+            tgt_frames[0] = tgt_v0
+            tgt_invs[0] = tgt_inv0
+            unique_target_buffers.append((ref_j, tgt_obj, tgt_frames, tgt_invs))
 
         # Evaluate remaining frames frame_start + 1 .. frame_end
         for t in range(1, num_frames):
@@ -750,33 +789,25 @@ def export_job_bundle(
                 c_frames[t] = cv
                 c_invs[t] = cinv
 
-            # Deduplicate target body evaluations within the same frame if shared across soft items
-            frame_target_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-            for tgt_obj, tgt_frames, tgt_invs in soft_target_buffers:
-                ptr = tgt_obj.as_pointer()
-                cached = frame_target_cache.get(ptr)
-                if cached is None:
-                    tv, tinv, _ = _eval_object_world_nedo(
-                        tgt_obj, depsgraph, require_orig_vert_count=True, extract_tris=False
-                    )
-                    cached = (tv, tinv)
-                    frame_target_cache[ptr] = cached
-                tgt_frames[t] = cached[0]
-                tgt_invs[t] = cached[1]
+            # Evaluate each unique target body once per frame!
+            for _ref_j, tgt_obj, tgt_frames, tgt_invs in unique_target_buffers:
+                tv, tinv, _ = _eval_object_world_nedo(
+                    tgt_obj, depsgraph, require_orig_vert_count=True, extract_tris=False
+                )
+                tgt_frames[t] = sparse.append(_ref_j, tv, tinv) if sparse is not None else tv
+                tgt_invs[t] = tinv
 
         arrays["body_frames"] = body_frames
         for k, (c_frames, c_invs) in enumerate(cloth_frame_buffers):
             arrays[f"cloth_{k}_frames"] = c_frames
             arrays[f"cloth_{k}_inv_world"] = c_invs
-        for j, (_tgt_obj, tgt_frames, tgt_invs) in enumerate(soft_target_buffers):
-            arrays[f"soft_{j}_target_frames"] = tgt_frames
-            arrays[f"soft_{j}_target_inv_world"] = tgt_invs
+        for ref_j, _tgt_obj, tgt_frames, tgt_invs in unique_target_buffers:
+            arrays[f"soft_{ref_j}_target_frames"] = tgt_frames
+            arrays[f"soft_{ref_j}_target_inv_world"] = tgt_invs
 
-        norm_mode = (
-            "dual_domain"
-            if str(settings.normalization_mode).upper() == "DUAL_DOMAIN"
-            else "unified"
-        )
+        norm_mode = str(settings.normalization_mode).lower()
+        if norm_mode not in {"dual_domain", "unified", "per_cage"}:
+            raise ValueError(f"Unsupported optimizer mode: {norm_mode}")
         config = {
             "schema_version": 1,
             "job_id": job_id,
@@ -789,12 +820,18 @@ def export_job_bundle(
                 "pre_roll_seconds": float(settings.pre_roll_seconds),
                 "iterations": int(settings.iterations),
                 "normalization_mode": norm_mode,
+                "fixed_baseline": bool(getattr(settings, "fixed_baseline", False)),
+                "cage_diagnostics": bool(getattr(settings, "cage_diagnostics", False)),
+                "relative_damping": bool(getattr(settings, "relative_damping", False)),
+                "short_tet_contact_filter": bool(getattr(settings, "short_tet_contact_filter", False)),
+                "pin_mode": str(getattr(settings, "pin_mode", "OFF")).lower(),
                 "global_friction": float(settings.global_friction),
                 "global_poisson": float(settings.global_poisson),
                 "damping_rate": float(getattr(settings, "global_damping_rate", 1.5)),
                 "soft_damping": float(getattr(settings, "global_soft_damping", 10.0)),
                 "body_contact_radius": float(settings.body_contact_radius),
                 "cloth_contact_radius": float(settings.cloth_contact_radius),
+                **export_solver_controls(settings),
             },
             "body": {
                 "object_name": proxy_obj.name,
@@ -808,8 +845,27 @@ def export_job_bundle(
             "softs": soft_configs,
         }
 
+        if config["solver"]["pin_mode"] != "off" or config["solver"]["cage_diagnostics"]:
+            from .proxy_motion import audit_proxy_motion
+            config["body"]["motion_audit"] = audit_proxy_motion(body_frames, body_faces, frame_start)
+        if sparse is not None:
+            config["sparse_targets"] = sparse.finish(arrays, cloth_configs)
+        payload = ["job.npz"]
+        prior = getattr(settings, "fixed_baseline_path", "")
+        if config["solver"]["fixed_baseline"] and prior:
+            src = Path(bpy.path.abspath(prior)).resolve()
+            if not src.is_file() or src.stat().st_size > 512_000_000 or not zipfile.is_zipfile(src):
+                raise ValueError("Select a valid fixed_baseline.zip generated by a previous solve")
+            with zipfile.ZipFile(src) as zf:
+                names = zf.namelist()
+                if not names or any(not re.fullmatch(r"[a-f0-9]{64}\.(mesh|order)\.npz", n) for n in names):
+                    raise ValueError("Unexpected files in fixed baseline archive")
+            dest = inbox_job_dir / "fixed_baseline.zip"
+            shutil.copyfile(src, dest)
+            config["fixed_baseline_sha256"] = sha256_file(dest)
+            payload.append(dest.name)
         save_job_npz(inbox_job_dir / "job.npz", arrays, config)
-        write_manifest(inbox_job_dir, ["job.npz"], job_id=job_id, version=1)
+        write_manifest(inbox_job_dir, payload, job_id=job_id, version=1)
 
         # Two-phase commit: ready.flag MUST be written LAST
         ready_path = inbox_job_dir / "ready.flag"
@@ -822,3 +878,5 @@ def export_job_bundle(
     finally:
         _restore_modifiers(saved_modifiers)
         scene.frame_set(orig_frame)
+        if sparse is not None:
+            sparse.close()

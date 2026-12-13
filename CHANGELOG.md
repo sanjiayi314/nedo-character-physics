@@ -4,6 +4,53 @@ All notable changes to `nedo-character-physics` (Blender extension `blender_nedo
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-13
+
+### Added
+- **Per-Cage Multi-Domain Normalization (`nedo_hybrid/hybrid_solver.py`, `hybrid_model.py`, `blender_nedo/`)**:
+  - Added `normalization_mode="per_cage"` (`K = 1 + S` independent optimizer normalization domains: cloth + each soft cage), sharing upstream pretrained `LearnedOptimizer` weights while isolating `(rms, pool, log_scale, history)` per region—preventing cross-cage gradient swamping and quarantining single-cage anomalies on multi-region characters.
+- **Short-Tet Contact Filtering (`nedo_hybrid/hybrid_model.py`, `runner.py`, `blender_nedo/`)**:
+  - Added opt-in `short_tet_contact_filter` (exposed across Blender UI, properties, exporter, i18n, and `HybridDomainInfo.short_tet_keys` / `short_tet_added_counts`) to exclude degenerate ultra-short tet-tet contact pairs (`short_tet_excluded_vt` / `short_tet_excluded_ee`).
+  - **Real Colab Tesla T4 A/B Proof (`F1–F8`, 6 cages + 5 garments)**: Excludes only `9` VT / `46` EE keys, turning historical `F6-s4` edge-stretch divergence (`3.599×`) into a flat `2.63×` across all `8/8` frames (`~2.05 s/frame` after warmup, `0` inversions, `0.000 mm` penetration across all 6 cages, `0` cloth-tet / cloth-cloth intersections, `0` dropped contacts).
+- **Cloth Tightening (`shrink_ratio`), Staggered Seam Unfasten (`seam_open_frame`) & KKT Ground Plane (`nedo_hybrid/cloth_controls.py`, `blender_nedo/cloth_controls.py`)**:
+  - Added per-cloth rest-length tightening (`shrink_ratio`), scheduled seam opening (`seam_open_frame`), and scene-wide KKT ground-plane contact with Coulomb friction (`ground_enabled`, `ground_z`, `ground_friction`).
+  - **Real Colab Tesla T4 Double-Ring Back-Coupling Benchmark (`scripts/double_ring_demo.py`, `docs/images/demo_double_ring.gif`)**: 3-case controlled GPU verification (`Rigid`, `Coupled Soft 2.5 kPa`, `Hold Control`; `120` frames / `960` substeps, `shrink_ratio = 0.72`, `stretch_scale = 25`, identical `mesh_sha256` & `weights_sha256`, `passed: true`). Two non-touching bands (`substep gap >= 5.12 mm > 2× contact_radius = 3.0 mm`) deeply indent the soft arm (`14.41 mm` red, `11.55 mm` midpoint, `12.25 mm` blue); unfastening Red at `F55` drives untouched Blue outward by **`+1.192 mm`** at `F56` (`13.4×` above `0.089 mm` hold ripple), and after Blue opens at `F85` residual arm displacement recovers to **`0.008 mm`**.
+- **Sparse Target Transport (`nedo_hybrid/sparse_transport.py`, `blender_nedo/sparse_transport.py`, `exporter.py`, `importer.py`)**:
+  - Packs only `active_target_indices` instead of full body vertex sequences (`4.08×` smaller inbox zip on a 405-frame 6-cage character: `39.34 MB` vs `160.4 MB`; `23.91 MB` total outbox with `9.39 MB` `soft_0_body.sparse.pc2`), with SHA-256 verified lossless `.sparse.pc2` -> `.pc2` expansion (`0.000 mm` world error verified on Blender 5.4).
+- **Dynamic Pin Attachment Audit/Correction, Anchor-Relative Damping, Fixed Baseline & Failure Snapshots (`nedo_hybrid/dynamic_pins.py`, `relative_damping.py`, `baseline.py`, `stability.py`, `cpu_reference.py`)**:
+  - Added `pin_mode` (`off` / `audit` / `correct`) with full substep `dynamic_pins.json` conflict & minimum-gap auditing (`prepare_pin_motion`), Tikhonov-stabilized anchor-relative viscoelastic soft-body damping (`relative_damping.py`, robust on slender `32:1` anchor geometries), `fixed_baseline.zip` mesh baseline pinning (`baseline.py`), and optional `cage_diagnostics` failure snapshots (`stability.py`).
+  - **Real Colab Tesla T4 405-Frame Production Verification (`mode="gpu_nedo"`, `per_cage` + `short_tet_contact_filter` + `relative_damping` + `ground_enabled` + `sparse_target_transfer` + `pin_mode="audit"`)**: Completed all `405/405` frames in `1323.5 s` (`0` `dynamic_pins` conflicts across all 6 cages, `min_gap = +5.60..+12.12 mm`, `short_tet_excluded_vt = 8, ee = 38`, all 6 soft cages within anatomical bounds `max_jump = 5.26 cm`, `cloth_tet_intersections = 0`, and all 3 released lower ribbons pooling flat on the `z = 0.005 m` KKT floor at `z = 0.008–0.009 m`).
+
+### Fixed
+- **P0 Real-GPU KKT Ground Contact Mid-Air Elastic Clamping (`nedo_hybrid/cloth_controls.py`)**:
+  - Replaced unconditional normal-gradient clamping (`torch.minimum(normal, limit)`) in `_GroundEnergy.gradient` with exact KKT complementarity (`_apply_ground_kkt`: only free vertices with `y <= level + contact_tol` clamp `normal <= 0`) and wrapped `_GroundComplementarity` strictly outermost when closed seams coexist with ground contact. Fixed a Newton's-3rd-law violation where stiff high-stretch ribbons 1 m above the floor lost positive internal `dE/dy` and accelerated upward (`v_Y = +18.26 m/s -> [-0.29, +0.05] m/s`, verified live on Colab Tesla T4).
+- **Kinematic Pinned-Base Fold Separation in `CageMonitor` (`nedo_hybrid/stability.py`)**:
+  - Distinguished `pin_count == 4` (unconditionally kinematic) and `pin_count == 3` concave-crease base folds (`area_ratio < 0.25` or `normal_dot <= 0` latched via `(tri_folded | collapsed_or_flipped) & still_inverted`, logged under `pinned_base_inversions`) from free-apex solver inversions across healthy 3-pinned bases, eliminating false aborts during deep skeletal creases while preserving strict solver-inversion guards.
+- **Multi-Model Cross-Review Hardening (`nedo_hybrid/`, `blender_nedo/`)**:
+  - Resolved `HybridDomainInfo.short_tet_keys` / exact `short_tet_added_counts`, `bind(..., positions=...)` on actual initial/transferred poses, slender-anchor Tikhonov fallback in `relative_damping.py`, checkpoint `state.positions` vs `saved_frames[resume_frame - 1]` consistency, and `tests/test_short_tet_contacts.py` / `tests/test_cloth_controls.py` / `tests/test_stability.py` regression coverage (`211 passed` CPU pytest + `5/5` Blender 5.4 headless suites, dual sign-off by Kiro Claude Opus 5.5 and GPT-6.3-Astra).
+
+## [0.4.2] - 2026-12-11
+
+### Added
+- **Expanded Soft-Body Regions & Per-Side Bone Anchoring (`blender_nedo/soft_cage_builder.py`, `i18n.py`, `api.py`)**:
+  - Added **`ABDOMEN_AUTO`** (dedicated abdomen/belly VG detection + geometric front-belly fallback anchored to lower spine/pelvis), **`THIGHS_AUTO`** (directional anterior-lateral fleshy thigh cushions anchored independently to left/right thigh bones), and **`ARMS_AUTO`** (directional posterior-inferior tricep cushions anchored independently to left/right upper-arm bones) across UE4, Rigify, Mixamo, VRM, MMD, and KKBP naming conventions.
+  - Upgraded **`FROM_SELECTION`** and **`CUSTOM`** soft-cage builders with per-side bone anchoring (`detect_anchor_bone` now allows limb/torso deform bones outside bust/glute presets), conservative limb recess depth caps, Blender 63-byte-safe recess vertex-group naming, and non-destructive proxy preservation (structural limb/spine weights are never stripped from the rigid collider).
+- **One-Click Alembic (`.abc`) & USD (`.usd` / `.usda` / `.usdc`) Baked Cache Export (`blender_nedo/bake_exporter.py`, `operators.py`, `ui.py`, `api.py`)**:
+  - Added Step 4 **`Export Alembic (.abc)`** (`nedo.export_alembic`), **`Export USD (.usd)`** (`nedo.export_usd`), and JSON API `blender_nedo.api.export_baked_cache(...)` exporting only baked character body & garment meshes carrying active `NeDO_*` `MESH_CACHE` modifiers across `[frame_start, frame_end]` (zero proxy/cage helper leaks, synchronous write, full scene state restoration, Blender 4.2–5.4 RNA-filtered operator arguments).
+- **Staged Cloth Pin Release (`pin_release_frame`) & High-Stiffness Ribbon Support (`nedo_hybrid/runner.py`, `hybrid_solver.py`, `blender_nedo/`)**:
+  - Added per-cloth 1-based `pin_release_frame` (`-1` = never release) across Blender UI/properties, `api.add_cloth` / `api.configure_cloth`, `exporter.py`, and GPU/mock solver re-assembly with permutation-safe `(positions, velocity, previous_velocity)` transfer (`transfer_state_to_new_ordering`), plus raised cloth `stretch_scale` limit (`soft_max=20.0`, `max=1000.0`) for inextensible woven ribbons.
+- **Multi-Cage Transfer Deduplication & Colab Transport Hardening (`blender_nedo/exporter.py`, `importer.py`, `nedo_hybrid/runner.py`, `worker/gpudock_bridge.py`)**:
+  - Added `target_frames_ref` inbox deduplication and `combined_soft_targets` outbox consolidation (merging >=3 soft cages sharing one target body into a single `.pc2`), plus `ZIP_STORED` packaging, `8 MB` chunked uploads, proactive OAuth token refresh, and resumable downloads.
+
+### Fixed
+- **Non-Bone Selection Group Strip Guard (`blender_nedo/proxy_collider.py`)**: Filtered `_strip_soft_bone_weights_on_recess` strictly against real armature `use_deform` bone names so non-bone selection masks (e.g. `NeDO_Sel_*`) are never converted into spurious bone weights on the proxy collider.
+- **Tetrahedralizer Sliver Recovery & Optimizer Upper Bound (`nedo_hybrid/tet_builder.py`, `hybrid_solver.py`)**: Added boundary-/pin-preserving interior sliver polishing (`_try_polish_interior_slivers`) with automatic `backend="auto"` refinement retry and SciPy Delaunay fallback for nondeterministic `wildmeshing` corner slivers, plus `SAFE_MAX_LOG_SCALE = -6.5` clamping in `DualDomainOptimizer` / `_SafeScaleOptimizer`.
+
+### Changed
+- **Fail-Fast Local CUDA Guard — Zero Silent Mock Fallback (`worker/local_runner.py`, `blender_nedo/gpudock_client.py`, `operators.py`, `ui.py`, `i18n.py`)**:
+  - Removed silent fallback to deterministic `_run_mock_solve` when local NVIDIA CUDA GPU, upstream `nedo`, `warp-lang`, or `.pt` weights are absent. Both `nedo.submit_solve` (pre-export) and `worker/local_runner.py` now fail fast with clear guidance to switch to **Colab Direct (GPUDock)**; explicit `--mock-solve` remains available strictly for offline CI/unit pipeline tests.
+  - Updated `LOCAL_SOLVE` UI labels to **Local NVIDIA CUDA Direct / 本地 NVIDIA CUDA 直算** and surfaced red error diagnostics in Step 3 when local CUDA/weights are missing.
+
 ## [0.4.1] - 2026-12-10
 
 ### Added

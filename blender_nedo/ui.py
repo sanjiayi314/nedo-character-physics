@@ -361,6 +361,7 @@ class NEDO_PT_main(bpy.types.Panel):
                 )
             else:
                 sub_c.prop(c_item, "pin_vgroup", text=tr(context, "cloth_pin"))
+            sub_c.prop(c_item, "pin_release_frame", text=tr(context, "cloth_pin_release"))
 
             # Show raw physics numbers only when Custom fabric or Advanced Solver is expanded
             if c_item.preset == "CUSTOM" or settings.show_advanced_solver:
@@ -368,6 +369,21 @@ class NEDO_PT_main(bpy.types.Panel):
                 sub_c.prop(c_item, "density", text=tr(context, "cloth_density"))
                 sub_c.prop(c_item, "stretch_scale", text=tr(context, "cloth_stretch"))
                 sub_c.prop(c_item, "bending_ke", text=tr(context, "cloth_bend"))
+            if settings.show_advanced_solver:
+                sub_c.prop(c_item, "shrink_ratio", text=tr(context, "shrink_ratio"))
+                if c_item.shrink_ratio < 1.0:
+                    for key in ("shrink_start_frame", "shrink_end_frame"):
+                        sub_c.prop(c_item, key, text=tr(context, key))
+                for key in ("shrink_group", "seam_group_a", "seam_group_b"):
+                    if key == "shrink_group" and c_item.shrink_ratio >= 1.0:
+                        continue
+                    if c_item.obj is not None:
+                        sub_c.prop_search(c_item, key, c_item.obj, "vertex_groups", text=tr(context, key))
+                    else:
+                        sub_c.prop(c_item, key, text=tr(context, key))
+                if c_item.seam_group_a or c_item.seam_group_b:
+                    sub_c.prop(c_item, "seam_open_frame", text=tr(context, "seam_open_frame"))
+                    sub_c.prop(settings, "stitch_stiffness", text=tr(context, "stitch_stiffness"))
 
         btn_clr = box2.row(align=True)
         btn_clr.enabled = len(settings.cloth_items) > 0
@@ -425,7 +441,13 @@ class NEDO_PT_main(bpy.types.Panel):
                 icon="PREFERENCES",
             )
             if settings.local_status_text:
-                box3.label(text=settings.local_status_text, icon="INFO")
+                is_ready = settings.local_status_text.startswith("CUDA NeDO Ready")
+                box3.label(
+                    text=settings.local_status_text,
+                    icon="CHECKMARK" if is_ready else "ERROR",
+                )
+            elif local_dev == "CPU":
+                box3.label(text=tr(context, "local_cuda_req_hint"), icon="ERROR")
         else:
             box3.prop(settings, "sync_dir", text=tr(context, "sync_dir"))
 
@@ -451,6 +473,14 @@ class NEDO_PT_main(bpy.types.Panel):
             adv2.prop(settings, "pre_roll_seconds", text=tr(context, "preroll"))
             adv2.prop(settings, "iterations", text=tr(context, "iterations"))
             adv2.prop(settings, "normalization_mode", text=tr(context, "opt_mode"))
+            for key in ("fixed_baseline", "cage_diagnostics", "pin_mode", "relative_damping",
+                        "short_tet_contact_filter", "sparse_target_transfer", "ground_enabled"):
+                adv2.prop(settings, key, text=tr(context, key))
+            if settings.fixed_baseline:
+                adv2.prop(settings, "fixed_baseline_path", text=tr(context, "fixed_baseline_path"))
+            if settings.ground_enabled:
+                for key in ("ground_z", "ground_friction"):
+                    adv2.prop(settings, key, text=tr(context, key))
             adv2.prop(settings, "global_friction", text=tr(context, "friction"))
             adv2.prop(settings, "global_poisson", text=tr(context, "poisson"))
             adv2.prop(settings, "global_damping_rate", text=tr(context, "global_damping"))
@@ -486,6 +516,10 @@ class NEDO_PT_main(bpy.types.Panel):
         row_util.operator("nedo.preflight_check", text=tr(context, "btn_preflight"), icon="CHECKMARK")
         row_util.operator("nedo.import_result", text=tr(context, "btn_import"), icon="IMPORT")
         row_util.operator("nedo.clear_caches", text=tr(context, "btn_clear_cache"), icon="TRASH")
+
+        row_exp = box4.row(align=True)
+        row_exp.operator("nedo.export_alembic", text=tr(context, "btn_export_abc"), icon="EXPORT")
+        row_exp.operator("nedo.export_usd", text=tr(context, "btn_export_usd"), icon="EXPORT")
 
         if len(settings.soft_items) > 0:
             box4.prop(

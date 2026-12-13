@@ -428,7 +428,8 @@ def _make_fake_gpudock(
     assert hasattr(FakeKernel, "close")
     assert hasattr(FakeConn, "interrupt")
 
-    def fake_upload(_conn, local_path, remote_path):
+    def fake_upload(_conn, local_path, remote_path, *, chunk_size):
+        assert chunk_size == 8 * 1024 * 1024
         events["uploads"].append(str(remote_path))
         if on_upload is not None:
             on_upload(str(remote_path))

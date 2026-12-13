@@ -476,6 +476,100 @@ def _safe_extract_outbox_zip(src_zip: Path, outbox_dir: Path) -> list[str]:
     return extracted
 
 
+_FAILURE_REPORTS = frozenset({
+    "first_failure.json", "first_bad.pt", "last_good.pt", "run_identity.json",
+    "cage_diagnostics.json", "dynamic_pins.json", "fixed_baseline.zip",
+})
+_FAILURE_TIMEOUT = 30.0
+
+
+def _pack_failure_reports(remote_outbox: Path, archive: Path) -> str | None:
+    """Run on the worker. Send the archive digest separately over the kernel channel."""
+    paths = [remote_outbox / name for name in sorted(_FAILURE_REPORTS)]
+    paths = [p for p in paths if p.is_file() and not p.is_symlink()]
+    if not paths:
+        return None
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as zf:
+        for path in paths:
+            zf.write(path, arcname=path.name)
+    return _sha256_file(archive)
+
+
+def _save_failure_reports(archive: Path, digest: str, outbox: Path, stop: threading.Event) -> None:
+    """Copy only verified, opaque diagnostics into a separate directory, never the result path."""
+    if not hmac.compare_digest(_sha256_file(archive), digest):
+        raise ValueError("Failure diagnostics SHA-256 mismatch")
+    with tempfile.TemporaryDirectory(dir=outbox, prefix=".staging_reports_") as tmp:
+        stage = Path(tmp) / "reports"
+        stage.mkdir()
+        with zipfile.ZipFile(archive) as zf:
+            names = zf.namelist()
+            if not names or len(set(names)) != len(names) or not set(names) <= _FAILURE_REPORTS:
+                raise ValueError("Invalid failure diagnostic file list")
+            for info in zf.infolist():
+                if (info.orig_filename != info.filename or info.compress_type != zipfile.ZIP_STORED
+                        or info.file_size != info.compress_size):
+                    raise ValueError("Invalid failure diagnostic archive")
+                # Stream bytes only. Checkpoints and nested ZIP files are never interpreted here.
+                with zf.open(info) as src, (stage / info.filename).open("xb") as dst:
+                    while chunk := src.read(1024 * 1024):
+                        if stop.is_set():
+                            return
+                        dst.write(chunk)
+        if not stop.is_set():
+            dest = outbox / "failure_diagnostics"
+            if dest.exists():
+                dest = outbox / f"failure_diagnostics_{uuid.uuid4().hex[:8]}"
+            stage.rename(dest)
+            print(f"[gpudock-bridge] Verified failure diagnostics: {dest}", flush=True)
+
+
+def _recover_failure_reports(gd, conn, kernel_id, job_id, outbox, cancel_flag):
+    """Bound the entire best-effort recovery, even if the file client stalls."""
+    job_id = validate_safe_job_id(job_id)
+    remote = f"content/nedo_failure_{job_id}.zip"
+    marker = "__NEDO_FAILURE_SHA256__:"
+    script = f"""cd /content/nedo_blender
+python3 - <<'PY'
+from pathlib import Path
+from worker.gpudock_bridge import _pack_failure_reports
+digest = _pack_failure_reports(Path("/content/nedo_work/outbox/{job_id}"), Path("/{remote}"))
+if digest:
+    print("{marker}" + digest, flush=True)
+PY
+"""
+    stop = threading.Event()
+
+    def fetch():
+        hashes = []
+
+        def on_line(line):
+            if line.startswith(marker):
+                hashes.append(line[len(marker):].strip())
+
+        try:
+            _run_remote_shell(conn, gd["Kernel"], kernel_id, script, cancel_flag=cancel_flag,
+                              on_line=on_line, idle_timeout=12.0, total_timeout=15.0)
+            if stop.is_set() or len(hashes) != 1 or not _SHA256_HEX_RE.fullmatch(hashes[0]):
+                return
+            _check_cancelled(cancel_flag)
+            with tempfile.TemporaryDirectory(prefix="nedo_failure_") as tmp:
+                archive = Path(tmp) / "reports.zip"
+                gd["download"](conn, remote, archive, resume=False)
+                _check_cancelled(cancel_flag)
+                if not stop.is_set():
+                    _save_failure_reports(archive, hashes[0], outbox, stop)
+        except Exception as exc:
+            print(f"[gpudock-bridge] Could not recover diagnostics: {exc}", file=sys.stderr)
+
+    worker = threading.Thread(target=fetch, name="nedo-failure-recovery", daemon=True)
+    worker.start()
+    worker.join(timeout=_FAILURE_TIMEOUT)
+    if worker.is_alive():
+        stop.set()
+        print("[gpudock-bridge] Failure diagnostics timed out; releasing runtime.", file=sys.stderr)
+
+
 def _write_done_flag(outbox_dir: Path, job_id: str) -> Path:
     done_flag = outbox_dir / "done.flag"
     with open(done_flag, "w", encoding="utf-8") as handle:
@@ -1075,6 +1169,7 @@ def run_solve_bridge(
     final_message = ""
     final_error: str | None = None
     should_commit_done = False
+    remote_solving = False
     exit_code = 1
     tmp_dir_obj = tempfile.TemporaryDirectory(prefix="nedo_gpudock_bridge_")
     tmp_dir = Path(tmp_dir_obj.name)
@@ -1323,9 +1418,11 @@ def run_solve_bridge(
         _pack_inbox_zip(inbox_dir, manifest, inbox_zip)
 
         _check_cancelled(cancel_flag)
-        gd["upload"](conn, repo_zip, "content/nedo_blender.zip")
+        gd["upload"](conn, repo_zip, "content/nedo_blender.zip", chunk_size=8 * 1024 * 1024)
         _check_cancelled(cancel_flag)
-        gd["upload"](conn, inbox_zip, "content/nedo_job_inbox.zip")
+        print(f"[gpudock-bridge] Uploading inbox zip ({inbox_zip.stat().st_size / 1e6:.2f} MB)...", flush=True)
+        gd["upload"](conn, inbox_zip, "content/nedo_job_inbox.zip", chunk_size=8 * 1024 * 1024)
+        print("[gpudock-bridge] Inbox upload complete!", flush=True)
         _check_cancelled(cancel_flag)
 
         unpack_sh = (
@@ -1491,7 +1588,8 @@ if not mf_path.is_file():
 
 mf = json.loads(mf_path.read_text(encoding="utf-8"))
 zip_path = pathlib.Path("/{remote_out_zip_rel}")
-with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+# ZIP_STORED packs float32 PC2 caches in <1s (ZIP_DEFLATED takes ~16 min on 1 GB float32 arrays and risks Colab token expiry!)
+with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
     for entry in mf.get("files", []):
         rel = entry["name"]
         fp = outbox_dir / rel
@@ -1593,6 +1691,7 @@ PY
             )
 
         solve_total_timeout = max(60.0, float(total_timeout))
+        remote_solving = True
         try:
             _run_remote_shell(
                 conn,
@@ -1625,6 +1724,7 @@ PY
         if remote_outcome["failed"] is not None:
             raise RuntimeError(f"Remote solver failed on {chosen_gpu}: {remote_outcome['failed']}")
 
+        remote_solving = False
         # 5. Download outbox zip, safely extract (excluding done.flag), verify SHA-256, commit done.flag LAST
         _check_cancelled(cancel_flag)
         write_bridge_status(
@@ -1636,7 +1736,12 @@ PY
         )
         local_out_zip = tmp_dir / f"outbox_{job_id}.zip"
         _check_cancelled(cancel_flag)
-        gd["download"](conn, remote_out_zip_rel, local_out_zip, resume=False)
+        # Proactively refresh Colab OAuth token after long GPU solves before downloading outbox zip!
+        try:
+            conn.refresh_token()
+        except Exception:
+            pass
+        gd["download"](conn, remote_out_zip_rel, local_out_zip, resume=True)
         _check_cancelled(cancel_flag)
         _safe_extract_outbox_zip(local_out_zip, outbox_dir)
         verify_manifest(outbox_dir)
@@ -1687,6 +1792,11 @@ PY
         final_message = err_str
         final_error = err_str
         exit_code = 1
+        if remote_solving:
+            try:
+                _recover_failure_reports(gd, conn, kernel_id, job_id, outbox_dir, cancel_flag)
+            except Exception as report_exc:
+                print(f"[gpudock-bridge] Could not recover diagnostics: {report_exc}", file=sys.stderr)
     finally:
         # UNCONDITIONAL teardown: NEVER leave a Colab GPU runtime billing after exit!
         if conn is not None:

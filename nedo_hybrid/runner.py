@@ -39,14 +39,15 @@ from typing import Any
 
 import numpy as np
 
+from . import baseline
 from .coords import nedo_world_to_bl_local_frames
 from .manifest import load_job_npz, save_job_npz, validate_safe_job_id, verify_manifest, write_manifest
 from .pc2 import write_pc2
+from .sparse_transport import validate_sparse_targets
 from .sanitizer import (
     SanitizeResult,
     check_cloth_body_clearance,
     restore_orig_cloth_frames,
-    sanitize_cloth_mesh,
 )
 from .tet_builder import (
     TetBuildResult,
@@ -60,6 +61,10 @@ _SAFE_PC2_BASENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.pc2$")
 
 class _JobCancelled(Exception):
     """Internal signal raised when ``cancel.flag`` is detected."""
+
+
+class _JobPaused(Exception):
+    """A requested diagnostic cut has been checkpointed but must never be imported."""
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -215,6 +220,8 @@ def _save_cached_soft_tets(
     job_id: str,
     soft_input_hashes: dict[int, str],
     softs: list[_PreparedSoft],
+    *,
+    strict: bool = False,
 ) -> None:
     arrs: dict[str, np.ndarray] = {}
     quality_map: dict[str, dict[str, Any]] = {}
@@ -236,10 +243,13 @@ def _save_cached_soft_tets(
         "job_id": job_id,
         "soft_input_hashes": {str(k): v for k, v in soft_input_hashes.items()},
         "quality_stats": quality_map,
+        "content_digest": baseline.geometry_digest([], softs),
     }
     try:
         save_job_npz(mesh_cache_path, arrs, meta)
     except OSError as exc:
+        if strict:
+            raise
         warnings.warn(f"Failed to persist mesh cache {mesh_cache_path}: {exc}", stacklevel=2)
 
 
@@ -348,6 +358,9 @@ class _PreparedCloth:
     sim_pin_mask: np.ndarray  # (M,) bool
     inv_world: np.ndarray  # (T, 4, 4) float32 Blender inv world
     vert_slice: slice
+    # 0-based animation frame at which this cloth's kinematic pins are released (None = never).
+    pin_release_frame: int | None = None
+    material_u: np.ndarray | None = None
 
 
 @dataclass
@@ -385,6 +398,49 @@ def _kabsch_rigid(src: np.ndarray, dst: np.ndarray) -> tuple[np.ndarray, np.ndar
     return rot, c_src, c_dst
 
 
+def _parse_pin_release_frame(raw: Any, num_frames: int) -> int | None:
+    """Normalize ``config["clothes"][k]["pin_release_frame"]`` (0-based exported frame index).
+
+    ``None`` / absent / negative / ``>= num_frames`` all mean "never released inside this job"
+    and return ``None`` (identical to v0.4.1 behavior). A value ``f_rel`` in ``[0, num_frames)``
+    holds the cloth's kinematic pins for frames ``< f_rel`` and frees them at ``f >= f_rel``
+    (``0`` means the cloth is free from the very first frame).
+    """
+    if raw is None or isinstance(raw, bool):
+        return None
+    f_rel = int(raw)
+    if f_rel < 0 or f_rel >= int(num_frames):
+        return None
+    return f_rel
+
+
+def _pin_release_schedule(cloths: list[_PreparedCloth]) -> dict[int, int]:
+    """Map ``cloth list position -> release frame`` for cloths that release inside the job."""
+    return {
+        pos: int(c.pin_release_frame)
+        for pos, c in enumerate(cloths)
+        if c.pin_release_frame is not None
+    }
+
+
+def _released_cloths_at(schedule: dict[int, int], frame: int) -> frozenset[int]:
+    """Cloth list positions whose pins are released when solving animation ``frame``."""
+    return frozenset(pos for pos, f_rel in schedule.items() if f_rel <= frame)
+
+
+def _peek_checkpoint_frame_index(ckpt_path: Path | None) -> int | None:
+    """Best-effort read of ``frame_index`` from a resume checkpoint (``None`` if unreadable)."""
+    if ckpt_path is None or not Path(ckpt_path).is_file():
+        return None
+    try:
+        import torch
+
+        raw = torch.load(Path(ckpt_path), map_location="cpu", weights_only=True)
+        return int(raw["frame_index"])
+    except Exception:
+        return None
+
+
 def _prepare_job_meshes(
     config: dict[str, Any],
     arrays: dict[str, np.ndarray],
@@ -393,6 +449,7 @@ def _prepare_job_meshes(
     *,
     checkpoint_dir: Path | None = None,
     job_id: str | None = None,
+    frozen: baseline.PortableBaseline | None = None,
 ) -> tuple[list[_PreparedCloth], list[_PreparedSoft], int, int]:
     """Sanitize cloth garments and tetrahedralize soft-body cages (reusing cached tets on resume)."""
     body_frames = np.asarray(arrays["body_frames"], dtype=np.float32)
@@ -423,7 +480,8 @@ def _prepare_job_meshes(
         if c_frames.shape[0] != num_frames:
             raise ValueError(f"cloth_{idx}_frames T={c_frames.shape[0]} != {num_frames}")
 
-        san = sanitize_cloth_mesh(c_rest, c_faces, on_non_manifold="split")
+        from .cloth_controls import sanitize_garment
+        san = sanitize_garment(c_rest, c_faces, item)
         sim_frames_init = np.ascontiguousarray(c_frames[:, san.orig_to_sim, :], dtype=np.float32)
         sim_pin_mask = c_pin_orig[san.orig_to_sim].copy()
         valid_map = san.sim_to_orig >= 0
@@ -446,6 +504,8 @@ def _prepare_job_meshes(
                 sim_pin_mask=sim_pin_mask,
                 inv_world=c_inv_world,
                 vert_slice=slice(cloth_cursor, cloth_cursor + m_verts),
+                pin_release_frame=_parse_pin_release_frame(item.get("pin_release_frame"), num_frames),
+                material_u=arrays.get(f"cloth_{idx}_u"),
             )
         )
         cloth_cursor += m_verts
@@ -461,12 +521,23 @@ def _prepare_job_meshes(
             seen_pc2_names,
         )
         soft_outputs_validated.append((idx, item, output_pc2))
+        tgt_ref = int(item.get("target_frames_ref", idx))
+        tgt_frames_key = (
+            f"soft_{idx}_target_frames"
+            if f"soft_{idx}_target_frames" in arrays
+            else f"soft_{tgt_ref}_target_frames"
+        )
+        if idx < 0 or idx in soft_input_hashes:
+            raise ValueError(f"Invalid or duplicate soft cage index {idx}")
+        # Only active vertices participate in skinning. Full and sparse jobs must share one baseline.
+        active_weights = np.asarray(arrays[f"soft_{idx}_target_weights"], dtype=np.float32)
+        active = active_weights > 0
         soft_input_hashes[idx] = _array_sha256(
             np.asarray(arrays[f"soft_{idx}_cage_rest"], dtype=np.float32),
             np.asarray(arrays[f"soft_{idx}_cage_faces"], dtype=np.int64),
             np.asarray(arrays[f"soft_{idx}_pin_mask"], dtype=bool),
-            np.asarray(arrays[f"soft_{idx}_target_frames"], dtype=np.float32)[0],
-            np.asarray(arrays[f"soft_{idx}_target_weights"], dtype=np.float32),
+            np.asarray(arrays[tgt_frames_key], dtype=np.float32)[0, active],
+            active_weights[active],
             body_frames[0],
             body_faces,
             np.array([float(item.get("min_normal_offset", 0.0035))], dtype=np.float64),
@@ -477,11 +548,21 @@ def _prepare_job_meshes(
         if checkpoint_dir is not None and job_id is not None and soft_items
         else None
     )
+    fixed = bool((config.get("solver") or {}).get("fixed_baseline", False))
+    cache_id = job_id
+    if fixed and soft_items:
+        cache_id = baseline.geometry_key(prepared_cloths, soft_input_hashes)
+        if frozen:
+            frozen.require(f"{cache_id}.mesh.npz")
+        root = frozen.root if frozen else baseline.baseline_root(checkpoint_dir, outbox_dir)
+        mesh_cache_path = root / f"{cache_id}.mesh.npz"
     cached_tets = (
-        _load_cached_soft_tets(mesh_cache_path, job_id, soft_input_hashes)
-        if mesh_cache_path is not None and job_id is not None
+        _load_cached_soft_tets(mesh_cache_path, cache_id, soft_input_hashes)
+        if mesh_cache_path is not None and cache_id is not None
         else None
     )
+    if fixed and mesh_cache_path and mesh_cache_path.exists() and cached_tets is None:
+        raise ValueError(f"Invalid fixed mesh baseline {mesh_cache_path}. Restore the original file before retrying.")
 
     prepared_softs: list[_PreparedSoft] = []
     tet_cursor = 0
@@ -490,9 +571,20 @@ def _prepare_job_meshes(
         cage_rest = np.asarray(arrays[f"soft_{idx}_cage_rest"], dtype=np.float32)
         cage_faces = np.asarray(arrays[f"soft_{idx}_cage_faces"], dtype=np.int64)
         cage_pin_mask = np.asarray(arrays[f"soft_{idx}_pin_mask"], dtype=bool)
-        tgt_frames = np.asarray(arrays[f"soft_{idx}_target_frames"], dtype=np.float32)
+        tgt_ref = int(item.get("target_frames_ref", idx))
+        tgt_frames_key = (
+            f"soft_{idx}_target_frames"
+            if f"soft_{idx}_target_frames" in arrays
+            else f"soft_{tgt_ref}_target_frames"
+        )
+        tgt_inv_key = (
+            f"soft_{idx}_target_inv_world"
+            if f"soft_{idx}_target_inv_world" in arrays
+            else f"soft_{tgt_ref}_target_inv_world"
+        )
+        tgt_frames = np.asarray(arrays[tgt_frames_key], dtype=np.float32)
         tgt_weights = np.asarray(arrays[f"soft_{idx}_target_weights"], dtype=np.float32)
-        tgt_inv_world = np.asarray(arrays[f"soft_{idx}_target_inv_world"], dtype=np.float32)
+        tgt_inv_world = np.asarray(arrays[tgt_inv_key], dtype=np.float32)
 
         if tgt_frames.shape[0] != num_frames:
             raise ValueError(f"soft_{idx}_target_frames T={tgt_frames.shape[0]} != {num_frames}")
@@ -530,8 +622,15 @@ def _prepare_job_meshes(
         )
         tet_cursor += n_tet_v
 
-    if mesh_cache_path is not None and job_id is not None and cached_tets is None and prepared_softs:
-        _save_cached_soft_tets(mesh_cache_path, job_id, soft_input_hashes, prepared_softs)
+    if mesh_cache_path is not None and cache_id is not None and prepared_softs:
+        if cached_tets is None:
+            _save_cached_soft_tets(mesh_cache_path, cache_id, soft_input_hashes, prepared_softs, strict=fixed)
+        if fixed:
+            meta, _ = load_job_npz(mesh_cache_path)
+            if meta.get("content_digest") != baseline.geometry_digest([], prepared_softs):
+                raise ValueError(f"Fixed baseline content mismatch: {mesh_cache_path}")
+            if frozen:
+                frozen.record(mesh_cache_path.name)
 
     return prepared_cloths, prepared_softs, cloth_cursor, tet_cursor
 
@@ -542,8 +641,13 @@ def _build_hybrid_bundle_torch(
     nc: int,
     nt: int,
     device: Any,
+    released: frozenset[int] | None = None,
 ):
-    """Assemble ``HybridModelBundle`` on ``device`` from prepared cloth and soft meshes."""
+    """Assemble ``HybridModelBundle`` on ``device`` from prepared cloth and soft meshes.
+
+    ``released`` optionally lists cloth list positions whose kinematic pins are dropped
+    (all-False pin mask); ``None`` / empty keeps every prepared cloth pin (v0.4.1 behavior).
+    """
     import torch
     from .hybrid_model import HybridModelBundle
 
@@ -564,7 +668,13 @@ def _build_hybrid_bundle_torch(
         cloth_density_np = np.concatenate(cloth_density_parts, axis=0)
         cloth_stretch_np = np.concatenate(cloth_stretch_parts, axis=0)
         cloth_bend_np = np.concatenate(cloth_bend_parts, axis=0)
-        cloth_pin_np = np.concatenate([c.sim_pin_mask for c in cloths], axis=0)
+        cloth_pin_np = np.concatenate(
+            [
+                np.zeros_like(c.sim_pin_mask) if (released and pos in released) else c.sim_pin_mask
+                for pos, c in enumerate(cloths)
+            ],
+            axis=0,
+        )
     else:
         cloth_rest_np = np.empty((0, 3), dtype=np.float32)
         cloth_pos0_np = np.empty((0, 3), dtype=np.float32)
@@ -613,9 +723,30 @@ def _build_hybrid_bundle_torch(
         cloth_bending_ke=_t(cloth_bend_np, torch.float32),
         tet_density=_t(tet_density_np, torch.float32),
         tet_stiffness_scale=_t(tet_scale_np, torch.float32),
+        tet_cage_ids=_t(np.concatenate([np.full(len(s.tet_result.vertices), s.index, dtype=np.int64)
+                                        for s in softs]), torch.long) if softs else None,
         pin_mask=_t(pin_mask_np, torch.bool),
     )
     return bundle, base_young
+
+
+def _build_cloth_pin_trajs(
+    cloths: list[_PreparedCloth],
+    num_frames: int,
+    device: Any,
+    released: frozenset[int] | None = None,
+) -> list[Any]:
+    """Per-cloth pinned-vertex target trajectories ``(T, P, 3)`` (empty ``(T, 0, 3)`` if free/released)."""
+    import torch
+
+    trajs: list[torch.Tensor] = []
+    for c_pos, c in enumerate(cloths):
+        if np.any(c.sim_pin_mask) and not (released and c_pos in released):
+            pts = c.sim_frames_init[:, c.sim_pin_mask, :]
+            trajs.append(torch.as_tensor(np.ascontiguousarray(pts), dtype=torch.float32, device=device))
+        else:
+            trajs.append(torch.empty((num_frames, 0, 3), dtype=torch.float32, device=device))
+    return trajs
 
 
 def _normalize_soft_external_accel(
@@ -787,13 +918,19 @@ def _run_mock_solve(
     model_stats: dict[str, Any] = {}
     cloth_faces_merged = None
     tet_bfaces_merged = None
+    release_schedule = _pin_release_schedule(cloths)
+    released_now = _released_cloths_at(release_schedule, 0)
+    reorder_hybrid_fn = None
 
     try:
         import torch
         from .hybrid_model import HybridModelBuilder, Material, PhysicsConfig, TetMaterial, reorder_hybrid
         from .hybrid_solver import count_domain_intersections
 
-        bundle, base_young = _build_hybrid_bundle_torch(cloths, softs, nc, nt, torch.device("cpu"))
+        reorder_hybrid_fn = reorder_hybrid
+        bundle, base_young = _build_hybrid_bundle_torch(
+            cloths, softs, nc, nt, torch.device("cpu"), released=released_now or None
+        )
         perm, inv_perm = reorder_hybrid(bundle)
         perm_np = perm.cpu().numpy()
         inv_perm_np = inv_perm.cpu().numpy()
@@ -814,6 +951,7 @@ def _run_mock_solve(
             ),
             config=phys_cfg,
             global_friction=global_friction,
+            short_tet_contact_filter=solver_cfg.get("short_tet_contact_filter", False),
         )
         torch_verified = True
         ncf = domain_info.num_cloth_faces
@@ -881,18 +1019,57 @@ def _run_mock_solve(
     out_frames = np.empty((num_frames, n_total, 3), dtype=np.float32)
     soft_accel_disp = [np.zeros(3, dtype=np.float64) for _ in softs]
     soft_accel_vel = [np.zeros(3, dtype=np.float64) for _ in softs]
+    # Staged pin release: last two held frames per scheduled cloth and free-fall launch state.
+    held_history: dict[int, list[np.ndarray]] = {pos: [] for pos in release_schedule}
+    free_fall_state: dict[int, tuple[np.ndarray, np.ndarray, int]] = {}
+    gravity_y = -9.81
 
     for f in range(num_frames):
         _check_cancelled(cancel_flag)
+        if release_schedule:
+            released_target = _released_cloths_at(release_schedule, f)
+            if released_target != released_now:
+                released_now = released_target
+                if reorder_hybrid_fn is not None:
+                    # Re-assemble the bundle with the released cloth pins dropped and refresh the permutation.
+                    new_bundle, _ = _build_hybrid_bundle_torch(
+                        cloths, softs, nc, nt, torch.device("cpu"), released=released_now or None
+                    )
+                    new_perm, new_inv_perm = reorder_hybrid_fn(new_bundle)
+                    perm_np = new_perm.cpu().numpy()
+                    inv_perm_np = new_inv_perm.cpu().numpy()
         t_sec = f / fps
         frame_pos = np.empty((n_total, 3), dtype=np.float32)
         apply_rest_motion = (f > 0) or (pre_roll_seconds > 0.0)
 
         # Cloth deterministic harmonic wave + gentle gravity drape.
-        for c, w in zip(cloths, cloth_weights):
+        for c_pos, (c, w) in enumerate(zip(cloths, cloth_weights)):
+            if c_pos in released_now:
+                # Released cloth: pure free-fall under gravity from its last held state.
+                launch = free_fall_state.get(c_pos)
+                if launch is None:
+                    hist = held_history[c_pos]
+                    if hist:
+                        x0 = hist[-1]
+                        v0 = (hist[-1] - hist[-2]) * fps if len(hist) >= 2 else np.zeros_like(x0)
+                        f0 = f - 1
+                    else:
+                        x0 = c.sim_frames_init[0].astype(np.float64)
+                        v0 = np.zeros_like(x0)
+                        f0 = 0
+                    launch = (x0, v0, f0)
+                    free_fall_state[c_pos] = launch
+                x0, v0, f0 = launch
+                tau = (f - f0) / fps
+                pos_free = x0 + v0 * tau
+                pos_free[:, 1] += 0.5 * gravity_y * tau * tau
+                frame_pos[c.vert_slice] = pos_free.astype(np.float32)
+                continue
             base = c.sim_frames_init[f].astype(np.float64)
             if not apply_rest_motion:
                 frame_pos[c.vert_slice] = base.astype(np.float32)
+                if c_pos in held_history:
+                    held_history[c_pos] = (held_history[c_pos] + [base.copy()])[-2:]
                 continue
             rest_v = c.sanitize.vertices.astype(np.float64)
             stiff_factor = 1.0 / math.sqrt(max(c.stretch_scale, 0.1))
@@ -902,7 +1079,10 @@ def _run_mock_solve(
             disp[:, 1] = -0.006 * stiff_factor * (w**1.5)
             disp[:, 2] = 0.008 * stiff_factor * w * np.sin(phase)
             disp[:, 0] = 0.003 * stiff_factor * w * np.cos(phase)
-            frame_pos[c.vert_slice] = (base + disp).astype(np.float32)
+            held_pos = base + disp
+            frame_pos[c.vert_slice] = held_pos.astype(np.float32)
+            if c_pos in held_history:
+                held_history[c_pos] = (held_history[c_pos] + [held_pos.copy()])[-2:]
 
         # Soft-body deterministic rigid tracking + elastic gravity sag + damped bounce
         # + optional soft_external_accel spring-mass response on free vertices only.
@@ -981,10 +1161,12 @@ def _run_mock_solve(
         "model": model_stats,
         "final_intersections": intersections,
     }
+    if release_schedule:
+        metrics["pin_release_frames"] = {cloths[pos].name: int(f_rel) for pos, f_rel in release_schedule.items()}
     return out_frames, metrics
 
 
-def _run_gpu_solve(
+def _run_neural_solve(
     config: dict[str, Any],
     body_frames_np: np.ndarray,
     body_faces_np: np.ndarray,
@@ -998,25 +1180,36 @@ def _run_gpu_solve(
     job_id: str,
     cancel_flag: Path | None,
     soft_external_accel: np.ndarray | None = None,
+    run_info: dict[str, Any] | None = None,
+    pause_after: int | None = None,
+    frozen: baseline.PortableBaseline | None = None,
+    cpu_checkout: Path | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    """Run real GPU NeDO coupled simulation using ``HybridModelBuilder`` + ``HybridSolver``."""
+    """Common frame driver. CPU is only for explicitly requested development comparisons."""
     import torch
-    from nedo.config import (
-        Material,
-        PhysicsConfig,
-        TetMaterial,
-        inference_weights,
-        load_checkpoint as load_nedo_weights,
-        resolve_device,
-    )
-    from nedo.nn.network import LearnedOptimizer
-    from nedo.scene import attachment_targets
-    from nedo.state import Control
+    if cpu_checkout is None:
+        from nedo.config import (
+            Material, PhysicsConfig, TetMaterial, inference_weights,
+            load_checkpoint as load_nedo_weights, resolve_device,
+        )
+        from nedo.nn.network import LearnedOptimizer
+        from nedo.scene import attachment_targets
+        from nedo.state import Control
+        device = resolve_device()
+    else:
+        from .cpu_reference import CpuReferenceSolver, CpuRuntime
+        from .hybrid_model import Material, PhysicsConfig, TetMaterial
+        device = torch.device("cpu")
+        runtime = CpuRuntime(cpu_checkout, weights_path)
+        Control = runtime.state.Control
+
+        def attachment_targets(body, indices, bary, offsets):
+            return torch.from_numpy(evaluate_attachment_targets(
+                body.numpy(), indices.numpy(), bary.numpy(), offsets.numpy()))
 
     from .hybrid_model import HybridModelBuilder, reorder_hybrid
-    from .hybrid_solver import HybridSolver, default_hybrid_solver_config
+    from .hybrid_solver import HybridSolver, default_hybrid_solver_config, transfer_state_to_new_ordering
 
-    device = resolve_device()
     solver_cfg_dict = config.get("solver") or {}
     num_frames = int(config["num_frames"])
     fps = max(float(config.get("fps", 30.0)), 1.0)
@@ -1025,6 +1218,10 @@ def _run_gpu_solve(
     pre_roll_seconds = float(solver_cfg_dict.get("pre_roll_seconds", 0.6))
     iterations = int(solver_cfg_dict.get("iterations", 30))
     norm_mode = str(solver_cfg_dict.get("normalization_mode", "dual_domain"))
+    if cpu_checkout is not None:
+        if norm_mode != "per_cage" and not (norm_mode == "dual_domain" and len(softs) <= 1):
+            raise ValueError("CPU comparison requires per_cage (or dual_domain with at most one cage)")
+        norm_mode = "per_cage"
     global_friction = float(solver_cfg_dict.get("global_friction", 0.6))
     global_poisson = float(solver_cfg_dict.get("global_poisson", 0.42))
     damping_rate = max(0.0, float(solver_cfg_dict.get("damping_rate", 0.0)))
@@ -1032,12 +1229,36 @@ def _run_gpu_solve(
     body_contact_radius = float(solver_cfg_dict.get("body_contact_radius", 0.002))
     cloth_contact_radius = float(solver_cfg_dict.get("cloth_contact_radius", 0.0015))
 
-    bundle, base_young = _build_hybrid_bundle_torch(cloths, softs, nc, nt, device)
+    from .cloth_controls import ClothControls
+    from .dynamic_pins import prepare_pin_motion
+    from .stability import CageMonitor
+
+    run_info = run_info or {}
+    relative = bool(solver_cfg_dict.get("relative_damping", False)) and bool(softs)
+    monitor_enabled = bool(solver_cfg_dict.get("cage_diagnostics", False))
+    cloth_controls = ClothControls(config, cloths)
+    pin_motion = prepare_pin_motion(config, softs, body_frames_np, body_faces_np, outbox_dir, device,
+                                    check_cancel=lambda: _check_cancelled(cancel_flag))
+    release_schedule = _pin_release_schedule(cloths)
+    # frame_index counts completed frames. Build the previous epoch *before* loading its history.
+    ckpt_path = frames_ckpt_path = None
+    if checkpoint_dir is not None:
+        ckpt_dir = Path(checkpoint_dir)
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        ckpt_path = ckpt_dir / f"{job_id}_state.pt"
+        frames_ckpt_path = ckpt_dir / f"{job_id}_frames.npy"
+    resume_hint = _peek_checkpoint_frame_index(ckpt_path) or 0
+    released_now = _released_cloths_at(release_schedule, max(0, resume_hint - 1))
+
+    bundle, base_young = _build_hybrid_bundle_torch(
+        cloths, softs, nc, nt, device, released=released_now or None
+    )
     perm, inv_perm = reorder_hybrid(bundle)
 
     phys_cfg = PhysicsConfig(
         dt=dt,
         damping_rate=damping_rate,
+        gravity=float(solver_cfg_dict.get("gravity", 9.81)),
         body_contact_radius=body_contact_radius,
         cloth_contact_radius=cloth_contact_radius,
     )
@@ -1052,6 +1273,7 @@ def _run_gpu_solve(
         tet_material=tet_mat,
         config=phys_cfg,
         filter_rings=2,
+        short_tet_contact_filter=solver_cfg_dict.get("short_tet_contact_filter", False),
         global_friction=global_friction,
     )
 
@@ -1059,7 +1281,7 @@ def _run_gpu_solve(
     ncf = domain_info.num_cloth_faces
     initial_clearance = validate_initial_gpu_geometry(
         bundle.initial_positions,
-        model.faces[:ncf],
+        cloth_controls.initial_contact_faces(bundle.initial_positions, model.faces[:ncf], inv_perm),
         model.faces[ncf:],
         domain_info.num_cloth_verts,
         body_frames_np[0],
@@ -1068,33 +1290,35 @@ def _run_gpu_solve(
         cloth_contact_radius=cloth_contact_radius,
     )
 
-    weights = inference_weights(load_nedo_weights(Path(weights_path).resolve()))
-    network = LearnedOptimizer(**weights["config"]["network"]).to(device).eval()
-    network.load_state_dict(weights["network"])
+    if cpu_checkout is None:
+        weights = inference_weights(load_nedo_weights(Path(weights_path).resolve()))
+        network = LearnedOptimizer(**weights["config"]["network"]).to(device).eval()
+        network.load_state_dict(weights["network"])
 
     body_frames_t = torch.as_tensor(np.ascontiguousarray(body_frames_np), dtype=torch.float32, device=device)
     body_faces_t = torch.as_tensor(np.ascontiguousarray(body_faces_np), dtype=torch.long, device=device)
 
-    solver_cfg = default_hybrid_solver_config(iterations=iterations)
-    # Keep prescribe_pins=False so pin updates pass through predict/constrain + DAT instead of teleporting (P0-2).
-    solver = HybridSolver(
-        model,
-        network,
-        body_faces_t,
-        config=solver_cfg,
-        prescribe_pins=False,
-        normalization_mode=norm_mode,
-        domain_info=domain_info,
-    )
+    def new_solver():
+        if cpu_checkout is not None:
+            cfg = default_hybrid_solver_config(iterations=iterations, cuda_graph=False, reuse_contacts=False)
+            return CpuReferenceSolver(runtime, model, body_faces_t, config=cfg)
+        # Pin updates must pass through the predictor and DAT.
+        return HybridSolver(model, network, body_faces_t,
+                            config=default_hybrid_solver_config(iterations=iterations),
+                            prescribe_pins=False, normalization_mode=norm_mode, domain_info=domain_info)
 
+    solver = new_solver()
+
+    def bind_epoch(positions=None):
+        if relative:
+            solver.enable_relative_damping(softs, nc, perm, soft_damping)
+        cloth_controls.bind(solver, inv_perm, positions=positions)
+        if frozen:
+            frozen.check_order(run_info["mesh_sha256"], released_now, perm, inv_perm, bundle.pin_slot_perm)
+
+    bind_epoch(positions=bundle.initial_positions if resume_hint == 0 else None)
     # Pre-upload cloth pin trajectories and soft attachment descriptors to GPU.
-    cloth_pin_trajs: list[torch.Tensor] = []
-    for c in cloths:
-        if np.any(c.sim_pin_mask):
-            pts = c.sim_frames_init[:, c.sim_pin_mask, :]
-            cloth_pin_trajs.append(torch.as_tensor(np.ascontiguousarray(pts), dtype=torch.float32, device=device))
-        else:
-            cloth_pin_trajs.append(torch.empty((num_frames, 0, 3), dtype=torch.float32, device=device))
+    cloth_pin_trajs = _build_cloth_pin_trajs(cloths, num_frames, device, released_now)
 
     soft_attachments: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None] = []
     for s in softs:
@@ -1122,17 +1346,18 @@ def _run_gpu_solve(
                     parts.append(traj[frame_idx_next])
                 else:
                     parts.append(torch.lerp(traj[frame_idx_prev], traj[frame_idx_next], alpha))
-        for att in soft_attachments:
+        for soft_pos, att in enumerate(soft_attachments):
             if att is not None:
                 att_ids, att_bary, att_off = att
-                parts.append(attachment_targets(body_t, att_ids, att_bary, att_off))
+                parts.append(pin_motion.targets(soft_pos, frame_idx_next, alpha) if pin_motion is not None
+                             else attachment_targets(body_t, att_ids, att_bary, att_off))
         if not parts:
             return None
         raw_pins = torch.cat(parts, dim=0)
         return bundle.reorder_pin_targets(raw_pins)
 
     n_total = nc + nt
-    out_frames = np.empty((num_frames, n_total, 3), dtype=np.float32)
+    out_frames = np.zeros((num_frames, n_total, 3), dtype=np.float32)
 
     soft_accel_np: np.ndarray | None = None
     soft_accel_t: torch.Tensor | None = None
@@ -1147,17 +1372,9 @@ def _run_gpu_solve(
 
     soft_damp_masks: list[tuple[torch.Tensor, torch.Tensor]] = (
         _build_soft_damping_masks(softs, nc, n_total, perm, model.pinned)
-        if soft_damping > 0.0 and len(softs) > 0
+        if soft_damping > 0.0 and len(softs) > 0 and not relative
         else []
     )
-
-    ckpt_path = None
-    frames_ckpt_path = None
-    if checkpoint_dir is not None:
-        ckpt_dir = Path(checkpoint_dir)
-        ckpt_dir.mkdir(parents=True, exist_ok=True)
-        ckpt_path = ckpt_dir / f"{job_id}_state.pt"
-        frames_ckpt_path = ckpt_dir / f"{job_id}_frames.npy"
 
     perm_sha256 = _array_sha256(perm.detach().cpu().numpy())
     tets_sha256 = _array_sha256(model.tets.detach().cpu().numpy()) if model.tets is not None else ""
@@ -1168,6 +1385,11 @@ def _run_gpu_solve(
         "num_tet_verts": domain_info.num_tet_verts,
         "perm_sha256": perm_sha256,
         "tets_sha256": tets_sha256,
+        "run_signature": baseline.signature(run_info),
+        "cages": [[s.index, s.cage_name] for s in softs],
+        "released_cloths": sorted(released_now),
+        "release_schedule": sorted([k, v] for k, v in release_schedule.items()),
+        **cloth_controls.metadata,
     }
     if soft_accel_np is not None:
         expected_ckpt_meta["soft_accel_sha256"] = _array_sha256(soft_accel_np)
@@ -1180,8 +1402,12 @@ def _run_gpu_solve(
     start_frame = 0
     pre_roll_done = False
     pre_roll_stats: dict[str, Any] = {"pre_roll_steps": 0, "pre_roll_seconds": 0.0}
+    monitor = CageMonitor(config, softs, nc, device, outbox_dir,
+                          expected_ckpt_meta["run_signature"], dt) if monitor_enabled else None
+    monitor_data = None
+    diagnostics_log: list[dict[str, Any]] = []
 
-    if ckpt_path is not None and ckpt_path.is_file() and frames_ckpt_path is not None and frames_ckpt_path.is_file():
+    if ckpt_path is not None and ckpt_path.is_file():
         try:
             loaded_ckpt = solver.load_checkpoint(
                 ckpt_path,
@@ -1195,21 +1421,37 @@ def _run_gpu_solve(
                     f"Checkpoint frames shape/index mismatch: shape={saved_frames.shape}, "
                     f"expected={out_frames.shape}, frame_index={resume_frame}"
                 )
+            if (resume_frame != resume_hint or not np.isfinite(saved_frames[:resume_frame]).all()
+                    or loaded_ckpt["metadata"].get("frames_sha256") != baseline.array_digest(saved_frames[:resume_frame])):
+                raise ValueError("Checkpoint frames or event epoch mismatch")
             state = loaded_ckpt["state"]
+            if resume_frame > 0:
+                restored_np = state.positions[inv_perm].detach().cpu().numpy()
+                if not np.allclose(restored_np, saved_frames[resume_frame - 1], rtol=0.0, atol=1e-6):
+                    raise ValueError("Checkpoint state.positions does not match saved_frames")
+                cloth_controls.validate_ground_positions(state.positions, label="resumes")
             start_frame = resume_frame
+            saved_meta = loaded_ckpt["metadata"]
+            cloth_controls.restore(saved_meta, resume_frame, substeps)
+            if monitor:
+                monitor_data = saved_meta["monitor"]
+            diagnostics_log = saved_meta["diagnostics"]
+            pre_roll_stats = saved_meta["pre_roll"]
             pre_roll_done = bool(loaded_ckpt["pre_roll_done"])
             out_frames[:start_frame] = saved_frames[:start_frame]
         except Exception as exc:
-            warnings.warn(
-                f"Discarding incompatible or corrupt checkpoint for job {job_id}: {exc}",
-                stacklevel=2,
-            )
-            state = None
-            start_frame = 0
-            pre_roll_done = False
+            raise ValueError(f"Incompatible checkpoint for {job_id}. Keep it and use a separate "
+                             f"checkpoint directory for a fresh solve: {exc}") from exc
 
     if state is None:
         state = solver.make_initial_state(bundle.initial_positions)
+    if monitor:
+        monitor.start(state, monitor_data)
+    if pause_after is not None and start_frame >= pause_after and start_frame < num_frames:
+        raise _JobPaused(
+            f"Checkpoint already at frame {start_frame} (>= pause_after={pause_after}). "
+            "Resume without --pause-after."
+        )
 
     # Pre-roll settle (P0-7) before frame 0 output (cancellable via progress_cb).
     if not pre_roll_done and pre_roll_seconds > 0.0:
@@ -1248,6 +1490,18 @@ def _run_gpu_solve(
             pre_roll_kwargs["chunk_hook"] = lambda st, n_st: _apply_soft_viscoelastic_damping(
                 st, soft_damp_masks, soft_damping, float(n_st) * dt, solver
             )
+        if monitor:
+            # Preserve the original damping cadence even while observing every substep.
+            chunk = pre_roll_kwargs.get("chunk_steps", 1)
+            total = round(pre_roll_seconds / dt)
+
+            def observe_settle(st, n_st):
+                if soft_damp_masks and (st.frame % chunk == 0 or st.frame == total):
+                    _apply_soft_viscoelastic_damping(
+                        st, soft_damp_masks, soft_damping, (st.frame % chunk or chunk) * dt, solver)
+                monitor.observe(solver, st, inv_perm, body_frames_t[0], pin0, 0, st.frame, "pre_roll")
+
+            pre_roll_kwargs.update(chunk_steps=1, chunk_hook=observe_settle)
         pre_roll_stats = solver.pre_roll(
             state,
             body_frames_t[0],
@@ -1257,11 +1511,51 @@ def _run_gpu_solve(
 
     diag_stride = max(1, num_frames // 10)
     ckpt_stride = 10
-    diagnostics_log: list[dict[str, Any]] = []
 
     with torch.no_grad():
         for f in range(start_frame, num_frames):
             _check_cancelled(cancel_flag)
+            if release_schedule:
+                released_target = _released_cloths_at(release_schedule, f)
+                if released_target != released_now:
+                    # Staged pin release: re-assemble bundle/model/solver with the released cloth's
+                    # pin mask all-False (other cloths + soft attachments stay pinned) and carry
+                    # (positions, velocity) across the new Morton permutation.
+                    released_now = released_target
+                    old_inv_perm = inv_perm
+                    old_solver = solver
+                    bundle, _ = _build_hybrid_bundle_torch(
+                        cloths, softs, nc, nt, device, released=released_now or None
+                    )
+                    perm, inv_perm = reorder_hybrid(bundle)
+                    model, domain_info = HybridModelBuilder(bundle).build_with_info(
+                        cloth_material=cloth_mat,
+                        tet_material=tet_mat,
+                        config=phys_cfg,
+                        filter_rings=2,
+                        short_tet_contact_filter=solver_cfg_dict.get("short_tet_contact_filter", False),
+                        global_friction=global_friction,
+                    )
+                    solver = new_solver()
+                    state = transfer_state_to_new_ordering(solver, state, old_inv_perm, perm,
+                                                           old_solver=old_solver)
+                    del old_solver
+                    bind_epoch(positions=state.positions)
+                    if monitor:
+                        monitor.start(state)
+                    cloth_pin_trajs = _build_cloth_pin_trajs(cloths, num_frames, device, released_now)
+                    if soft_accel_t is not None:
+                        soft_free_masks = _build_soft_free_masks(softs, nc, n_total, perm, model.pinned)
+                    if soft_damping > 0.0 and len(softs) > 0 and not relative:
+                        soft_damp_masks = _build_soft_damping_masks(softs, nc, n_total, perm, model.pinned)
+                    expected_ckpt_meta = {
+                        **expected_ckpt_meta,
+                        "perm_sha256": _array_sha256(perm.detach().cpu().numpy()),
+                        "tets_sha256": (
+                            _array_sha256(model.tets.detach().cpu().numpy()) if model.tets is not None else ""
+                        ),
+                        "released_cloths": sorted(released_now),
+                    }
             terms: dict[str, float] = {}
             is_diag = (f == 0) or (f == num_frames - 1) or (f % diag_stride == 0)
 
@@ -1288,8 +1582,10 @@ def _run_gpu_solve(
                         if bool(np.any(soft_accel_np[f, soft_pos] != 0.0)):
                             active_kicks.append((free_mask_s, soft_accel_t[f, soft_pos] * dt))
 
-                if active_kicks:
+                if active_kicks or cloth_controls.active or monitor_enabled:
                     for s_idx, ctrl in enumerate(controls):
+                        if cloth_controls.active:
+                            cloth_controls.before_step(state, f, (s_idx + 1) / len(controls))
                         for free_mask_s, dv in active_kicks:
                             state.velocity[free_mask_s] += dv
                         if solver.iteration_graph is not None:
@@ -1300,9 +1596,19 @@ def _run_gpu_solve(
                             compute_last_energy=(is_diag and s_idx == substeps - 1),
                         )
                         if soft_damping > 0.0 and soft_damp_masks:
-                            _apply_soft_viscoelastic_damping(
-                                state, soft_damp_masks, soft_damping, dt, solver
-                            )
+                            # Sampling alone must not change the two damping chunks of the legacy path.
+                            mid = max(1, len(controls) // 2)
+                            steps = (1 if active_kicks else mid if s_idx + 1 == mid
+                                     else len(controls) - mid if s_idx + 1 == len(controls) else 0)
+                            if steps:
+                                _apply_soft_viscoelastic_damping(
+                                    state, soft_damp_masks, soft_damping, dt * steps, solver
+                                )
+                        if cloth_controls.active:
+                            cloth_controls.after_step(state)
+                        if monitor:
+                            monitor.observe(solver, state, inv_perm, ctrl.body_next, ctrl.pin_targets,
+                                            f, s_idx + 1)
                 elif soft_damping > 0.0 and soft_damp_masks:
                     # Half-frame viscoelastic damping chunks: smooth sub-frame decay
                     # with only 2 CUDA-Graph launches per animation frame.
@@ -1320,7 +1626,12 @@ def _run_gpu_solve(
                 else:
                     terms = solver.step_many(state, controls, compute_last_energy=is_diag)
 
+            if f == 0 and monitor:
+                monitor.observe(solver, state, inv_perm, body_frames_t[0],
+                                _pin_targets_at(0, 0, 0.0, body_frames_t[0]), 0, 0)
             out_frames[f] = state.positions[inv_perm].detach().cpu().numpy()
+            if not np.isfinite(out_frames[f]).all():
+                raise FloatingPointError(f"Non-finite positions in animation frame {f}. No caches published.")
 
             if is_diag:
                 diag_row = solver.diagnostics(
@@ -1333,7 +1644,7 @@ def _run_gpu_solve(
                 diagnostics_log.append(diag_row)
 
             if ckpt_path is not None and frames_ckpt_path is not None and (
-                (f + 1) % ckpt_stride == 0 or (f + 1) == num_frames
+                (f + 1) % ckpt_stride == 0 or (f + 1) == num_frames or (f + 1) == pause_after
             ):
                 _atomic_save_npy(frames_ckpt_path, out_frames)
                 solver.save_checkpoint(
@@ -1341,8 +1652,15 @@ def _run_gpu_solve(
                     state,
                     frame_index=f + 1,
                     pre_roll_done=pre_roll_done,
-                    metadata=expected_ckpt_meta,
+                    metadata={**expected_ckpt_meta, **cloth_controls.checkpoint(),
+                              "frames_sha256": baseline.array_digest(out_frames[:f+1]),
+                              "diagnostics": diagnostics_log, "pre_roll": pre_roll_stats,
+                              "monitor": monitor.data if monitor else None},
                 )
+                if f + 1 == pause_after and f + 1 < num_frames:
+                    if monitor:
+                        monitor.write()
+                    raise _JobPaused(f"Checkpoint saved after {f+1} frames. Resume without --pause-after.")
 
             frac = 0.20 + 0.68 * ((f + 1) / max(num_frames, 1))
             _write_status(
@@ -1355,8 +1673,16 @@ def _run_gpu_solve(
                 total_frames=num_frames,
             )
 
+    if monitor:
+        monitor.write()
+    added_vt, added_ee = getattr(domain_info, "short_tet_added_counts", (0, 0))
     metrics = {
-        "mode": "gpu_nedo",
+        "mode": "gpu_nedo" if cpu_checkout is None else "cpu_nedo_experimental",
+        "cage_penetration_seconds": monitor.data["duration_s"] if monitor else {},
+        **cloth_controls.metrics(),
+        "short_tet_contact_filter": bool(solver_cfg_dict.get("short_tet_contact_filter", False)),
+        "short_tet_excluded_vt": int(added_vt),
+        "short_tet_excluded_ee": int(added_ee),
         "normalization_mode": norm_mode,
         "has_soft_external_accel": bool(soft_external_accel is not None),
         "dt": dt,
@@ -1375,6 +1701,8 @@ def _run_gpu_solve(
         "diagnostics": diagnostics_log,
         "final_diagnostics": diagnostics_log[-1] if diagnostics_log else {},
     }
+    if release_schedule:
+        metrics["pin_release_frames"] = {cloths[pos].name: int(f_rel) for pos, f_rel in release_schedule.items()}
     return out_frames, metrics
 
 
@@ -1385,13 +1713,18 @@ def run_job_dir(
     mock_solve: bool = False,
     checkpoint_dir: str | Path | None = None,
     cancel_flag_path: str | Path | None = None,
+    pause_after: int | None = None,
+    *,
+    experimental_cpu_checkout: Path | None = None,
 ) -> dict[str, Any]:
     """Execute one complete NeDO job from ``inbox_job_dir`` to ``outbox_job_dir``.
 
     Performs:
     1. Manifest SHA-256 verification and ``allow_pickle=False`` NPZ loading.
     2. Cloth sanitization and soft-body tetrahedralization + barycentric skinning.
-    3. Either deterministic CPU mock solve (``mock_solve=True``) or GPU ``HybridSolver``.
+    3. GPU ``HybridSolver`` by default. Development callers can explicitly opt into
+       trained CPU inference with ``experimental_cpu_checkout`` or use the deterministic
+       test stub with ``mock_solve=True``. Neither is an automatic fallback.
     4. Exact ``sim_to_orig`` restoration, barycentric skinning onto target bodies,
        ``nedo_to_bl`` + ``world_to_local_frames`` conversion, PC2 writing, ``metrics.json``,
        ``manifest.json``, and finally ``done.flag`` (two-phase commit per P1-9).
@@ -1402,6 +1735,10 @@ def run_job_dir(
     outbox_dir.mkdir(parents=True, exist_ok=True)
     cancel_flag = Path(cancel_flag_path) if cancel_flag_path is not None else (inbox_dir / "cancel.flag")
     job_id = inbox_dir.name
+    if (outbox_dir / "done.flag").exists():
+        raise FileExistsError("Result already published. Choose a fresh outbox for this run.")
+    if mock_solve and experimental_cpu_checkout is not None:
+        raise ValueError("A CPU reference solve cannot be combined with mock_solve")
 
     try:
         _check_cancelled(cancel_flag)
@@ -1410,6 +1747,7 @@ def run_job_dir(
         _write_status(outbox_dir, job_id, "queued", progress=0.02, message="Manifest verified; loading job.npz")
 
         config, arrays = load_job_npz(inbox_dir / "job.npz")
+        validate_sparse_targets(config, arrays)
         cfg_job_id = config.get("job_id")
         if cfg_job_id is not None and str(cfg_job_id) != job_id:
             raise ValueError(f"job.npz config job_id {cfg_job_id!r} != manifest job_id {job_id!r}")
@@ -1417,6 +1755,8 @@ def run_job_dir(
         num_frames = int(config["num_frames"])
         if num_frames <= 0:
             raise ValueError(f"config num_frames must be positive, got {num_frames}")
+        if pause_after is not None and (mock_solve or checkpoint_dir is None or not 0 < pause_after < num_frames):
+            raise ValueError("--pause-after requires a real solve, checkpoint directory and a cut before the last frame")
 
         _check_cancelled(cancel_flag)
         _write_status(
@@ -1430,6 +1770,15 @@ def run_job_dir(
         )
 
         ckpt_dir_path = None if checkpoint_dir is None else Path(checkpoint_dir)
+        frozen = None
+        if (config.get("solver") or {}).get("fixed_baseline"):
+            src = None
+            if "fixed_baseline_sha256" in config:
+                src = inbox_dir / "fixed_baseline.zip"
+                if (src.name not in {f["name"] for f in manifest["files"]}
+                        or baseline.sha256_file(src) != config["fixed_baseline_sha256"]):
+                    raise ValueError("Missing or incompatible fixed baseline bundle")
+            frozen = baseline.PortableBaseline(baseline.baseline_root(ckpt_dir_path, outbox_dir), outbox_dir, src)
         cloths, softs, nc, nt = _prepare_job_meshes(
             config,
             arrays,
@@ -1437,6 +1786,7 @@ def run_job_dir(
             cancel_flag,
             checkpoint_dir=ckpt_dir_path,
             job_id=job_id,
+            frozen=frozen,
         )
         if nc == 0 and nt == 0:
             raise ValueError("Job contains neither cloth meshes nor soft-body cages")
@@ -1444,6 +1794,12 @@ def run_job_dir(
         body_frames = np.asarray(arrays["body_frames"], dtype=np.float32)
         body_faces = np.asarray(arrays["body_faces"], dtype=np.int64)
         soft_external_accel = _normalize_soft_external_accel(arrays, num_frames, len(softs))
+        run_info = baseline.run_identity(config, inbox_dir / "job.npz",
+                                         None if mock_solve else weights_path,
+                                         baseline.geometry_digest(cloths, softs))
+        run_info["mode"] = ("mock" if mock_solve else "cpu_nedo_experimental"
+                            if experimental_cpu_checkout is not None else "gpu_nedo")
+        _atomic_write_json(outbox_dir / "run_identity.json", run_info)
 
         _check_cancelled(cancel_flag)
         _write_status(
@@ -1472,7 +1828,7 @@ def run_job_dir(
         else:
             if weights_path is None:
                 raise ValueError("weights_path is required when mock_solve=False")
-            sim_frames, solve_metrics = _run_gpu_solve(
+            sim_frames, solve_metrics = _run_neural_solve(
                 config,
                 body_frames,
                 body_faces,
@@ -1486,6 +1842,10 @@ def run_job_dir(
                 job_id,
                 cancel_flag,
                 soft_external_accel=soft_external_accel,
+                run_info=run_info,
+                pause_after=pause_after,
+                frozen=frozen,
+                cpu_checkout=experimental_cpu_checkout,
             )
 
         _check_cancelled(cancel_flag)
@@ -1500,6 +1860,13 @@ def run_job_dir(
         )
 
         output_filenames: list[str] = []
+        reports = ["run_identity.json"]
+        if frozen and frozen.files:
+            reports.append("fixed_baseline.zip")
+        if not mock_solve and run_info["solver"].get("cage_diagnostics"):
+            reports.append("cage_diagnostics.json")
+        if not mock_solve and run_info["solver"].get("pin_mode", "off") != "off" and (outbox_dir / "dynamic_pins.json").is_file():
+            reports.append("dynamic_pins.json")
 
         # Export cloth_{k}.pc2 in Blender object-local coordinates via sim_to_orig + nedo_to_bl + inv_world.
         for c in cloths:
@@ -1513,22 +1880,59 @@ def run_job_dir(
             write_pc2(outbox_dir / c.output_pc2, local_bl_k, start_frame=0.0, sample_rate=1.0)
             output_filenames.append(c.output_pc2)
 
-        # Export soft_{j}_body.pc2: full target vertex count, skinned inside vgroup, exact original outside.
+        # Export soft_{j}_body.pc2: when >=3 soft cages share the exact same target_body_name
+        # (e.g. Bust L/R + Glutes L/R + Thighs L/R = 6 cages on one 29K body), composite all weighted
+        # soft displacements into ONE combined soft_{first}_body.pc2 (cuts 1.25 GB outbox -> ~200 MB!).
+        by_target: dict[str, list[_PreparedSoft]] = {}
         for s in softs:
-            tet_slice = slice(nc + s.vert_slice.start, nc + s.vert_slice.stop)
-            tet_frames_j = sim_frames[:, tet_slice, :]
-            out_target_nedo = s.target_frames.copy()
-            vg_mask = s.target_weights > 0.0
-            if np.any(vg_mask):
-                skinned = apply_barycentric_skinning(
-                    tet_frames_j,
-                    s.tet_result.skin_tets,
-                    s.tet_result.skin_weights,
-                )
-                out_target_nedo[:, vg_mask, :] = skinned
-            local_bl_j = nedo_world_to_bl_local_frames(out_target_nedo, s.target_inv_world)
-            write_pc2(outbox_dir / s.output_pc2, local_bl_j, start_frame=0.0, sample_rate=1.0)
-            output_filenames.append(s.output_pc2)
+            by_target.setdefault(s.target_body_name, []).append(s)
+
+        combined_soft_targets: dict[str, list[int]] = {}
+        for _tname, group in by_target.items():
+            if len(group) >= 3 or bool(config.get("combine_shared_soft_pc2", False)):
+                first_s = group[0]
+                out_target_nedo = first_s.target_frames.copy()
+                # Composite weighted soft displacements cleanly across non-overlapping/blended regions
+                disp_accum = np.zeros_like(out_target_nedo, dtype=np.float32)
+                w_accum = np.zeros(out_target_nedo.shape[1], dtype=np.float32)
+                for s in group:
+                    tet_slice = slice(nc + s.vert_slice.start, nc + s.vert_slice.stop)
+                    tet_frames_j = sim_frames[:, tet_slice, :]
+                    vg_mask = s.target_weights > 0.0
+                    if np.any(vg_mask):
+                        skinned = apply_barycentric_skinning(
+                            tet_frames_j,
+                            s.tet_result.skin_tets,
+                            s.tet_result.skin_weights,
+                        )
+                        w_sub = np.clip(s.target_weights[vg_mask], 0.0, 1.0).astype(np.float32)
+                        delta = (skinned - first_s.target_frames[:, vg_mask, :]) * w_sub[None, :, None]
+                        disp_accum[:, vg_mask, :] += delta
+                        w_accum[vg_mask] += w_sub
+                overlap = w_accum > 1.0
+                if np.any(overlap):
+                    disp_accum[:, overlap, :] /= w_accum[None, overlap, None]
+                out_target_nedo = out_target_nedo + disp_accum
+                local_bl_comb = nedo_world_to_bl_local_frames(out_target_nedo, first_s.target_inv_world)
+                write_pc2(outbox_dir / first_s.output_pc2, local_bl_comb, start_frame=0.0, sample_rate=1.0)
+                output_filenames.append(first_s.output_pc2)
+                combined_soft_targets[str(first_s.index)] = [int(s.index) for s in group]
+            else:
+                for s in group:
+                    tet_slice = slice(nc + s.vert_slice.start, nc + s.vert_slice.stop)
+                    tet_frames_j = sim_frames[:, tet_slice, :]
+                    out_target_nedo = s.target_frames.copy()
+                    vg_mask = s.target_weights > 0.0
+                    if np.any(vg_mask):
+                        skinned = apply_barycentric_skinning(
+                            tet_frames_j,
+                            s.tet_result.skin_tets,
+                            s.tet_result.skin_weights,
+                        )
+                        out_target_nedo[:, vg_mask, :] = skinned
+                    local_bl_j = nedo_world_to_bl_local_frames(out_target_nedo, s.target_inv_world)
+                    write_pc2(outbox_dir / s.output_pc2, local_bl_j, start_frame=0.0, sample_rate=1.0)
+                    output_filenames.append(s.output_pc2)
 
         elapsed = round(time.monotonic() - t_start, 3)
         metrics: dict[str, Any] = {
@@ -1538,6 +1942,8 @@ def run_job_dir(
             "fps": float(config.get("fps", 30.0)),
             "elapsed_seconds": elapsed,
             "outputs": list(output_filenames),
+            "reports": reports,
+            "combined_soft_targets": combined_soft_targets,
             "cloth_sanitizer": [
                 {
                     "index": c.index,
@@ -1564,8 +1970,13 @@ def run_job_dir(
             ],
             **solve_metrics,
         }
+        if "frame_start" in config:
+            metrics["frame_start"] = int(config["frame_start"])
+        if "sparse_targets" in config:
+            metrics["sparse_targets"] = config["sparse_targets"]
         _atomic_write_json(outbox_dir / "metrics.json", metrics)
         output_filenames.append("metrics.json")
+        output_filenames.extend(reports)
 
         # Two-phase commit (P1-9): write manifest.json strictly BEFORE done.flag.
         write_manifest(outbox_dir, output_filenames, job_id=job_id, version=1)
@@ -1595,6 +2006,10 @@ def run_job_dir(
             "outputs": output_filenames,
             "metrics": metrics,
         }
+
+    except _JobPaused as exc:
+        _write_status(outbox_dir, job_id, "paused", progress=pause_after / num_frames, message=str(exc))
+        return {"job_id": job_id, "state": "paused", "outbox_dir": str(outbox_dir)}
 
     except _JobCancelled as exc:
         _write_status(
@@ -1634,6 +2049,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--checkpoint-dir", type=Path, default=None, help="Optional directory for periodic Drive resume checkpoints.")
     parser.add_argument("--cancel-flag", type=Path, default=None, help="Optional cancel.flag path (defaults to <inbox-dir>/cancel.flag).")
     parser.add_argument("--mock-solve", action="store_true", help="Run pure-CPU deterministic mock solve without GPU/weights.")
+    parser.add_argument("--pause-after", type=int, help="Checkpoint and stop after N frames without publishing partial PC2s.")
     return parser.parse_args(argv)
 
 
@@ -1646,6 +2062,7 @@ def main(argv: list[str] | None = None) -> int:
             weights_path=args.weights,
             mock_solve=args.mock_solve,
             checkpoint_dir=args.checkpoint_dir,
+            pause_after=args.pause_after,
             cancel_flag_path=args.cancel_flag,
         )
         print(json.dumps({"job_id": res["job_id"], "state": res["state"], "outputs": res.get("outputs", [])}), flush=True)

@@ -1,4 +1,4 @@
-# NeDO Character Physics (`nedo-character-physics` v0.4.1)
+# NeDO Character Physics (`nedo-character-physics` v0.5.0)
 
 **English** | [简体中文](README_CN.md)
 
@@ -21,12 +21,12 @@ A Blender add-on that makes the soft parts of a rigged character (bust, glutes) 
 
 ## Demos
 
-| Narrow burgundy ribbon bites in, then releases | Free silk scarf drops onto a soft bust |
-| :---: | :---: |
-| ![Narrow burgundy ribbon pinch and rebound](docs/images/demo_strap_squeeze.gif) | ![Silk scarf drop on a soft bust](docs/images/demo_cloth_drop.gif) |
-| The narrow ribbon pulls in, digs a deep horizontal groove with soft upper & lower tissue bulge, then springs back on release. | The scarf lands, presses the soft bust down, slides off, and the bust bounces back. |
+| Narrow burgundy ribbon bites in, then releases | Free silk scarf drops onto a soft bust | Double-ring staggered unfasten (`Cloth→Soft→Cloth`) |
+| :---: | :---: | :---: |
+| ![Narrow burgundy ribbon pinch and rebound](docs/images/demo_strap_squeeze.gif) | ![Silk scarf drop on a soft bust](docs/images/demo_cloth_drop.gif) | ![Double-ring staggered unfasten](docs/images/demo_double_ring.gif) |
+| The narrow ribbon pulls in, digs a deep horizontal groove with soft upper & lower tissue bulge, then springs back on release. | The scarf lands, presses the soft bust down, slides off, and the bust bounces back. | Two non-touching bands (`gap >= 5.12 mm`) deeply indent a `2.5 kPa` soft arm (`14.41 / 12.25 mm`); unfastening Red drives Blue outward `+1.192 mm` purely through soft-tissue back-coupling. |
 
-All demos are real physics solves on Google Colab NVIDIA GPUs (A100 / L4), with no hidden pushing forces. Measured numbers are in [Technical Details](#technical-details).
+All demos are real physics solves on Google Colab NVIDIA GPUs (A100 / L4 / T4), with no hidden pushing forces. Measured numbers are in [Technical Details](#technical-details).
 
 ---
 
@@ -42,21 +42,21 @@ Press **`N`** in the 3D Viewport and open the **`NeDO Physics`** tab. The panel 
 
 No Git checkout is needed. Works on **Blender 4.2 LTS – 5.x** across Windows, macOS, and Linux.
 
-1. Download `blender_nedo-0.4.1.zip` from [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases).
-2. In Blender, open **`Edit > Preferences > Get Extensions`**, click the top-right dropdown menu, select **`Install from Disk...`**, and choose `blender_nedo-0.4.1.zip`.
+1. Download `blender_nedo-0.5.0.zip` from [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases).
+2. In Blender, open **`Edit > Preferences > Get Extensions`**, click the top-right dropdown menu, select **`Install from Disk...`**, and choose `blender_nedo-0.5.0.zip`.
 3. Alternatively, install from the command line:
 
    - **Linux**:
      ```bash
-     blender --command extension install-file -r user_default --enable blender_nedo-0.4.1.zip
+     blender --command extension install-file -r user_default --enable blender_nedo-0.5.0.zip
      ```
    - **macOS**:
      ```bash
-     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.4.1.zip
+     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.5.0.zip
      ```
    - **Windows (PowerShell)**:
      ```powershell
-     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.4.1.zip
+     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.5.0.zip
      ```
 
 ---
@@ -73,11 +73,11 @@ Open the 3D Viewport sidebar (**`N`**) and select the **`NeDO Physics`** tab:
 2. **Step 2 · Garments & Clearance**:
    - Add tight or flowing cloth meshes to **Cloth Items**, configure optional `Pin` vertex group (leave blank for `0`-pin free cloth) and per-garment material parameters, run **`Repair Non-Manifold Seams`** (preserves Shape Keys & UVs) if T-junction seams exist, and click **`Clear Rest Penetration`** to guarantee clean rest-pose clearance.
 3. **Step 3 · Choose Compute Backend**:
-   - Select **Colab Direct (GPUDock)**, **Folder / Drive Sync**, or **Local GPU / CPU**, and run the built-in connection or environment check (note: local environments without NeDO Warp + `.pt` weights explicitly report `Preview/Mock Elastic Fallback` and recommend Colab Direct for full coupled contact).
-4. **Step 4 · Pre-Flight, Solve & Playback**:
+   - Select **Colab Direct (GPUDock)**, **Folder / Drive Sync**, or **Local NVIDIA CUDA Direct**, and run the built-in connection or environment check (real NeDO physics requires NVIDIA CUDA + Warp/Triton; without local CUDA + `.pt` weights, local solve fails fast and steers you to Colab Direct instead of silently returning fake mock output).
+4. **Step 4 · Pre-Flight, Solve, Playback & Export**:
    - Click **`Run Pre-Flight Check`** to verify character dimensions (cropped torsos `[0.20, 1.2) m` warn cleanly without blocking), watertight proxy, and clean cloth topology.
    - Click **`Solve`**—verified `.pc2` caches are auto-mounted via `MESH_CACHE` modifiers (`NeDO_Cloth_Cache`, `NeDO_SoftBody*_Cache`) with post-Armature deform ordering and preserved `frame_start`.
-   - Scrub at 60 fps and dial the live **`Soft-Body Amplitude`** slider (`0.0–1.0`) non-destructively.
+   - Scrub at 60 fps, dial the live **`Soft-Body Amplitude`** slider (`0.0–1.0`) non-destructively, and optionally click **`Export Alembic (.abc)`** or **`Export USD (.usd)`** to send baked geometry caches straight to Unreal Engine, Unity, Maya, or Houdini.
 
 ---
 
@@ -87,9 +87,9 @@ Open the 3D Viewport sidebar (**`N`**) and select the **`NeDO Physics`** tab:
 | --- | --- | --- |
 | **Colab Direct (`GPUDOCK_DIRECT`)** *(Recommended when local GPU compute is insufficient)* | High-poly characters / full shots on laptops or PCs without a strong local NVIDIA GPU — one-click remote L4/A100/T4 queuing directly from Blender | Local `gpudock-core` Python environment authenticated with Google Colab |
 | **Folder / Drive Sync (`FOLDER_SYNC`)** | Colab Pro/Free without local CLI setup, or shared-folder render nodes when local compute is insufficient | [`notebooks/nedo_colab_worker.ipynb`](notebooks/nedo_colab_worker.ipynb) + synced folder (e.g., Google Drive Desktop) |
-| **Local GPU / CPU (`LOCAL_SOLVE`)** | Machines with a dedicated local NVIDIA CUDA GPU + NeDO Warp & `.pt` weights (falls back explicitly to `Preview/Mock Elastic Fallback` when Warp/weights are absent) | Python 3.11+ with `torch`, `scipy`, `numpy` (+ `wildmeshing`/`pytetwild`, upstream `nedo`, `warp-lang`, and `.pt` weights for full GPU contact) |
+| **Local NVIDIA CUDA (`LOCAL_SOLVE`)** | Machines with a dedicated local NVIDIA CUDA GPU + NeDO Warp & `.pt` weights (fails fast with Colab guidance when CUDA or weights are missing—zero silent fake fallback) | Python 3.11+ with NVIDIA CUDA `torch`, `scipy`, `numpy`, `wildmeshing`/`pytetwild`, upstream `nedo`, `warp-lang`, and `.pt` weights |
 
-### 1. Local GPU / CPU Direct (`LOCAL_SOLVE`)
+### 1. Local NVIDIA CUDA Direct (`LOCAL_SOLVE`)
 
 Install the Python solver environment locally:
 
@@ -101,7 +101,7 @@ python -m venv .venv
 pip install -e ".[solver,meshing]"
 ```
 
-In Blender (`Edit > Preferences > Add-ons > NeDO Character Physics > Local GPU / CPU`), optionally point **Local Python** to `.venv/bin/python` (or `.venv\Scripts\python.exe`), choose `AUTO` / `CUDA` / `CPU`, then click **`Check Local Environment`** in Step 3. If local NeDO Warp or pretrained `.pt` weights are not installed, the probe clearly reports **`Preview/Mock Elastic Fallback`**—switch Step 3 to **Colab Direct (`GPUDOCK_DIRECT`)** or **Folder / Drive Sync (`FOLDER_SYNC`)** for full GPU coupled contact solves.
+In Blender (`Edit > Preferences > Add-ons > NeDO Character Physics > Local NVIDIA CUDA Solve`), optionally point **Local Python** to `.venv/bin/python` (or `.venv\Scripts\python.exe`), keep Compute Device on `AUTO` / `CUDA`, then click **`Check Local Environment`** in Step 3. Real coupled NeDO physics requires an NVIDIA CUDA GPU together with upstream `nedo`, `warp-lang`, and pretrained `.pt` weights; if any component is absent, Step 3 and `Solve` fail fast and direct you to **Colab Direct (`GPUDOCK_DIRECT`)** or **Folder / Drive Sync (`FOLDER_SYNC`)** rather than silently outputting mock geometry.
 
 ### 2. One-Click Colab Direct (`GPUDOCK_DIRECT`)
 
@@ -127,13 +127,27 @@ Everything below is for readers who want the measured numbers, the internals, or
 
 ### Real Colab NVIDIA GPU Pure-Physics Coupling Demos (`0` External Forces)
 
-| Demo A · Pure `Cloth→Soft→Cloth` Narrow Burgundy Ribbon Deep Pinch & Bulge | Demo B · 0-Pin Free Silk Scarf Drop, Slide-Off & Elastic Rebound (`6.0 kPa`) |
-| :---: | :---: |
-| **90f (GIF `F01–F73`) · `7.5 kPa` (`ν=0.475`, `damping=14.0/s`) · `12` rear pins (`98.55%` free) · `0` external force**<br>Pure kinematic straight-back pull (`2.6 cm` fine-woven deep burgundy ribbon, `stretch_scale=420`, `friction=0.64`) with native per-substep viscoelastic damping: peak pinch (`F51`) carves a calm, jitter-free horizontal groove **`indent = -21.55 mm`** (`max = 28.73 mm`, `RMS = 12.36 mm`, `<0.05 mm` hold ripple) with pronounced upper & lower tissue pillowing (**`upper_bulge = +3.34 mm`**, **`lower_bulge = +7.12 mm`**), followed by a single smooth elastic rebound **`+16.43 mm`** (`F58`) that settles calmly to rest. **`0`** cloth-tet / cloth-cloth intersections, **`0.0 mm`** body depth, **`0.0 mm`** pin drift (`min_sd = +2.21 mm`). | **105f · `6.0 kPa` · `0` pins (`100%` free) · `pre_roll=0.0` · `0.33×` slow-mo**<br>Dual-view (**3/4 Drop** \| **Pure Side Profile** with `DASH=REST` contour) of a `44×44` (`1,936`-vert) emerald-gold plaid square silk scarf (`density=0.45`, `friction=0.12`) dropping onto the static matte-alabaster soft plaster bust: impact (`F11`) depresses the domes **`-16.67 mm`** downward & **`+6.29 mm`** inward (`max = 19.45 mm`), glides cleanly across the curves, and clears at `F22` triggering **`+5.64 mm`** upward snap-back & damped oscillation. **`0`** cloth-tet intersections, **`0.0 mm`** body depth. |
+| Demo A · Pure `Cloth→Soft→Cloth` Narrow Burgundy Ribbon Deep Pinch & Bulge | Demo B · 0-Pin Free Silk Scarf Drop, Slide-Off & Elastic Rebound (`6.0 kPa`) | Demo C · Double-Ring Staggered Unfasten (`Cloth→Soft→Cloth` Back-Coupling) |
+| :---: | :---: | :---: |
+| **90f (GIF `F01–F73`) · `7.5 kPa` (`ν=0.475`, `damping=14.0/s`) · `12` rear pins (`98.55%` free) · `0` external force**<br>Pure kinematic straight-back pull (`2.6 cm` fine-woven deep burgundy ribbon, `stretch_scale=420`, `friction=0.64`) with native per-substep viscoelastic damping: peak pinch (`F51`) carves a calm, jitter-free horizontal groove **`indent = -21.55 mm`** (`max = 28.73 mm`, `RMS = 12.36 mm`, `<0.05 mm` hold ripple) with pronounced upper & lower tissue pillowing (**`upper_bulge = +3.34 mm`**, **`lower_bulge = +7.12 mm`**), followed by a single smooth elastic rebound **`+16.43 mm`** (`F58`) that settles calmly to rest. **`0`** cloth-tet / cloth-cloth intersections, **`0.0 mm`** body depth, **`0.0 mm`** pin drift (`min_sd = +2.21 mm`). | **105f · `6.0 kPa` · `0` pins (`100%` free) · `pre_roll=0.0` · `0.33×` slow-mo**<br>Dual-view (**3/4 Drop** \| **Pure Side Profile** with `DASH=REST` contour) of a `44×44` (`1,936`-vert) emerald-gold plaid square silk scarf (`density=0.45`, `friction=0.12`) dropping onto the static matte-alabaster soft plaster bust: impact (`F11`) depresses the domes **`-16.67 mm`** downward & **`+6.29 mm`** inward (`max = 19.45 mm`), glides cleanly across the curves, and clears at `F22` triggering **`+5.64 mm`** upward snap-back & damped oscillation. **`0`** cloth-tet intersections, **`0.0 mm`** body depth. | **120f (960 substeps) · Colab T4 `gpu_nedo` · `2.5 kPa` · `shrink_ratio=0.72` + `seam_open_frame` · `0` external force**<br>Controlled 3-case study (`Rigid`, `Coupled Soft`, `Hold Control`, identical weights & mesh): Red (`14.41 mm` indent) and Blue (`12.25 mm` indent, midpoint `11.55 mm`) bands stay **`>= 5.12 mm`** apart across all 960 substeps (`> 2× contact_radius = 3.0 mm`, zero direct band contact). Unfastening Red at `F55` drives untouched Blue outward by **`+1.192 mm`** at `F56` (`13.4×` above `0.089 mm` hold ripple); after Blue opens at `F85`, residual arm displacement settles to **`0.008 mm`**. |
 
 ---
 
-## Highlights in `v0.4.1`
+## Highlights in `v0.5.0`
+
+- **Per-Cage Multi-Domain Normalization & Short-Tet Contact Filtering (`nedo_hybrid/hybrid_solver.py`, `hybrid_model.py`, `runner.py`)**:
+  - **`normalization_mode="per_cage"` (`K = 1 + S` domains)**: Gives cloth and every individual soft cage its own decoupled optimizer normalization statistics (`rms`, `pool`, `log_scale`, `history`) while sharing upstream pretrained `LearnedOptimizer` weights—eliminating cross-region gradient swamping between small cages (e.g. bust) and large cages (e.g. thighs/glutes).
+  - **`short_tet_contact_filter` (GPU A/B verified on Colab Tesla T4)**: Computes exact `(tet_a, tet_b)` contact exclusions for ultra-short tetrahedral edge spans (`short_tet_excluded_vt` / `short_tet_excluded_ee`), fixing `F6` 6-cage edge-stretch divergence (`3.599× -> 2.63×` flat) across all `8/8` frames with `0` inversions, `0.000 mm` penetration across all 6 cages, `0` cloth-tet / cloth-cloth intersections, and `0` dropped contacts (`~2.05 s/frame` after warmup).
+- **Tightening, Staggered Seam Unfasten & KKT Ground Contact (`nedo_hybrid/cloth_controls.py`, `blender_nedo/cloth_controls.py`, `dynamic_pins.py`)**:
+  - **Rest-Length Tightening (`shrink_ratio`) & Seam Unfasten (`seam_open_frame`)**: Shrink closed cloth loops smoothly over time to indent soft tissue, then release named seam edges on a target frame (with live GPU proof in Demo C: `14.41 / 12.25 mm` deep bilateral pinch and `+1.192 mm` indirect cloth-to-cloth rebound through `2.5 kPa` soft tissue).
+  - **KKT Ground Plane Contact (`ground_enabled`, `ground_z`, `ground_friction`)**: Enforces exact complementarity (`_apply_ground_kkt` on free vertices at `y <= level + contact_tol`, wrapped outermost when closed seams coexist) so stiff high-stretch ribbons never experience mid-air upward clamping while released garments settle naturally onto the floor with Coulomb friction.
+  - **Dynamic Pin Release (`dynamic_pins.py`) & Anchor-Relative Damping (`relative_damping.py`)**: Supports scheduled per-cloth pin release (`pin_release_frame`) and Tikhonov-stabilized anchor-relative soft-tissue damping without air-drag lag on moving characters.
+- **Sparse Target Transport & Production Diagnostics (`nedo_hybrid/sparse_transport.py`, `stability.py`, `baseline.py`)**:
+  - **`sparse_target_transfer`**: Packs only `active_target_indices` instead of full body vertex sequences (`4.08×` smaller job zip on a 405-frame 6-cage production character: `39.34 MB` vs `160.4 MB`) with lossless `.sparse.pc2` -> `.pc2` reconstruction (`0.000 mm` world error verified on Blender 5.4).
+  - **Failure Snapshots & Kinematic Base Separation (`stability.py`)**: `CageMonitor` distinguishes rig-driven `>= 3`-pinned concave crease folds (`pinned_base_inversions`) from free-vertex solver inversions, and optionally captures per-substep `failure_diagnostics/` snapshots (`cage_diagnostics`) for zero-guesswork GPU debugging, paired with `fixed_baseline` pinning and reproducible `scripts/double_ring_demo.py`.
+- **Single-Zip Standalone Install**: Download `blender_nedo-0.5.0.zip` from GitHub Releases and install directly into Blender 4.2+ / 5.x—`_bundled_runtime/` is embedded, requiring zero repository clone.
+
+### Core Foundation (`v0.4.x`)
 
 - **Coupled Tetrahedral Neo-Hookean Soft-Body + Cloth Solver (`nedo_hybrid`)**:
   - **`DualDomainOptimizer` + Float32 Underflow Guard (`SAFE_MIN_LOG_SCALE = -11.0`)**: Splits cloth and tetrahedral optimizer statistics (`rms`, `pool`, `log_scale`, `history`) while sharing upstream pretrained `LearnedOptimizer` weights—eliminating both 70–250× mass-ratio gradient swamping and the float32 `log_scale` underflow deadlock during static holds or pre-roll before fast rotations (100% CUDA-Graph safe, zero upstream `nedo` edits).
@@ -152,7 +166,9 @@ Everything below is for readers who want the measured numbers, the internals, or
   - **Edit-Mode Safety**: Shared `ensure_object_mode` across all mutating operators (including `CLEAR`), cloth rest clearance, non-manifold seam repair, export, and `api.*`, eliminating `VertexGroup.add()`/`to_mesh()` crashes and silent `BMEditMesh` clearance overwrites.
   - **Zero-Self-Intersection Pre-Remesh Surface Offset**: Applies `proxy_surface_offset_mm` with BVH inward medial-axis clamping and recess-pocket collar taper *before* voxel remeshing and recess passes—verified on `Showcase_Body` with **`0`** non-adjacent self-intersecting proxy triangle pairs across `0.0`, `+8.0`, and `-5.0 mm` and zero cage float.
   - **Cropped Torso & Bust Support**: Preflight emits non-blocking warnings for cropped torsos/busts in `[0.20, 1.2) m` (and oversized figures in `(2.2, 3.5] m`) instead of failing, and boneless chest-dome detection supports cropped busts down to `0.25 m`.
-  - **Honest Local Preview Capability Probe**: `probe_local_env` and `worker/local_runner.py` check for local NeDO Warp and `.pt` weights and explicitly surface **`Preview/Mock Elastic Fallback`** (recommending Colab Direct for full coupled contact) rather than reporting full CUDA NeDO when weights/Warp are absent.
+  - **Expanded Soft Regions (`ABDOMEN_AUTO`, `THIGHS_AUTO`, `ARMS_AUTO`) + Per-Side Bone Anchoring**: Build watertight directional soft cages for Bust, Glutes, Abdomen (front belly), Thighs (L/R), Upper Arms (L/R), or any Edit-Mode selection with independent per-side limb bone anchoring while preserving structural proxy bone weights.
+  - **One-Click Alembic (`.abc`) & USD (`.usd`) Baked Export (`blender_nedo/bake_exporter.py`, `api.export_baked_cache`)**: Export baked character & garment point caches directly from Step 4 (excluding hidden proxy/cage helpers) for Unreal Engine, Unity, Maya, or Houdini.
+  - **Fail-Fast Local CUDA Guard**: `probe_local_env`, `nedo.submit_solve`, and `worker/local_runner.py` block silent mock fallback when local NVIDIA CUDA or NeDO Warp/`.pt` weights are missing and steer users directly to Colab Direct (explicit `--mock-solve` stays strictly for offline tests).
   - **Modifier Ordering, Frame-Start & UI Polish**: Places `NeDO_SoftBody_Cache` after post-Armature deform modifiers (e.g. `CORRECTIVE_SMOOTH`) and before topology modifiers, restores exported `frame_start` from `outbox/metrics.json` / `job.npz` on import, hides redundant top-level Step-1 stiffness sliders once cages exist, unifies `1–100 kPa` (`1,000–100,000 Pa`) clamping, and localizes proxy scope & runtime status text in ZH mode.
 - **Multi-Rig Production Hardening (Validated on Diverse Stress Rigs + Real Colab GPU Solves)**:
   - **Multi-Region Cumulative Proxy Recess**: Build **Bust (`-Y`) + Glutes (`+Y`)** simultaneously on one cumulative fold-free watertight proxy with per-region anatomical recess normal alignment.
@@ -160,8 +176,7 @@ Everything below is for readers who want the measured numbers, the internals, or
   - **Protruding High-Curvature Apex Guard & Shape-Key-Preserving Seam Repair**: Post-remesh front-apex coverage guard with medial protection (`0` outside vertices, `0` L/R cleavage overlap) plus one-click `Repair Non-Manifold Seams` that splits `> 2`-face T-junction edges while preserving Vertex Groups, UVs, Materials, and Shape Keys.
 - **4-Step Bilingual (EN / ZH) Blender N-Panel & 3 Compute Backends**:
   - Bounded `1.0–100.0 kPa` elasticity slider synced with presets (`Soft 4 kPa`, `Medium 8 kPa`, `Firm 13.5 kPa`, `Athletic 15 kPa`, `Custom`), **L/R Mirror Sync**, live non-destructive **`Soft-Body Amplitude`** (`0.0–1.0`), and one-click helper visibility toggle.
-  - **Colab Direct (`GPUDOCK_DIRECT`)** (auto-queues `L4,A100,T4`, SHA-256 verification, unconditional `finally:` GPU teardown), **Folder / Drive Sync (`FOLDER_SYNC`)**, and **Local GPU / CPU (`LOCAL_SOLVE`)**.
-- **Single-Zip Standalone Install**: Download `blender_nedo-0.4.1.zip` from GitHub Releases and install directly into Blender 4.2+ / 5.x—`_bundled_runtime/` is embedded, requiring zero repository clone.
+  - **Colab Direct (`GPUDOCK_DIRECT`)** (auto-queues `L4,A100,T4`, SHA-256 verification, unconditional `finally:` GPU teardown), **Folder / Drive Sync (`FOLDER_SYNC`)**, and **Local NVIDIA CUDA (`LOCAL_SOLVE`)**.
 
 ### Real Colab NVIDIA A100 GPU Identical-Pinch Stiffness Comparison (`Rigid 0.0 mm` vs `Soft 7.5 kPa: -21.6 mm` vs `Firm 22.0 kPa: -11.2 mm`)
 
@@ -237,7 +252,7 @@ python scripts/build_release.py --output-dir dist
 python scripts/build_release.py --output-dir dist --blender /path/to/blender
 ```
 
-Then install `dist/blender_nedo-0.4.1.zip` via Preferences or `--command extension install-file`.
+Then install `dist/blender_nedo-0.5.0.zip` via Preferences or `--command extension install-file`.
 
 ---
 
@@ -246,29 +261,38 @@ Then install `dist/blender_nedo-0.4.1.zip` via Preferences or `--command extensi
 ```text
 nedo-character-physics/
 ├── blender_nedo/                  # Zero-dependency Blender 4.2–5.x extension (internal id: blender_nedo)
-│   ├── blender_manifest.toml      # Extension metadata (v0.4.1, blender_version_min = "4.2.0")
+│   ├── blender_manifest.toml      # Extension metadata (v0.5.0, blender_version_min = "4.2.0")
 │   ├── properties.py              # Scene/item properties (kPa sliders, L/R mirror, amplitude, modes)
 │   ├── ui.py / i18n.py            # 4-step bilingual (EN / ZH) N-Panel
-│   ├── operators.py               # Auto-build, selection tools, helper toggle, local/GPUDock/sync solve
-│   ├── soft_cage_builder.py       # Auto bust/glute/selection cage builder + boneless fallback + clearance
+│   ├── operators.py               # Auto-build, selection tools, helper toggle, solve, Alembic/USD export
+│   ├── soft_cage_builder.py       # Auto bust/glute/abdomen/thigh/arm/selection cages + clearance
 │   ├── proxy_collider.py          # Watertight proxy collider (5 scopes, pre-remesh offset, cumulative recess)
+│   ├── bake_exporter.py           # One-click Alembic (.abc) & USD (.usd) export for baked caches
+│   ├── cloth_controls.py          # Per-cloth shrink_ratio, seam_open_frame & ground plane UI/export
+│   ├── sparse_transport.py        # Sparse active-target vertex export & lossless .sparse.pc2 import
 │   ├── api.py                     # Deterministic JSON-first public API for AI agents & headless scripts
-│   ├── gpudock_client.py          # Bundled runtime discovery + honest Local/GPUDock subprocess client
+│   ├── gpudock_client.py          # Bundled runtime discovery + Local CUDA / GPUDock subprocess client
 │   ├── exporter.py / importer.py  # Pre-flight check, job.npz export, SHA-256 verified PC2 import
 ├── nedo_hybrid/                   # Coupled tetrahedral soft-body + cloth solver library
 │   ├── coords.py / pc2.py         # Z-up <-> Y-up transforms & pure-NumPy .pc2 I/O
 │   ├── manifest.py / sanitizer.py # SHA-256 manifests, pickle-free NPZ, lossless mesh sanitizer
 │   ├── tet_builder.py             # wildmeshing/pytetwild tetrahedralization & barycentric skinning
-│   ├── hybrid_model.py            # HybridModelBuilder ([Cloth|Tet]) & per-domain Morton reorder
-│   ├── hybrid_solver.py           # DualDomainOptimizer, HybridSolver, pre-roll & checkpoints
+│   ├── hybrid_model.py            # HybridModelBuilder ([Cloth|Tet]), Morton reorder & short-tet filter
+│   ├── hybrid_solver.py           # Per-cage/dual-domain optimizer, HybridSolver, pre-roll & checkpoints
+│   ├── cloth_controls.py          # Tightening shrink, seam unfasten & KKT ground contact wrappers
+│   ├── relative_damping.py        # Tikhonov-stabilized anchor-relative soft-tissue damping
+│   ├── stability.py / baseline.py # CageMonitor, kinematic pinned-base separation, diagnostics & baseline
+│   ├── dynamic_pins.py / sparse_transport.py  # Scheduled pin release & sparse target codec
 │   └── runner.py                  # End-to-end solver CLI (GPU NeDO + soft_external_accel + 0-pin + mock-solve)
 ├── worker/
-│   ├── local_runner.py            # Local GPU / CPU direct solver bridge
+│   ├── local_runner.py            # Local NVIDIA CUDA direct solver bridge (fail-fast without CUDA/weights)
 │   ├── gpudock_bridge.py          # GPUDock Colab direct bridge with unconditional GPU teardown
 │   ├── folder_watcher.py          # Two-phase Google Drive / local folder sync daemon
 │   └── requirements-extra.txt     # Apache-2.0 compatible extra dependencies
 ├── scripts/
 │   ├── build_release.py                 # Self-contained single-zip extension packager
+│   ├── double_ring_demo.py              # Reproducible 3-case double-ring back-coupling GPU benchmark & checker
+│   ├── render_double_ring.py            # Comparison & detail-strip renderer for Demo C
 │   ├── build_torso_interaction_demo.py  # Static CC0 plaster torso strap-cinch & 0-pin scarf-drop builder
 │   ├── render_torso_demos.py            # Quantitative audit & studio showcase renderer for torso demos
 │   ├── build_cc0_showcase.py            # Full-body CC0 realistic female + open-back rib-knit sweater builder
@@ -284,6 +308,7 @@ nedo-character-physics/
 │       ├── showcase_pipeline.png      # Real Colab GPU 4-panel tight-cage & ribbon-pinch showcase (CC0 torso)
 │       ├── demo_strap_squeeze.gif     # Dual-view pure Cloth->Soft->Cloth narrow burgundy ribbon deep pinch & rebound
 │       ├── demo_cloth_drop.gif        # Dual-view (3/4 + side profile) 6.0 kPa 0-pin silk scarf drop
+│       ├── demo_double_ring.gif       # Colab T4 3-case double-ring staggered unfasten (2.5 kPa, 14.41 mm pinch, +1.192 mm back-coupling)
 │       ├── showcase_motion.gif        # Synced showcase motion alias of demo_strap_squeeze.gif
 │       └── stiffness_comparison.png   # Real Colab A100 GPU Rigid 0.0 vs Soft 7.5 kPa vs Firm 22.0 kPa
 ├── demo_interactive/              # Optional standalone Three.js interactive browser playground

@@ -166,6 +166,7 @@ def sanitize_cloth_mesh(
     min_area: float = 1e-12,
     *,
     on_non_manifold: str = "split",
+    protected_vertices: np.ndarray | None = None,
 ) -> SanitizeResult:
     """Clean a triangle cloth mesh for NeDO while preserving exact ``sim_to_orig`` maps.
 
@@ -204,10 +205,24 @@ def sanitize_cloth_mesh(
 
     warnings: list[str] = []
 
-    # Step 1: Weld duplicate vertices.
-    welded_verts, orig_to_welded, welded_rep_orig, dup_welded = _weld_vertices(
-        verts_in, float(weld_eps)
-    )
+    # Split seam endpoints must remain distinct even if exactly coincident. Weld
+    # all unrelated duplicates as usual and keep the original vertex mapping.
+    if protected_vertices is None:
+        welded_verts, orig_to_welded, welded_rep_orig, dup_welded = _weld_vertices(
+            verts_in, float(weld_eps)
+        )
+    else:
+        protected = np.asarray(protected_vertices, dtype=bool)
+        if protected.shape != (n_orig,):
+            raise ValueError("protected_vertices must have one entry per original vertex")
+        free = np.flatnonzero(~protected)
+        separate = np.flatnonzero(protected)
+        welded, inverse, reps, dup_welded = _weld_vertices(verts_in[free], float(weld_eps))
+        welded_verts = np.concatenate((welded, verts_in[separate]))
+        welded_rep_orig = np.concatenate((free[reps], separate)).astype(np.int32)
+        orig_to_welded = np.empty(n_orig, dtype=np.int32)
+        orig_to_welded[free] = inverse
+        orig_to_welded[separate] = len(welded) + np.arange(len(separate))
     if dup_welded > 0:
         warnings.append(
             f"Welded {dup_welded} duplicate vertices within weld_eps={weld_eps:g} m."
@@ -426,7 +441,7 @@ def check_character_height(body_verts_bl: np.ndarray) -> tuple[bool, float, str]
 def _closest_point_on_triangles_single(
     p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Exact closest points and barycentric coords from point ``p (3,)`` to triangles ``(K, 3)``."""
+    """Closest points from one point (3,) or paired points (K, 3) to triangles (K, 3)."""
     k = len(a)
     ab = b - a
     ac = c - a
@@ -503,7 +518,7 @@ def _closest_point_on_triangles_single(
         w[rem] = ww
 
     closest = u[:, None] * a + v[:, None] * b + w[:, None] * c
-    diff = p[None, :] - closest
+    diff = p - closest
     dist2 = np.einsum("ij,ij->i", diff, diff)
     bary = np.stack((u, v, w), axis=-1)
     return closest, bary, dist2
