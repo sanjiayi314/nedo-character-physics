@@ -21,10 +21,10 @@
 
 ## 演示
 
-| 深酒红细织带深勒再松开 | 丝巾自由落到柔软胸像上 | 双环错峰解扣（`Cloth→Soft→Cloth` 间接地传力） |
-| :---: | :---: | :---: |
-| ![深酒红细织带深勒与回弹](docs/images/demo_strap_squeeze.gif) | ![丝巾落到软体胸像上](docs/images/demo_cloth_drop.gif) | ![双环错峰解扣双向耦合演示](docs/images/demo_double_ring.gif) |
-| 窄织带横勒进胸部中部，压出明显凹槽与上下两瓣鼓肉；松开后迅速弹性回弹。 | 丝巾落下压住胸部，顺着曲面滑落，胸部再弹回来。 | 两圈互不接触的弹力带（间距 `>= 5.12 mm`）将 `2.5 kPa` 软体手臂深勒出 `14.41 / 12.25 mm` 凹槽与明显鼓肉；仅解开红环时，蓝环在软组织体积回弹驱动下向外弹开 `+1.192 mm`。 |
+| 深酒红细织带深勒再松开 | 双环错峰解扣（`Cloth→Soft→Cloth` 间接地传力） |
+| :---: | :---: |
+| ![深酒红细织带深勒与回弹](docs/images/demo_strap_squeeze.gif) | ![双环错峰解扣双向耦合演示](docs/images/demo_double_ring.gif) |
+| 窄织带横勒进胸部中部，压出明显凹槽与上下两瓣鼓肉；松开后迅速弹性回弹。 | 两圈互不接触的弹力带（间距 `>= 5.12 mm`）将 `2.5 kPa` 软体手臂深勒出 `14.41 / 12.25 mm` 凹槽与明显鼓肉；仅解开红环时，蓝环在软组织体积回弹驱动下向外弹开 `+1.192 mm`。 |
 
 所有演示都是在 Google Colab NVIDIA GPU（A100 / L4 / T4）上真实解算的结果，没有加隐形推力。具体测量数字见 [技术细节](#技术细节)。
 
@@ -125,9 +125,9 @@ pip install -e ".[solver,meshing]"
 
 ### 真实 Colab NVIDIA GPU 纯物理双向耦合演示（`0` 隐形外力）
 
-| Demo A · 纯 `Cloth→Soft→Cloth` 深酒红细织带勒陷与上下双鼓 | Demo B · `0-Pin` 自由丝巾空降压陷、滑脱与弹性回弹（`6.0 kPa`） | Demo C · 双环错峰解扣（`Cloth→Soft→Cloth` 软组织间接反向传力） |
-| :---: | :---: | :---: |
-| **90 帧（动图 `F01–F73`）· `7.5 kPa`（`ν=0.475`、`damping=14.0/s`）· `12` 后系带固定点（`98.55%` 自由）· `0` 外力**<br>纯靠后系带直线拉紧释放（`2.6 cm` 深酒红细织带、`stretch_scale=420`、`friction=0.64`）配合 240 Hz 逐子步粘弹阻尼：峰值勒压（`F51`）在胸峰中部平稳压出深邃水平凹槽 **`indent = -21.55 mm`**（`max = 28.73 mm`、`RMS = 12.36 mm`，保持期抖动 `< 0.05 mm`），清晰挤出上下两瓣软肉（**`upper_bulge = +3.34 mm`**、**`lower_bulge = +7.12 mm`**）；释放后柔和单次回弹 **`+16.43 mm`**（`F58`）即稳稳静止，无持续乱颤。**`0`** 布-四面体/布-布穿插、**`0.0 mm`** 身体穿透、**`0.0 mm`** 固定点漂移（全 90 帧 `min_sd = +2.21 mm`）。 | **105 帧 · `6.0 kPa` · `0` 固定点（`100%` 自由）· `pre_roll=0.0` · `0.33×` 慢放**<br>双视角（**3/4 落布特写** \| **纯侧轮廓 + 静息基准虚线 `DASH=REST`**）呈现 `44×44`（`1,936` 顶点）翡翠金纹方形丝巾（`density=0.45`、`friction=0.12`）自由空降至静止暖白石膏软体胸像：撞击（`F11`）使双峰向下压陷 **`-16.67 mm`**、向内 **`+6.29 mm`**（`max = 19.45 mm`），顺曲面丝滑滑落并于 `F22` 越峰脱落后触发 **`+5.64 mm`** 向上弹起与阻尼余震。**`0`** 布-四面体穿插、**`0.0 mm`** 身体穿透。 | **120 帧（960 子步）· Colab T4 `gpu_nedo` · `2.5 kPa` · `shrink_ratio=0.72` + `seam_open_frame` · `0` 外力**<br>三组严格对照（刚体 / 软体耦合 / 保持对照，同网格同权重）：红环（勒陷 `14.41 mm`）与蓝环（勒陷 `12.25 mm`，中点 `11.55 mm`）全 960 子步最小间距 **`>= 5.12 mm`**（大于 `2× contact_radius = 3.0 mm`，零直接接触）。`F55` 仅解开红环时，未触碰的蓝环于 `F56` 被回弹软组织向外顶出 **`+1.192 mm`**（保持对照波动仅 `0.089 mm`，信噪比 `13.4×`）；`F85` 蓝环解开后软体残余位移平滑归零至 **`0.008 mm`**。 |
+| Demo A · 纯 `Cloth→Soft→Cloth` 深酒红细织带勒陷与上下双鼓 | Demo B · 双环错峰解扣（`Cloth→Soft→Cloth` 软组织间接反向传力） |
+| :---: | :---: |
+| **90 帧（动图 `F01–F73`）· `7.5 kPa`（`ν=0.475`、`damping=14.0/s`）· `12` 后系带固定点（`98.55%` 自由）· `0` 外力**<br>纯靠后系带直线拉紧释放（`2.6 cm` 深酒红细织带、`stretch_scale=420`、`friction=0.64`）配合 240 Hz 逐子步粘弹阻尼：峰值勒压（`F51`）在胸峰中部平稳压出深邃水平凹槽 **`indent = -21.55 mm`**（`max = 28.73 mm`、`RMS = 12.36 mm`，保持期抖动 `< 0.05 mm`），清晰挤出上下两瓣软肉（**`upper_bulge = +3.34 mm`**、**`lower_bulge = +7.12 mm`**）；释放后柔和单次回弹 **`+16.43 mm`**（`F58`）即稳稳静止，无持续乱颤。**`0`** 布-四面体/布-布穿插、**`0.0 mm`** 身体穿透、**`0.0 mm`** 固定点漂移（全 90 帧 `min_sd = +2.21 mm`）。 | **120 帧（960 子步）· Colab T4 `gpu_nedo` · `2.5 kPa` · `shrink_ratio=0.72` + `seam_open_frame` · `0` 外力**<br>三组严格对照（刚体 / 软体耦合 / 保持对照，同网格同权重）：红环（勒陷 `14.41 mm`）与蓝环（勒陷 `12.25 mm`，中点 `11.55 mm`）全 960 子步最小间距 **`>= 5.12 mm`**（大于 `2× contact_radius = 3.0 mm`，零直接接触）。`F55` 仅解开红环时，未触碰的蓝环于 `F56` 被回弹软组织向外顶出 **`+1.192 mm`**（保持对照波动仅 `0.089 mm`，信噪比 `13.4×`）；`F85` 蓝环解开后软体残余位移平滑归零至 **`0.008 mm`**。 |
 
 ---
 
@@ -137,7 +137,7 @@ pip install -e ".[solver,meshing]"
   - **`normalization_mode="per_cage"`（`K = 1 + S` 独立归一化域）**：共享上游预训练 `LearnedOptimizer` 权重的同时，为布料与每个独立软体笼分别维护 `(rms, pool, log_scale, history)`，消除多软体角色中胸、臀、大腿体量差异导致的跨笼梯度淹没。
   - **`short_tet_contact_filter`（Colab Tesla T4 实测 A/B 验收）**：对极短四面体边跨度精确计算接触排除对（`short_tet_excluded_vt` / `short_tet_excluded_ee`），根治 6 笼实拍算例 `F6` 边长拉爆（`3.599× -> 2.63×` 稳定），8/8 帧零翻转、`0.000 mm` 六笼零穿透、零布-四面体与布-布穿插、零丢接触（预热后 `~2.05 s/帧`）。
 - **布料收缩、错峰解扣与 KKT 地面接触（`nedo_hybrid/cloth_controls.py`、`blender_nedo/cloth_controls.py`、`dynamic_pins.py`）**：
-  - **静息边长收缩（`shrink_ratio`）与指定帧解缝（`seam_open_frame`）**：支持闭合织带/束带随时间自动勒紧软体并在指定帧瞬间崩断/解扣，Demo C 在 Colab T4 上实测证明了 `2.5 kPa` 软体 `14.41 / 12.25 mm` 深勒变形与纯经软组织传递的 `+1.192 mm` 跨布料反向耦合。
+  - **静息边长收缩（`shrink_ratio`）与指定帧解缝（`seam_open_frame`）**：支持闭合织带/束带随时间自动勒紧软体并在指定帧瞬间崩断/解扣，Demo B 在 Colab T4 上实测证明了 `2.5 kPa` 软体 `14.41 / 12.25 mm` 深勒变形与纯经软组织传递的 `+1.192 mm` 跨布料反向耦合。
   - **精确 KKT 地面接触（`ground_enabled`、`ground_z`、`ground_friction`）**：仅对触地自由顶点（`y <= level + contact_tol`）执行法向互补截断（与闭合缝线共存时包裹于最外层），彻底杜绝高刚度织带在半空中被截断内力引发的向上窜飞，让崩断/掉落的服装平稳落于地面并带有库仑摩擦。
   - **定时脱锚（`dynamic_pins.py`）与锚点相对阻尼（`relative_damping.py`）**：支持分件布料定时松开 Pin 锚点，并通过 Tikhonov 稳定的锚点相对粘弹阻尼在不拖累角色大范围位移的前提下消除软体高频颤动。
 - **稀疏目标传输与生产诊断体系（`nedo_hybrid/sparse_transport.py`、`stability.py`、`baseline.py`）**：
@@ -288,7 +288,7 @@ nedo-character-physics/
 ├── scripts/
 │   ├── build_release.py                 # 单包独立发布扩展打包脚本
 │   ├── double_ring_demo.py              # 可复现三组对照双环反向耦合 GPU 基准与验收工具
-│   ├── render_double_ring.py            # Demo C 三联对照与细部测量条渲染脚本
+│   ├── render_double_ring.py            # Demo B 三联对照与细部测量条渲染脚本
 │   ├── build_torso_interaction_demo.py  # 静态 CC0 石膏胸像束带勒压与 0-Pin 落巾构建脚本
 │   ├── render_torso_demos.py            # 静态胸像演示定量审计与演播室渲染脚本
 │   ├── build_cc0_showcase.py            # CC0 写实全身角色 + 露背罗纹毛衣演示构建脚本
@@ -303,7 +303,6 @@ nedo-character-physics/
 │       ├── ui_panel_zh.png            # Blender 四步工作流 N-Panel 实机截图（简体中文）
 │       ├── showcase_pipeline.png      # 真实 Colab GPU 贴肤四联展示图（深酒红细织带勒陷 + 落巾）
 │       ├── demo_strap_squeeze.gif     # 双视角纯 Cloth->Soft->Cloth 深酒红细织带勒陷与回弹动图
-│       ├── demo_cloth_drop.gif        # 双视角（3/4 + 纯侧面）6.0 kPa 软体 0-Pin 丝巾落压动图
 │       ├── demo_double_ring.gif       # Colab T4 三组对照双环错峰解扣（2.5 kPa、14.41 mm 深勒、+1.192 mm 软体反传）
 │       ├── showcase_motion.gif        # demo_strap_squeeze.gif 同步主展示别名
 │       └── stiffness_comparison.png   # 真实 Colab A100 GPU 刚体 0.0 vs 7.5 kPa vs 22.0 kPa 勒陷对照

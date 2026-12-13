@@ -21,10 +21,10 @@ A Blender add-on that makes the soft parts of a rigged character (bust, glutes) 
 
 ## Demos
 
-| Narrow burgundy ribbon bites in, then releases | Free silk scarf drops onto a soft bust | Double-ring staggered unfasten (`Cloth→Soft→Cloth`) |
-| :---: | :---: | :---: |
-| ![Narrow burgundy ribbon pinch and rebound](docs/images/demo_strap_squeeze.gif) | ![Silk scarf drop on a soft bust](docs/images/demo_cloth_drop.gif) | ![Double-ring staggered unfasten](docs/images/demo_double_ring.gif) |
-| The narrow ribbon pulls in, digs a deep horizontal groove with soft upper & lower tissue bulge, then springs back on release. | The scarf lands, presses the soft bust down, slides off, and the bust bounces back. | Two non-touching bands (`gap >= 5.12 mm`) deeply indent a `2.5 kPa` soft arm (`14.41 / 12.25 mm`); unfastening Red drives Blue outward `+1.192 mm` purely through soft-tissue back-coupling. |
+| Narrow burgundy ribbon bites in, then releases | Double-ring staggered unfasten (`Cloth→Soft→Cloth`) |
+| :---: | :---: |
+| ![Narrow burgundy ribbon pinch and rebound](docs/images/demo_strap_squeeze.gif) | ![Double-ring staggered unfasten](docs/images/demo_double_ring.gif) |
+| The narrow ribbon pulls in, digs a deep horizontal groove with soft upper & lower tissue bulge, then springs back on release. | Two non-touching bands (`gap >= 5.12 mm`) deeply indent a `2.5 kPa` soft arm (`14.41 / 12.25 mm`); unfastening Red drives Blue outward `+1.192 mm` purely through soft-tissue back-coupling. |
 
 All demos are real physics solves on Google Colab NVIDIA GPUs (A100 / L4 / T4), with no hidden pushing forces. Measured numbers are in [Technical Details](#technical-details).
 
@@ -127,9 +127,9 @@ Everything below is for readers who want the measured numbers, the internals, or
 
 ### Real Colab NVIDIA GPU Pure-Physics Coupling Demos (`0` External Forces)
 
-| Demo A · Pure `Cloth→Soft→Cloth` Narrow Burgundy Ribbon Deep Pinch & Bulge | Demo B · 0-Pin Free Silk Scarf Drop, Slide-Off & Elastic Rebound (`6.0 kPa`) | Demo C · Double-Ring Staggered Unfasten (`Cloth→Soft→Cloth` Back-Coupling) |
-| :---: | :---: | :---: |
-| **90f (GIF `F01–F73`) · `7.5 kPa` (`ν=0.475`, `damping=14.0/s`) · `12` rear pins (`98.55%` free) · `0` external force**<br>Pure kinematic straight-back pull (`2.6 cm` fine-woven deep burgundy ribbon, `stretch_scale=420`, `friction=0.64`) with native per-substep viscoelastic damping: peak pinch (`F51`) carves a calm, jitter-free horizontal groove **`indent = -21.55 mm`** (`max = 28.73 mm`, `RMS = 12.36 mm`, `<0.05 mm` hold ripple) with pronounced upper & lower tissue pillowing (**`upper_bulge = +3.34 mm`**, **`lower_bulge = +7.12 mm`**), followed by a single smooth elastic rebound **`+16.43 mm`** (`F58`) that settles calmly to rest. **`0`** cloth-tet / cloth-cloth intersections, **`0.0 mm`** body depth, **`0.0 mm`** pin drift (`min_sd = +2.21 mm`). | **105f · `6.0 kPa` · `0` pins (`100%` free) · `pre_roll=0.0` · `0.33×` slow-mo**<br>Dual-view (**3/4 Drop** \| **Pure Side Profile** with `DASH=REST` contour) of a `44×44` (`1,936`-vert) emerald-gold plaid square silk scarf (`density=0.45`, `friction=0.12`) dropping onto the static matte-alabaster soft plaster bust: impact (`F11`) depresses the domes **`-16.67 mm`** downward & **`+6.29 mm`** inward (`max = 19.45 mm`), glides cleanly across the curves, and clears at `F22` triggering **`+5.64 mm`** upward snap-back & damped oscillation. **`0`** cloth-tet intersections, **`0.0 mm`** body depth. | **120f (960 substeps) · Colab T4 `gpu_nedo` · `2.5 kPa` · `shrink_ratio=0.72` + `seam_open_frame` · `0` external force**<br>Controlled 3-case study (`Rigid`, `Coupled Soft`, `Hold Control`, identical weights & mesh): Red (`14.41 mm` indent) and Blue (`12.25 mm` indent, midpoint `11.55 mm`) bands stay **`>= 5.12 mm`** apart across all 960 substeps (`> 2× contact_radius = 3.0 mm`, zero direct band contact). Unfastening Red at `F55` drives untouched Blue outward by **`+1.192 mm`** at `F56` (`13.4×` above `0.089 mm` hold ripple); after Blue opens at `F85`, residual arm displacement settles to **`0.008 mm`**. |
+| Demo A · Pure `Cloth→Soft→Cloth` Narrow Burgundy Ribbon Deep Pinch & Bulge | Demo B · Double-Ring Staggered Unfasten (`Cloth→Soft→Cloth` Back-Coupling) |
+| :---: | :---: |
+| **90f (GIF `F01–F73`) · `7.5 kPa` (`ν=0.475`, `damping=14.0/s`) · `12` rear pins (`98.55%` free) · `0` external force**<br>Pure kinematic straight-back pull (`2.6 cm` fine-woven deep burgundy ribbon, `stretch_scale=420`, `friction=0.64`) with native per-substep viscoelastic damping: peak pinch (`F51`) carves a calm, jitter-free horizontal groove **`indent = -21.55 mm`** (`max = 28.73 mm`, `RMS = 12.36 mm`, `<0.05 mm` hold ripple) with pronounced upper & lower tissue pillowing (**`upper_bulge = +3.34 mm`**, **`lower_bulge = +7.12 mm`**), followed by a single smooth elastic rebound **`+16.43 mm`** (`F58`) that settles calmly to rest. **`0`** cloth-tet / cloth-cloth intersections, **`0.0 mm`** body depth, **`0.0 mm`** pin drift (`min_sd = +2.21 mm`). | **120f (960 substeps) · Colab T4 `gpu_nedo` · `2.5 kPa` · `shrink_ratio=0.72` + `seam_open_frame` · `0` external force**<br>Controlled 3-case study (`Rigid`, `Coupled Soft`, `Hold Control`, identical weights & mesh): Red (`14.41 mm` indent) and Blue (`12.25 mm` indent, midpoint `11.55 mm`) bands stay **`>= 5.12 mm`** apart across all 960 substeps (`> 2× contact_radius = 3.0 mm`, zero direct band contact). Unfastening Red at `F55` drives untouched Blue outward by **`+1.192 mm`** at `F56` (`13.4×` above `0.089 mm` hold ripple); after Blue opens at `F85`, residual arm displacement settles to **`0.008 mm`**. |
 
 ---
 
@@ -139,7 +139,7 @@ Everything below is for readers who want the measured numbers, the internals, or
   - **`normalization_mode="per_cage"` (`K = 1 + S` domains)**: Gives cloth and every individual soft cage its own decoupled optimizer normalization statistics (`rms`, `pool`, `log_scale`, `history`) while sharing upstream pretrained `LearnedOptimizer` weights—eliminating cross-region gradient swamping between small cages (e.g. bust) and large cages (e.g. thighs/glutes).
   - **`short_tet_contact_filter` (GPU A/B verified on Colab Tesla T4)**: Computes exact `(tet_a, tet_b)` contact exclusions for ultra-short tetrahedral edge spans (`short_tet_excluded_vt` / `short_tet_excluded_ee`), fixing `F6` 6-cage edge-stretch divergence (`3.599× -> 2.63×` flat) across all `8/8` frames with `0` inversions, `0.000 mm` penetration across all 6 cages, `0` cloth-tet / cloth-cloth intersections, and `0` dropped contacts (`~2.05 s/frame` after warmup).
 - **Tightening, Staggered Seam Unfasten & KKT Ground Contact (`nedo_hybrid/cloth_controls.py`, `blender_nedo/cloth_controls.py`, `dynamic_pins.py`)**:
-  - **Rest-Length Tightening (`shrink_ratio`) & Seam Unfasten (`seam_open_frame`)**: Shrink closed cloth loops smoothly over time to indent soft tissue, then release named seam edges on a target frame (with live GPU proof in Demo C: `14.41 / 12.25 mm` deep bilateral pinch and `+1.192 mm` indirect cloth-to-cloth rebound through `2.5 kPa` soft tissue).
+  - **Rest-Length Tightening (`shrink_ratio`) & Seam Unfasten (`seam_open_frame`)**: Shrink closed cloth loops smoothly over time to indent soft tissue, then release named seam edges on a target frame (with live GPU proof in Demo B: `14.41 / 12.25 mm` deep bilateral pinch and `+1.192 mm` indirect cloth-to-cloth rebound through `2.5 kPa` soft tissue).
   - **KKT Ground Plane Contact (`ground_enabled`, `ground_z`, `ground_friction`)**: Enforces exact complementarity (`_apply_ground_kkt` on free vertices at `y <= level + contact_tol`, wrapped outermost when closed seams coexist) so stiff high-stretch ribbons never experience mid-air upward clamping while released garments settle naturally onto the floor with Coulomb friction.
   - **Dynamic Pin Release (`dynamic_pins.py`) & Anchor-Relative Damping (`relative_damping.py`)**: Supports scheduled per-cloth pin release (`pin_release_frame`) and Tikhonov-stabilized anchor-relative soft-tissue damping without air-drag lag on moving characters.
 - **Sparse Target Transport & Production Diagnostics (`nedo_hybrid/sparse_transport.py`, `stability.py`, `baseline.py`)**:
@@ -292,7 +292,7 @@ nedo-character-physics/
 ├── scripts/
 │   ├── build_release.py                 # Self-contained single-zip extension packager
 │   ├── double_ring_demo.py              # Reproducible 3-case double-ring back-coupling GPU benchmark & checker
-│   ├── render_double_ring.py            # Comparison & detail-strip renderer for Demo C
+│   ├── render_double_ring.py            # Comparison & detail-strip renderer for Demo B
 │   ├── build_torso_interaction_demo.py  # Static CC0 plaster torso strap-cinch & 0-pin scarf-drop builder
 │   ├── render_torso_demos.py            # Quantitative audit & studio showcase renderer for torso demos
 │   ├── build_cc0_showcase.py            # Full-body CC0 realistic female + open-back rib-knit sweater builder
@@ -307,7 +307,6 @@ nedo-character-physics/
 │       ├── ui_panel_zh.png            # Blender N-Panel walkthrough screenshot (Simplified Chinese)
 │       ├── showcase_pipeline.png      # Real Colab GPU 4-panel tight-cage & ribbon-pinch showcase (CC0 torso)
 │       ├── demo_strap_squeeze.gif     # Dual-view pure Cloth->Soft->Cloth narrow burgundy ribbon deep pinch & rebound
-│       ├── demo_cloth_drop.gif        # Dual-view (3/4 + side profile) 6.0 kPa 0-pin silk scarf drop
 │       ├── demo_double_ring.gif       # Colab T4 3-case double-ring staggered unfasten (2.5 kPa, 14.41 mm pinch, +1.192 mm back-coupling)
 │       ├── showcase_motion.gif        # Synced showcase motion alias of demo_strap_squeeze.gif
 │       └── stiffness_comparison.png   # Real Colab A100 GPU Rigid 0.0 vs Soft 7.5 kPa vs Firm 22.0 kPa
