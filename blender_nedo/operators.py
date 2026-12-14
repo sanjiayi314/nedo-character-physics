@@ -37,7 +37,11 @@ from .gpudock_client import (
 )
 from .importer import clear_nedo_caches, import_job_result
 from .properties import _clamp_kpa, resolve_sync_dir
-from .proxy_collider import create_watertight_proxy, ensure_object_mode
+from .proxy_collider import (
+    create_watertight_proxy,
+    ensure_object_mode,
+    sync_rigid_cores_to_body_and_proxy,
+)
 from .soft_cage_builder import (
     auto_build_soft_cages,
     build_soft_region_from_vertices,
@@ -137,7 +141,7 @@ def _try_spawn_detached_release(
     gpudock_py: str,
     bridge_py: str,
 ) -> bool:
-    """Spawn detached `--release-runtime` if `outbox/runtime.json` still holds an active GPU."""
+    """Spawn detached `--release-runtime` for an active GPU eligible for automatic cleanup."""
     if outbox_job_dir is None:
         return False
     runtime_name = read_unreleased_runtime(outbox_job_dir)
@@ -806,6 +810,20 @@ class NEDO_OT_cloth_remove(bpy.types.Operator):
         if 0 <= idx < len(settings.cloth_items):
             settings.cloth_items.remove(idx)
             settings.cloth_active_index = max(0, min(idx, len(settings.cloth_items) - 1))
+            stitches = settings.cross_stitch_items
+            active_stitch = settings.cross_stitch_active_index
+            for stitch_idx in reversed(range(len(stitches))):
+                stitch = stitches[stitch_idx]
+                if idx in (stitch.cloth_a_index, stitch.cloth_b_index):
+                    stitches.remove(stitch_idx)
+                    if stitch_idx < active_stitch:
+                        active_stitch -= 1
+                    continue
+                if stitch.cloth_a_index > idx:
+                    stitch.cloth_a_index -= 1
+                if stitch.cloth_b_index > idx:
+                    stitch.cloth_b_index -= 1
+            settings.cross_stitch_active_index = max(0, min(active_stitch, len(stitches) - 1))
             removed = True
         _store_report_json(
             settings,
@@ -872,6 +890,101 @@ class NEDO_OT_soft_remove(bpy.types.Operator):
                 "active_index": int(settings.soft_active_index),
             },
         )
+        return {"FINISHED"}
+
+
+class NEDO_OT_cross_stitch_add(bpy.types.Operator):
+    bl_idname = "nedo.cross_stitch_add"
+    bl_label = "Add Cross-Cloth Stitch"
+    bl_description = "Add a stitch line joining a vertex group on one garment to a vertex group on another"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        n_cloth = len(settings.cloth_items)
+        item = settings.cross_stitch_items.add()
+        if n_cloth >= 2:
+            active = max(0, min(int(settings.cloth_active_index), n_cloth - 1))
+            item.cloth_a_index = active
+            item.cloth_b_index = (active + 1) % n_cloth
+        settings.cross_stitch_active_index = len(settings.cross_stitch_items) - 1
+        _store_report_json(
+            settings,
+            {
+                "op": self.bl_idname,
+                "ok": True,
+                "count": len(settings.cross_stitch_items),
+                "active_index": int(settings.cross_stitch_active_index),
+                "cloth_a_index": int(item.cloth_a_index),
+                "cloth_b_index": int(item.cloth_b_index),
+                "cloth_count": n_cloth,
+            },
+        )
+        if n_cloth < 2:
+            self.report({"WARNING"}, "Cross-cloth stitches need at least two garments in Cloth Garments.")
+        return {"FINISHED"}
+
+
+class NEDO_OT_cross_stitch_remove(bpy.types.Operator):
+    bl_idname = "nedo.cross_stitch_remove"
+    bl_label = "Remove Cross-Cloth Stitch"
+    bl_description = "Remove the selected cross-cloth stitch"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        idx = settings.cross_stitch_active_index
+        removed = False
+        if 0 <= idx < len(settings.cross_stitch_items):
+            settings.cross_stitch_items.remove(idx)
+            settings.cross_stitch_active_index = max(0, min(idx, len(settings.cross_stitch_items) - 1))
+            removed = True
+        _store_report_json(
+            settings,
+            {
+                "op": self.bl_idname,
+                "ok": True,
+                "removed": removed,
+                "count": len(settings.cross_stitch_items),
+                "active_index": int(settings.cross_stitch_active_index),
+            },
+        )
+        return {"FINISHED"}
+
+
+class NEDO_OT_sync_rigid_cores(bpy.types.Operator):
+    bl_idname = "nedo.sync_rigid_cores"
+    bl_label = "Sync Rigid Cores"
+    bl_description = (
+        "Lock each soft cage's rigid core to one bone on both the render body and the proxy collider "
+        "so triangle/rigid pins do not drift relative to the visible skin"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        body = settings.body_object
+        proxy = settings.proxy_collider
+        if body is None or proxy is None:
+            msg = "Assign a Body Mesh and generate the Proxy Collider first."
+            _store_report_json(settings, {"op": self.bl_idname, "ok": False, "error": msg})
+            self.report({"ERROR"}, msg)
+            return {"CANCELLED"}
+        if len(settings.soft_items) == 0:
+            msg = "No soft-body regions to sync."
+            _store_report_json(settings, {"op": self.bl_idname, "ok": False, "error": msg})
+            self.report({"ERROR"}, msg)
+            return {"CANCELLED"}
+        try:
+            ensure_object_mode(context, [body, proxy])
+            report = sync_rigid_cores_to_body_and_proxy(body, proxy, settings.soft_items)
+        except Exception as exc:
+            _store_report_json(settings, {"op": self.bl_idname, "ok": False, "error": str(exc)})
+            self.report({"ERROR"}, f"Sync rigid cores failed: {exc}")
+            return {"CANCELLED"}
+        synced = len(report.get("items", []) or [])
+        _store_report_json(settings, {"op": self.bl_idname, "ok": True, **report})
+        self.report({"INFO"}, f"Synced rigid cores for {synced} soft region(s).")
         return {"FINISHED"}
 
 
@@ -1623,13 +1736,14 @@ class NEDO_OT_preflight_check(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
-        ok, errors, warnings = run_preflight_checks(context, settings)
+        ok, errors, warnings = run_preflight_checks(context, settings, deep=bool(settings.deep_preflight))
         settings.last_preflight_ok = ok
         _store_report_json(
             settings,
             {
                 "op": self.bl_idname,
                 "ok": bool(ok),
+                "deep": bool(settings.deep_preflight),
                 "errors": list(errors),
                 "warnings": list(warnings),
             },
@@ -1726,7 +1840,9 @@ class NEDO_OT_submit_solve(bpy.types.Operator):
             ],
         )
 
-        ok, errors, warnings = run_preflight_checks(context, settings)
+        ok, errors, warnings = run_preflight_checks(
+            context, settings, deep=bool(getattr(settings, "deep_preflight", False))
+        )
         settings.last_preflight_ok = ok
         for w in warnings:
             self.report({"WARNING"}, w)
@@ -1770,6 +1886,10 @@ class NEDO_OT_submit_solve(bpy.types.Operator):
                     inbox_job_dir,
                     outbox_job_dir,
                     mock_bridge=bool(self.mock_bridge),
+                    draft_mode=bool(settings.draft_mode),
+                    keep_runtime=bool(settings.keep_remote_runtime),
+                    reuse_runtime=str(settings.reuse_remote_runtime or ""),
+                    max_reconnects=int(settings.max_reconnects),
                 )
                 bridge_log_str = str(log_path)
             except Exception as exc:
@@ -2100,6 +2220,8 @@ _CLASSES = (
     NEDO_OT_cloth_remove,
     NEDO_OT_soft_add,
     NEDO_OT_soft_remove,
+    NEDO_OT_cross_stitch_add,
+    NEDO_OT_cross_stitch_remove,
     NEDO_OT_sync_scene_frames,
     NEDO_OT_check_local_env,
     NEDO_OT_toggle_helpers,
@@ -2111,6 +2233,7 @@ _CLASSES = (
     NEDO_OT_build_soft_from_selection,
     NEDO_OT_generate_proxy,
     NEDO_OT_auto_build_soft_cages,
+    NEDO_OT_sync_rigid_cores,
     NEDO_OT_clear_cloth_penetration,
     NEDO_OT_repair_cloth_manifold,
     NEDO_OT_preflight_check,

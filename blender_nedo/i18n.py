@@ -53,6 +53,7 @@ _ENUMS_ZH: dict[str, tuple[tuple[str, str, str], ...]] = {
     "recess_mode": (
         ("MONOTONIC_REMESH", "无折叠单调重网格 (推荐)", "单调平整软体基底并二次重网格，彻底杜绝胸下/臀下折面穿模"),
         ("RADIAL_NORMAL", "旧版法线内缩", "沿表面法线直接向内收缩（仅适合极浅内缩）"),
+        ("FOOTPRINT_REMESH", "软体足迹内缩 (v0.6)", "与单调内缩相同，但严格只在真实软体区域内下沉，其余身体保持原样"),
     ),
     "auto_cage_region": (
         ("BUST_AUTO", "胸部（自动识别/无骨几何兜底）", "自动识别 UE4/Rigify/MMD/KKBP/VRoid 左右胸部；无胸骨时自动几何识别"),
@@ -100,6 +101,19 @@ _ENUMS_ZH: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("OFF", "关闭", "沿用原附着目标"),
         ("AUDIT", "仅检查", "记录附着冲突，沿用原目标"),
         ("CORRECT", "限幅修正", "按邻近表面修正小冲突，无法安全修正时停止"),
+        ("RIGID_KABSCH", "刚体拟合 (Kabsch)", "把附着点作为一个刚体拟合到移动代理碰撞体上（适合刚性内核）"),
+    ),
+    "pin_attachment_mode": (
+        ("AUTO", "自动 (推荐)", "跟随全局固定模式"),
+        ("TRIANGLE", "三角面附着", "每个固定顶点跟随代理碰撞体上最近的三角面"),
+        ("RIGID_KABSCH", "刚体拟合 (Kabsch)", "整组固定顶点作为一个刚体跟随代理碰撞体，不随蒙皮抖动"),
+    ),
+    "pin_axes": (
+        ("XYZ", "全部轴 (XYZ)", "固定顶点在三个世界轴上都被约束"),
+        ("Z", "仅垂直 (Z 导轨)", "仅约束竖直方向，布料可沿水平面自由滑动（垂直导轨）"),
+        ("XY", "仅水平 (XY 平面)", "仅约束水平面，布料可沿竖直方向自由滑动"),
+        ("X", "仅 X 轴", "仅约束世界 X 轴"),
+        ("Y", "仅 Y 轴", "仅约束世界 Y 轴"),
     ),
 }
 
@@ -117,6 +131,7 @@ _ENUMS_EN: dict[str, tuple[tuple[str, str, str], ...]] = {
     "recess_mode": (
         ("MONOTONIC_REMESH", "Fold-Free Monotonic (Rec.)", "Monotonically flatten recess pocket + 2nd voxel remesh (0 overhang creases)"),
         ("RADIAL_NORMAL", "Legacy Radial Normal", "Direct inward normal displacement (shallow recess only)"),
+        ("FOOTPRINT_REMESH", "Soft Footprint (v0.6)", "Same monotonic recess, but only sinks inside the real soft-region footprint; the rest of the body is untouched"),
     ),
     "auto_cage_region": (
         ("BUST_AUTO", "Bust (Auto + Boneless Fallback)", "Auto-detect bust vertex groups (UE4/Rigify/MMD/KKBP/VRoid) or geometric chest domes"),
@@ -164,6 +179,19 @@ _ENUMS_EN: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("OFF", "Off", "Use original attachment targets"),
         ("AUDIT", "Audit only", "Report conflicts and keep original targets"),
         ("CORRECT", "Limited correction", "Correct small conflicts and stop on unsafe corrections"),
+        ("RIGID_KABSCH", "Rigid fit (Kabsch)", "Fit pinned vertices to the moving proxy as one rigid body (for rigid cores)"),
+    ),
+    "pin_attachment_mode": (
+        ("AUTO", "Auto (Recommended)", "Follow Global Pin Mode"),
+        ("TRIANGLE", "Triangle", "Each pinned vertex follows its nearest triangle on the proxy collider"),
+        ("RIGID_KABSCH", "Rigid fit (Kabsch)", "The whole pinned set follows the proxy collider as one rigid body, without skin jitter"),
+    ),
+    "pin_axes": (
+        ("XYZ", "All axes (XYZ)", "Pinned vertices are constrained on all three world axes"),
+        ("Z", "Vertical only (Z rail)", "Constrain height only; cloth can slide horizontally (vertical guide rail)"),
+        ("XY", "Horizontal only (XY plane)", "Constrain the horizontal plane only; cloth can move vertically"),
+        ("X", "X only", "Constrain world X only"),
+        ("Y", "Y only", "Constrain world Y only"),
     ),
 }
 
@@ -326,6 +354,32 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "pref_wait": ("最长排队等待 (分)", "Max Wait (min)"),
     "pref_total_timeout": ("最长解算超时 (分)", "Solve Timeout (min)"),
     "pref_default_sync": ("默认同步目录", "Default Sync Dir"),
+
+    # v0.6.0: soft cages / cloth pins
+    "soft_gravity_scale": ("静置重力比例 (0=无下垂)", "Gravity Scale (0 = no sag)"),
+    "soft_pin_attachment": ("固定附着方式", "Pin Attachment"),
+    "cloth_pin_stiffness": ("固定刚度 (0=硬固定)", "Pin Stiffness (0 = hard)"),
+    "cloth_pin_axes": ("固定约束轴", "Pin Axes"),
+    "btn_sync_rigid_cores": ("同步刚性内核到身体与代理", "Sync Rigid Cores (Body + Proxy)"),
+
+    # v0.6.0: solver
+    "draft_mode": ("快速预览模式 (3-4 分钟)", "Draft Preview (fast)"),
+    "deep_preflight": ("深度本地体检 (5 项检查)", "Deep Local Pre-Flight (5 gates)"),
+    "cross_stitch_label": ("跨布料缝合", "Cross-Cloth Stitches"),
+    "cross_stitch_hint": ("先在「服装布料」中添加至少两件布料", "Add at least two garments in Cloth Garments first"),
+    "cross_stitch_cloth_a": ("布料 A 序号", "Cloth A #"),
+    "cross_stitch_cloth_b": ("布料 B 序号", "Cloth B #"),
+    "cross_stitch_vg_a": ("布料 A 顶点组", "Cloth A VG"),
+    "cross_stitch_vg_b": ("布料 B 顶点组", "Cloth B VG"),
+    "cross_stitch_break": ("断开帧 (-1 保持闭合)", "Break Frame (-1 = keep)"),
+    "cross_stitch_stiffness": ("缝合刚度", "Stitch Stiffness"),
+    "use_post_release_friction": ("释放后切换摩擦", "Staged Post-Release Friction"),
+    "post_release_friction": ("释放后摩擦系数", "Post-Release Friction"),
+    "post_release_frame": ("切换帧 (-1 自动)", "Switch Frame (-1 = auto)"),
+    "colab_resilience_label": ("Colab 连接与复用", "Colab Resilience & Reuse"),
+    "max_reconnects": ("断线重连次数", "WebSocket Reconnects"),
+    "keep_remote_runtime": ("解算后保持 Colab 运行时", "Keep Colab Runtime Warm"),
+    "reuse_remote_runtime": ("复用运行时名称", "Reuse Runtime Name"),
 }
 
 

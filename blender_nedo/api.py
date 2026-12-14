@@ -14,6 +14,8 @@ Quickstart:
 from __future__ import annotations
 
 import json
+import math
+from pathlib import Path
 from typing import Iterable, Sequence
 
 import bpy
@@ -21,7 +23,7 @@ import numpy as np
 from mathutils import Vector
 
 from .bake_exporter import export_baked_cache as _export_baked_cache_impl
-from .exporter import run_preflight_checks
+from .exporter import _extract_vgroup_weights, run_preflight_checks
 from .properties import _clamp_kpa
 from .proxy_collider import (
     create_watertight_proxy,
@@ -29,6 +31,7 @@ from .proxy_collider import (
     ensure_object_mode,
     inspect_mesh_manifold,
     restore_modifiers,
+    sync_rigid_cores_to_body_and_proxy,
 )
 from .soft_cage_builder import (
     auto_build_soft_cages,
@@ -53,6 +56,55 @@ def _store_last_report(settings, payload: dict[str, object]) -> dict[str, object
         except Exception:
             pass
     return payload
+
+
+_PIN_ATTACHMENT_MODES = ("AUTO", "TRIANGLE", "RIGID_KABSCH")
+_PIN_AXES_CHOICES = ("XYZ", "Z", "XY", "X", "Y")
+
+
+def _json_safe(value):
+    """Recursively convert numpy / pathlib values into plain JSON-serialisable Python objects."""
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return _json_safe(value.tolist())
+    if isinstance(value, np.generic):
+        return _json_safe(value.item())
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def _validated_gravity_scale(value: float) -> float:
+    out = float(value)
+    if not (math.isfinite(out) and 0.0 <= out <= 1.0):
+        raise ValueError(f"gravity_scale must be finite and in [0, 1], got {value!r}.")
+    return out
+
+
+def _validated_pin_attachment_mode(value: str) -> str:
+    out = str(value).strip().upper()
+    if out not in _PIN_ATTACHMENT_MODES:
+        raise ValueError(f"pin_attachment_mode must be one of {_PIN_ATTACHMENT_MODES}, got {value!r}.")
+    return out
+
+
+def _validated_pin_stiffness(value: float) -> float:
+    out = float(value)
+    if not (math.isfinite(out) and out >= 0.0):
+        raise ValueError(f"pin_stiffness must be finite and >= 0, got {value!r}.")
+    return out
+
+
+def _validated_pin_axes(value: str) -> str:
+    out = str(value).strip().upper()
+    if out not in _PIN_AXES_CHOICES:
+        raise ValueError(f"pin_axes must be one of {_PIN_AXES_CHOICES}, got {value!r}.")
+    return out
 
 
 def _world_z_span(obj: bpy.types.Object) -> tuple[float, float, float]:
@@ -396,12 +448,20 @@ def build_soft_region(
     region_name: str = "Custom",
     auto_split_lr: bool = True,
     young_kpa: float | None = None,
+    gravity_scale: float | None = None,
+    pin_attachment_mode: str | None = None,
     context: bpy.types.Context | None = None,
 ) -> dict[str, object]:
-    """Build soft-body cage(s) + cumulative recessed proxy via auto-detect, VGs, indices, or 3D bounds."""
+    """Build soft-body cage(s) + cumulative recessed proxy via auto-detect, VGs, indices, or 3D bounds.
+
+    ``gravity_scale`` (0.0-1.0, ``0.0`` = zero rest sag) and ``pin_attachment_mode``
+    (``AUTO`` / ``TRIANGLE`` / ``RIGID_KABSCH``) are applied to every soft item built by this call.
+    """
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        gravity_v = _validated_gravity_scale(gravity_scale) if gravity_scale is not None else None
+        attach_v = _validated_pin_attachment_mode(pin_attachment_mode) if pin_attachment_mode is not None else None
         body_obj = settings.body_object
         if body_obj is None or body_obj.type != "MESH":
             raise ValueError("Assign settings.body_object first.")
@@ -460,14 +520,25 @@ def build_soft_region(
                 settings.auto_cage_vgroup_l = prev_l
                 settings.auto_cage_vgroup_r = prev_r
 
-        if clamped_kpa is not None:
-            built_names = {
-                str(c.get("name", "")) for c in (res.get("cages") or []) if isinstance(c, dict)
-            }
+        if clamped_kpa is not None or gravity_v is not None or attach_v is not None:
+            built_names = {str(c.get("name", "")) for c in (res.get("cages") or []) if isinstance(c, dict)}
             for s_item in settings.soft_items:
-                if s_item.cage_obj is not None and s_item.cage_obj.name in built_names:
+                if not built_names or s_item.cage_obj is None or s_item.cage_obj.name not in built_names:
+                    continue
+                if clamped_kpa is not None:
                     s_item.young_modulus_kpa = clamped_kpa
                     s_item.young_modulus = clamped_kpa * 1000.0
+                if gravity_v is not None:
+                    s_item.gravity_scale = gravity_v
+                if attach_v is not None:
+                    s_item.pin_attachment_mode = attach_v
+
+        if gravity_v is not None or attach_v is not None:
+            res = {
+                **res,
+                "gravity_scale": gravity_v,
+                "pin_attachment_mode": attach_v,
+            }
 
         return _store_last_report(settings, {"op": "api.build_soft_region", "ok": True, **res})
     except Exception as exc:
@@ -493,6 +564,8 @@ def add_cloth(
     *,
     pin_vgroup: str | None = None,
     pin_release_frame: int = -1,
+    pin_stiffness: float | None = None,
+    pin_axes: str | None = None,
     context: bpy.types.Context | None = None,
 ) -> dict[str, object]:
     """Register one cloth mesh (appending to ``settings.cloth_items``).
@@ -500,6 +573,8 @@ def add_cloth(
     ``pin_vgroup`` defaults to ``"Pin"`` when such a vertex group exists. ``pin_release_frame``
     is a 1-based Blender frame (``-1`` = never release): the garment's Pin vertices follow the
     animation up to ``pin_release_frame - 1`` and are free from ``pin_release_frame`` on.
+    ``pin_stiffness`` (``0`` = hard pin, ``> 0`` = compliant spring) and ``pin_axes``
+    (``XYZ`` / ``Z`` / ``XY`` / ``X`` / ``Y``) configure compliant pins; ``None`` keeps the defaults.
     """
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
@@ -507,6 +582,8 @@ def add_cloth(
         c_obj = bpy.data.objects.get(str(cloth_name))
         if c_obj is None or c_obj.type != "MESH":
             raise ValueError(f"Cloth mesh '{cloth_name}' not found.")
+        stiffness_v = _validated_pin_stiffness(pin_stiffness) if pin_stiffness is not None else None
+        axes_v = _validated_pin_axes(pin_axes) if pin_axes is not None else None
         slot = settings.cloth_items.add()
         slot.obj = c_obj
         if pin_vgroup is not None:
@@ -514,6 +591,10 @@ def add_cloth(
         elif "Pin" in c_obj.vertex_groups:
             slot.pin_vgroup = "Pin"
         slot.pin_release_frame = _normalize_pin_release_frame(pin_release_frame)
+        if stiffness_v is not None:
+            slot.pin_stiffness = stiffness_v
+        if axes_v is not None:
+            slot.pin_axes = axes_v
         settings.cloth_active_index = len(settings.cloth_items) - 1
         return _store_last_report(
             settings,
@@ -524,6 +605,8 @@ def add_cloth(
                 "index": len(settings.cloth_items) - 1,
                 "pin_vgroup": str(slot.pin_vgroup),
                 "pin_release_frame": int(slot.pin_release_frame),
+                "pin_stiffness": float(slot.pin_stiffness),
+                "pin_axes": str(slot.pin_axes),
             },
         )
     except Exception as exc:
@@ -536,12 +619,16 @@ def configure_cloth(
     *,
     pin_vgroup: str | None = None,
     pin_release_frame: int | None = None,
+    pin_stiffness: float | None = None,
+    pin_axes: str | None = None,
     context: bpy.types.Context | None = None,
 ) -> dict[str, object]:
     """Update an already-registered cloth item (only the arguments that are not ``None``)."""
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        stiffness_v = _validated_pin_stiffness(pin_stiffness) if pin_stiffness is not None else None
+        axes_v = _validated_pin_axes(pin_axes) if pin_axes is not None else None
         slot = next(
             (it for it in settings.cloth_items if it.obj is not None and it.obj.name == str(cloth_name)),
             None,
@@ -552,6 +639,10 @@ def configure_cloth(
             slot.pin_vgroup = str(pin_vgroup)
         if pin_release_frame is not None:
             slot.pin_release_frame = _normalize_pin_release_frame(pin_release_frame)
+        if stiffness_v is not None:
+            slot.pin_stiffness = stiffness_v
+        if axes_v is not None:
+            slot.pin_axes = axes_v
         return _store_last_report(
             settings,
             {
@@ -560,10 +651,168 @@ def configure_cloth(
                 "cloth": str(cloth_name),
                 "pin_vgroup": str(slot.pin_vgroup),
                 "pin_release_frame": int(slot.pin_release_frame),
+                "pin_stiffness": float(slot.pin_stiffness),
+                "pin_axes": str(slot.pin_axes),
             },
         )
     except Exception as exc:
         _store_last_report(settings, {"op": "api.configure_cloth", "ok": False, "error": str(exc)})
+        raise
+
+
+def _find_cloth_index(settings, cloth: str | int | bpy.types.Object) -> int:
+    """Resolve a cloth item index from an index, an object name or an object."""
+    if isinstance(cloth, (int, np.integer)) and not isinstance(cloth, bool):
+        idx = int(cloth)
+        if not 0 <= idx < len(settings.cloth_items):
+            raise ValueError(f"Cloth index {idx} is out of range (0..{len(settings.cloth_items) - 1}).")
+        return idx
+    name = cloth if isinstance(cloth, str) else getattr(cloth, "name", None)
+    for idx, item in enumerate(settings.cloth_items):
+        if item.obj is not None and item.obj.name == name:
+            return idx
+    raise ValueError(f"Cloth '{name}' is not registered; call add_cloth first.")
+
+
+def add_cross_stitch(
+    cloth_a: str | int | bpy.types.Object,
+    cloth_b: str | int | bpy.types.Object,
+    vgroup_a: str,
+    vgroup_b: str,
+    *,
+    break_frame: int = -1,
+    stiffness: float = 2000.0,
+    context: bpy.types.Context | None = None,
+) -> dict[str, object]:
+    """Stitch ``vgroup_a`` on one registered cloth to ``vgroup_b`` on another.
+
+    ``cloth_a`` / ``cloth_b`` may be registered cloth object names, objects or indices into
+    ``settings.cloth_items``. ``break_frame`` is a 1-based Blender frame (``-1`` keeps the stitch closed).
+    Each vertex group must have the same nonzero count of positive-weight vertices.
+    """
+    ctx = _resolve_context(context)
+    settings = ctx.scene.nedo_settings
+    try:
+        a = _find_cloth_index(settings, cloth_a)
+        b = _find_cloth_index(settings, cloth_b)
+        if a == b:
+            raise ValueError("Cross-stitch needs two different cloths (use per-cloth seam groups for one cloth).")
+        counts = []
+        for idx, vg in ((a, str(vgroup_a)), (b, str(vgroup_b))):
+            obj = settings.cloth_items[idx].obj
+            if obj is None or obj.type != "MESH" or vg not in obj.vertex_groups:
+                name = obj.name if obj is not None else f"#{idx}"
+                raise ValueError(f"Vertex group '{vg}' does not exist on cloth '{name}'.")
+            count = np.count_nonzero(_extract_vgroup_weights(obj, vg) > 0.0)
+            if count == 0:
+                raise ValueError(f"Vertex group '{vg}' on cloth '{obj.name}' is empty (0 positive-weight vertices).")
+            counts.append(count)
+        if counts[0] != counts[1]:
+            raise ValueError(f"Cross-stitch vertex groups need equal positive-weight vertex counts (got {counts[0]} and {counts[1]}).")
+        stiffness_v = float(stiffness)
+        if not (math.isfinite(stiffness_v) and stiffness_v >= 1.0):
+            raise ValueError(f"stiffness must be finite and >= 1, got {stiffness!r}.")
+        brk = int(break_frame)
+        item = settings.cross_stitch_items.add()
+        item.cloth_a_index = a
+        item.cloth_b_index = b
+        item.vgroup_a = str(vgroup_a)
+        item.vgroup_b = str(vgroup_b)
+        item.break_frame = brk if brk >= 1 else -1
+        item.stiffness = stiffness_v
+        settings.cross_stitch_active_index = len(settings.cross_stitch_items) - 1
+        return _store_last_report(
+            settings,
+            {
+                "op": "api.add_cross_stitch",
+                "ok": True,
+                "index": len(settings.cross_stitch_items) - 1,
+                "cloth_a": settings.cloth_items[a].obj.name,
+                "cloth_b": settings.cloth_items[b].obj.name,
+                "cloth_a_index": a,
+                "cloth_b_index": b,
+                "vgroup_a": item.vgroup_a,
+                "vgroup_b": item.vgroup_b,
+                "break_frame": int(item.break_frame),
+                "stiffness": float(item.stiffness),
+            },
+        )
+    except Exception as exc:
+        _store_last_report(settings, {"op": "api.add_cross_stitch", "ok": False, "error": str(exc)})
+        raise
+
+
+def sync_rigid_cores(
+    *,
+    margin_m: float = 0.018,
+    smooth_iters: int = 5,
+    context: bpy.types.Context | None = None,
+) -> dict[str, object]:
+    """Lock every soft cage's rigid core to one bone on both the body and the proxy collider."""
+    ctx = _resolve_context(context)
+    settings = ctx.scene.nedo_settings
+    try:
+        body_obj = settings.body_object
+        proxy_obj = settings.proxy_collider
+        if body_obj is None or proxy_obj is None:
+            raise ValueError("Assign settings.body_object and build the proxy collider first.")
+        ensure_object_mode(ctx, [body_obj, proxy_obj])
+        res = sync_rigid_cores_to_body_and_proxy(
+            body_obj,
+            proxy_obj,
+            settings.soft_items,
+            margin_m=float(margin_m),
+            smooth_iters=int(smooth_iters),
+        )
+        return _store_last_report(settings, {"op": "api.sync_rigid_cores", "ok": True, **_json_safe(res)})
+    except Exception as exc:
+        _store_last_report(settings, {"op": "api.sync_rigid_cores", "ok": False, "error": str(exc)})
+        raise
+
+
+def sync_thin_garment(
+    garment_obj: str | bpy.types.Object,
+    out_pc2_path: str | Path,
+    *,
+    z_min: float | None = None,
+    z_fade: float = 0.07,
+    k: int = 8,
+    side_split: bool = True,
+    context: bpy.types.Context | None = None,
+) -> dict[str, object]:
+    """Bake a thin garment that follows the body's imported soft cache and attach it as ``NeDO_*`` MESH_CACHE.
+
+    Delegates to :func:`blender_nedo.garment_transfer.attach_thin_follower_pc2` using
+    ``settings.body_object`` as the soft-body carrier.
+    """
+    from .garment_transfer import attach_thin_follower_pc2
+
+    ctx = _resolve_context(context)
+    settings = ctx.scene.nedo_settings
+    try:
+        body_obj = settings.body_object
+        if body_obj is None or body_obj.type != "MESH":
+            raise ValueError("Assign settings.body_object first.")
+        g_obj = garment_obj if not isinstance(garment_obj, str) else bpy.data.objects.get(garment_obj)
+        if g_obj is None or g_obj.type != "MESH":
+            raise ValueError(f"Garment mesh '{garment_obj if isinstance(garment_obj, str) else None}' not found.")
+        info = attach_thin_follower_pc2(
+            ctx.scene,
+            body_obj,
+            g_obj,
+            out_pc2_path,
+            context=ctx,
+            z_min=z_min,
+            z_fade=z_fade,
+            k=k,
+            side_split=side_split,
+        )
+        return _store_last_report(
+            settings,
+            {"op": "api.sync_thin_garment", "ok": True, "garment": g_obj.name, **_json_safe(info)},
+        )
+    except Exception as exc:
+        _store_last_report(settings, {"op": "api.sync_thin_garment", "ok": False, "error": str(exc)})
         raise
 
 
@@ -645,6 +894,8 @@ def setup_character(
         cloth_objs: list[bpy.types.Object] = []
         if cloth_names is not None:
             settings.cloth_items.clear()
+            settings.cross_stitch_items.clear()
+            settings.cross_stitch_active_index = 0
             for cname in cloth_names:
                 c_obj = bpy.data.objects.get(str(cname))
                 if c_obj is None or c_obj.type != "MESH":
@@ -679,7 +930,9 @@ def setup_character(
                 )
 
         # 6. Pre-flight check
-        ok, errors, warnings = run_preflight_checks(ctx, settings)
+        ok, errors, warnings = run_preflight_checks(
+            ctx, settings, deep=bool(getattr(settings, "deep_preflight", False))
+        )
         settings.last_preflight_ok = bool(ok)
         settings.last_preflight_summary = (
             f"OK ({len(warnings)} warning(s))" if ok else f"FAILED ({len(errors)} error(s))"

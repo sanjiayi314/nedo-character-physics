@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -18,6 +19,7 @@ import bpy
 import numpy as np
 
 from .cloth_controls import export_cloth_controls, export_solver_controls
+from .deep_preflight import gravity_sag_warning
 from .proxy_collider import (
     TOPOLOGY_CHANGING_MODIFIER_TYPES,
     disable_export_modifiers,
@@ -77,6 +79,161 @@ def pin_release_frame_to_job(pin_release_frame: int | None, frame_start: int) ->
     if value <= 0:
         return None
     return max(0, value - int(frame_start))
+
+
+# ---------------------------------------------------------------------------
+# v0.6.0 config fields (read with getattr so they work before the PropertyGroup fields exist)
+# ---------------------------------------------------------------------------
+
+VALID_PIN_MODES = ("off", "audit", "correct", "rigid_kabsch")
+_VALID_PIN_AXES_CHARS = frozenset("XYZ")
+_DEFAULT_CROSS_STITCH_STIFFNESS = 2000.0
+
+
+def normalize_pin_mode(raw: object) -> str:
+    """Lower-case a Blender ``pin_mode`` enum value; only the four solver modes are accepted."""
+    mode = str(raw if raw is not None else "OFF").strip().lower()
+    if mode not in VALID_PIN_MODES:
+        raise ValueError(f"Unsupported pin_mode {raw!r}; expected one of {VALID_PIN_MODES}.")
+    return mode
+
+
+def normalize_pin_axes(raw: object) -> str:
+    """Validate a cloth ``pin_axes`` string (Blender axis convention, e.g. ``"XYZ"``, ``"Z"``, ``"XY"``)."""
+    axes = str(raw if raw is not None else "XYZ").strip().upper() or "XYZ"
+    if not set(axes) <= _VALID_PIN_AXES_CHARS or len(set(axes)) != len(axes):
+        raise ValueError(f"pin_axes must be a non-repeating combination of X, Y, Z, got {raw!r}.")
+    return axes
+
+
+def _finite_float(
+    value: object,
+    name: str,
+    *,
+    minimum: float | None = None,
+    maximum: float | None = None,
+    positive: bool = False,
+) -> float:
+    out = float(value)  # type: ignore[arg-type]
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be finite, got {value!r}.")
+    if positive and out <= 0.0:
+        raise ValueError(f"{name} must be > 0, got {value!r}.")
+    if minimum is not None and out < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value!r}.")
+    if maximum is not None and out > maximum:
+        raise ValueError(f"{name} must be <= {maximum}, got {value!r}.")
+    return out
+
+
+def _post_release_friction_enabled(settings) -> bool:
+    """False only when the scene's ``use_post_release_friction`` toggle exists and is off.
+
+    Lightweight settings objects without that attribute (scripts, unit tests) keep honouring a bare
+    ``post_release_friction`` value.
+    """
+    return bool(getattr(settings, "use_post_release_friction", True))
+
+
+def export_v060_solver_fields(settings, frame_start: int) -> dict[str, object]:
+    """``solver`` additions: draft_mode, post_release_friction/frame (0-based) and normalised pin_mode."""
+    enabled = _post_release_friction_enabled(settings)
+    friction = getattr(settings, "post_release_friction", None) if enabled else None
+    if friction is not None:
+        friction = _finite_float(friction, "post_release_friction", minimum=0.0)
+    return {
+        "pin_mode": normalize_pin_mode(getattr(settings, "pin_mode", "OFF")),
+        "draft_mode": bool(getattr(settings, "draft_mode", False)),
+        "post_release_friction": friction,
+        "post_release_frame": (
+            pin_release_frame_to_job(getattr(settings, "post_release_frame", None), frame_start) if enabled else None
+        ),
+    }
+
+
+def export_v060_soft_fields(item) -> dict[str, object]:
+    """Per-soft additions: ``gravity_scale`` (float, default 1.0) and ``pin_attachment_mode`` (default 'auto')."""
+    mode = str(getattr(item, "pin_attachment_mode", "auto") or "auto").strip().lower()
+    return {
+        "gravity_scale": _finite_float(getattr(item, "gravity_scale", 1.0), "gravity_scale", minimum=0.0, maximum=1.0),
+        "pin_attachment_mode": mode,
+    }
+
+
+def export_v060_cloth_fields(item) -> dict[str, object]:
+    """Per-cloth additions: ``pin_stiffness`` (default 0.0) and ``pin_axes`` (default 'XYZ')."""
+    return {
+        "pin_stiffness": _finite_float(getattr(item, "pin_stiffness", 0.0), "pin_stiffness", minimum=0.0),
+        "pin_axes": normalize_pin_axes(getattr(item, "pin_axes", "XYZ")),
+    }
+
+
+def match_cross_stitch_pairs(
+    rest_a: np.ndarray,
+    rest_b: np.ndarray,
+    ids_a: np.ndarray,
+    ids_b: np.ndarray,
+) -> list[list[int]]:
+    """Pair every vertex of ``ids_a`` (cloth A) with its nearest ``ids_b`` vertex (cloth B) at rest.
+
+    Same rigor as ``cloth_controls._pair_seam``: both sides must be non-empty and equally large, a
+    tie for the nearest vertex is an error and the matching must be one-to-one. Pairs are sorted by
+    the cloth-A vertex id so the export is deterministic. The two cloths are different meshes, so
+    equal vertex ids on both sides are fine.
+    """
+    a = np.asarray(ids_a, dtype=np.int64)
+    b = np.asarray(ids_b, dtype=np.int64)
+    if not len(a) or len(a) != len(b):
+        raise ValueError("Cross-stitch sides must be non-empty vertex groups of the same size.")
+    ra = np.asarray(rest_a, dtype=np.float64)
+    rb = np.asarray(rest_b, dtype=np.float64)
+    a = np.sort(a)
+    pairs: list[tuple[int, int]] = []
+    for start in range(0, len(a), 64):
+        rows = a[start:start + 64]
+        delta = ra[rows][:, None, :] - rb[b][None, :, :]
+        d2 = np.einsum("ijk,ijk->ij", delta, delta)
+        if np.any((d2 == d2.min(axis=1, keepdims=True)).sum(axis=1) > 1):
+            raise ValueError("Ambiguous nearest vertices across cross-stitch. Align the two sides.")
+        pairs.extend(zip(rows.tolist(), b[d2.argmin(axis=1)].tolist()))
+    if len({j for _, j in pairs}) != len(a):
+        raise ValueError("Cross-stitch pairing is not one-to-one. Align matching vertices on both sides.")
+    return [[int(i), int(j)] for i, j in pairs]
+
+
+def export_cross_stitches(settings, cloth_items, arrays: dict[str, np.ndarray], frame_start: int) -> list[dict[str, object]]:
+    """Resolve the scene ``cross_stitch_items`` collection into ``config["cross_stitches"]`` entries."""
+    out: list[dict[str, object]] = []
+    for n, item in enumerate(getattr(settings, "cross_stitch_items", []) or []):
+        a = int(getattr(item, "cloth_a_index"))
+        b = int(getattr(item, "cloth_b_index"))
+        if a == b:
+            raise ValueError(f"Cross-stitch #{n + 1}: cloth_a and cloth_b must be different cloths (use seams for one cloth).")
+        for idx in (a, b):
+            if not 0 <= idx < len(cloth_items):
+                raise ValueError(f"Cross-stitch #{n + 1}: cloth index {idx} is out of range (0..{len(cloth_items) - 1}).")
+        sides = []
+        for idx, vg_attr in ((a, "vgroup_a"), (b, "vgroup_b")):
+            obj = cloth_items[idx].obj
+            vg = str(getattr(item, vg_attr, "") or "")
+            if not vg or vg not in obj.vertex_groups:
+                raise ValueError(f"Cross-stitch #{n + 1}: vertex group {vg!r} does not exist on cloth '{obj.name}'.")
+            sides.append(np.flatnonzero(_extract_vgroup_weights(obj, vg) > 0.0))
+        pairs = match_cross_stitch_pairs(arrays[f"cloth_{a}_rest"], arrays[f"cloth_{b}_rest"], sides[0], sides[1])
+        if not pairs:
+            raise ValueError(f"Cross-stitch #{n + 1} has no vertex pairs.")
+        out.append(
+            {
+                "cloth_a": a,
+                "cloth_b": b,
+                "pairs": pairs,
+                "break_frame": pin_release_frame_to_job(getattr(item, "break_frame", -1), frame_start),
+                "stiffness": _finite_float(
+                    getattr(item, "stiffness", _DEFAULT_CROSS_STITCH_STIFFNESS), "cross-stitch stiffness", positive=True
+                ),
+            }
+        )
+    return out
 
 
 def validate_safe_relpath(name: str) -> str:
@@ -342,10 +499,14 @@ def _inspect_cloth_mesh(mesh: bpy.types.Mesh) -> tuple[int, int, int]:
 def run_preflight_checks(
     context: bpy.types.Context,
     settings,
+    *,
+    deep: bool = False,
 ) -> tuple[bool, list[str], list[str]]:
     """Validate scene configuration before exporting to NeDO.
 
-    Returns (ok, errors, warnings). `ok` is True iff `errors` is empty.
+    Returns (ok, errors, warnings). `ok` is True iff `errors` is empty. The analytic gravity-sag
+    estimate and the v0.6.0 field validation always run. ``deep=True`` also
+    evaluates sampled keyframes and runs the five-gate auditor from ``deep_preflight``.
     """
     errors: list[str] = []
     warnings: list[str] = []
@@ -411,7 +572,8 @@ def run_preflight_checks(
 
     height_obj = body_obj if (body_obj is not None and body_obj.type == "MESH") else proxy_obj
     if height_obj is not None and height_obj.type == "MESH":
-        orig_frame = scene.frame_current
+        orig_frame = int(scene.frame_current)
+        orig_subframe = float(scene.frame_subframe)
         saved_mods = _disable_export_modifiers([height_obj])
         try:
             scene.frame_set(frame_start)
@@ -447,7 +609,7 @@ def run_preflight_checks(
                 eval_obj.to_mesh_clear()
         finally:
             _restore_modifiers(saved_mods)
-            scene.frame_set(orig_frame)
+            scene.frame_set(orig_frame, subframe=orig_subframe)
 
     # 3. MMD SDEF autoexec & shape-key override warnings
     if body_obj is not None and body_obj.type == "MESH":
@@ -575,7 +737,143 @@ def run_preflight_checks(
                         "is empty (0 weighted vertices)."
                     )
 
+    # 6. v0.6.0 checks and gravity-sag estimate
+    _check_v060_settings(settings, errors, warnings)
+    _check_gravity_sag(context, settings.soft_items, frame_start, warnings)
+
+    if deep:
+        if errors:
+            warnings.append("Deep pre-flight skipped: fix the errors above first.")
+        else:
+            orig_frame = int(scene.frame_current)
+            orig_subframe = float(scene.frame_subframe)
+            try:
+                from .deep_preflight import run_deep_preflight_scene
+
+                try:
+                    d_errors, d_warnings, _metrics = run_deep_preflight_scene(
+                        context, settings, include_gravity_warnings=False
+                    )
+                except TypeError as exc:
+                    # Older adapters have no warning toggle. Suppress duplicate Gate 1 messages below.
+                    if exc.__traceback__.tb_next is not None or (
+                        "unexpected keyword argument 'include_gravity_warnings'" not in str(exc)
+                    ):
+                        raise
+                    d_errors, d_warnings, _metrics = run_deep_preflight_scene(context, settings)
+                    d_warnings = [m for m in d_warnings if m not in warnings]
+                errors.extend(f"[deep] {m}" for m in d_errors)
+                warnings.extend(f"[deep] {m}" for m in d_warnings)
+            except Exception as exc:
+                errors.append(f"Deep pre-flight could not run: {type(exc).__name__}: {exc}")
+            finally:
+                if (scene.frame_current, scene.frame_subframe) != (orig_frame, orig_subframe):
+                    scene.frame_set(orig_frame, subframe=orig_subframe)
+
     return len(errors) == 0, errors, warnings
+
+
+def _check_gravity_sag(context, soft_items, frame_start: int, warnings: list[str]) -> None:
+    items = [item for item in soft_items if item.cage_obj is not None and item.cage_obj.type == "MESH"]
+    if not items:
+        return
+    scene = context.scene
+    orig_frame = int(scene.frame_current)
+    orig_subframe = float(scene.frame_subframe)
+    saved = _disable_export_modifiers([item.cage_obj for item in items])
+    try:
+        scene.frame_set(frame_start)
+        depsgraph = context.evaluated_depsgraph_get()
+        for item in items:
+            cage = item.cage_obj
+            try:
+                rest, _inverse, _faces = _eval_object_world_nedo(cage, depsgraph)
+                if not len(rest):
+                    continue
+                depth = float(np.min(np.ptp(rest.astype(np.float64), axis=0)))
+                _sag, msg = gravity_sag_warning(
+                    cage.name, depth, float(item.young_modulus), float(item.density),
+                    float(getattr(item, "gravity_scale", 1.0)),
+                )
+            except (ValueError, TypeError, ReferenceError):
+                continue
+            if msg:
+                warnings.append(msg)
+    finally:
+        _restore_modifiers(saved)
+        scene.frame_set(orig_frame, subframe=orig_subframe)
+
+
+def _check_v060_settings(settings, errors: list[str], warnings: list[str]) -> None:
+    """Validate the v0.6.0 per-item / solver fields without requiring them to exist."""
+    try:
+        normalize_pin_mode(getattr(settings, "pin_mode", "OFF"))
+    except ValueError as exc:
+        errors.append(str(exc))
+    friction = getattr(settings, "post_release_friction", None) if _post_release_friction_enabled(settings) else None
+    if friction is not None and not (math.isfinite(float(friction)) and float(friction) >= 0.0):
+        errors.append("post_release_friction must be a finite value >= 0.")
+    for idx, item in enumerate(settings.soft_items):
+        gs = getattr(item, "gravity_scale", 1.0)
+        if not (math.isfinite(float(gs)) and 0.0 <= float(gs) <= 1.0):
+            errors.append(f"Soft item #{idx + 1} gravity_scale must be finite and in [0, 1], got {gs!r}.")
+    for idx, item in enumerate(settings.cloth_items):
+        try:
+            export_v060_cloth_fields(item)
+        except ValueError as exc:
+            errors.append(f"Cloth item #{idx + 1}: {exc}")
+    cloth_items = settings.cloth_items
+    stitches = getattr(settings, "cross_stitch_items", ()) or ()
+    n_cloth = len(cloth_items)
+    stiffnesses = set()
+    for n, st in enumerate(stitches):
+        a, b = int(getattr(st, "cloth_a_index", -1)), int(getattr(st, "cloth_b_index", -1))
+        if a == b or not (0 <= a < n_cloth and 0 <= b < n_cloth):
+            errors.append(f"Cross-stitch #{n + 1} needs two different valid cloth items (got {a} and {b}).")
+            continue
+        counts = []
+        for idx, attr in ((a, "vgroup_a"), (b, "vgroup_b")):
+            obj = cloth_items[idx].obj
+            vg = str(getattr(st, attr, "") or "")
+            if obj is None or obj.type != "MESH" or vg not in obj.vertex_groups:
+                errors.append(f"Cross-stitch #{n + 1}: vertex group {vg!r} is missing on cloth item #{idx + 1}.")
+                continue
+            count = np.count_nonzero(_extract_vgroup_weights(obj, vg) > 0.0)
+            if count == 0:
+                errors.append(f"Cross-stitch #{n + 1}: vertex group {vg!r} on '{obj.name}' is empty (0 positive-weight vertices).")
+            counts.append(count)
+        if len(counts) == 2 and all(counts) and counts[0] != counts[1]:
+            errors.append(
+                f"Cross-stitch #{n + 1} needs equal positive-weight vertex counts (got {counts[0]} and {counts[1]})."
+            )
+        try:
+            stiffness = _finite_float(getattr(st, "stiffness", _DEFAULT_CROSS_STITCH_STIFFNESS), "stiffness", positive=True)
+        except ValueError as exc:
+            errors.append(f"Cross-stitch #{n + 1}: {exc}")
+        else:
+            if len(counts) == 2 and counts[0] == counts[1] > 0:
+                stiffnesses.add(stiffness)
+
+    if stiffnesses and any(getattr(c, "seam_group_a", "") and getattr(c, "seam_group_b", "") for c in cloth_items):
+        stiffnesses.add(float(getattr(settings, "stitch_stiffness", 1000.0)))
+    if len(stiffnesses) > 1:
+        warnings.append(
+            "Mixed stitch stiffness values are configured. StitchEnergy uses a single stiffness "
+            "equal to the maximum across active cross-stitch and seam groups."
+        )
+
+    release_frame = getattr(settings, "post_release_frame", -1)
+    if friction is not None and (release_frame is None or int(release_frame) < 0):
+        events = (
+            *(getattr(c, "pin_release_frame", None) for c in cloth_items),
+            *(getattr(c, "seam_open_frame", None) for c in cloth_items),
+            *(getattr(st, "break_frame", None) for st in stitches),
+        )
+        if not any(frame is not None and int(frame) >= 0 for frame in events):
+            warnings.append(
+                "Post-release friction will never trigger without a pin release, seam opening, "
+                "cross-stitch break, or explicit post_release_frame."
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -611,7 +909,7 @@ def export_job_bundle(
     inbox_job_dir.mkdir(parents=True, exist_ok=True)
 
     # Collect objects whose NeDO caches and post-ARMATURE topology modifiers must be disabled
-    objects_to_sanitize: list[bpy.types.Object] = []
+    objects_to_sanitize: list[bpy.types.Object] = [proxy_obj]
     if settings.body_object is not None:
         objects_to_sanitize.append(settings.body_object)
     for mod in proxy_obj.modifiers:
@@ -629,8 +927,9 @@ def export_job_bundle(
         objects_to_sanitize.append(item.cage_obj)
         objects_to_sanitize.append(item.target_body_obj)
 
-    ensure_object_mode(context, [proxy_obj, *objects_to_sanitize])
-    orig_frame = scene.frame_current
+    ensure_object_mode(context, objects_to_sanitize)
+    orig_frame = int(scene.frame_current)
+    orig_subframe = float(scene.frame_subframe)
     saved_modifiers = _disable_export_modifiers(objects_to_sanitize)
     sparse = None
     try:
@@ -689,6 +988,7 @@ def export_job_bundle(
                     ),
                     "num_vertices": int(nc),
                     "num_faces": int(c_faces.shape[0]),
+                    **export_v060_cloth_fields(item),
                     **export_cloth_controls(item, c_obj, k, arrays, frame_start, num_frames),
                 }
             )
@@ -746,6 +1046,7 @@ def export_job_bundle(
                 "num_cage_faces": int(cage_faces.shape[0]),
                 "num_target_vertices": int(nt),
             }
+            s_cfg_entry.update(export_v060_soft_fields(item))
             if ref_j != j:
                 s_cfg_entry["target_frames_ref"] = int(ref_j)
             soft_configs.append(s_cfg_entry)
@@ -824,13 +1125,13 @@ def export_job_bundle(
                 "cage_diagnostics": bool(getattr(settings, "cage_diagnostics", False)),
                 "relative_damping": bool(getattr(settings, "relative_damping", False)),
                 "short_tet_contact_filter": bool(getattr(settings, "short_tet_contact_filter", False)),
-                "pin_mode": str(getattr(settings, "pin_mode", "OFF")).lower(),
                 "global_friction": float(settings.global_friction),
                 "global_poisson": float(settings.global_poisson),
                 "damping_rate": float(getattr(settings, "global_damping_rate", 1.5)),
                 "soft_damping": float(getattr(settings, "global_soft_damping", 10.0)),
                 "body_contact_radius": float(settings.body_contact_radius),
                 "cloth_contact_radius": float(settings.cloth_contact_radius),
+                **export_v060_solver_fields(settings, frame_start),
                 **export_solver_controls(settings),
             },
             "body": {
@@ -843,6 +1144,7 @@ def export_job_bundle(
             },
             "cloths": cloth_configs,
             "softs": soft_configs,
+            "cross_stitches": export_cross_stitches(settings, cloth_items, arrays, frame_start),
         }
 
         if config["solver"]["pin_mode"] != "off" or config["solver"]["cage_diagnostics"]:
@@ -877,6 +1179,6 @@ def export_job_bundle(
         return job_id, inbox_job_dir
     finally:
         _restore_modifiers(saved_modifiers)
-        scene.frame_set(orig_frame)
+        scene.frame_set(orig_frame, subframe=orig_subframe)
         if sparse is not None:
             sparse.close()

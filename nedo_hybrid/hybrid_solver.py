@@ -20,7 +20,7 @@ Design invariants:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import math
 import os
@@ -150,7 +150,8 @@ def _build_domain_graph(edges: torch.Tensor, num_verts: int, device: torch.devic
     return MeshGraph.build(directed, num_verts)
 
 
-def validate_hybrid_solver_config(config: Any, *, enforce_exact_iterations: bool = False) -> None:
+def validate_hybrid_solver_config(config: Any, *, enforce_exact_iterations: bool = False,
+                                  allow_draft: bool = False) -> None:
     """Assert Opus-audited P0-2 and P2-1 safety invariants on ``SolverConfig``."""
     if not bool(getattr(config, "dat", False)):
         raise ValueError("HybridSolver requires SolverConfig(dat=True) for zero-interpenetration (P0-2)")
@@ -170,13 +171,21 @@ def validate_hybrid_solver_config(config: Any, *, enforce_exact_iterations: bool
     iterations = int(getattr(config, "iterations", 0))
     if enforce_exact_iterations and iterations != 30:
         raise ValueError(f"HybridSolver requires iterations=30 (got {iterations}) (P0-2)")
-    if iterations < 30:
-        raise ValueError(f"HybridSolver requires iterations >= 30 (default 30, got {iterations}) (P0-2)")
+    minimum = 18 if allow_draft or getattr(config, "draft_mode", False) else 30
+    if iterations < minimum:
+        raise ValueError(f"HybridSolver requires iterations >= {minimum} (default 30, got {iterations}) (P0-2)")
 
 
-def default_hybrid_solver_config(**overrides) -> Any:
+def default_hybrid_solver_config(*, allow_draft: bool = False, **overrides) -> Any:
     """Construct and validate the default Opus-audited ``SolverConfig``."""
     SolverConfig = _get_solver_config_cls()
+    if allow_draft:
+        # Both solver constructors revalidate the config, including after a
+        # pin release rebuild. Keep the opt-in on the config type.
+        class DraftSolverConfig(SolverConfig):
+            draft_mode = True
+
+        SolverConfig = DraftSolverConfig
     params = {
         "dat": True,
         "vt_buffer_size": None,
@@ -1150,6 +1159,17 @@ class HybridSolver:
         while hasattr(energy, "base"):
             energy = energy.base
         return energy
+
+    def set_contact_friction(self, friction: float) -> None:
+        """Update the material read by the contact kernels and discard captured scalars."""
+        energy = HybridSolver._base_physical_energy(self)
+        self.model.material = replace(self.model.material, friction=friction, cloth_friction=friction)
+        if self.model.tet_material is not None:
+            self.model.tet_material = replace(self.model.tet_material, friction=friction, cloth_friction=friction)
+        if energy.model is not self.model:
+            energy.model.material = self.model.material
+            energy.model.tet_material = self.model.tet_material
+        self.iteration_graph = None
 
     def attach_stitch_energy(
         self,

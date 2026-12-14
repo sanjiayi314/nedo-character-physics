@@ -65,6 +65,36 @@ class NEDO_UL_soft_list(bpy.types.UIList):
             layout.label(text=f"{cage} ({kpa_lbl})", icon="MOD_SOFT")
 
 
+class NEDO_UL_cross_stitch_list(bpy.types.UIList):
+    def draw_item(
+        self,
+        context: bpy.types.Context,
+        layout: bpy.types.UILayout,
+        data,
+        item,
+        icon: int,
+        active_data,
+        active_propname: str,
+        index: int = 0,
+    ) -> None:
+        cloths = context.scene.nedo_settings.cloth_items
+
+        def _cloth_name(idx: int) -> str:
+            if 0 <= idx < len(cloths) and cloths[idx].obj is not None:
+                return cloths[idx].obj.name
+            return tr(context, "unassigned")
+
+        label = f"{_cloth_name(item.cloth_a_index)} <-> {_cloth_name(item.cloth_b_index)}"
+        if self.layout_type in {"DEFAULT", "COMPACT"}:
+            row = layout.row(align=True)
+            row.label(text=label, icon="LINKED")
+            vg_text = f"{item.vgroup_a or '?'} / {item.vgroup_b or '?'}"
+            row.label(text=vg_text)
+        elif self.layout_type == "GRID":
+            layout.alignment = "CENTER"
+            layout.label(text=label, icon="LINKED")
+
+
 class NEDO_PT_main(bpy.types.Panel):
     bl_label = "NeDO Character Physics"
     bl_idname = "NEDO_PT_main"
@@ -263,6 +293,14 @@ class NEDO_PT_main(bpy.types.Panel):
                 )
                 if len(settings.soft_items) >= 2:
                     sub_s.prop(settings, "soft_mirror_sync", text=tr(context, "soft_mirror_sync"))
+                sub_s.prop(
+                    s_item,
+                    "gravity_scale",
+                    text=tr(context, "soft_gravity_scale"),
+                    slider=True,
+                )
+                if settings.show_advanced_setup or settings.show_advanced_solver:
+                    sub_s.prop(s_item, "pin_attachment_mode", text=tr(context, "soft_pin_attachment"))
                 if settings.show_advanced_setup:
                     sub_s.separator(factor=0.3)
                     sub_s.prop(s_item, "young_modulus", text=tr(context, "soft_young"))
@@ -323,6 +361,17 @@ class NEDO_PT_main(bpy.types.Panel):
                 text=tr(context, "btn_gen_proxy"),
                 icon="MOD_REMESH",
             )
+            row_sync = adv1.row()
+            row_sync.enabled = (
+                settings.body_object is not None
+                and settings.proxy_collider is not None
+                and len(settings.soft_items) > 0
+            )
+            row_sync.operator(
+                "nedo.sync_rigid_cores",
+                text=tr(context, "btn_sync_rigid_cores"),
+                icon="BONE_DATA",
+            )
             adv1.separator(factor=0.4)
             adv1.prop(settings, "auto_cage_voxel_size", text=tr(context, "cage_voxel"))
             adv1.prop(settings, "auto_cage_rebuild_proxy", text=tr(context, "rebuild_proxy"))
@@ -362,6 +411,9 @@ class NEDO_PT_main(bpy.types.Panel):
             else:
                 sub_c.prop(c_item, "pin_vgroup", text=tr(context, "cloth_pin"))
             sub_c.prop(c_item, "pin_release_frame", text=tr(context, "cloth_pin_release"))
+            sub_c.prop(c_item, "pin_stiffness", text=tr(context, "cloth_pin_stiffness"))
+            if c_item.pin_stiffness > 0.0:
+                sub_c.prop(c_item, "pin_axes", text=tr(context, "cloth_pin_axes"))
 
             # Show raw physics numbers only when Custom fabric or Advanced Solver is expanded
             if c_item.preset == "CUSTOM" or settings.show_advanced_solver:
@@ -451,6 +503,8 @@ class NEDO_PT_main(bpy.types.Panel):
         else:
             box3.prop(settings, "sync_dir", text=tr(context, "sync_dir"))
 
+        box3.prop(settings, "draft_mode", text=tr(context, "draft_mode"))
+
         # Collapsible Advanced Solver & Cache Details (closed by default!)
         adv2_row = box3.row()
         adv2_row.prop(
@@ -489,6 +543,66 @@ class NEDO_PT_main(bpy.types.Panel):
             adv2.prop(settings, "cloth_clearance_gap_mm", text=tr(context, "clear_gap"))
             adv2.prop(settings, "cache_dir", text=tr(context, "cache_dir"))
 
+            # v0.6.0: cross-cloth stitches
+            adv2.separator(factor=0.4)
+            adv2.label(text=tr(context, "cross_stitch_label"), icon="LINKED")
+            if len(settings.cloth_items) < 2:
+                adv2.label(text=tr(context, "cross_stitch_hint"), icon="INFO")
+            row_x = adv2.row()
+            row_x.template_list(
+                "NEDO_UL_cross_stitch_list",
+                "",
+                settings,
+                "cross_stitch_items",
+                settings,
+                "cross_stitch_active_index",
+                rows=2,
+            )
+            col_x = row_x.column(align=True)
+            col_x.operator("nedo.cross_stitch_add", icon="ADD", text="")
+            col_x.operator("nedo.cross_stitch_remove", icon="REMOVE", text="")
+            if 0 <= settings.cross_stitch_active_index < len(settings.cross_stitch_items):
+                x_item = settings.cross_stitch_items[settings.cross_stitch_active_index]
+                sub_x = adv2.column(align=True)
+                sub_x.prop(x_item, "cloth_a_index", text=tr(context, "cross_stitch_cloth_a"))
+                sub_x.prop(x_item, "cloth_b_index", text=tr(context, "cross_stitch_cloth_b"))
+                for idx_attr, vg_attr, vg_key in (
+                    ("cloth_a_index", "vgroup_a", "cross_stitch_vg_a"),
+                    ("cloth_b_index", "vgroup_b", "cross_stitch_vg_b"),
+                ):
+                    cloth_idx = int(getattr(x_item, idx_attr))
+                    cloth_obj = (
+                        settings.cloth_items[cloth_idx].obj
+                        if 0 <= cloth_idx < len(settings.cloth_items)
+                        else None
+                    )
+                    if cloth_obj is not None and cloth_obj.type == "MESH":
+                        sub_x.prop_search(
+                            x_item,
+                            vg_attr,
+                            cloth_obj,
+                            "vertex_groups",
+                            text=tr(context, vg_key),
+                        )
+                    else:
+                        sub_x.prop(x_item, vg_attr, text=tr(context, vg_key))
+                sub_x.prop(x_item, "break_frame", text=tr(context, "cross_stitch_break"))
+                sub_x.prop(x_item, "stiffness", text=tr(context, "cross_stitch_stiffness"))
+
+            # v0.6.0: staged post-release friction
+            adv2.separator(factor=0.4)
+            adv2.prop(settings, "use_post_release_friction", text=tr(context, "use_post_release_friction"))
+            if settings.use_post_release_friction:
+                adv2.prop(settings, "post_release_friction", text=tr(context, "post_release_friction"))
+                adv2.prop(settings, "post_release_frame", text=tr(context, "post_release_frame"))
+
+            # v0.6.0: Colab resilience (only meaningful for GPUDock direct runs)
+            if settings.execution_mode == "GPUDOCK_DIRECT":
+                adv2.separator(factor=0.4)
+                adv2.label(text=tr(context, "colab_resilience_label"), icon="WORLD")
+                adv2.prop(settings, "max_reconnects", text=tr(context, "max_reconnects"))
+                adv2.prop(settings, "keep_remote_runtime", text=tr(context, "keep_remote_runtime"))
+                adv2.prop(settings, "reuse_remote_runtime", text=tr(context, "reuse_remote_runtime"))
         # ------------------------------------------------------------------
         # Step 4: Solve & Playback
         # ------------------------------------------------------------------
@@ -512,6 +626,7 @@ class NEDO_PT_main(bpy.types.Panel):
         if settings.is_running:
             row_go.operator("nedo.cancel_job", text=tr(context, "btn_cancel"), icon="CANCEL")
 
+        box4.prop(settings, "deep_preflight", text=tr(context, "deep_preflight"))
         row_util = box4.row(align=True)
         row_util.operator("nedo.preflight_check", text=tr(context, "btn_preflight"), icon="CHECKMARK")
         row_util.operator("nedo.import_result", text=tr(context, "btn_import"), icon="IMPORT")
@@ -547,6 +662,7 @@ class NEDO_PT_main(bpy.types.Panel):
 _CLASSES = (
     NEDO_UL_cloth_list,
     NEDO_UL_soft_list,
+    NEDO_UL_cross_stitch_list,
     NEDO_PT_main,
 )
 

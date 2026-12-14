@@ -42,11 +42,14 @@ _RUNTIME_WHITELIST_FILES = ("pyproject.toml",)
 _REQUIRED_ARCHIVE_MEMBERS = (
     "blender_manifest.toml",
     "__init__.py",
+    "deep_preflight.py",
+    "garment_transfer.py",
     "_bundled_runtime/worker/gpudock_bridge.py",
     "_bundled_runtime/worker/local_runner.py",
     "_bundled_runtime/worker/folder_watcher.py",
     "_bundled_runtime/worker/requirements-extra.txt",
     "_bundled_runtime/nedo_hybrid/runner.py",
+    "_bundled_runtime/nedo_hybrid/soft_gravity.py",
     "_bundled_runtime/pyproject.toml",
 )
 

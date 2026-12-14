@@ -1,4 +1,4 @@
-# NeDO Character Physics (`nedo-character-physics` v0.5.0)
+# NeDO Character Physics (`nedo-character-physics` v0.6.0)
 
 [English](README.md) | **简体中文**
 
@@ -42,21 +42,21 @@
 
 无需克隆仓库，支持 Windows / macOS / Linux 上的 **Blender 4.2 LTS – 5.x**。
 
-1. 前往 [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases) 下载最新版 `blender_nedo-0.5.0.zip`。
-2. 在 Blender 中打开 **`编辑 > 偏好设置 > 获取扩展（Edit > Preferences > Get Extensions）`**，点击右上角下拉菜单选择 **`从磁盘安装...（Install from Disk...）`**，选中 `blender_nedo-0.5.0.zip`。
+1. 前往 [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases) 下载最新版 `blender_nedo-0.6.0.zip`。
+2. 在 Blender 中打开 **`编辑 > 偏好设置 > 获取扩展（Edit > Preferences > Get Extensions）`**，点击右上角下拉菜单选择 **`从磁盘安装...（Install from Disk...）`**，选中 `blender_nedo-0.6.0.zip`。
 3. 或使用命令行一键安装并启用：
 
    - **Windows (PowerShell)**：
      ```powershell
-     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.5.0.zip
+     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.6.0.zip
      ```
    - **macOS**：
      ```bash
-     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.5.0.zip
+     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.6.0.zip
      ```
    - **Linux**：
      ```bash
-     blender --command extension install-file -r user_default --enable blender_nedo-0.5.0.zip
+     blender --command extension install-file -r user_default --enable blender_nedo-0.6.0.zip
      ```
 
 ---
@@ -131,7 +131,21 @@ pip install -e ".[solver,meshing]"
 
 ---
 
-## `v0.5.0` 核心亮点
+## `v0.6.0` 核心亮点
+
+- **局部足迹凹陷（`FOOTPRINT_REMESH`）与多笼刚体核同步（`blender_nedo/proxy_collider.py`、`soft_cage_builder.py`）**：
+  - 新增 `FOOTPRINT_REMESH` 代理凹陷模式（追加在旧枚举末尾，完整兼容旧 `.blend` 文件），通过平滑支撑距离包络将凹陷严格约束在软体足迹内（Blender 5.4 实测非软体胸骨/锁骨/大腿边缘外溢由 `26.00 mm` 降至 `0.33 mm`）；为 `RADIAL_NORMAL` 强制落盘 `4.0 mm` 后壁底线与出笼前钉点外推修复；新增 `sync_rigid_cores_to_body_and_proxy` 统一同步身体、代理体与多软体笼刚体核权重。
+- **Kabsch 刚性帧固定与分笼重力补偿（`nedo_hybrid/dynamic_pins.py`、`soft_gravity.py`）**：
+  - 新增平移不变的 `pin_mode="rigid_kabsch"` 与分笼 `pin_attachment_mode`（`AUTO` / `TRIANGLE` / `RIGID_KABSCH`，分笼显式设置优先），通过四元数 SLERP + 质心线性插值消除多骨骼代理面片拉伸（`1.0000×` 无虚位移）；新增分笼 `gravity_scale`（`[0.0, 1.0]`，支持左右镜像同步）借助 `SoftGravityCompensationEnergy` 消除静态下垂而不改变惯性质量与弹性。
+- **跨布料可断缝合、弹性限轴钉点与分段释放摩擦（`nedo_hybrid/cloth_controls.py`、`hybrid_solver.py`）**：
+  - 新增跨布料可断缝合 `cross_stitches`（支持 `break_frame`、刚度配置、删布自动重映射与等顶点数校验）、弹性/限轴布料钉点（`pin_stiffness`、`pin_axes` 支持 `"XYZ"|"Z"|"XY"|"X"|"Y"` 自动映射至 NeDO Y-up）以及释放后自动切换接触摩擦（`post_release_friction`、`post_release_frame`，同步更新布料与四面体材质）。
+- **薄层软体跟随、双三次织带升采样与五门本地深度预检（`blender_nedo/garment_transfer.py`、`deep_preflight.py`）**：
+  - 新增纯 NumPy/SciPy k-NN IDW 薄层服装 PC2 跟随（`sync_thin_garment`，保留外层模拟织带 `NeDO_*` 缓存实现真实勒痕凹槽）与 C2 双三次升采样；新增五门本地深度预检（重力下垂解析预警、裁剪代理体感知的非软体偏离、防刚体旋转误报的分笼基底拉伸、布料钉点轨迹净空及精确三角形静息相交检测），提交求解与 `api.setup_character` 均严格生效。
+- **Colab 断线续连、暖机复用与快速草稿预览（`worker/gpudock_bridge.py`、`nedo_hybrid/runner.py`）**：
+  - 远端解算升级为 `flock` 幂等分离执行 + 字节偏移日志续读与 WebSocket 瞬断自动重连（`--max-reconnects`），同时严格维持异常/取消时的 GPU 无条件释放不变式；新增可选 `--keep-runtime` / `--reuse-runtime`（与 Blender 退出监听器打通保温逻辑）以及不修改原 `inbox/job.npz` 的 `--draft` 快速预览模式（`substeps <= 3`、`iterations <= 24`）。
+- **单包 `.zip` 独立安装**：直接下载 `blender_nedo-0.6.0.zip` 安装至 Blender 4.2 LTS – 5.x（内置 `_bundled_runtime/`，无需克隆代码仓库）。
+
+### 往期亮点（`v0.5.0`）
 
 - **分笼多域归一化 + 短四面体接触过滤（`nedo_hybrid/hybrid_solver.py`、`hybrid_model.py`、`runner.py`）**：
   - **`normalization_mode="per_cage"`（`K = 1 + S` 独立归一化域）**：共享上游预训练 `LearnedOptimizer` 权重的同时，为布料与每个独立软体笼分别维护 `(rms, pool, log_scale, history)`，消除多软体角色中胸、臀、大腿体量差异导致的跨笼梯度淹没。
@@ -143,7 +157,7 @@ pip install -e ".[solver,meshing]"
 - **稀疏目标传输与生产诊断体系（`nedo_hybrid/sparse_transport.py`、`stability.py`、`baseline.py`）**：
   - **`sparse_target_transfer` 稀疏打包**：仅导出/回传受软体笼影响的 `active_target_indices` 而非整身全量网格帧（405 帧 6 笼角色作业包从 `160.4 MB` 降至 `39.34 MB`，压缩 **`4.08×`**），Blender 5.4 实测 `.sparse.pc2` 无损还原误差 **`0.000 mm`**。
   - **失效现场快照与运动学基底翻转分离（`stability.py`）**：`CageMonitor` 自动区分由骨骼挤压造成的 `>= 3` 锚定凹折基底翻转（记入 `pinned_base_inversions`）与求解器自由顶点翻转，并支持 `cage_diagnostics` 逐子步诊断快照、`fixed_baseline` 基准锁定及可复现 `scripts/double_ring_demo.py` 验收工具。
-- **单包 `.zip` 独立安装**：直接下载 `blender_nedo-0.5.0.zip` 安装至 Blender 4.2 LTS – 5.x（内置 `_bundled_runtime/`，无需克隆代码仓库）。
+- **单包 `.zip` 独立安装**：内置 `_bundled_runtime/` 的单包扩展压缩包，开箱即用。
 
 ### 底层核心基础（`v0.4.x`）
 
@@ -248,7 +262,7 @@ python scripts/build_release.py --output-dir dist
 python scripts/build_release.py --output-dir dist --blender /path/to/blender
 ```
 
-随后通过偏好设置或 `--command extension install-file` 安装 `dist/blender_nedo-0.5.0.zip`。
+随后通过偏好设置或 `--command extension install-file` 安装 `dist/blender_nedo-0.6.0.zip`。
 
 ---
 
@@ -257,7 +271,7 @@ python scripts/build_release.py --output-dir dist --blender /path/to/blender
 ```text
 nedo-character-physics/
 ├── blender_nedo/                  # 零外部依赖 Blender 4.2–5.x 扩展插件（内部扩展 ID: blender_nedo）
-│   ├── blender_manifest.toml      # 扩展清单（v0.5.0, blender_version_min = "4.2.0"）
+│   ├── blender_manifest.toml      # 扩展清单（v0.6.0, blender_version_min = "4.2.0"）
 │   ├── properties.py              # 场景与软体属性（kPa 滑块、L/R 镜像、幅度滑块、多后端模式）
 │   ├── ui.py / i18n.py            # 四步中英双语 N-Panel 界面
 │   ├── operators.py               # 自动建笼、选区工具、一键显隐、求解与 Alembic/USD 导出
@@ -265,6 +279,8 @@ nedo-character-physics/
 │   ├── proxy_collider.py          # 5 种范围水密代理碰撞体（重网格前偏置、自动封口与累加凹陷）
 │   ├── bake_exporter.py           # Step 4 一键 Alembic (.abc) / USD (.usd) 烘焙缓存导出
 │   ├── cloth_controls.py          # 分件布料收缩、指定帧解缝与地面接触界面/导出控制
+│   ├── deep_preflight.py          # 五门本地深度预检（下垂、偏离、基底拉伸、钉点净空、静息相交）
+│   ├── garment_transfer.py        # k-NN IDW 薄层跟随 PC2、外带勒痕凹槽与 C2 双三次升采样
 │   ├── sparse_transport.py        # 活跃软体目标稀疏打包与 .sparse.pc2 无损还原导入
 │   ├── api.py                     # 面向 AI 代理与无头脚本的确定性 JSON 公开接口
 │   ├── gpudock_client.py          # 内置运行时探测 + 本地 CUDA / GPUDock 子进程客户端
@@ -277,6 +293,7 @@ nedo-character-physics/
 │   ├── hybrid_solver.py           # 分笼/双域归一化优化器、HybridSolver、预卷与断点检查点
 │   ├── cloth_controls.py          # 静息边长收缩、指定帧解缝与 KKT 地面接触能量封装
 │   ├── relative_damping.py        # Tikhonov 稳定的锚点相对软体粘弹阻尼
+│   ├── soft_gravity.py            # NeDO Y-up 分笼软体重力补偿能量封装
 │   ├── stability.py / baseline.py # CageMonitor、运动学基底翻转分离、失效快照与基准锁
 │   ├── dynamic_pins.py / sparse_transport.py  # 定时脱锚与稀疏目标编解码器
 │   └── runner.py                  # 端到端作业入口（GPU NeDO + soft_external_accel + 0-pin + mock-solve）

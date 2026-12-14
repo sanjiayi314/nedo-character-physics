@@ -192,6 +192,78 @@ def _configure_mesh_cache_modifier(
     return mod
 
 
+def attach_pc2_mesh_cache(
+    context: bpy.types.Context,
+    obj: bpy.types.Object,
+    pc2_path: str | Path,
+    *,
+    mod_name: str = "NeDO_Cloth_Cache",
+    frame_start: float = 1.0,
+    vertex_group: str = "",
+    factor: float = 1.0,
+) -> bpy.types.Modifier:
+    """Bind a verified-layout PC2 file to ``obj`` with the standard NeDO MESH_CACHE settings.
+
+    Public reuse point of the importer's modifier binder (stack placement after ARMATURE and
+    before post-armature topology modifiers, identity axes, ``OVERWRITE``). The PC2 point count
+    must equal the object's vertex count. Also used by the thin-layer follower bake.
+    """
+    if obj is None or obj.type != "MESH":
+        raise ValueError("attach_pc2_mesh_cache requires a MESH object.")
+    header = read_pc2_header(pc2_path)
+    if int(header["num_points"]) != len(obj.data.vertices):
+        raise ValueError(
+            f"PC2 vertex count mismatch for '{obj.name}': PC2 has {header['num_points']}, "
+            f"Blender mesh has {len(obj.data.vertices)}."
+        )
+    ensure_object_mode(context, [obj])
+    return _configure_mesh_cache_modifier(
+        context,
+        obj,
+        mod_name,
+        Path(pc2_path),
+        frame_start=float(frame_start),
+        vertex_group=vertex_group,
+        factor=factor,
+    )
+
+
+def attach_thin_follower_pc2(scene, body_obj, garment_obj, out_pc2_path, **kwargs) -> dict:
+    """Bake and attach a thin-layer soft follower cache (see ``garment_transfer``).
+
+    Keyword arguments are forwarded unchanged, including ``midline_x`` (``None`` = auto-centred on the
+    rest body's X extent) and ``outer_ribbon_obj`` (its own ``NeDO_*`` cache stays enabled).
+    """
+    from .garment_transfer import attach_thin_follower_pc2 as _impl
+
+    return _impl(scene, body_obj, garment_obj, out_pc2_path, **kwargs)
+
+
+def upsample_ribbon_sim_to_pc2(
+    sim_pc2_path: str | Path,
+    out_pc2_path: str | Path,
+    comps,
+    nr_sim: int,
+    nw_sim: int,
+    nr_dst: int,
+    nw_dst: int,
+    row_ids,
+    col_ids,
+) -> dict[str, object]:
+    """Read a subsampled sim-proxy PC2, C2-upsample it to the dense ribbon grid and write the PC2."""
+    from .garment_transfer import upsample_grid_pc2, write_pc2
+
+    header, frames = read_pc2(sim_pc2_path)
+    dense = upsample_grid_pc2(frames, comps, nr_sim, nw_sim, nr_dst, nw_dst, row_ids, col_ids)
+    write_pc2(
+        out_pc2_path,
+        dense,
+        start_frame=float(header["start_frame"]),
+        sample_rate=float(header["sample_rate"]),
+    )
+    return {"num_points": int(dense.shape[1]), "num_samples": int(dense.shape[0]), "path": str(out_pc2_path)}
+
+
 def _copy_and_verify_outbox_locally(
     outbox_dir: Path,
     cache_root: Path,

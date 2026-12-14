@@ -215,6 +215,19 @@ def _on_soft_density_update(self: "NedoSoftItem", context: bpy.types.Context) ->
         _SYNCING_SOFT_PROPS = False
 
 
+def _on_soft_gravity_scale_update(self: "NedoSoftItem", context: bpy.types.Context) -> None:
+    global _SYNCING_SOFT_PROPS
+    if _SYNCING_SOFT_PROPS:
+        return
+    _SYNCING_SOFT_PROPS = True
+    try:
+        scale = float(self.gravity_scale)
+        for twin in _find_mirror_soft_items(self, context):
+            twin.gravity_scale = scale
+    finally:
+        _SYNCING_SOFT_PROPS = False
+
+
 def _on_auto_cage_preset_update(self: "NedoSceneSettings", context: bpy.types.Context) -> None:
     global _SYNCING_SOFT_PROPS
     if _SYNCING_SOFT_PROPS:
@@ -323,6 +336,7 @@ def _items_local_device(self, context):
 
 
 def _items_recess_mode(self, context):
+    # Both locales and the default-locale fallback share the saved RNA enum order.
     return get_enum_items("recess_mode", context)
 
 
@@ -348,6 +362,14 @@ def _items_cloth_preset(self, context):
 
 def _items_pin_mode(self, context):
     return get_enum_items("pin_mode", context)
+
+
+def _items_pin_attachment_mode(self, context):
+    return get_enum_items("pin_attachment_mode", context)
+
+
+def _items_pin_axes(self, context):
+    return get_enum_items("pin_axes", context)
 
 
 def _items_normalization_mode(self, context):
@@ -555,6 +577,21 @@ class NedoClothItem(bpy.types.PropertyGroup):
         min=-1,
     )
 
+    pin_stiffness: FloatProperty(
+        name="Pin Stiffness",
+        description="0 = hard kinematic pin; > 0 = compliant spring pin (e.g. 500-5000)",
+        default=0.0,
+        min=0.0,
+        max=1.0e6,
+        precision=1,
+    )
+
+    pin_axes: EnumProperty(
+        name="Pin Axes",
+        description="Blender world axes constrained by compliant pins (Z = vertical guide rail, XY = horizontal plane)",
+        items=_items_pin_axes,
+        default=0,  # XYZ
+    )
 
     shrink_ratio: FloatProperty(name="Final length ratio", default=1.0, min=0.01, max=1.0)
     shrink_start_frame: IntProperty(name="Contraction start", default=1)
@@ -634,6 +671,35 @@ class NedoSoftItem(bpy.types.PropertyGroup):
         precision=1,
         update=_on_soft_density_update,
     )
+
+    gravity_scale: FloatProperty(
+        name="Gravity Scale",
+        description="Fraction of static gravity applied to this soft cage (0.0 = zero rest sag, 1.0 = full gravity)",
+        default=1.0,
+        min=0.0,
+        max=1.0,
+        precision=2,
+        subtype="FACTOR",
+        update=_on_soft_gravity_scale_update,
+    )
+
+    pin_attachment_mode: EnumProperty(
+        name="Pin Attachment",
+        description="How pinned tet vertices follow the moving proxy collider",
+        items=_items_pin_attachment_mode,
+        default=0,  # AUTO
+    )
+
+
+class NedoCrossStitchItem(bpy.types.PropertyGroup):
+    """One stitch line joining a vertex group on cloth A to a vertex group on cloth B."""
+
+    cloth_a_index: IntProperty(name="Cloth A Index", default=0, min=0)
+    cloth_b_index: IntProperty(name="Cloth B Index", default=1, min=0)
+    vgroup_a: StringProperty(name="Cloth A VGroup", default="")
+    vgroup_b: StringProperty(name="Cloth B VGroup", default="")
+    break_frame: IntProperty(name="Break Frame (-1 keeps closed)", default=-1, min=-1)
+    stiffness: FloatProperty(name="Stitch Stiffness", default=2000.0, min=1.0, max=1.0e6)
 
 
 class NedoSceneSettings(bpy.types.PropertyGroup):
@@ -990,6 +1056,54 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
     )
     pin_mode: EnumProperty(name="Dynamic attachments", default=0, items=_items_pin_mode)
     stitch_stiffness: FloatProperty(name="Stitch stiffness", default=1000.0, min=0.0)
+    cross_stitch_items: CollectionProperty(type=NedoCrossStitchItem)
+    cross_stitch_active_index: IntProperty(name="Active Cross-Stitch Index", default=0)
+    draft_mode: BoolProperty(
+        name="Draft Preview Mode",
+        description="Fast 3-4 min preview (caps substeps<=3, iterations<=24)",
+        default=False,
+    )
+    deep_preflight: BoolProperty(
+        name="Deep Local Pre-Flight",
+        description="Run 5-gate local audit (divergence, base stretch, gravity sag, pin clearance, tet quality)",
+        default=False,
+    )
+    use_post_release_friction: BoolProperty(
+        name="Staged Post-Release Friction",
+        description="Switch contact friction to a silkier value once seams/pins release",
+        default=False,
+    )
+    post_release_friction: FloatProperty(
+        name="Post-Release Friction",
+        description="Contact friction applied from Post-Release Frame onward",
+        default=0.18,
+        min=0.0,
+        max=2.0,
+        precision=3,
+    )
+    post_release_frame: IntProperty(
+        name="Post-Release Frame",
+        description="1-based Blender frame for staged friction (-1 = auto earliest release/seam open)",
+        default=-1,
+        min=-1,
+    )
+    keep_remote_runtime: BoolProperty(
+        name="Keep Colab Runtime Warm",
+        description="Opt-in: keep Colab GPU runtime alive after successful solve for fast reuse",
+        default=False,
+    )
+    reuse_remote_runtime: StringProperty(
+        name="Reuse Runtime Name",
+        description="Optional existing Colab runtime name/id to skip cold bootstrap",
+        default="",
+    )
+    max_reconnects: IntProperty(
+        name="WebSocket Reconnects",
+        description="Automatic Colab reconnect attempts on transient WebSocket drop",
+        default=5,
+        min=0,
+        max=20,
+    )
     ground_enabled: BoolProperty(name="Ground contact", default=False)
     ground_z: FloatProperty(name="Ground Z", default=0.0, subtype="DISTANCE")
     ground_friction: FloatProperty(name="Ground friction", default=0.6, min=0.0)
@@ -1072,6 +1186,7 @@ _CLASSES = (
     NedoAddonPreferences,
     NedoClothItem,
     NedoSoftItem,
+    NedoCrossStitchItem,
     NedoSceneSettings,
 )
 

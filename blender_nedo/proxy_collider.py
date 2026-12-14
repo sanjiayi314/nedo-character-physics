@@ -8,12 +8,16 @@ v0.2.0 adds:
   soft regions back onto the anatomical wall plane, runs a clean second Voxel Remesh + light
   smooth to erase overhang creases (`0` back-facing pocket tris), re-transfers ALL vertex
   groups (`ALL -> NAME`), and optionally strips soft-bone weights onto the rigid anchor bone.
+
+v0.6.0 adds `FOOTPRINT_REMESH`: the same monotonic recess but strictly masked by the real soft-region
+weight field (smoothstep on [0.05, 0.35] + <= 3.5 mm skirt) instead of coarse 14-22 mm pad boxes, and
+`sync_rigid_cores_to_body_and_proxy` for zero Proxy-vs-Body drift under triangle-mode pinning.
 """
 
 from __future__ import annotations
 
 import json
-from typing import Iterable
+from typing import Iterable, Sequence
 
 import bmesh
 import bpy
@@ -43,6 +47,119 @@ TOPOLOGY_CHANGING_MODIFIER_TYPES: frozenset[str] = frozenset(
         "MASK",
     }
 )
+
+
+RECESS_MODE_MONOTONIC = "MONOTONIC_REMESH"
+RECESS_MODE_FOOTPRINT = "FOOTPRINT_REMESH"
+RECESS_MODE_RADIAL = "RADIAL_NORMAL"
+# Recess modes that flatten a wall plane and record `nedo_recess_*` wall metadata on the proxy.
+WALL_RECESS_MODES: frozenset[str] = frozenset({RECESS_MODE_MONOTONIC, RECESS_MODE_FOOTPRINT})
+
+# FOOTPRINT_REMESH: displacement is gated by the real soft-region weight field w_vg.
+FOOTPRINT_W_LO = 0.05  # w_vg <= this -> exactly zero displacement
+FOOTPRINT_W_HI = 0.35  # smoothstep reaches full displacement here
+FOOTPRINT_SKIRT_M = 0.0035  # max distance beyond the weighted footprint that still feels the recess
+
+
+# ---------------------------------------------------------------------------
+# FOOTPRINT_REMESH pure-NumPy helpers (no bpy state; unit-tested without Blender)
+# ---------------------------------------------------------------------------
+
+
+def footprint_blend(
+    w_vg: np.ndarray | float,
+    lo: float = FOOTPRINT_W_LO,
+    hi: float = FOOTPRINT_W_HI,
+) -> np.ndarray:
+    """Smoothstep of the soft-region weight on ``[lo, hi]``; exactly 0 for ``w_vg <= lo``."""
+    w = np.asarray(w_vg, dtype=np.float64)
+    t = np.clip((w - lo) / max(hi - lo, 1.0e-12), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def footprint_neighbor_weight(
+    dists: np.ndarray,
+    ref_weights: np.ndarray,
+    sample_radius: float,
+    skirt: float,
+) -> float:
+    """Inverse-distance soft weight at a proxy vertex from its nearest reference-body vertices.
+
+    A neighbour counts fully up to ``sample_radius`` (the proxy-to-body surface sampling error)
+    and fades out smoothly over a further ``skirt`` (<= 3.5 mm). Neighbours beyond
+    ``sample_radius + skirt`` are ignored, so the weight is 0 away from the weighted footprint.
+
+    The normalised inverse-distance weight ``w_idw`` is computed over the in-cutoff neighbours and
+    then multiplied by a support envelope of the nearest distance (1.0 up to ``sample_radius``,
+    smoothstep down to 0.0 at ``sample_radius + skirt``). Attenuating only inside the IDW
+    numerator and denominator would cancel for an isolated neighbour (a lone neighbour 0.01 mm
+    inside the cutoff would still return its full weight), so the envelope is applied outside.
+    """
+    d = np.asarray(dists, dtype=np.float64)
+    w = np.asarray(ref_weights, dtype=np.float64)
+    if d.size == 0:
+        return 0.0
+    skirt_eff = max(float(skirt), 1.0e-9)
+    t = np.clip((d - sample_radius) / skirt_eff, 0.0, 1.0)
+    att = 1.0 - t * t * (3.0 - 2.0 * t)  # per-neighbour inclusion (keeps w_idw continuous at the cutoff)
+    inv = att / (d + 1.0e-9)
+    den = float(inv.sum())
+    if den <= 0.0:
+        return 0.0
+    w_idw = float((inv * w).sum() / den)
+    t_min = min(max((float(d.min()) - sample_radius) / skirt_eff, 0.0), 1.0)
+    envelope = 1.0 - t_min * t_min * (3.0 - 2.0 * t_min)
+    return float(w_idw * envelope)
+
+
+def footprint_weight_field(
+    points: np.ndarray,
+    ref_coords: np.ndarray,
+    ref_weights: np.ndarray,
+    *,
+    sample_radius: float,
+    skirt: float = FOOTPRINT_SKIRT_M,
+    k: int = 4,
+) -> np.ndarray:
+    """Vectorised ``w_vg`` for many proxy points (same math as the in-Blender per-vertex loop)."""
+    pts = np.asarray(points, dtype=np.float64)
+    ref = np.asarray(ref_coords, dtype=np.float64)
+    rw = np.asarray(ref_weights, dtype=np.float64)
+    k = int(min(k, len(ref)))
+    out = np.zeros(len(pts))
+    step = max(1, int(2_000_000 // max(len(ref), 1)))
+    for s in range(0, len(pts), step):
+        q = pts[s : s + step]
+        d2 = np.sum((q[:, None, :] - ref[None, :, :]) ** 2, axis=2)
+        idx = np.argsort(d2, axis=1)[:, :k]
+        for r in range(len(q)):
+            out[s + r] = footprint_neighbor_weight(np.sqrt(d2[r, idx[r]]), rw[idx[r]], sample_radius, skirt)
+    return out
+
+
+def footprint_recess_points(
+    points: np.ndarray,
+    w_vg: np.ndarray,
+    fdir: np.ndarray,
+    target_fp: np.ndarray | float,
+    *,
+    safe_floor: float = -np.inf,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Monotonic recess strictly masked by ``w_vg``: returns ``(new_points, displaced_mask)``.
+
+    A point moves back along ``-fdir`` toward ``target_fp`` (the flattened wall plane) by
+    ``(fp - target_fp) * smoothstep(w_vg, 0.05, 0.35)``. Points with ``w_vg <= 0.05`` never move.
+    """
+    pts = np.asarray(points, dtype=np.float64)
+    f = np.asarray(fdir, dtype=np.float64)
+    f = f / max(float(np.linalg.norm(f)), 1.0e-12)
+    fp = pts @ f
+    blend = footprint_blend(w_vg)
+    tgt = np.broadcast_to(np.asarray(target_fp, dtype=np.float64), fp.shape)
+    moving = (np.asarray(w_vg) > FOOTPRINT_W_LO) & (fp >= safe_floor) & (fp > tgt) & (blend > 0.0)
+    out = pts.copy()
+    out[moving] -= f[None, :] * ((fp - tgt) * blend)[moving, None]
+    return out, moving
 
 
 def ensure_object_mode(
@@ -618,8 +735,15 @@ def _apply_monotonic_recess_displacement(
     outward_dir: Vector | None = None,
     world_scale: float = 1.0,
     up_local: Vector | None = None,
+    footprint: bool = False,
 ) -> tuple[int, dict[str, object]]:
-    """Apply a single monotonic ribcage/pelvis flattening pass without remeshing yet."""
+    """Apply a single monotonic ribcage/pelvis flattening pass without remeshing yet.
+
+    With ``footprint=True`` (``FOOTPRINT_REMESH``) the displacement is masked strictly by the real
+    soft-region weight field ``w_vg`` (smoothstep on ``[0.05, 0.35]`` plus a <= 3.5 mm skirt) instead
+    of the coarse axis-aligned 14-22 mm pad boxes, so non-soft anatomy (sternum gap, collarbone,
+    thigh rims) is never touched.
+    """
     if recess_depth <= 0.0 or len(ref_coords) == 0 or not np.any(ref_weights > 0.05):
         return 0, {}
 
@@ -740,6 +864,19 @@ def _apply_monotonic_recess_displacement(
         pad_z_lo_in = 0.015 * inv_scale
         pad_z_hi = 0.014 * inv_scale
         pad_z_hi_in = 0.012 * inv_scale
+        fp_sample_radius = 0.0
+        fp_skirt = FOOTPRINT_SKIRT_M * inv_scale
+        if footprint:
+            # Surface-sampling tolerance: proxy vertices sit within ~half a voxel / one body edge of
+            # the nearest body vertex. Sample ~1 body edge so no hole opens inside the footprint.
+            probe = np.linspace(0, len(ref_coords) - 1, min(len(ref_coords), 2000)).astype(int)
+            nn_d = []
+            for pi in probe:
+                two = kd.find_n(Vector(ref_coords[pi]), 2)
+                if len(two) == 2:
+                    nn_d.append(float(two[1][2]))
+            spacing = float(np.median(nn_d)) if nn_d else float(voxel_size)
+            fp_sample_radius = max(0.5 * float(voxel_size), spacing)
         for v in bm.verts:
             co = v.co
             fp = float(co.dot(fdir))
@@ -747,6 +884,22 @@ def _apply_monotonic_recess_displacement(
             if fp < safe_floor:
                 continue
             neighbors = kd.find_n(co, 4)
+            if footprint:
+                near = [(d, int(ri)) for _rco, ri, d in neighbors]
+                w_vg_fp = footprint_neighbor_weight(
+                    np.array([d for d, _ in near]),
+                    np.array([float(ref_weights[ri]) for _, ri in near]),
+                    fp_sample_radius,
+                    fp_skirt,
+                )
+                if w_vg_fp <= FOOTPRINT_W_LO:
+                    continue
+                blend_fp = float(footprint_blend(w_vg_fp))
+                target_fp_v = _target_fp_at_z(float(co.dot(up_vec)))
+                if blend_fp > 0.0 and fp > target_fp_v:
+                    v.co = co - fdir * ((fp - target_fp_v) * blend_fp)
+                    displaced += 1
+                continue
             w_num = 0.0
             w_den = 0.0
             for _rco, ridx, dist in neighbors:
@@ -801,8 +954,13 @@ def _remesh_after_monotonic_recess(
     proxy_obj: bpy.types.Object,
     *,
     voxel_size: float,
+    smooth: bool = True,
 ) -> None:
-    """Run clean second Voxel Remesh + light smooth to erase overhang creases after recess."""
+    """Run clean second Voxel Remesh + light smooth to erase overhang creases after recess.
+
+    ``smooth=False`` (used by ``FOOTPRINT_REMESH``) skips the global smooth modifier so non-soft
+    anatomy is not shrunk away from the render body.
+    """
     check_voxel_budget(proxy_obj.data, float(voxel_size))
     rm2 = proxy_obj.modifiers.new("NeDO_CleanRecessRemesh", "REMESH")
     rm2.mode = "VOXEL"
@@ -810,9 +968,11 @@ def _remesh_after_monotonic_recess(
     if hasattr(rm2, "use_smooth_shade"):
         rm2.use_smooth_shade = True
 
-    sm2 = proxy_obj.modifiers.new("NeDO_CleanRecessSmooth", "SMOOTH")
-    sm2.factor = 0.35
-    sm2.iterations = 2
+    sm2 = None
+    if smooth:
+        sm2 = proxy_obj.modifiers.new("NeDO_CleanRecessSmooth", "SMOOTH")
+        sm2.factor = 0.35
+        sm2.iterations = 2
 
     clean_data: bpy.types.Mesh | None = None
     try:
@@ -836,7 +996,7 @@ def _remesh_after_monotonic_recess(
             bpy.data.meshes.remove(clean_data)
         raise
     finally:
-        if sm2.name in proxy_obj.modifiers:
+        if sm2 is not None and sm2.name in proxy_obj.modifiers:
             proxy_obj.modifiers.remove(sm2)
         if rm2.name in proxy_obj.modifiers:
             proxy_obj.modifiers.remove(rm2)
@@ -868,6 +1028,7 @@ def _apply_monotonic_recess_and_remesh(
     outward_dir: Vector | None = None,
     world_scale: float = 1.0,
     up_local: Vector | None = None,
+    footprint: bool = False,
 ) -> tuple[int, dict[str, object]]:
     """Fold-free monotonic ribcage/pelvis flattening + second Voxel Remesh (M3 Lesson 1)."""
     displaced, info = _apply_monotonic_recess_displacement(
@@ -879,10 +1040,11 @@ def _apply_monotonic_recess_and_remesh(
         outward_dir=outward_dir,
         world_scale=world_scale,
         up_local=up_local,
+        footprint=footprint,
     )
     if displaced == 0:
         return 0, {}
-    _remesh_after_monotonic_recess(context, proxy_obj, voxel_size=voxel_size)
+    _remesh_after_monotonic_recess(context, proxy_obj, voxel_size=voxel_size, smooth=not footprint)
     return displaced, info
 
 
@@ -1027,6 +1189,57 @@ def _cap_boundary_loops_fan(bm: bmesh.types.BMesh) -> int:
     return capped
 
 
+_SUPPORTED_COLLIDER_SCOPES = frozenset(
+    {"FULL_BODY", "TORSO_AND_ARMS", "HEIGHT_RANGE", "INCLUDE_VGROUP", "EXCLUDE_VGROUP"}
+)
+
+
+def _validate_collider_scope_inputs(
+    body_obj: bpy.types.Object,
+    collider_scope: str,
+    collider_vgroup: str,
+    collider_z_min: float,
+    collider_z_max: float,
+) -> None:
+    """Fail fast (no scene mutation) on collider scope inputs ``_apply_collider_scope_crop`` rejects."""
+    scope = str(collider_scope or "FULL_BODY").upper().strip()
+    if scope not in _SUPPORTED_COLLIDER_SCOPES:
+        raise ValueError(f"Unsupported collider_scope: {collider_scope!r}")
+    if scope == "HEIGHT_RANGE":
+        lo_f = max(0.0, min(1.0, float(collider_z_min)))
+        hi_f = max(0.0, min(1.0, float(collider_z_max)))
+        if hi_f <= lo_f + 0.02:
+            raise ValueError(
+                f"Invalid HEIGHT_RANGE [{lo_f:.2f}, {hi_f:.2f}]: z_max must exceed z_min by > 0.02."
+            )
+    elif scope in ("INCLUDE_VGROUP", "EXCLUDE_VGROUP"):
+        vg_name = str(collider_vgroup or "").strip()
+        if not vg_name or vg_name not in body_obj.vertex_groups:
+            raise ValueError(f"Collider {scope} '{vg_name}' not found on body '{body_obj.name}'.")
+
+
+def _restore_object_mode(
+    context: bpy.types.Context,
+    obj: bpy.types.Object,
+    mode: str,
+    active: bpy.types.Object | None,
+) -> None:
+    """Best-effort restore of ``obj``'s interaction mode and the view layer's active object."""
+    try:
+        if mode and mode != "OBJECT" and getattr(obj, "mode", "OBJECT") != mode:
+            with context.temp_override(
+                object=obj, active_object=obj, selected_objects=[obj], selected_editable_objects=[obj]
+            ):
+                bpy.ops.object.mode_set(mode=mode)
+    except Exception:
+        pass
+    try:
+        if active is not None and context.view_layer.objects.active != active:
+            context.view_layer.objects.active = active
+    except Exception:
+        pass
+
+
 def _apply_collider_scope_crop(
     mesh: bpy.types.Mesh,
     body_obj: bpy.types.Object,
@@ -1148,6 +1361,8 @@ def _apply_collider_scope_crop(
                 "capped_loops": int(capped),
                 "vgroup": str(collider_vgroup or ""),
                 "z_range": [round(float(collider_z_min), 3), round(float(collider_z_max), 3)],
+                # Per-body-vertex coverage (popped by create_watertight_proxy, never serialised).
+                "_keep_vert": keep_vert.copy(),
             }
         return {"scope": scope, "cropped": False, "kept_faces": len(mesh.polygons)}
     finally:
@@ -1533,8 +1748,11 @@ def create_watertight_proxy(
         raise ValueError("body_obj must be a valid MESH object.")
     if voxel_size <= 0.0:
         raise ValueError(f"voxel_size must be positive, got {voxel_size}.")
-
-    ensure_object_mode(context, [body_obj])
+    # Validate every input that can fail BEFORE leaving Edit Mode, so a bad argument never changes
+    # the user's mode / active object.
+    _validate_collider_scope_inputs(
+        body_obj, collider_scope, collider_vgroup, collider_z_min, collider_z_max
+    )
 
     resolved_passes: list[dict[str, object]] = []
     if recess_passes is not None:
@@ -1581,6 +1799,9 @@ def create_watertight_proxy(
         )
 
     scene = context.scene
+    prev_mode = str(getattr(body_obj, "mode", "OBJECT") or "OBJECT")
+    prev_active = getattr(context.view_layer.objects, "active", None)
+    ensure_object_mode(context, [body_obj])
     orig_frame = scene.frame_current
     if rest_frame is None:
         settings = getattr(scene, "nedo_settings", None)
@@ -1635,7 +1856,7 @@ def create_watertight_proxy(
                 p_vg = str(p_spec["recess_vgroup"])
                 p_local_depth = float(p_spec["recess_depth"]) / world_scale
                 p_weights = _extract_vgroup_weights(body_obj, p_vg, len(coords_for_recess))
-                if recess_mode == "MONOTONIC_REMESH":
+                if recess_mode in WALL_RECESS_MODES:
                     disp, info = _apply_monotonic_recess_displacement(
                         proxy_obj,
                         ref_coords=coords_for_recess,
@@ -1645,6 +1866,7 @@ def create_watertight_proxy(
                         outward_dir=p_spec["outward_dir"],  # type: ignore[arg-type]
                         world_scale=world_scale,
                         up_local=up_local,
+                        footprint=(recess_mode == RECESS_MODE_FOOTPRINT),
                     )
                     total_disp += disp
                     if info:
@@ -1665,8 +1887,13 @@ def create_watertight_proxy(
                         voxel_size=local_voxel,
                         world_scale=world_scale,
                     )
-            if recess_mode == "MONOTONIC_REMESH" and total_disp > 0:
-                _remesh_after_monotonic_recess(context, proxy_obj, voxel_size=local_voxel)
+            if recess_mode in WALL_RECESS_MODES and total_disp > 0:
+                _remesh_after_monotonic_recess(
+                    context,
+                    proxy_obj,
+                    voxel_size=local_voxel,
+                    smooth=(recess_mode != RECESS_MODE_FOOTPRINT),
+                )
             return last_info, per_region
 
         scope_info = _apply_collider_scope_crop(
@@ -1680,6 +1907,7 @@ def create_watertight_proxy(
             up_local=up_local,
             world_scale=world_scale,
         )
+        coverage_mask = scope_info.pop("_keep_vert", None)
         _fill_open_boundaries_for_remesh(base_mesh)
 
         stale_tmp = bpy.data.objects.get(tmp_proxy_name)
@@ -1948,7 +2176,19 @@ def create_watertight_proxy(
             proxy_obj["nedo_recess_regions_json"] = json.dumps(
                 recess_regions_meta, ensure_ascii=False, separators=(",", ":")
             )
+        proxy_obj["nedo_recess_mode"] = str(recess_mode)
         proxy_obj["nedo_collider_scope"] = str(collider_scope or "FULL_BODY").upper()
+        if coverage_mask is not None and len(coverage_mask) == nv_eval:
+            # Which body vertices the cropped collider actually covers (deep pre-flight Gate 2 only
+            # audits those, so intentionally cropped head/legs never read as proxy divergence).
+            from .deep_preflight import encode_coverage_mask
+
+            proxy_obj["nedo_collider_coverage_b64"] = encode_coverage_mask(coverage_mask)
+            proxy_obj["nedo_collider_coverage_nverts"] = int(nv_eval)
+        else:
+            for stale_key in ("nedo_collider_coverage_b64", "nedo_collider_coverage_nverts"):
+                if stale_key in proxy_obj:
+                    del proxy_obj[stale_key]
         proxy_obj["nedo_collider_meta_json"] = json.dumps(
             {
                 "scope": str(collider_scope or "FULL_BODY").upper(),
@@ -1995,7 +2235,337 @@ def create_watertight_proxy(
                     bpy.data.meshes.remove(mesh_ref)
             except ReferenceError:
                 pass
+        _restore_object_mode(context, body_obj, prev_mode, prev_active)
         raise
     finally:
         restore_modifiers(saved_mod_states)
         scene.frame_set(orig_frame)
+
+
+# ---------------------------------------------------------------------------
+# Rigid-core weight sync (triangle-mode pinning with zero Proxy-vs-Body drift)
+# ---------------------------------------------------------------------------
+
+
+def laplacian_feather_mask(
+    core_mask: np.ndarray,
+    edges: np.ndarray,
+    smooth_iters: int = 5,
+) -> np.ndarray:
+    """Core mask (1.0 inside) feathered outward by Laplacian diffusion over mesh edges.
+
+    ``core_mask`` is ``(N,)`` bool, ``edges`` is ``(E, 2)`` vertex ids. Core vertices stay at 1.0;
+    every other vertex takes the mean of its neighbours for ``smooth_iters`` rounds, so the mask
+    decays smoothly outward and reaches exactly 0.0 beyond ``smooth_iters`` edge rings.
+    """
+    core = np.asarray(core_mask, dtype=bool)
+    m = core.astype(np.float64)
+    e = np.asarray(edges, dtype=np.int64).reshape(-1, 2)
+    if len(e) == 0 or int(smooth_iters) <= 0:
+        return m
+    deg = np.bincount(e.reshape(-1), minlength=len(m)).astype(np.float64)
+    for _ in range(int(smooth_iters)):
+        acc = np.zeros_like(m)
+        np.add.at(acc, e[:, 0], m[e[:, 1]])
+        np.add.at(acc, e[:, 1], m[e[:, 0]])
+        m = np.where(core, 1.0, acc / np.maximum(deg, 1.0))
+    return m
+
+
+def lock_core_bone_weights(
+    bone_weights: np.ndarray,
+    dominant: int,
+    mask: np.ndarray,
+) -> np.ndarray:
+    """Blend ``(N, B)`` bone weights toward 100% ``dominant`` bone by ``mask`` (total weight kept)."""
+    w = np.asarray(bone_weights, dtype=np.float64)
+    m = np.clip(np.asarray(mask, dtype=np.float64), 0.0, 1.0)[:, None]
+    total = w.sum(axis=1, keepdims=True)
+    total = np.where(total > 1.0e-8, total, 1.0)
+    target = np.zeros_like(w)
+    target[:, int(dominant)] = total[:, 0]
+    return (1.0 - m) * w + m * target
+
+
+def _eval_world_geometry(
+    obj: bpy.types.Object,
+    depsgraph: bpy.types.Depsgraph,
+    *,
+    label: str = "",
+) -> tuple[np.ndarray, list[tuple[int, ...]]]:
+    """Evaluated world-space vertices + polygons of ``obj`` from ``depsgraph`` (no silent fallback).
+
+    Raises ``RuntimeError`` when the evaluated vertex count differs from ``obj.data.vertices`` (a
+    topology-changing modifier is still active): bone weights are indexed by the ORIGINAL vertices,
+    so a mismatch must never be papered over with the undeformed coordinates.
+    """
+    n = len(obj.data.vertices)
+    ev = obj.evaluated_get(depsgraph)
+    mesh = ev.to_mesh()
+    try:
+        if len(mesh.vertices) != n:
+            raise RuntimeError(
+                f"Vertex count mismatch on {label or 'object'} '{obj.name}': evaluated={len(mesh.vertices)}, "
+                f"original={n}. A topology-changing modifier is still active; refusing to fall back to "
+                "undeformed coordinates."
+            )
+        buf = np.empty(n * 3, dtype=np.float32)
+        mesh.vertices.foreach_get("co", buf)
+        mw = np.array(ev.matrix_world, dtype=np.float64)
+        world = buf.reshape(n, 3).astype(np.float64) @ mw[:3, :3].T + mw[:3, 3]
+        polys = [tuple(int(i) for i in p.vertices) for p in mesh.polygons]
+        return world, polys
+    finally:
+        ev.to_mesh_clear()
+
+
+def _deform_bone_group_names(obj: bpy.types.Object) -> list[str]:
+    names: list[str] = []
+    for mod in obj.modifiers:
+        if mod.type == "ARMATURE" and mod.object is not None and mod.object.type == "ARMATURE":
+            for b in mod.object.data.bones:
+                if getattr(b, "use_deform", True) and b.name in obj.vertex_groups and b.name not in names:
+                    names.append(b.name)
+    return names
+
+
+def _read_bone_weight_matrix(obj: bpy.types.Object, bone_names: list[str]) -> np.ndarray:
+    index_of = {obj.vertex_groups[n].index: j for j, n in enumerate(bone_names)}
+    w = np.zeros((len(obj.data.vertices), len(bone_names)), dtype=np.float64)
+    for i, v in enumerate(obj.data.vertices):
+        for g in v.groups:
+            j = index_of.get(g.group)
+            if j is not None:
+                w[i, j] = float(g.weight)
+    return w
+
+
+def _write_bone_weight_rows(
+    obj: bpy.types.Object,
+    bone_names: list[str],
+    new_w: np.ndarray,
+    old_w: np.ndarray,
+    rows: np.ndarray,
+) -> set[str]:
+    """Write changed bone weights of ``rows``; returns the names of the vertex groups touched."""
+    touched: set[str] = set()
+    for i in rows.tolist():
+        for j, name in enumerate(bone_names):
+            nw, ow = float(new_w[i, j]), float(old_w[i, j])
+            if abs(nw - ow) <= 1.0e-6:
+                continue
+            vg = obj.vertex_groups[name]
+            if nw <= 1.0e-5:
+                vg.remove([i])
+            else:
+                vg.add([i], nw, "REPLACE")
+            touched.add(name)
+    return touched
+
+
+def blend_rigid_core_weights(
+    old_w: np.ndarray,
+    cores: Sequence[np.ndarray],
+    dominants: Sequence[int],
+    feathers: Sequence[np.ndarray],
+) -> np.ndarray:
+    """Combine every cage's rigid-core lock + feather in ONE pass (order independent).
+
+    ``cores[i]`` is the (N,) bool core owned by cage ``i`` (cores are disjoint), ``dominants[i]``
+    its bone column and ``feathers[i]`` its (N,) feather mask in [0, 1] (1.0 on its own core).
+    Every vertex that belongs to ANY cage's core is locked to that cage's dominant bone and is
+    excluded from every other cage's feathering, so a later cage can never blur an earlier cage's
+    exact ``(1.0, 0.0)`` core weights. Non-core vertices covered by several feather masks are blended
+    toward the dominant bones in proportion to the masks (the masks are scaled down when their sum
+    exceeds 1). The total weight of each vertex is preserved.
+    """
+    w = np.asarray(old_w, dtype=np.float64)
+    n_v, n_b = w.shape
+    locked = np.zeros(n_v, dtype=bool)
+    for core in cores:
+        locked |= np.asarray(core, dtype=bool)
+    total = w.sum(axis=1)
+    total = np.where(total > 1.0e-8, total, 1.0)
+    masks = np.zeros((len(cores), n_v), dtype=np.float64)
+    for i, (core, feather) in enumerate(zip(cores, feathers)):
+        m = np.clip(np.asarray(feather, dtype=np.float64), 0.0, 1.0)
+        m = np.where(locked, 0.0, m)  # never feather over any locked core
+        masks[i] = np.where(np.asarray(core, dtype=bool), 1.0, m)
+    msum = masks.sum(axis=0)
+    masks = masks / np.maximum(msum, 1.0)[None, :]
+    msum = masks.sum(axis=0)
+    out = (1.0 - msum)[:, None] * w
+    for i, dom in enumerate(dominants):
+        out[:, int(dom)] += masks[i] * total
+    return out
+
+
+def sync_rigid_cores_to_body_and_proxy(
+    body_obj: bpy.types.Object,
+    proxy_obj: bpy.types.Object,
+    soft_items,
+    *,
+    margin_m: float = 0.018,
+    smooth_iters: int = 5,
+    frame: int | None = None,
+) -> dict[str, object]:
+    """Lock every cage's rigid core to one bone on BOTH body and proxy, with Laplacian feathering.
+
+    For each soft item the dominant parent bone is the deform bone with the largest total weight
+    over the item's ``target_vgroup`` region on ``body_obj``. Every vertex of ``body_obj`` and of
+    ``proxy_obj`` that lies inside the cage or within ``margin_m`` of its surface (the same world
+    space rule for both meshes) is moved to 100% that bone; the weights are feathered outward over
+    ``smooth_iters`` edge rings so the skin does not tear at the border. Because the skeletal
+    weights of the interior core are identical, triangle-mode pins on the proxy no longer drift
+    relative to the render body.
+
+    Pose consistency: body, proxy and EVERY cage are evaluated at ``frame`` (default
+    ``scene.nedo_settings.frame_start``) from one depsgraph, after ``disable_export_modifiers``
+    muted ``NeDO_*`` caches and post-armature topology modifiers (SUBSURF, ...); cage vertices are
+    the evaluated (armature-posed) ones. A topology mismatch raises ``RuntimeError``.
+
+    Multi-cage safety: original weights are snapshotted first, every cage's dominant bone, core and
+    feather mask are computed up front, all cores are unioned and excluded from every cage's
+    feathering, and the weights are written once. A cage with no core vertex on the body or the proxy
+    raises ``RuntimeError`` before anything is modified.
+
+    Returns a report dict with ``items``, ``skipped`` and ``modified_vertex_groups``.
+    """
+    if body_obj is None or body_obj.type != "MESH" or proxy_obj is None or proxy_obj.type != "MESH":
+        raise ValueError("body_obj and proxy_obj must be MESH objects.")
+    report: dict[str, object] = {
+        "margin_m": float(margin_m),
+        "smooth_iters": int(smooth_iters),
+        "items": [],
+        "skipped": [],
+        "modified_vertex_groups": [],
+    }
+    bone_names_body = _deform_bone_group_names(body_obj)
+    bones = [b for b in bone_names_body if b in proxy_obj.vertex_groups]
+
+    # 1. Resolve valid items (no mutation).
+    work: list[dict[str, object]] = []
+    for idx, item in enumerate(soft_items):
+        cage = getattr(item, "cage_obj", None)
+        label = cage.name if cage is not None else f"item_{idx}"
+        if cage is None or cage.type != "MESH":
+            report["skipped"].append({"item": label, "reason": "no cage mesh"})  # type: ignore[union-attr]
+            continue
+        tgt_vg = str(getattr(item, "target_vgroup", "") or "")
+        if getattr(item, "target_body_obj", body_obj) != body_obj or tgt_vg not in body_obj.vertex_groups:
+            report["skipped"].append({"item": label, "reason": "target body/vgroup mismatch"})  # type: ignore[union-attr]
+            continue
+        if not bones:
+            report["skipped"].append(  # type: ignore[union-attr]
+                {"item": label, "reason": "body and proxy share no deform-bone vertex groups"}
+            )
+            continue
+        work.append({"cage": cage, "label": label, "target_vgroup": tgt_vg})
+    if not work:
+        return report
+
+    # 2. Snapshot original weights BEFORE anything is mutated.
+    objs = {"body": body_obj, "proxy": proxy_obj}
+    old_w = {tag: _read_bone_weight_matrix(o, bones) for tag, o in objs.items()}
+    n_verts = {tag: len(o.data.vertices) for tag, o in objs.items()}
+    edges = {}
+    for tag, o in objs.items():
+        ne = len(o.data.edges)
+        e_flat = np.empty(ne * 2, dtype=np.int32)
+        o.data.edges.foreach_get("vertices", e_flat)
+        edges[tag] = e_flat.reshape(ne, 2)
+    region_w_cache: dict[str, np.ndarray] = {}
+    for rec in work:
+        tgt_vg = str(rec["target_vgroup"])
+        if tgt_vg not in region_w_cache:
+            region_w_cache[tgt_vg] = _extract_vgroup_weights(body_obj, tgt_vg, n_verts["body"]).astype(np.float64)
+        score = (old_w["body"] * region_w_cache[tgt_vg][:, None]).sum(axis=0)
+        rec["dominant"] = int(np.argmax(score)) if float(score.max()) > 1.0e-8 else None
+    for rec in list(work):
+        if rec["dominant"] is None:
+            report["skipped"].append(  # type: ignore[union-attr]
+                {"item": rec["label"], "reason": "no bone weight inside soft region"}
+            )
+            work.remove(rec)
+    if not work:
+        return report
+
+    # 3. Evaluate body, proxy and every cage at the SAME frame with the SAME depsgraph.
+    ctx = bpy.context
+    scene = ctx.scene
+    if frame is None:
+        nedo = getattr(scene, "nedo_settings", None)
+        frame = int(nedo.frame_start) if nedo is not None else int(scene.frame_start)
+    cage_objs: list[bpy.types.Object] = []
+    for rec in work:
+        if rec["cage"] not in cage_objs:
+            cage_objs.append(rec["cage"])  # type: ignore[arg-type]
+    orig_frame, orig_subframe = scene.frame_current, float(scene.frame_subframe)
+    saved_mods = disable_export_modifiers([body_obj, proxy_obj, *cage_objs])
+    try:
+        scene.frame_set(int(frame))
+        ctx.view_layer.update()
+        dg = ctx.evaluated_depsgraph_get()
+        coords = {tag: _eval_world_geometry(o, dg, label=tag)[0] for tag, o in objs.items()}
+        cage_geo = {c.name: _eval_world_geometry(c, dg, label="cage") for c in cage_objs}
+    finally:
+        restore_modifiers(saved_mods)
+        scene.frame_set(orig_frame, subframe=orig_subframe)
+
+    # 4. Per-cage core detection (ownership resolved by nearest cage surface).
+    owner = {tag: np.full(n_verts[tag], -1, dtype=np.int64) for tag in objs}
+    owner_dist = {tag: np.full(n_verts[tag], np.inf) for tag in objs}
+    detected: list[dict[str, int]] = []
+    for ci, rec in enumerate(work):
+        cage = rec["cage"]
+        c_world, c_polys = cage_geo[cage.name]  # type: ignore[union-attr]
+        if not c_polys:
+            raise RuntimeError(f"Cage '{rec['label']}' has no polygons at frame {frame}.")
+        bvh = BVHTree.FromPolygons([Vector(p.tolist()) for p in c_world], c_polys)
+        lo, hi = c_world.min(axis=0) - margin_m, c_world.max(axis=0) + margin_m
+        counts: dict[str, int] = {}
+        for tag in objs:
+            pts = coords[tag]
+            cand = np.flatnonzero(np.all((pts >= lo) & (pts <= hi), axis=1))
+            n_detect = 0
+            for vi in cand.tolist():
+                p = Vector(pts[vi].tolist())
+                _loc, _n, _i, dist = bvh.find_nearest(p)
+                inside = bvh_is_inside(bvh, p)
+                if inside or (dist is not None and dist <= margin_m):
+                    d_eff = 0.0 if inside else float(dist)
+                    n_detect += 1
+                    if d_eff < owner_dist[tag][vi]:
+                        owner_dist[tag][vi], owner[tag][vi] = d_eff, ci
+            counts[tag] = n_detect
+        detected.append(counts)
+        for tag, cnt in counts.items():
+            if cnt == 0:
+                raise RuntimeError(
+                    f"Cage '{rec['label']}' matched 0 core vertices on the {tag} '{objs[tag].name}' at frame "
+                    f"{frame} (margin {margin_m * 1000:.1f} mm). Pose/cage mismatch or cage outside the "
+                    f"{tag}; nothing was modified."
+                )
+
+    # 5. Feather masks + one combined, order-independent weight update per object.
+    modified: dict[str, set[str]] = {}
+    for tag, obj in objs.items():
+        cores = [owner[tag] == ci for ci in range(len(work))]
+        feathers = [laplacian_feather_mask(c, edges[tag], smooth_iters) for c in cores]
+        new_w = blend_rigid_core_weights(old_w[tag], cores, [int(r["dominant"]) for r in work], feathers)  # type: ignore[arg-type]
+        changed = np.flatnonzero(np.any(np.abs(new_w - old_w[tag]) > 1.0e-6, axis=1))
+        modified[tag] = _write_bone_weight_rows(obj, bones, new_w, old_w[tag], changed)
+        obj.data.update()
+        for ci, rec in enumerate(work):
+            ent = rec.setdefault("entry", {"cage": rec["label"], "dominant_bone": bones[int(rec["dominant"])],  # type: ignore[arg-type]
+                                           "target_vgroup": rec["target_vgroup"], "frame": int(frame)})
+            core = cores[ci]
+            feather_only = (feathers[ci] > 0.0) & ~core & ~np.any(np.stack(cores), axis=0)
+            ent[f"{tag}_core_verts"] = int(core.sum())  # type: ignore[index]
+            ent[f"{tag}_detected_core_verts"] = int(detected[ci][tag])  # type: ignore[index]
+            ent[f"{tag}_feather_verts"] = int(feather_only.sum())  # type: ignore[index]
+    for rec in work:
+        report["items"].append(rec["entry"])  # type: ignore[union-attr]
+    report["modified_vertex_groups"] = sorted(set().union(*modified.values()))
+    report["modified_vertex_groups_by_object"] = {tag: sorted(v) for tag, v in modified.items()}
+    return report

@@ -4,6 +4,33 @@ All notable changes to `nedo-character-physics` (Blender extension `blender_nedo
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-15
+
+### Added
+- **Strict Local Footprint Proxy Recess (`FOOTPRINT_REMESH`) & `RADIAL_NORMAL` Rear-Wall Guard (`blender_nedo/proxy_collider.py`, `soft_cage_builder.py`, `properties.py`, `i18n.py`)**:
+  - Added `FOOTPRINT_REMESH` collider recess mode (appended after `RADIAL_NORMAL` to preserve existing `.blend` enum indices), confining proxy recess strictly to soft-region footprints with a smooth support-distance skirt envelope—cutting non-soft sternum/collarbone/thigh-rim spillover from `26.00 mm` down to `0.33 mm` on synthetic Blender 5.4 validation.
+  - Enforced the `4.0 mm` rear-wall floor and post-build signed clearance verification/repair on `RADIAL_NORMAL` cages so pinned vertices never sit inside the proxy collider (verified at `0` buried pins and `>= 4.5 mm` clearance across `8–11 mm` radial recesses on protruding domes).
+- **Rigid-Frame Kabsch Pin Attachment & Multi-Cage Rigid-Core Sync (`nedo_hybrid/dynamic_pins.py`, `blender_nedo/proxy_collider.py`, `operators.py`, `api.py`)**:
+  - Added `pin_mode="rigid_kabsch"` and per-cage `pin_attachment_mode` (`AUTO` / `TRIANGLE` / `RIGID_KABSCH`, with explicit per-cage overrides winning over global `pin_mode`), fitting translation-invariant SVD rigid frames with reflection correction, degenerate-frame fallback, and quaternion SLERP + centroid interpolation (`1.0000×` base stretch, zero off-origin phantom arc motion).
+  - Added `sync_rigid_cores_to_body_and_proxy` (exposed via Step-1 operator & `api.sync_rigid_cores`), evaluating body, proxy, and soft cages at `frame_start` under identical sanitized depsgraph state with multi-cage locked-core feathering isolation to eliminate proxy/body dynamic divergence.
+- **Per-Cage Soft-Body Gravity Compensation (`nedo_hybrid/soft_gravity.py`, `runner.py`, `blender_nedo/properties.py`, `ui.py`)**:
+  - Added per-cage `gravity_scale` (`[0.0, 1.0]`, L/R mirror-synced) backed by `SoftGravityCompensationEnergy` in NeDO Y-up coordinates, canceling static rest-pose gravity droop without altering inertial mass or Neo-Hookean elasticity.
+- **Cross-Cloth Breakable Stitches, Compliant Axis-Locked Pins & Staged Post-Release Friction (`nedo_hybrid/cloth_controls.py`, `hybrid_solver.py`, `blender_nedo/exporter.py`, `ui.py`, `api.py`)**:
+  - Added `cross_stitches` (`NedoCrossStitchItem`, `api.add_cross_stitch`, automatic index remapping on cloth deletion, and equal positive-weight vertex-group validation) for breakable garment-to-garment couplings (`break_frame`, `stiffness`).
+  - Added compliant/axis-locked cloth pins (`pin_stiffness >= 0`, `pin_axes` in Blender `"XYZ"|"Z"|"XY"|"X"|"Y"` mapped to NeDO Y-up `[0, 2, 1]`) via `CompliantPinEnergy`, plus compliant-aware fixed-baseline ordering keys (`baseline.py`) preserving legacy keys when `pin_stiffness == 0`.
+  - Added staged post-release contact friction (`use_post_release_friction`, `post_release_friction`, `post_release_frame`) synchronizing both `model.material` and `model.tet_material` in `HybridSolver.set_contact_friction`.
+- **Thin-Layer Soft Follower & C2 Bicubic Ribbon Upsampler (`blender_nedo/garment_transfer.py`, `importer.py`, `api.py`)**:
+  - Added pure NumPy/SciPy k-NN IDW thin-layer PC2 follower (`sync_thin_garment`, origin-centered NumPy fallback, auto body-center `midline_x`, and outer-ribbon silk-compression groove preserving the ribbon's active `NeDO_*` `MESH_CACHE`) alongside a C2 bicubic ribbon grid upsampler (`upsample_ribbon_sim_to_pc2`).
+- **5-Gate Deep Local Pre-Flight (`blender_nedo/deep_preflight.py`, `exporter.py`, `operators.py`, `ui.py`)**:
+  - Added always-on analytical gravity-sag warnings plus opt-in `deep_preflight` (honored by both manual Pre-Flight, `nedo.submit_solve`, and `api.setup_character`, failing closed on audit errors) covering all 5 gates: gravity sag, cropped-proxy-aware non-soft divergence with exact BVH/AABB nearest-surface lookup, per-cage rigid-rotation-safe pinned-base stretch, cloth-pin vs soft-cage trajectory clearance, and exact triangle-triangle rest intersections / local tet quality.
+- **Colab Bridge Detach/Reconnect, Warm Runtime Reuse & Draft Preview (`worker/gpudock_bridge.py`, `nedo_hybrid/runner.py`, `blender_nedo/gpudock_client.py`)**:
+  - Upgraded remote Colab execution to `flock`-idempotent detached solves with byte-offset log tailing and automatic WebSocket reconnect (`--max-reconnects`, default `5`) while preserving unconditional GPU teardown invariants.
+  - Added opt-in `--keep-runtime` / `--reuse-runtime` (with `kept_for_reuse` + `done.flag` awareness in Blender's post-exit watcher and safe unacquired-runtime lookup handling) and non-mutating `--draft` staged preview (`substeps <= 3`, `iterations <= 24`, original `inbox/job.npz` untouched).
+
+### Fixed
+- **Dual-Model Cross-Review Hardening (`nedo_hybrid/`, `blender_nedo/`, `worker/`)**:
+  - Resolved all confirmed P0/P1 findings from parallel Claude Opus 5.5 + GPT-6.3-Astra adversarial audits: off-origin Kabsch SLERP centroid interpolation, `RADIAL_NORMAL` pinned-vertex clearance enforcement, pose-consistent multi-cage `sync_rigid_cores`, Blender warm-runtime watcher `kept_for_reuse` handling, failed reuse lookup teardown protection, `FOOTPRINT_REMESH` enum index preservation and skirt envelope decay, thin-follower ribbon cache sampling, exact rest triangle-triangle intersection checks, cropped-proxy Gate 2 coverage masking, explicit `None` schema compatibility, and compliant-pin fixed-baseline ordering keys.
+
 ## [0.5.0] - 2026-12-13
 
 ### Added

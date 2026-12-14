@@ -1,4 +1,4 @@
-# NeDO Character Physics (`nedo-character-physics` v0.5.0)
+# NeDO Character Physics (`nedo-character-physics` v0.6.0)
 
 **English** | [简体中文](README_CN.md)
 
@@ -42,21 +42,21 @@ Press **`N`** in the 3D Viewport and open the **`NeDO Physics`** tab. The panel 
 
 No Git checkout is needed. Works on **Blender 4.2 LTS – 5.x** across Windows, macOS, and Linux.
 
-1. Download `blender_nedo-0.5.0.zip` from [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases).
-2. In Blender, open **`Edit > Preferences > Get Extensions`**, click the top-right dropdown menu, select **`Install from Disk...`**, and choose `blender_nedo-0.5.0.zip`.
+1. Download `blender_nedo-0.6.0.zip` from [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases).
+2. In Blender, open **`Edit > Preferences > Get Extensions`**, click the top-right dropdown menu, select **`Install from Disk...`**, and choose `blender_nedo-0.6.0.zip`.
 3. Alternatively, install from the command line:
 
    - **Linux**:
      ```bash
-     blender --command extension install-file -r user_default --enable blender_nedo-0.5.0.zip
+     blender --command extension install-file -r user_default --enable blender_nedo-0.6.0.zip
      ```
    - **macOS**:
      ```bash
-     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.5.0.zip
+     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.6.0.zip
      ```
    - **Windows (PowerShell)**:
      ```powershell
-     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.5.0.zip
+     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.6.0.zip
      ```
 
 ---
@@ -133,7 +133,21 @@ Everything below is for readers who want the measured numbers, the internals, or
 
 ---
 
-## Highlights in `v0.5.0`
+## Highlights in `v0.6.0`
+
+- **Strict Footprint Proxy Recess (`FOOTPRINT_REMESH`) & Rigid-Core Sync (`blender_nedo/proxy_collider.py`, `soft_cage_builder.py`)**:
+  - Confines proxy recess strictly to soft-region footprints with a smooth support-distance skirt envelope (reducing non-soft sternum/collarbone/thigh-rim spillover from `26.00 mm` to `0.33 mm` in Blender 5.4 validation), enforces the `4.0 mm` rear-wall floor with post-build pinned-vertex clearance repair on `RADIAL_NORMAL`, and adds pose-consistent multi-cage `sync_rigid_cores_to_body_and_proxy` to lock body & proxy weights together.
+- **Rigid-Frame Kabsch Pin Attachment & Per-Cage Gravity Compensation (`nedo_hybrid/dynamic_pins.py`, `soft_gravity.py`)**:
+  - Adds translation-invariant `pin_mode="rigid_kabsch"` + per-cage `pin_attachment_mode` (`AUTO` / `TRIANGLE` / `RIGID_KABSCH`) with quaternion SLERP + centroid interpolation (`1.0000×` base stretch, eliminating multi-bone triangle distortion), plus per-cage `gravity_scale` (`[0.0, 1.0]`, L/R mirror-synced) via `SoftGravityCompensationEnergy` to cancel static droop without altering inertial mass or elasticity.
+- **Cross-Cloth Breakable Stitches, Compliant Axis-Locked Pins & Staged Friction (`nedo_hybrid/cloth_controls.py`, `hybrid_solver.py`)**:
+  - Supports breakable garment-to-garment `cross_stitches` (`break_frame`, `stiffness`), compliant/axis-locked cloth pins (`pin_stiffness`, `pin_axes` in `"XYZ"|"Z"|"XY"|"X"|"Y"`), and staged post-release contact friction (`post_release_friction`, `post_release_frame`) synchronized across cloth and tet materials.
+- **Thin-Layer Soft Follower, Bicubic Ribbon Upsampler & 5-Gate Deep Local Pre-Flight (`blender_nedo/garment_transfer.py`, `deep_preflight.py`)**:
+  - Adds pure NumPy/SciPy k-NN IDW thin-layer PC2 transfer (`sync_thin_garment`, with active simulated-ribbon silk-compression groove) and C2 bicubic grid upsampling, plus 5-gate local pre-flight (gravity sag, cropped-proxy-aware divergence, per-cage pinned-base stretch, cloth-pin trajectory clearance, and exact rest triangle-triangle intersections).
+- **Colab Bridge Detach/Reconnect, Warm Runtime Reuse & Draft Preview (`worker/gpudock_bridge.py`, `nedo_hybrid/runner.py`)**:
+  - Runs Colab solves detached behind `flock` with byte-offset log tailing and automatic WebSocket reconnect (`--max-reconnects`), adds opt-in `--keep-runtime` / `--reuse-runtime` (honored end-to-end by Blender's post-exit watcher) while preserving unconditional teardown on failure/cancel, and adds non-mutating `--draft` staged previews (`substeps <= 3`, `iterations <= 24`).
+- **Single-Zip Standalone Install**: Download `blender_nedo-0.6.0.zip` from GitHub Releases and install directly into Blender 4.2+ / 5.x—`_bundled_runtime/` is embedded, requiring zero repository clone.
+
+### Previous Highlights (`v0.5.0`)
 
 - **Per-Cage Multi-Domain Normalization & Short-Tet Contact Filtering (`nedo_hybrid/hybrid_solver.py`, `hybrid_model.py`, `runner.py`)**:
   - **`normalization_mode="per_cage"` (`K = 1 + S` domains)**: Gives cloth and every individual soft cage its own decoupled optimizer normalization statistics (`rms`, `pool`, `log_scale`, `history`) while sharing upstream pretrained `LearnedOptimizer` weights—eliminating cross-region gradient swamping between small cages (e.g. bust) and large cages (e.g. thighs/glutes).
@@ -145,7 +159,7 @@ Everything below is for readers who want the measured numbers, the internals, or
 - **Sparse Target Transport & Production Diagnostics (`nedo_hybrid/sparse_transport.py`, `stability.py`, `baseline.py`)**:
   - **`sparse_target_transfer`**: Packs only `active_target_indices` instead of full body vertex sequences (`4.08×` smaller job zip on a 405-frame 6-cage production character: `39.34 MB` vs `160.4 MB`) with lossless `.sparse.pc2` -> `.pc2` reconstruction (`0.000 mm` world error verified on Blender 5.4).
   - **Failure Snapshots & Kinematic Base Separation (`stability.py`)**: `CageMonitor` distinguishes rig-driven `>= 3`-pinned concave crease folds (`pinned_base_inversions`) from free-vertex solver inversions, and optionally captures per-substep `failure_diagnostics/` snapshots (`cage_diagnostics`) for zero-guesswork GPU debugging, paired with `fixed_baseline` pinning and reproducible `scripts/double_ring_demo.py`.
-- **Single-Zip Standalone Install**: Download `blender_nedo-0.5.0.zip` from GitHub Releases and install directly into Blender 4.2+ / 5.x—`_bundled_runtime/` is embedded, requiring zero repository clone.
+- **Single-Zip Standalone Install**: Packaged as a self-contained Blender extension zip with embedded `_bundled_runtime/`.
 
 ### Core Foundation (`v0.4.x`)
 
@@ -252,7 +266,7 @@ python scripts/build_release.py --output-dir dist
 python scripts/build_release.py --output-dir dist --blender /path/to/blender
 ```
 
-Then install `dist/blender_nedo-0.5.0.zip` via Preferences or `--command extension install-file`.
+Then install `dist/blender_nedo-0.6.0.zip` via Preferences or `--command extension install-file`.
 
 ---
 
@@ -261,7 +275,7 @@ Then install `dist/blender_nedo-0.5.0.zip` via Preferences or `--command extensi
 ```text
 nedo-character-physics/
 ├── blender_nedo/                  # Zero-dependency Blender 4.2–5.x extension (internal id: blender_nedo)
-│   ├── blender_manifest.toml      # Extension metadata (v0.5.0, blender_version_min = "4.2.0")
+│   ├── blender_manifest.toml      # Extension metadata (v0.6.0, blender_version_min = "4.2.0")
 │   ├── properties.py              # Scene/item properties (kPa sliders, L/R mirror, amplitude, modes)
 │   ├── ui.py / i18n.py            # 4-step bilingual (EN / ZH) N-Panel
 │   ├── operators.py               # Auto-build, selection tools, helper toggle, solve, Alembic/USD export
@@ -269,6 +283,8 @@ nedo-character-physics/
 │   ├── proxy_collider.py          # Watertight proxy collider (5 scopes, pre-remesh offset, cumulative recess)
 │   ├── bake_exporter.py           # One-click Alembic (.abc) & USD (.usd) export for baked caches
 │   ├── cloth_controls.py          # Per-cloth shrink_ratio, seam_open_frame & ground plane UI/export
+│   ├── deep_preflight.py          # 5-gate local pre-flight (sag, divergence, stretch, pins, intersections)
+│   ├── garment_transfer.py        # k-NN IDW thin-layer PC2 follower, ribbon groove & bicubic upsampler
 │   ├── sparse_transport.py        # Sparse active-target vertex export & lossless .sparse.pc2 import
 │   ├── api.py                     # Deterministic JSON-first public API for AI agents & headless scripts
 │   ├── gpudock_client.py          # Bundled runtime discovery + Local CUDA / GPUDock subprocess client
@@ -281,6 +297,7 @@ nedo-character-physics/
 │   ├── hybrid_solver.py           # Per-cage/dual-domain optimizer, HybridSolver, pre-roll & checkpoints
 │   ├── cloth_controls.py          # Tightening shrink, seam unfasten & KKT ground contact wrappers
 │   ├── relative_damping.py        # Tikhonov-stabilized anchor-relative soft-tissue damping
+│   ├── soft_gravity.py            # Per-cage Y-up soft-body gravity compensation energy wrapper
 │   ├── stability.py / baseline.py # CageMonitor, kinematic pinned-base separation, diagnostics & baseline
 │   ├── dynamic_pins.py / sparse_transport.py  # Scheduled pin release & sparse target codec
 │   └── runner.py                  # End-to-end solver CLI (GPU NeDO + soft_external_accel + 0-pin + mock-solve)

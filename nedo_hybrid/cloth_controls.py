@@ -17,6 +17,61 @@ import numpy as np
 
 from .sanitizer import sanitize_cloth_mesh
 
+_BLENDER_AXES = {"X": 0, "Z": 1, "Y": 2}
+
+
+def parse_pin_stiffness(raw):
+    stiffness = 0.0 if raw is None else float(raw)
+    if stiffness < 0.0 or not math.isfinite(stiffness):
+        raise ValueError("cloth.pin_stiffness must be finite and nonnegative")
+    return stiffness
+
+
+def parse_pin_axes(raw):
+    axes = "XYZ" if raw is None else raw
+    if not isinstance(axes, str) or not axes or len(set(axes)) != len(axes) or set(axes) - _BLENDER_AXES.keys():
+        raise ValueError("cloth.pin_axes must be a non-empty subset of XYZ in Blender coordinates")
+    return tuple(axis in axes for axis in _BLENDER_AXES)
+
+
+def parse_compliant_pin(item):
+    return parse_pin_stiffness(item.get("pin_stiffness")), parse_pin_axes(item.get("pin_axes"))
+
+
+def _event_frame(raw, label, *, negative_is_none=True):
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, np.integer)):
+        raise ValueError(f"{label} must be an integer frame or null")
+    return None if raw < 0 and negative_is_none else int(raw)
+
+
+def _cross_pairs(group, cloths):
+    endpoints = []
+    for key in ("cloth_a", "cloth_b"):
+        index = group.get(key)
+        if isinstance(index, bool) or not isinstance(index, (int, np.integer)) or not 0 <= index < len(cloths):
+            raise ValueError(f"cross_stitches.{key} is an invalid cloth index")
+        endpoints.append(index)
+    if endpoints[0] == endpoints[1]:
+        raise ValueError("cross_stitches requires two different cloths")
+    pairs = np.asarray(group.get("pairs"))
+    if pairs.shape == (0,):
+        return np.empty((0, 2), dtype=np.int64)
+    if pairs.ndim != 2 or pairs.shape[1] != 2 or pairs.dtype.kind not in "ui":
+        raise ValueError("cross_stitches.pairs must be a list of integer vertex pairs")
+    mapped = []
+    for ids, index in zip(pairs.T, endpoints):
+        cloth = cloths[index]
+        original_to_sim = cloth.sanitize.sim_to_orig
+        if np.any((ids < 0) | (ids >= len(original_to_sim))):
+            raise ValueError("cross_stitches vertex index is out of range")
+        sim = original_to_sim[ids]
+        if np.any(sim < 0):
+            raise ValueError("cross_stitches vertex was orphaned by sanitation")
+        mapped.append(sim.astype(np.int64) + cloth.vert_slice.start)
+    return np.unique(np.column_stack(mapped), axis=0)
+
 
 def _pairs(item, count):
     raw = item.get("seam_pairs")
@@ -75,6 +130,24 @@ def _direction_matrix(dm_inv, corner_u):
     return dm_inv @ (unit.transpose(1, 2) @ unit)
 
 
+def _welded_vertices(pairs):
+    """Return weld representatives and members, including shared seam junctions."""
+    if pairs.numel() == pairs.unique().numel():
+        return pairs.T
+    parents = {}
+
+    def root(vertex):
+        while vertex in parents:
+            vertex = parents[vertex]
+        return vertex
+
+    for a, b in pairs.tolist():
+        a, b = root(a), root(b)
+        if a != b:
+            parents[b] = a
+    return pairs.new_tensor([root(b) for b in parents]), pairs.new_tensor(list(parents))
+
+
 def _stitch_filters(model, pairs, rings, short_tet_keys=None):
     """Compute exclusion keys as if active endpoint pairs were welded.
 
@@ -88,15 +161,19 @@ def _stitch_filters(model, pairs, rings, short_tet_keys=None):
 
     n, nf = len(model.rest), len(model.faces)
     representatives = torch.arange(n, device=pairs.device)
-    representatives[pairs[:, 1]] = pairs[:, 0]
+    roots, members = _welded_vertices(pairs)
+    representatives[members] = roots
     vt, ee = contact_filter_keys(
         representatives[model.faces], representatives[model.edges], n, rings
     )
-    partner = torch.full_like(representatives, -1)
-    partner[pairs[:, 0]] = pairs[:, 1]
-    mate = partner[vt // nf]
-    linked = mate >= 0
-    duplicate = mate[linked] * nf + vt[linked] % nf
+    if len(vt) > 1 and bool((vt[1:] < vt[:-1]).any()):
+        vt = vt.sort().values
+    first = torch.searchsorted(vt, roots * nf)
+    counts = torch.searchsorted(vt, (roots + 1) * nf) - first
+    offsets = counts.cumsum(0) - counts
+    rows = (first - offsets).repeat_interleave(counts)
+    hit = rows + torch.arange(len(rows), device=pairs.device)
+    duplicate = members.repeat_interleave(counts) * nf + vt[hit] % nf
     vt = torch.cat((vt, duplicate)).sort().values
     extra = short_tet_keys if short_tet_keys is not None else getattr(model, "_short_tet_keys", None)
     return _merge_short_tet_keys(vt, ee, extra)
@@ -226,6 +303,34 @@ class _GroundComplementarity:
         return _apply_ground_kkt(gradient, candidate, self.free, self.level)
 
 
+class CompliantPinEnergy:
+    """Axis-weighted springs with targets and stiffness buffers updated in place."""
+
+    def __init__(self, base_energy, indices, targets, axis_stiffness):
+        self.base = base_energy
+        self.indices = indices
+        self.targets = targets
+        self.weights = axis_stiffness
+
+    def __getattr__(self, name):
+        _reject_unwrapped_energy_attr(type(self).__name__, name)
+        return getattr(self.base, name)
+
+    def evaluate(self, positions, *args, **kwargs):
+        value, terms = self.base.evaluate(positions, *args, **kwargs)
+        delta = positions[self.indices] - self.targets
+        pin_energy = 0.5 * (self.weights * delta.square()).sum()
+        terms["compliant_pins"] = pin_energy
+        return value + pin_energy, terms
+
+    def gradient(self, positions, *args, out=None, **kwargs):
+        gradient = self.base.gradient(positions, *args, **kwargs)
+        if out is not None:
+            gradient = out.copy_(gradient)
+        gradient[self.indices] += self.weights * (positions[self.indices] - self.targets)
+        return gradient
+
+
 def _triangle_gap_lower_bound(points, face_sets, previous=None):
     """Every linearly swept triangle lies inside the AABB of its six endpoints."""
     import torch
@@ -271,6 +376,15 @@ class ClothControls:
             self._local_faces = [c.sanitize.faces for c in cloths]
         self._ramps = []
         self._groups = []
+        self._closed = ()
+        self._custom_stiffness = {}
+        self._compliant = []
+        self.post_release_friction = cfg.get("post_release_friction")
+        self.post_release_frame = None
+        self._friction_applied = False
+        release_frames = []
+        explicit_frame = _event_frame(cfg.get("post_release_frame"), "solver.post_release_frame",
+                                      negative_is_none=True)
         digest = hashlib.sha256()
         for item, cloth in zip(config.get("cloths") or [], cloths, strict=True):
             mesh = cloth.sanitize
@@ -292,13 +406,46 @@ class ClothControls:
                 opening = item.get("seam_open_frame")
                 opening = None if opening is None or int(opening) < 0 else int(opening)
                 self._groups.append((mesh.sim_to_orig[pairs] + cloth.vert_slice.start, opening))
+            stiffness, axes = parse_compliant_pin(item)
+            if stiffness and np.any(cloth.sim_pin_mask):
+                self._compliant.append((cloth, stiffness, axes))
+            for key in ("seam_open_frame", "pin_release_frame"):
+                when = item.get(key)
+                if when is not None and not isinstance(when, bool) and int(when) >= 0:
+                    release_frames.append(int(when))
             if len(pairs) or ratio < 1:
                 digest.update(json.dumps(item, sort_keys=True, allow_nan=False).encode())
                 digest.update(mesh.faces.tobytes())
                 digest.update(mesh.vertices.tobytes())
-        if self._groups and (self.stiffness <= 0 or not math.isfinite(self.stiffness)):
+        self._first_cross = len(self._groups)
+        for group in config.get("cross_stitches") or []:
+            pairs = _cross_pairs(group, cloths)
+            opening = _event_frame(group.get("break_frame"), "cross_stitches.break_frame")
+            stiffness = group.get("stiffness")
+            if stiffness is not None:
+                stiffness = float(stiffness)
+                if not math.isfinite(stiffness) or stiffness <= 0.0:
+                    raise ValueError("cross_stitches.stiffness must be finite and positive")
+            if opening is not None:
+                release_frames.append(opening)
+            if len(pairs):
+                if stiffness is not None:
+                    self._custom_stiffness[len(self._groups)] = stiffness
+                self._groups.append((pairs, opening))
+                digest.update(pairs.tobytes())
+                digest.update(json.dumps([opening, stiffness]).encode())
+        if len(self._groups) > len(self._custom_stiffness) and (self.stiffness <= 0 or not math.isfinite(self.stiffness)):
             raise ValueError("stitch_stiffness must be finite and positive")
-        self.active = bool(self._ramps or self._groups or self.ground or self.measure)
+        if self.post_release_friction is not None:
+            self.post_release_friction = float(self.post_release_friction)
+            if not math.isfinite(self.post_release_friction) or self.post_release_friction < 0.0:
+                raise ValueError("solver.post_release_friction must be finite and nonnegative")
+            self.post_release_frame = explicit_frame
+            if explicit_frame is None and release_frames:
+                self.post_release_frame = min(release_frames)
+            digest.update(json.dumps([self.post_release_frame, self.post_release_friction]).encode())
+        self.active = bool(self._ramps or self._groups or self.ground or self.measure or self._compliant
+                           or self.post_release_frame is not None)
         self.metadata = {}
         if self.active:
             digest.update(json.dumps([self.ground, self.z, self.mu, self.stiffness, self.measure]).encode())
@@ -315,16 +462,15 @@ class ClothControls:
         import torch
 
         representatives = torch.arange(len(positions), device=positions.device)
-        for pairs, opening in self._groups:
-            if opening == 0:
-                continue
-            ids = inv_perm[torch.as_tensor(pairs, dtype=torch.long, device=inv_perm.device)]
-            a, b = ids.T
-            same = (positions[a] == positions[b]).all(dim=1)
-            representatives[b[same]] = a[same]
+        closed = [pairs for pairs, opening in self._groups if opening != 0]
+        if closed:
+            ids = inv_perm[torch.as_tensor(np.concatenate(closed), dtype=torch.long, device=inv_perm.device)]
+            same = (positions[ids[:, 0]] == positions[ids[:, 1]]).all(dim=1)
+            roots, members = _welded_vertices(ids[same])
+            representatives[members] = roots
         return representatives[faces]
 
-    def bind(self, solver, inv_perm, *, positions=None, check_initial_ground=False):
+    def bind(self, solver, inv_perm, *, positions=None, check_initial_ground=False, frame=0):
         """Rebuild from the unactuated rest state after construction or pin release."""
         if not self.active:
             return
@@ -354,6 +500,32 @@ class ClothControls:
         self._update_metrics(0.0)
 
         self._ground_state = None
+        self._compliant_buffers = []
+        if self._compliant:
+            pin_ids, paths, weights = [], [], []
+            cursor = 0
+            for cloth, stiffness, axes in self._compliant:
+                mask = cloth.sim_pin_mask
+                ids = inv_perm[cloth.vert_slice][torch.as_tensor(mask, device=inv_perm.device)]
+                path = model.rest.new_tensor(np.ascontiguousarray(cloth.sim_frames_init[:, mask]))
+                weight = (stiffness * model.rest.new_tensor(axes)).expand(len(ids), -1)
+                slots = slice(cursor, cursor + len(ids))
+                self._compliant_buffers.append((slots, path, weight, cloth.pin_release_frame))
+                pin_ids.append(ids)
+                paths.append(path[0])
+                weights.append(weight)
+                cursor += len(ids)
+            self._pin_energy = CompliantPinEnergy(solver.energy, torch.cat(pin_ids), torch.cat(paths),
+                                                  torch.cat(weights))
+            solver.energy = self._pin_energy
+            solver.iteration_graph = None
+            self._update_pins(frame, 1.0)
+
+        from .soft_gravity import SoftGravityCompensationEnergy
+
+        self._stitch_outermost = bool(self._compliant or self._first_cross < len(self._groups)
+                                      or self.post_release_friction is not None
+                                      or isinstance(solver.energy, SoftGravityCompensationEnergy))
         if self.ground:
             if solver.dat is None:
                 raise ValueError("Ground contact requires DAT")
@@ -374,7 +546,9 @@ class ClothControls:
             (inv_perm[torch.as_tensor(pairs, dtype=torch.long, device=inv_perm.device)], opening)
             for pairs, opening in self._groups
         ]
-        self._sync_seams(None, 0)
+        self._sync_seams(None, frame)
+        self._friction_applied = False
+        self._sync_friction(frame)
 
     def validate_ground_positions(self, positions, *, label: str = "starts") -> None:
         """Fail fast if any free cloth vertex lies below the ground contact level."""
@@ -417,14 +591,43 @@ class ClothControls:
             # NeDO's stitch is point-to-edge. An endpoint ratio of zero and a
             # repeated second index implement a vertex pair exactly.
             indices = pairs[:, [0, 1, 1]].contiguous()
+            # Upstream uses one scalar. The strongest active group sets it
+            # until that group opens, when the remaining groups are re-evaluated.
+            stiffness = max(self._stitch_stiffnesses(closed))
             solver.attach_stitch_energy(
-                indices, model.rest.new_zeros(len(indices)), self.stiffness, indices.new_empty(0), 0.0
+                indices, model.rest.new_zeros(len(indices)), stiffness, indices.new_empty(0), 0.0
             )
             if getattr(self, "_ground_state", None) is not None:
                 free, level, _ = self._ground_state
-                solver.energy = _GroundComplementarity(solver.energy, free, level)
+                if self._stitch_outermost:
+                    # Ground runs eagerly. Project the assembled gradient on
+                    # the stitch object so it remains visible to NeDO as StitchEnergy.
+                    stitched_gradient = solver.energy.gradient
+
+                    def gradient(candidate, *args, **kwargs):
+                        return _apply_ground_kkt(stitched_gradient(candidate, *args, **kwargs), candidate, free, level)
+
+                    solver.energy.gradient = gradient
+                else:
+                    solver.energy = _GroundComplementarity(solver.energy, free, level)
         solver.detector = type(solver.detector)(model, solver.config)
         self._closed = closed
+
+    def _stitch_stiffnesses(self, closed):
+        custom = getattr(self, "_custom_stiffness", {})
+        return {custom.get(i, self.stiffness) for i in closed}
+
+    def preview_cross_stitches(self, positions, fixed, frame, dt):
+        self._closed = tuple(i for i, (_, opening) in enumerate(self._groups) if opening is None or frame < opening)
+        cross = [self._groups[i][0] for i in self._closed if i >= self._first_cross]
+        if cross:
+            a, b = np.concatenate(cross).T
+            free_a, free_b = (~fixed[a]).astype(float), (~fixed[b]).astype(float)
+            mobility = free_a + free_b
+            k_dt2 = max(self._stitch_stiffnesses(self._closed)) * dt**2
+            delta = (positions[b] - positions[a]) * (k_dt2 / (1.0 + k_dt2 * mobility))[:, None]
+            np.add.at(positions, a, free_a[:, None] * delta)
+            np.add.at(positions, b, -free_b[:, None] * delta)
 
     def _update_metrics(self, time):
         for rows, initial, direction, ramp in self._materials:
@@ -434,11 +637,29 @@ class ClothControls:
             value = initial + direction * (1.0 / ramp.at(time) - 1.0)
             self._solver.model.dm_inverse.index_copy_(0, rows, value)
 
+    def _update_pins(self, frame, alpha):
+        for slots, path, weight, release in self._compliant_buffers:
+            if release is not None and frame >= release:
+                self._pin_energy.weights[slots].zero_()
+            else:
+                self._pin_energy.weights[slots].copy_(weight)
+                previous = path[max(0, frame - 1)]
+                self._pin_energy.targets[slots].copy_(previous.lerp(path[frame], alpha))
+
+    def _sync_friction(self, frame):
+        if not self._friction_applied and self.post_release_frame is not None and frame >= self.post_release_frame:
+            from .hybrid_solver import HybridSolver
+
+            HybridSolver.set_contact_friction(self._solver, self.post_release_friction)
+            self._friction_applied = True
+
     def before_step(self, state, f, alpha):
         if self.active:
             if self.measure:
                 self._previous = state.positions.detach().clone()
             self._sync_seams(state, f)
+            self._sync_friction(f)
+            self._update_pins(f, alpha)
             self._update_metrics(f - 1.0 + alpha)
 
     def after_step(self, state):
@@ -478,8 +699,17 @@ class ClothControls:
         self._min_gap = self._solver.model.rest.new_tensor(value) if count else None
         self._min_gap_bound = self._solver.model.rest.new_tensor(bound) if count else None
 
+    def stitch_metrics(self):
+        if not any(i >= self._first_cross for i in self._closed):
+            return {}
+        stiffnesses = self._stitch_stiffnesses(self._closed)
+        return {"effective_stitch_stiffness": max(stiffnesses), "mixed_stitch_stiffness": len(stiffnesses) > 1}
+
     def metrics(self):
-        result = {}
+        result = self.stitch_metrics()
+        if self.post_release_friction is not None:
+            result.update(post_release_frame=self.post_release_frame,
+                          post_release_friction_applied=self._friction_applied)
         if self.ground:
             result.update(ground_z=self.z, ground_friction=self.mu, ground_cuda_graph=False)
         if self.measure:

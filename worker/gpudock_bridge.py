@@ -14,11 +14,12 @@ Capabilities:
    - Auto-queues Colab GPU (`L4,A100,T4`, strictly `SHAPE_STANDARD` unless explicitly specified).
    - Packs & uploads whitelisted solver repo (`nedo_hybrid/`, `worker/`, `pyproject.toml`) + inbox bundle.
    - Bootstraps locked `micromamba` `nedo` CUDA environment (`zhojyu/nedo`).
-   - Runs `python -m worker.folder_watcher --once` remotely with non-blocking stdout drain,
-     live `status.json` polling, and periodic heartbeats to prevent idle timeouts.
+   - Runs `python -m worker.folder_watcher --once` detached, with reconnectable log streaming,
+     live `status.json` polling, and periodic heartbeats.
    - Downloads `.pc2` outbox bundle, verifies SHA-256 manifest, and performs two-phase commit
      (`manifest.json` verified BEFORE writing `done.flag`).
-   - UNCONDITIONALLY releases the Colab GPU runtime in `finally:` on success, failure, or cancel!
+   - Releases the runtime in `finally:` unless a successful solve opts into `--keep-runtime`.
+   - Supports `--reuse-runtime` to attach to a warm runtime and `--draft` to stage a preview.
 5. `--mock-bridge`: Exercises the full status/cancel/manifest/teardown lifecycle offline via
    `nedo_hybrid.runner.run_job_dir(..., mock_solve=True)` with zero Colab compute spend.
 """
@@ -26,12 +27,16 @@ Capabilities:
 from __future__ import annotations
 
 import argparse
+import ast
+from concurrent.futures import Future, wait
+from contextlib import suppress
 import hashlib
 import hmac
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import sys
 import tempfile
@@ -145,6 +150,9 @@ _REPO_WHITELIST_DIRS = ("nedo_hybrid", "worker")
 _REPO_WHITELIST_FILES = ("pyproject.toml",)
 _SKIP_BYTECODE_SUFFIXES = frozenset({".pyc", ".pyo"})
 _SAFE_RUNTIME_RE = re.compile(r"^(?:runtimes/)?[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_RECONNECT_BACKOFF = (3.0, 6.0, 10.0, 15.0, 20.0)
+_SOLVE_LOG_PREFIX = "__NEDO_LOG__:"
+_SOLVE_POLL_HEARTBEAT = "__NEDO_LOG_POLL__"
 _DEFINITE_NO_RUNTIME_STATUSES = frozenset(
     {
         "RESOURCE_EXHAUSTED",
@@ -208,6 +216,14 @@ class BridgeCancelled(Exception):
     """Raised when local cancel.flag or SIGTERM/SIGINT requests cancellation."""
 
 
+class _RemoteCommandError(RuntimeError):
+    """A completed Jupyter command reported failure."""
+
+
+class _SolveDeadlineExceeded(TimeoutError):
+    """The bridge's overall solve deadline expired."""
+
+
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
@@ -237,6 +253,7 @@ def write_bridge_status(
     frame: int = 0,
     total_frames: int = 0,
     error: str | None = None,
+    reconnect_count: int = 0,
 ) -> Path:
     """Write `<outbox_dir>/status.json` using the shared folder_watcher/Blender schema."""
     payload: dict[str, Any] = {
@@ -247,6 +264,7 @@ def write_bridge_status(
         "frame": int(frame),
         "total_frames": int(total_frames),
         "updated_at": round(time.time(), 3),
+        "reconnect_count": reconnect_count,
     }
     if error is not None:
         payload["error"] = str(error)
@@ -378,6 +396,7 @@ def _write_runtime_record(
     created_at: float,
     pending_create: bool = False,
     release_error: str | None = None,
+    kept_for_reuse: bool = False,
 ) -> Path:
     """Persist `<outbox_dir>/runtime.json` so Blender or operators can always release leaked GPUs."""
     payload: dict[str, Any] = {
@@ -392,6 +411,8 @@ def _write_runtime_record(
         payload["released_at"] = round(time.time(), 3)
     if release_error is not None:
         payload["release_error"] = str(release_error)
+    if kept_for_reuse:
+        payload["kept_for_reuse"] = True
     target = outbox_dir / "runtime.json"
     _atomic_write_json(target, payload)
     return target
@@ -442,6 +463,64 @@ def _pack_inbox_zip(inbox_dir: Path, manifest: dict[str, Any], dst_zip: Path) ->
             zf.write(rf, arcname="ready.flag")
             count += 1
     return count
+
+
+def _draft_config_npy(data: bytes) -> bytes:
+    """Patch the exported UTF-8 uint8 config without NumPy in the GPUDock environment."""
+    if data[:6] != b"\x93NUMPY" or data[6:8] not in (b"\x01\x00", b"\x02\x00", b"\x03\x00"):
+        raise ValueError("Invalid config_json.npy format in job.npz")
+    header_start = 10 if data[6] == 1 else 12
+    header_end = header_start + int.from_bytes(data[8:header_start], "little")
+    header = ast.literal_eval(data[header_start:header_end].decode("ascii"))
+    payload = data[header_end:]
+    if header["descr"] != "|u1" or header["shape"] != (len(payload),):
+        raise ValueError("config_json must be a one-dimensional uint8 array")
+
+    config = json.loads(payload)
+    solver = config.get("solver") or {}
+    config["solver"] = solver
+    solver["draft_mode"] = True
+    solver["substeps"] = min(int(solver.get("substeps", 5)), 3)
+    solver["iterations"] = min(int(solver.get("iterations", 30)), 24)
+    payload = json.dumps(config, ensure_ascii=False).encode("utf-8")
+    header = repr({"descr": "|u1", "fortran_order": False, "shape": (len(payload),)}).encode("ascii")
+    header += b" " * (-(10 + len(header) + 1) % 64) + b"\n"
+    return b"\x93NUMPY\x01\x00" + len(header).to_bytes(2, "little") + header + payload
+
+
+def _stage_draft_inbox(
+    inbox_dir: Path, manifest: dict[str, Any], tmp_dir: Path
+) -> tuple[Path, dict[str, Any]]:
+    """Stage the verified payload and update the digest for the patched job archive."""
+    staged = tmp_dir / "draft" / inbox_dir.name
+    staged.mkdir(parents=True)
+    files = [dict(entry) for entry in manifest["files"]]
+    if not any(entry["name"] == "job.npz" for entry in files):
+        raise ValueError("Draft inbox manifest must include job.npz")
+    for entry in files:
+        name = entry["name"]
+        source = inbox_dir / name
+        dest = staged / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if name != "job.npz":
+            shutil.copyfile(source, dest)
+            continue
+        with zipfile.ZipFile(source) as original, zipfile.ZipFile(dest, "w") as patched:
+            config_name = "config_json.npy"
+            config_data = _draft_config_npy(original.read(config_name))
+            for member in original.infolist():
+                dest_info = zipfile.ZipInfo(filename=member.filename, date_time=member.date_time)
+                dest_info.compress_type = member.compress_type
+                if member.filename == config_name:
+                    patched.writestr(dest_info, config_data)
+                else:
+                    with original.open(member) as src, patched.open(dest_info, "w", force_zip64=True) as dst:
+                        shutil.copyfileobj(src, dst, length=1024 * 1024)
+        entry.update(size=dest.stat().st_size, sha256=_sha256_file(dest))
+    if (inbox_dir / "ready.flag").is_file():
+        shutil.copyfile(inbox_dir / "ready.flag", staged / "ready.flag")
+    _atomic_write_json(staged / "manifest.json", {**manifest, "files": files})
+    return staged, verify_manifest(staged)
 
 
 def _safe_extract_outbox_zip(src_zip: Path, outbox_dir: Path) -> list[str]:
@@ -572,10 +651,15 @@ PY
 
 def _write_done_flag(outbox_dir: Path, job_id: str) -> Path:
     done_flag = outbox_dir / "done.flag"
-    with open(done_flag, "w", encoding="utf-8") as handle:
-        handle.write(f"done {job_id} {time.time():.3f}\n")
-        handle.flush()
-        os.fsync(handle.fileno())
+    tmp = outbox_dir / f".done.flag.{os.getpid()}.{time.time_ns()}.tmp"
+    try:
+        with tmp.open("w", encoding="utf-8") as handle:
+            handle.write(f"done {job_id} {time.time():.3f}\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, done_flag)
+    finally:
+        tmp.unlink(missing_ok=True)
     return done_flag
 
 
@@ -1006,6 +1090,7 @@ def _run_remote_shell(
     on_line: Any = None,
     idle_timeout: float = 360.0,
     total_timeout: float = 3600.0,
+    echo_output: bool = True,
 ) -> None:
     """Execute a bash script in the remote Colab Jupyter kernel with line streaming & cancel watch."""
     _check_cancelled(cancel_flag)
@@ -1031,8 +1116,9 @@ def _run_remote_shell(
     done_exec = threading.Event()
 
     def _handle_output(_kind: str, text: str) -> None:
-        sys.stdout.write(text)
-        sys.stdout.flush()
+        if echo_output:
+            sys.stdout.write(text)
+            sys.stdout.flush()
         if on_line is None:
             return
         combined = line_buf[0] + text
@@ -1046,7 +1132,11 @@ def _run_remote_shell(
 
     res = None
     exec_exc: Exception | None = None
-    with kernel_cls(conn, kernel_id) as k:
+    deadline = time.monotonic() + total_timeout
+    kernel = kernel_cls(conn, kernel_id)
+    if hasattr(kernel, "open_timeout"):
+        kernel.open_timeout = min(kernel.open_timeout, total_timeout)
+    with kernel as k:
         def _cancel_watchdog() -> None:
             while not done_exec.wait(0.25):
                 if _ABORT_EVENT.is_set() or (cancel_flag is not None and cancel_flag.is_file()):
@@ -1072,6 +1162,8 @@ def _run_remote_shell(
         wd = threading.Thread(target=_cancel_watchdog, name="gpudock-cancel-wd", daemon=True)
         wd.start()
         try:
+            if getattr(k, "connected_at", None) is not None:
+                total_timeout = max(0.001, deadline - time.monotonic())
             res = k.execute(
                 py_code,
                 on_output=_handle_output,
@@ -1087,7 +1179,7 @@ def _run_remote_shell(
     if cancel_hit.is_set() or _ABORT_EVENT.is_set() or (cancel_flag is not None and cancel_flag.is_file()):
         raise BridgeCancelled("Cancelled during remote Colab execution")
 
-    if line_buf[0] and on_line is not None:
+    if exec_exc is None and line_buf[0] and on_line is not None:
         on_line(line_buf[0])
 
     if exec_exc is not None:
@@ -1095,7 +1187,239 @@ def _run_remote_shell(
 
     if res is None or not res.ok:
         err_txt = res.error_text() if res is not None else "empty execution result"
-        raise RuntimeError(f"Remote Colab command failed: {err_txt}")
+        raise _RemoteCommandError(f"Remote Colab command failed: {err_txt}")
+
+
+def _is_transient_ws_error(exc: Exception) -> bool:
+    if isinstance(exc, (BridgeCancelled, _RemoteCommandError, _SolveDeadlineExceeded)):
+        return False
+    if isinstance(exc, (EOFError, OSError)):
+        return True
+    # Match the optional websockets/httpx dependencies without importing them.
+    transport_errors = {"ConnectionClosed", "TransportError", "WebSocketConnectionClosedException"}
+    if any(cls.__name__ in transport_errors for cls in type(exc).__mro__):
+        return True
+    if getattr(exc, "status", None) in {"UNAVAILABLE", "DEADLINE_EXCEEDED"}:
+        return True
+    if getattr(getattr(exc, "response", None), "status_code", None) in {408, 429, 500, 502, 503, 504}:
+        return True
+    message = str(exc).lower()
+    return any(fragment in message for fragment in (
+        "connectionclosed", "no close frame", "unexpected end of stream", "socket closed",
+        "socket is closed", "websocket closed", "connection reset", "broken pipe", "没有任何输出",
+    ))
+
+
+def _open_runtime_session(
+    gd: dict[str, Any], api: Any, runtime_name: str, job_id: str, *,
+    rt: Any = None, timeout: float = 180.0,
+) -> tuple[Any, str, str]:
+    refreshing = rt is None
+    if refreshing:
+        rt = api.get_runtime(runtime_name)
+    if rt.connection is None:
+        msg = f"Colab runtime {runtime_name} returned empty connection info."
+        if refreshing:
+            raise ConnectionError(msg)
+        raise RuntimeError(msg)
+
+    def _refresh() -> tuple[str, str]:
+        fresh = api.get_runtime(runtime_name)
+        assert fresh.connection is not None
+        return fresh.connection.url, fresh.connection.token
+
+    conn = gd["RuntimeConnection"](
+        rt.connection.url, rt.connection.token, refresh=_refresh, timeout=timeout
+    )
+    try:
+        session_id, kernel_id = conn.create_session(name=f"nedo_{job_id[:8]}_{uuid.uuid4().hex[:8]}")
+    except Exception:
+        with suppress(Exception):
+            conn.close()
+        raise
+    return conn, session_id, kernel_id
+
+
+def _solve_remaining(deadline: float, cancel_flag: Path | None) -> float:
+    _check_cancelled(cancel_flag)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _SolveDeadlineExceeded("Total timeout expired during remote Colab solve")
+    return remaining
+
+
+def _await_reconnect_call(call: Any, deadline: float, cancel_flag: Path | None, discard=None) -> Any:
+    """Bound slow Colab REST calls by the solve deadline and allow cancel while they run."""
+    _solve_remaining(deadline, cancel_flag)
+    result = Future()
+
+    def _worker() -> None:
+        try:
+            value = call()
+        except Exception as exc:
+            if result.set_running_or_notify_cancel():
+                result.set_exception(exc)
+        else:
+            if result.set_running_or_notify_cancel():
+                result.set_result(value)
+            elif discard is not None:
+                discard(value)
+
+    threading.Thread(target=_worker, name="gpudock-reconnect", daemon=True).start()
+    try:
+        while not wait([result], timeout=min(0.25, _solve_remaining(deadline, cancel_flag))).done:
+            pass
+        _solve_remaining(deadline, cancel_flag)
+    except (BridgeCancelled, _SolveDeadlineExceeded):
+        if not result.cancel() and discard is not None:
+            with suppress(Exception):
+                discard(result.result())
+        raise
+    return result.result()
+
+
+def _wait_reconnect_backoff(delay: float, deadline: float, cancel_flag: Path | None) -> None:
+    end = time.monotonic() + delay
+    while True:
+        remaining = min(_solve_remaining(deadline, cancel_flag), end - time.monotonic())
+        if remaining <= 0:
+            return
+        _ABORT_EVENT.wait(min(0.25, remaining))
+
+
+def _run_detached_remote_solve(
+    conn: Any,
+    kernel_cls: Any,
+    kernel_id: str,
+    script: str,
+    *,
+    api: Any,
+    runtime_name: str,
+    reconnect: Any,
+    on_reconnect: Any,
+    on_line: Any,
+    cancel_flag: Path | None,
+    total_timeout: float,
+    max_reconnects: int = 5,
+) -> None:
+    """Stream a detached solver's append-only log, resuming by byte offset after drops."""
+    solve_dir = f"/content/nedo_work/.solve-{uuid.uuid4().hex}"
+    launch = f"""set -euo pipefail
+solve_dir={solve_dir}
+mkdir -p "$solve_dir"
+(
+    flock -x 9
+    if [ ! -f "$solve_dir/_nedo_solve.pid" ]; then
+        cat > "$solve_dir/_nedo_run.sh" <<'NEDO_SOLVE_SCRIPT'
+{script}
+NEDO_SOLVE_SCRIPT
+        : > "$solve_dir/_nedo_solve.log"
+        nohup bash -c '
+            rc=0
+            bash "$1/_nedo_run.sh" || rc=$?
+            printf "%s\\n" "$rc" > "$1/_nedo_solve.exit.tmp"
+            mv "$1/_nedo_solve.exit.tmp" "$1/_nedo_solve.exit"
+        ' nedo-solve "$solve_dir" </dev/null >> "$solve_dir/_nedo_solve.log" 2>&1 9>&- &
+        printf "%s\\n" "$!" > "$solve_dir/_nedo_solve.pid"
+    fi
+) 9>"$solve_dir/launch.lock"
+"""
+    tail = f"""python3 - <<'NEDO_LOG_TAIL'
+import json, pathlib, time
+
+root = pathlib.Path({solve_dir!r})
+exit_path = root / "_nedo_solve.exit"
+with (root / "_nedo_solve.log").open("rb") as log:
+    log.seek(OFFSET)
+    last_output = time.monotonic()
+    while True:
+        done = exit_path.is_file()
+        while True:
+            offset = log.tell()
+            raw = log.readline()
+            if not raw or (not done and not raw.endswith(b"\\n")):
+                log.seek(offset)
+                break
+            line = raw.rstrip(b"\\r\\n").decode("utf-8", errors="replace")
+            print({_SOLVE_LOG_PREFIX!r} + str(log.tell()) + ":" + json.dumps(line), flush=True)
+            last_output = time.monotonic()
+        if done:
+            raise SystemExit(int(exit_path.read_text()))
+        if time.monotonic() - last_output >= 4.0:
+            print({_SOLVE_POLL_HEARTBEAT!r}, flush=True)
+            last_output = time.monotonic()
+        time.sleep(0.5)
+NEDO_LOG_TAIL
+"""
+    offset = 0
+    launched = False
+    line_error = None
+
+    def _handle_line(line: str) -> None:
+        nonlocal offset, launched, line_error
+        try:
+            if line == _SOLVE_POLL_HEARTBEAT:
+                launched = True
+                return
+            if line.startswith(_SOLVE_LOG_PREFIX):
+                launched = True
+                raw_offset, _, payload = line[len(_SOLVE_LOG_PREFIX):].partition(":")
+                next_offset = int(raw_offset)
+                if next_offset <= offset:
+                    return
+                line = json.loads(payload)
+                offset = next_offset
+            print(line, flush=True)
+            on_line(line)
+        except Exception as exc:
+            line_error = exc
+            raise
+
+    deadline = time.monotonic() + total_timeout
+    timeout = total_timeout
+    attempt = 0
+    _solve_remaining(deadline, cancel_flag)
+    while True:
+        try:
+            command = ("" if launched else launch) + tail.replace("log.seek(OFFSET)", f"log.seek({offset})")
+            _run_remote_shell(
+                conn, kernel_cls, kernel_id, command, cancel_flag=cancel_flag, on_line=_handle_line,
+                idle_timeout=min(12.0, timeout), total_timeout=timeout, echo_output=False,
+            )
+            _solve_remaining(deadline, cancel_flag)
+            return
+        except Exception as exc:
+            if line_error is not None:
+                raise line_error
+            if not _is_transient_ws_error(exc):
+                raise
+            failure = exc
+
+        while attempt < max_reconnects:
+            exists = _await_reconnect_call(
+                lambda: _probe_runtime_exists(api, runtime_name), deadline, cancel_flag
+            )
+            if exists is False:
+                raise RuntimeError(f"Colab runtime {runtime_name} disappeared during solve") from failure
+            _wait_reconnect_backoff(
+                _RECONNECT_BACKOFF[min(attempt, len(_RECONNECT_BACKOFF) - 1)], deadline, cancel_flag
+            )
+            attempt += 1
+            on_reconnect(attempt)
+            try:
+                conn, kernel_id = reconnect(deadline)
+            except Exception as exc:
+                if not _is_transient_ws_error(exc):
+                    raise
+                failure = exc
+            else:
+                timeout = _solve_remaining(deadline, cancel_flag)
+                break
+        else:
+            _solve_remaining(deadline, cancel_flag)
+            raise RuntimeError(
+                f"Colab WebSocket reconnect limit reached ({attempt}) for {runtime_name}: {failure}"
+            ) from failure
 
 
 def run_solve_bridge(
@@ -1110,8 +1434,12 @@ def run_solve_bridge(
     sweep_seconds: float = 180.0,
     cancel_flag: Path | None = None,
     mock_bridge: bool = False,
+    max_reconnects: int = 5,
+    keep_runtime: bool = False,
+    reuse_runtime: str = "",
+    draft_mode: bool = False,
 ) -> int:
-    """Execute one complete GPUDock direct solve with unconditional GPU teardown in `finally:`."""
+    """Execute one GPUDock solve and release the runtime unless explicitly kept on success."""
     inbox_dir = inbox_dir.resolve()
     outbox_dir = outbox_dir.resolve()
     repo_dir = repo_dir.resolve()
@@ -1123,22 +1451,28 @@ def run_solve_bridge(
         cancel_flag = inbox_dir / "cancel.flag"
 
     # 0. Pre-flight check before allocating any GPU
+    tmp_dir_obj = tempfile.TemporaryDirectory(prefix="nedo_gpudock_bridge_")
+    tmp_dir = Path(tmp_dir_obj.name)
     try:
         _check_cancelled(cancel_flag)
         write_bridge_status(outbox_dir, job_id, "queued", progress=0.02, message="Verifying inbox manifest...")
         manifest = verify_manifest(inbox_dir)
+        if draft_mode:
+            inbox_dir, manifest = _stage_draft_inbox(inbox_dir, manifest, tmp_dir)
     except BridgeCancelled as exc:
+        tmp_dir_obj.cleanup()
         write_bridge_status(outbox_dir, job_id, "cancelled", progress=0.0, message=str(exc))
         return 0
     except Exception as exc:
+        tmp_dir_obj.cleanup()
         write_bridge_status(outbox_dir, job_id, "failed", progress=0.0, message=str(exc), error=str(exc))
         return 1
 
     # Offline deterministic E2E mode (zero Colab spend)
     if mock_bridge:
-        from nedo_hybrid.runner import run_job_dir
-
         try:
+            from nedo_hybrid.runner import run_job_dir
+
             _check_cancelled(cancel_flag)
             write_bridge_status(
                 outbox_dir, job_id, "queued", progress=0.10, message="Mock GPUDock bridge solving locally..."
@@ -1153,8 +1487,10 @@ def run_solve_bridge(
         except Exception as exc:
             write_bridge_status(outbox_dir, job_id, "failed", progress=0.0, message=str(exc), error=str(exc))
             return 1
+        finally:
+            tmp_dir_obj.cleanup()
 
-    # Real Colab GPU execution with UNCONDITIONAL finally: runtime deletion
+    # Real Colab GPU execution with teardown armed as soon as a runtime is acquired.
     api: Any = None
     runtime_name: str | None = None
     runtime_id: str | None = None
@@ -1163,6 +1499,7 @@ def run_solve_bridge(
     pending_create_done: threading.Event | None = None
     pending_create_box: dict[str, Any] | None = None
     conn: Any = None
+    session_ids: list[str] = []
     chosen_gpu = "GPU"
     final_state = "failed"
     final_progress = 0.0
@@ -1171,22 +1508,36 @@ def run_solve_bridge(
     should_commit_done = False
     remote_solving = False
     exit_code = 1
-    tmp_dir_obj = tempfile.TemporaryDirectory(prefix="nedo_gpudock_bridge_")
-    tmp_dir = Path(tmp_dir_obj.name)
+    reconnect_count = 0
 
     try:
         gd = _load_gpudock_core()
         api = _make_api(gd)
         _check_cancelled(cancel_flag)
-        gpu_entries = _parse_gpu_order(gpu_order)
-        specs = api.list_specs()
-
-        deadline = time.monotonic() + max(0.5, float(max_wait_minutes)) * 60.0
         rt = None
+        requested_reuse_runtime = _normalize_runtime_name(reuse_runtime) if reuse_runtime else None
+        if requested_reuse_runtime:
+            print(f"[gpudock-bridge] Reusing Colab runtime {requested_reuse_runtime}...", flush=True)
+            rt = api.get_runtime(requested_reuse_runtime)
+            if (getattr(rt, "connection", None) is None
+                    or _normalize_runtime_name(getattr(rt, "name", "")) != requested_reuse_runtime):
+                raise RuntimeError(f"Invalid runtime returned for {requested_reuse_runtime}")
+            runtime_name = requested_reuse_runtime
+            runtime_id = runtime_name.split("/", 1)[-1]
+            runtime_created_at = time.time()
+            _write_runtime_record(
+                outbox_dir, runtime_name=runtime_name, runtime_id=runtime_id, job_id=job_id,
+                released=False, created_at=runtime_created_at,
+            )
+            chosen_gpu = str(getattr(getattr(rt, "spec", None), "label", None) or "GPU")
+        else:
+            gpu_entries = _parse_gpu_order(gpu_order)
+            specs = api.list_specs()
+        deadline = time.monotonic() + max(0.5, float(max_wait_minutes)) * 60.0
         last_err: Exception | None = None
         round_idx = 0
 
-        while True:
+        while not requested_reuse_runtime:
             _check_cancelled(cancel_flag)
             round_idx += 1
             order_str = ",".join(g for g, _ in gpu_entries)
@@ -1386,22 +1737,9 @@ def run_solve_bridge(
                 f"Failed to acquire Colab GPU ({gpu_order}) after {round_idx} round(s): {last_err}"
             )
 
-        if rt.connection is None:
-            raise RuntimeError(f"Colab runtime {runtime_name} returned empty connection info.")
-
-        def _refresh() -> tuple[str, str]:
-            fresh = api.get_runtime(runtime_name)
-            assert fresh.connection is not None
-            return fresh.connection.url, fresh.connection.token
-
         _check_cancelled(cancel_flag)
-        conn = gd["RuntimeConnection"](
-            rt.connection.url,
-            rt.connection.token,
-            refresh=_refresh,
-            timeout=180.0,
-        )
-        _sess_id, kernel_id = conn.create_session(name=f"nedo_{job_id[:8]}")
+        conn, session_id, kernel_id = _open_runtime_session(gd, api, runtime_name, job_id, rt=rt)
+        session_ids.append(session_id)
         _check_cancelled(cancel_flag)
 
         # 2. Pack and upload repo + inbox bundle
@@ -1453,15 +1791,29 @@ def run_solve_bridge(
             progress=0.28,
             message=f"Bootstrapping locked NeDO CUDA env on {chosen_gpu}...",
         )
-        _run_remote_shell(
-            conn,
-            gd["Kernel"],
-            kernel_id,
-            _BOOTSTRAP_SH,
-            cancel_flag=cancel_flag,
-            idle_timeout=480.0,
-            total_timeout=1800.0,
-        )
+        warm_env = False
+        if requested_reuse_runtime:
+            def _check_warm_env(line: str) -> None:
+                nonlocal warm_env
+                if line == "__NEDO_WARM_ENV__":
+                    warm_env = True
+
+            _run_remote_shell(
+                conn, gd["Kernel"], kernel_id,
+                "if [ -x /content/micromamba/envs/nedo/bin/python ] && [ -d /content/nedo ]; "
+                "then echo __NEDO_WARM_ENV__; fi",
+                cancel_flag=cancel_flag, on_line=_check_warm_env, idle_timeout=12.0, total_timeout=30.0,
+            )
+        if not warm_env:
+            _run_remote_shell(
+                conn,
+                gd["Kernel"],
+                kernel_id,
+                _BOOTSTRAP_SH,
+                cancel_flag=cancel_flag,
+                idle_timeout=480.0,
+                total_timeout=1800.0,
+            )
 
         # 4. Run NeDO solver via folder_watcher --once with non-blocking status polling & heartbeats
         _check_cancelled(cancel_flag)
@@ -1615,6 +1967,34 @@ PY
             "total_frames": 0,
         }
 
+        def _write_live_status() -> None:
+            write_bridge_status(outbox_dir, job_id, **last_live, reconnect_count=reconnect_count)
+
+        def _on_reconnect(count: int) -> None:
+            nonlocal reconnect_count
+            reconnect_count = count
+            print(f"[gpudock-bridge] Reconnecting to {runtime_name} ({count}/{max_reconnects})...", flush=True)
+            status = {**last_live, "message": f"Reconnecting to Colab {chosen_gpu} ({count}/{max_reconnects})..."}
+            write_bridge_status(outbox_dir, job_id, **status, reconnect_count=count)
+
+        def _replace_session(solve_deadline: float) -> tuple[Any, str]:
+            nonlocal conn, kernel_id
+
+            def _discard_session(session: tuple[Any, str, str]) -> None:
+                with suppress(Exception):
+                    session[0].close()
+
+            timeout = min(30.0, _solve_remaining(solve_deadline, cancel_flag))
+            new_conn, new_session_id, new_kernel_id = _await_reconnect_call(
+                lambda: _open_runtime_session(gd, api, runtime_name, job_id, timeout=timeout),
+                solve_deadline, cancel_flag, discard=_discard_session,
+            )
+            with suppress(Exception):
+                conn.close()
+            conn, kernel_id = new_conn, new_kernel_id
+            session_ids.append(new_session_id)
+            return conn, kernel_id
+
         def _on_solve_line(line: str) -> None:
             if line.startswith("__NEDO_REMOTE_FAILED__:"):
                 detail = line[len("__NEDO_REMOTE_FAILED__:") :].strip()
@@ -1628,15 +2008,7 @@ PY
                 return
             if line.startswith("__NEDO_HEARTBEAT__:"):
                 if remote_outcome["failed"] is None and remote_outcome["cancelled"] is None:
-                    write_bridge_status(
-                        outbox_dir,
-                        job_id,
-                        str(last_live["state"]),
-                        progress=float(last_live["progress"]),
-                        message=str(last_live["message"]),
-                        frame=int(last_live["frame"]),
-                        total_frames=int(last_live["total_frames"]),
-                    )
+                    _write_live_status()
                 return
 
             prefix = "__NEDO_STATUS__:"
@@ -1680,28 +2052,23 @@ PY
             last_live["message"] = f"[{chosen_gpu}] {r_msg}"
             last_live["frame"] = r_frame
             last_live["total_frames"] = r_total
-            write_bridge_status(
-                outbox_dir,
-                job_id,
-                mapped_state,
-                progress=mapped_prog,
-                message=f"[{chosen_gpu}] {r_msg}",
-                frame=r_frame,
-                total_frames=r_total,
-            )
+            _write_live_status()
 
-        solve_total_timeout = max(60.0, float(total_timeout))
         remote_solving = True
         try:
-            _run_remote_shell(
+            _run_detached_remote_solve(
                 conn,
                 gd["Kernel"],
                 kernel_id,
                 solve_sh,
                 cancel_flag=cancel_flag,
                 on_line=_on_solve_line,
-                idle_timeout=600.0,
-                total_timeout=solve_total_timeout,
+                api=api,
+                runtime_name=runtime_name,
+                reconnect=_replace_session,
+                on_reconnect=_on_reconnect,
+                total_timeout=float(total_timeout),
+                max_reconnects=max_reconnects,
             )
         except BridgeCancelled:
             raise
@@ -1733,6 +2100,7 @@ PY
             "exporting",
             progress=0.94,
             message=f"Downloading & verifying .pc2 caches from {chosen_gpu}...",
+            reconnect_count=reconnect_count,
         )
         local_out_zip = tmp_dir / f"outbox_{job_id}.zip"
         _check_cancelled(cancel_flag)
@@ -1745,13 +2113,18 @@ PY
         _check_cancelled(cancel_flag)
         _safe_extract_outbox_zip(local_out_zip, outbox_dir)
         verify_manifest(outbox_dir)
+        _check_cancelled(cancel_flag)
 
         write_bridge_status(
             outbox_dir,
             job_id,
             "exporting",
             progress=0.98,
-            message=f"Verified .pc2 caches from {chosen_gpu}; releasing Colab GPU...",
+            message=(
+                f"Verified .pc2 caches from {chosen_gpu}"
+                if keep_runtime else f"Verified .pc2 caches from {chosen_gpu}; releasing Colab GPU..."
+            ),
+            reconnect_count=reconnect_count,
         )
         final_state = "done"
         final_progress = 1.0
@@ -1770,6 +2143,7 @@ PY
             "cancelled",
             progress=0.0,
             message=pre_msg,
+            reconnect_count=reconnect_count,
         )
         final_state = "cancelled"
         final_progress = 0.0
@@ -1786,6 +2160,7 @@ PY
             progress=0.0,
             message=pre_msg,
             error=err_str,
+            reconnect_count=reconnect_count,
         )
         final_state = "failed"
         final_progress = 0.0
@@ -1798,7 +2173,43 @@ PY
             except Exception as report_exc:
                 print(f"[gpudock-bridge] Could not recover diagnostics: {report_exc}", file=sys.stderr)
     finally:
-        # UNCONDITIONAL teardown: NEVER leave a Colab GPU runtime billing after exit!
+        kept_for_reuse = False
+        if keep_runtime and final_state == "done" and exit_code == 0 and runtime_name is not None:
+            try:
+                _check_cancelled(cancel_flag)
+                if hasattr(conn, "delete_session"):
+                    for session_id in dict.fromkeys(session_ids):
+                        conn.delete_session(session_id)
+                conn.close()
+                conn = None
+                tmp_dir_obj.cleanup()
+                _check_cancelled(cancel_flag)
+                _write_runtime_record(
+                    outbox_dir, runtime_name=runtime_name,
+                    runtime_id=runtime_id or runtime_name.split("/", 1)[-1], job_id=job_id,
+                    released=False, created_at=runtime_created_at or time.time(), kept_for_reuse=True,
+                )
+                write_bridge_status(
+                    outbox_dir, job_id, final_state, progress=final_progress,
+                    message=f"{final_message}; Colab GPU kept for reuse ({runtime_name})",
+                    reconnect_count=reconnect_count,
+                )
+                _check_cancelled(cancel_flag)
+                _write_done_flag(outbox_dir, job_id)
+                kept_for_reuse = True
+            except BridgeCancelled as exc:
+                final_state = "cancelled"
+                final_progress = 0.0
+                final_message = f"Cancelled ({exc})"
+                should_commit_done = False
+            except Exception as exc:
+                final_state = "failed"
+                final_progress = 0.0
+                final_message = final_error = f"Failed to finalize warm runtime: {exc}"
+                should_commit_done = False
+                exit_code = 1
+
+        # Teardown runs for every acquired runtime except an explicit, committed warm solve.
         if conn is not None:
             try:
                 conn.close()
@@ -1808,7 +2219,7 @@ PY
         release_ok = True
         still_pending = False
         release_error: str | None = None
-        if runtime_name is not None and api is not None:
+        if runtime_name is not None and api is not None and not kept_for_reuse:
             if runtime_pending_create:
                 runtime_name, release_ok, still_pending, release_error = _sweep_pending_runtime_teardown(
                     api,
@@ -1840,7 +2251,14 @@ PY
                 pass
 
         # Update status.json AFTER teardown finishes so we never falsely claim "Colab GPU released"
-        if runtime_name is not None:
+        teardown_note = None
+        if kept_for_reuse:
+            print(
+                f"[gpudock-bridge] Runtime kept warm for reuse: {runtime_name} "
+                "(release with --release-runtime <name> or --release-all when finished)",
+                flush=True,
+            )
+        elif runtime_name is not None:
             if release_ok and not still_pending:
                 teardown_note = "Colab GPU released"
             elif still_pending:
@@ -1858,23 +2276,37 @@ PY
         else:
             post_message = final_message
 
-        try:
-            write_bridge_status(
-                outbox_dir,
-                job_id,
-                final_state,
-                progress=final_progress,
-                message=post_message,
-                error=final_error,
-            )
+        if not kept_for_reuse:
             if should_commit_done:
-                _write_done_flag(outbox_dir, job_id)
-        except Exception as status_exc:
-            print(
-                f"[gpudock-bridge] WARNING: failed to finalize outbox status: {status_exc}",
-                file=sys.stderr,
-                flush=True,
-            )
+                exit_code = 1
+            try:
+                write_bridge_status(
+                    outbox_dir,
+                    job_id,
+                    final_state,
+                    progress=final_progress,
+                    message=post_message,
+                    error=final_error,
+                    reconnect_count=reconnect_count,
+                )
+                if should_commit_done:
+                    try:
+                        _write_done_flag(outbox_dir, job_id)
+                    except Exception as exc:
+                        error = f"Failed to write done.flag: {exc}"
+                        write_bridge_status(
+                            outbox_dir, job_id, "failed", progress=0.0,
+                            message=f"{error} ({teardown_note})" if teardown_note else error,
+                            error=error, reconnect_count=reconnect_count,
+                        )
+                    else:
+                        exit_code = 0
+            except Exception as status_exc:
+                print(
+                    f"[gpudock-bridge] WARNING: failed to finalize outbox status: {status_exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
         tmp_dir_obj.cleanup()
 
     return exit_code
@@ -1921,6 +2353,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Max seconds for remote Colab solve step (default: 5400.0)",
     )
     p.add_argument(
+        "--max-reconnects", type=int, default=5,
+        help="Maximum reconnect attempts on the same runtime after a solve disconnect (default: 5)",
+    )
+    p.add_argument(
+        "--keep-runtime", action="store_true",
+        help="Keep the Colab runtime warm after a successful solve",
+    )
+    p.add_argument(
+        "--reuse-runtime", default="",
+        help="Attach to an existing Colab runtime by name or ID",
+    )
+    p.add_argument(
+        "--draft", action="store_true",
+        help="Stage a fast preview with at most 3 substeps and 24 iterations",
+    )
+    p.add_argument(
         "--sweep-seconds",
         type=float,
         default=None,
@@ -1953,6 +2401,9 @@ def main(argv: list[str] | None = None) -> int:
     if not args.inbox_dir or not args.outbox_dir:
         print("Error: --inbox-dir and --outbox-dir are required for solve mode.", file=sys.stderr)
         return 2
+    if args.max_reconnects < 0:
+        print("Error: --max-reconnects must be non-negative.", file=sys.stderr)
+        return 2
 
     solve_sweep = 180.0 if args.sweep_seconds is None else float(args.sweep_seconds)
     return run_solve_bridge(
@@ -1966,6 +2417,10 @@ def main(argv: list[str] | None = None) -> int:
         sweep_seconds=solve_sweep,
         cancel_flag=Path(args.cancel_flag) if args.cancel_flag else None,
         mock_bridge=bool(args.mock_bridge),
+        max_reconnects=args.max_reconnects,
+        keep_runtime=args.keep_runtime,
+        reuse_runtime=args.reuse_runtime,
+        draft_mode=args.draft,
     )
 
 

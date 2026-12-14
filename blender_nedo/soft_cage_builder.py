@@ -31,6 +31,9 @@ from mathutils.bvhtree import BVHTree
 
 from .properties import _clamp_kpa
 from .proxy_collider import (
+    RECESS_MODE_FOOTPRINT,
+    RECESS_MODE_RADIAL,
+    WALL_RECESS_MODES,
     _cap_boundary_loops_fan,
     bvh_is_inside,
     bvh_signed_dist,
@@ -1522,12 +1525,35 @@ def _safe_remove_mesh(mesh: bpy.types.Mesh | None) -> None:
         pass
 
 
+def _proxy_recess_mode(proxy_obj: bpy.types.Object | None) -> str:
+    """Recess mode recorded on the proxy by `create_watertight_proxy` ('' for custom proxies)."""
+    if proxy_obj is None:
+        return ""
+    try:
+        return str(proxy_obj.get("nedo_recess_mode", "") or "")
+    except (AttributeError, ReferenceError):
+        return ""
+
+
+# Pinned back-wall cage vertices must sit at least this far outside a radially recessed proxy
+# (RADIAL_NORMAL rim feathering leaves proxy faces protruding in front of the flat cage back wall,
+# which showed up as P0-3 max_pin_snap > 5 mm on protruding breast domes).
+RADIAL_BACK_WALL_MIN_CLEARANCE_M = 0.0040
+
+
 def _resolve_proxy_recess_wall(
     proxy_obj: bpy.types.Object,
     fdir: Vector,
     up_local: Vector,
 ) -> tuple[list[float] | None, list[float] | None, Vector]:
-    """Resolve matching `(wall_lo_hi, z_lo_hi, recess_up)` for `fdir` from proxy metadata."""
+    """Resolve matching `(wall_lo_hi, z_lo_hi, recess_up)` for `fdir` from proxy metadata.
+
+    Wall metadata is written by the wall-plane recess modes (`MONOTONIC_REMESH` and
+    `FOOTPRINT_REMESH`); a `RADIAL_NORMAL` proxy has no flat wall, so stale wall properties are ignored.
+    """
+    recorded_mode = _proxy_recess_mode(proxy_obj)
+    if recorded_mode == RECESS_MODE_RADIAL:
+        return None, None, up_local
     fdir_n = fdir.normalized() if fdir.length > 1.0e-8 else Vector((0.0, -1.0, 0.0))
 
     raw_json = proxy_obj.get("nedo_recess_regions_json")
@@ -1644,6 +1670,11 @@ def build_soft_cage_from_weights(
         front_inflate_local = float(front_inflate_m) / world_scale
         rim_inflate_local = float(rim_inflate_m) / world_scale
         min_proxy_clearance_local = float(min_proxy_clearance_m) / world_scale
+        proxy_mode = _proxy_recess_mode(proxy_obj)
+        if proxy_mode == RECESS_MODE_RADIAL:
+            min_proxy_clearance_local = max(
+                min_proxy_clearance_local, RADIAL_BACK_WALL_MIN_CLEARANCE_M / world_scale
+            )
         midline_gap_local = float(midline_gap_m) / world_scale
 
         sk_coords, bm_src = eval_bind_mesh_with_shapekeys(context, body_obj)
@@ -2165,7 +2196,15 @@ def build_soft_cage_from_weights(
         med_limit_post = (
             mid_side + side_sign * max(0.002 / world_scale, midline_gap_local * 0.65)
         )
-        min_cage_thick_post = max(voxel_local * 0.55, 0.0036 / world_scale)
+        # RADIAL_NORMAL has no flat wall to hide thin rear skirts behind, so it keeps the same 4.0 mm
+        # wall floor as the pre-remesh pass (and never relaxes it while smoothing/polishing).
+        radial_proxy = proxy_mode == RECESS_MODE_RADIAL
+        if radial_proxy:
+            min_cage_thick_post = max(voxel_local * 0.62, 0.0040 / world_scale)
+            thick_relax_guard = thick_relax_polish = 1.0
+        else:
+            min_cage_thick_post = max(voxel_local * 0.55, 0.0036 / world_scale)
+            thick_relax_guard, thick_relax_polish = 0.80, 0.75
         ray_eps_post = max(1.0e-4, voxel_local * 0.12)
 
         def _rear_only_clearance_guard(bm_target: bmesh.types.BMesh, max_iters: int = 6) -> float:
@@ -2344,7 +2383,7 @@ def build_soft_cage_from_weights(
                                 if (
                                     hs_loc is None
                                     or (float(hs_dist) + ray_eps_post - dl_s)
-                                    >= min_cage_thick_post * 0.80
+                                    >= min_cage_thick_post * thick_relax_guard
                                 ):
                                     v.co = cand
                 ensure_outward_normals(bm_target)
@@ -2540,7 +2579,7 @@ def build_soft_cage_from_weights(
                             if (
                                 hb_loc is None
                                 or (float(hb_dist) + ray_eps_post - dl_b)
-                                >= min_cage_thick_post * 0.75
+                                >= min_cage_thick_post * thick_relax_polish
                             ):
                                 v.co = cand
                                 moved_any = True
@@ -2580,6 +2619,83 @@ def build_soft_cage_from_weights(
                     si_cnt += 1
             return sharp_cnt, si_cnt
 
+        # Pinned-base guarantee: the back-most 28% of cage vertices become the `Pin` group and must sit
+        # OUTSIDE the proxy collider (no proxy recess mode may silently accept a pinned vertex inside it).
+        min_hard_clearance_local = 0.0005 / world_scale  # 0.5 mm: below this a pinned vertex is a failure
+        strict_outside_local = 0.0010 / world_scale  # 1 mm: minimum target when thickness-constrained
+        lift_r_in_local = max(voxel_local * 2.0, 0.008 / world_scale)
+        lift_r_out_local = lift_r_in_local + max(voxel_local * 4.0, 0.016 / world_scale)
+
+        def _pinned_vertex_ids(bm_target: bmesh.types.BMesh) -> np.ndarray:
+            bm_target.verts.ensure_lookup_table()
+            fp_all = np.array([v.co.dot(fdir) for v in bm_target.verts], dtype=np.float64)
+            return np.flatnonzero(fp_all <= float(np.percentile(fp_all, 28.0)))
+
+        def _pinned_clearances(bm_target: bmesh.types.BMesh, ids: np.ndarray) -> np.ndarray:
+            return np.array(
+                [bvh_signed_dist(proxy_bvh_bind, bm_target.verts[int(i)].co)[0] for i in ids],
+                dtype=np.float64,
+            )
+
+        def _enforce_pinned_clearance(bm_target: bmesh.types.BMesh, max_iters: int = 12) -> None:
+            """Lift the cage locally until every pinned vertex clears the proxy by the required distance.
+
+            Each pinned vertex below ``min_proxy_clearance_local`` asks for a push of (required - sd)
+            along the proxy outward normal. The push is applied to the WHOLE local patch (back wall and
+            exterior wall alike) through a smooth distance falloff, so the wall thickness is unchanged by
+            construction (the exterior wall is nudged outward together with the pins and never collapses
+            below ``wall_floor_local``) and the surface stays free of creases.
+            """
+            for _ in range(max_iters):
+                bm_target.verts.ensure_lookup_table()
+                bm_target.verts.index_update()
+                ids = _pinned_vertex_ids(bm_target)
+                pin_pos, pin_push, pin_dir = [], [], []
+                for vi in ids.tolist():
+                    co = bm_target.verts[vi].co
+                    sd, _loc, pdir = bvh_signed_dist(proxy_bvh_bind, co)
+                    if sd < min_proxy_clearance_local:
+                        # Never ask for less than the hard floor, and cover the 1 mm "strictly outside" tier.
+                        pin_pos.append((co.x, co.y, co.z))
+                        pin_push.append(max(min_proxy_clearance_local - sd, strict_outside_local - sd))
+                        pin_dir.append((pdir.x, pdir.y, pdir.z))
+                if not pin_pos:
+                    return
+                p_pos = np.asarray(pin_pos, dtype=np.float64)
+                p_push = np.asarray(pin_push, dtype=np.float64)
+                p_dir = np.asarray(pin_dir, dtype=np.float64)
+                all_pos = np.array([(v.co.x, v.co.y, v.co.z) for v in bm_target.verts], dtype=np.float64)
+                dist = np.linalg.norm(all_pos[:, None, :] - p_pos[None, :, :], axis=2)  # (N, M)
+                t = np.clip((dist - lift_r_in_local) / max(lift_r_out_local - lift_r_in_local, 1.0e-9), 0.0, 1.0)
+                w = 1.0 - t * t * (3.0 - 2.0 * t)
+                amp = w * p_push[None, :]
+                mag = amp.max(axis=1)
+                dir_sum = np.einsum("nm,mc->nc", amp, p_dir)
+                dir_len = np.linalg.norm(dir_sum, axis=1)
+                moving = np.flatnonzero((mag > 1.0e-7) & (dir_len > 1.0e-12))
+                if len(moving) == 0:
+                    return
+                for vi in moving.tolist():
+                    d = dir_sum[vi] / dir_len[vi] * mag[vi]
+                    bm_target.verts[vi].co += Vector((float(d[0]), float(d[1]), float(d[2])))
+                ensure_outward_normals(bm_target)
+        def _verify_pinned_clearance(bm_target: bmesh.types.BMesh) -> np.ndarray:
+            """Return the pinned vertex mask; raise if ANY pinned vertex is inside / < 0.5 mm from the proxy."""
+            ids = _pinned_vertex_ids(bm_target)
+            sds = _pinned_clearances(bm_target, ids)
+            bad = (sds <= 0.0) | (sds < min_hard_clearance_local)
+            if np.any(bad):
+                raise RuntimeError(
+                    f"Cage '{region.cage_name}': {int(bad.sum())} of {len(ids)} pinned vertices stay inside or "
+                    f"closer than {min_hard_clearance_local * world_scale * 1000.0:.2f} mm to the proxy collider "
+                    f"(worst clearance {float(sds.min()) * world_scale * 1000.0:.2f} mm, required "
+                    f"{min_proxy_clearance_local * world_scale * 1000.0:.2f} mm, proxy recess mode {proxy_mode}). "
+                    "Reduce the recess depth, lower the cage voxel size or move the pin region."
+                )
+            mask = np.zeros(len(bm_target.verts), dtype=bool)
+            mask[ids] = True
+            return mask
+
         _polish_blunt_rim(bm_f)
 
         # Clean voxel re-remesh safety fallback ONLY if sharp creases (< 25 deg) or self-intersections
@@ -2599,6 +2715,16 @@ def build_soft_cage_from_weights(
             _polish_blunt_rim(bm_f)
             cage_obj.data = sliced_mesh
             _safe_remove_mesh(repair_mesh)
+
+        # Final pinned-base repair + verification (re-run after any repair re-remesh). Raises if a
+        # pinned vertex still sits inside the proxy instead of silently shipping an interpenetrating cage.
+        # Scoped to RADIAL_NORMAL: wall recess modes keep their established back-wall behaviour.
+        pin_mask_final = np.zeros(0, dtype=bool)
+        if radial_proxy:
+            _enforce_pinned_clearance(bm_f)
+            _polish_blunt_rim(bm_f)
+            _enforce_pinned_clearance(bm_f, max_iters=6)
+            pin_mask_final = _verify_pinned_clearance(bm_f)
 
         final_mesh = bpy.data.meshes.new(f"{region.cage_name}_Mesh__tmp")
         temp_meshes.append(final_mesh)
@@ -2628,6 +2754,8 @@ def build_soft_cage_from_weights(
         final_fp = np.array([Vector(v.co).dot(fdir) for v in final_mesh.vertices], dtype=np.float64)
         fp_pin_thresh = float(np.percentile(final_fp, 28.0))
         pin_weights = (final_fp <= fp_pin_thresh).astype(np.float32)
+        if len(pin_mask_final) == len(final_fp):
+            pin_weights = pin_mask_final.astype(np.float32)  # exactly the set verified outside the proxy
         set_vgroup_weights(cage_obj, "Pin", pin_weights)
 
         # Follow body world transform & bind cage rigidly to anchor_bone (if rigged)
@@ -2805,6 +2933,9 @@ def build_soft_cage_from_weights(
             "front_overhang_mm": round(front_overhang_mm, 2),
             "rigid_shift_mm": round(rigid_shift_mm, 2),
             "back_adjust_mm": round(back_adjust_mm, 2),
+            "proxy_recess_mode": proxy_mode,
+            "wall_recess": proxy_mode in WALL_RECESS_MODES,
+            "footprint_recess": proxy_mode == RECESS_MODE_FOOTPRINT,
             **surf_qa,
         }
         return cage_obj, stats

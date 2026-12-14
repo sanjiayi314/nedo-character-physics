@@ -511,11 +511,12 @@ def resolve_gpudock_work_dir(context: bpy.types.Context, settings) -> str:
     return str(base)
 
 
-def read_unreleased_runtime(outbox_job_dir: Path | str | None) -> str:
-    """Read `outbox/<job_id>/runtime.json` and return `runtime_name` if unreleased or pending."""
+def read_unreleased_runtime(outbox_job_dir: Path | str | None, *, include_kept: bool = False) -> str:
+    """Read the runtime name for cleanup, skipping successful warm runtimes by default."""
     if outbox_job_dir is None:
         return ""
-    runtime_path = Path(outbox_job_dir) / "runtime.json"
+    job_dir = Path(outbox_job_dir)
+    runtime_path = job_dir / "runtime.json"
     if not runtime_path.is_file():
         return ""
     try:
@@ -525,6 +526,8 @@ def read_unreleased_runtime(outbox_job_dir: Path | str | None) -> str:
     if not isinstance(data, dict):
         return ""
     if bool(data.get("released", False)) and not bool(data.get("pending_create", False)):
+        return ""
+    if not include_kept and bool(data.get("kept_for_reuse", False)) and (job_dir / "done.flag").is_file():
         return ""
     return str(data.get("runtime_name") or data.get("runtime_id") or "").strip()
 
@@ -656,8 +659,17 @@ def spawn_gpudock_bridge(
     outbox_job_dir: Path,
     *,
     mock_bridge: bool = False,
+    draft_mode: bool = False,
+    keep_runtime: bool = False,
+    reuse_runtime: str = "",
+    max_reconnects: int = 5,
 ) -> tuple[subprocess.Popen, Path]:
-    """Launch `worker/gpudock_bridge.py` in a non-blocking background subprocess."""
+    """Launch `worker/gpudock_bridge.py` in a non-blocking background subprocess.
+
+    ``draft_mode``, ``keep_runtime``, ``reuse_runtime`` and ``max_reconnects`` map to the bridge's
+    ``--draft``, ``--keep-runtime``, ``--reuse-runtime`` and ``--max-reconnects`` flags. The defaults
+    (no draft, no warm runtime, 5 reconnects) match the bridge's own defaults.
+    """
     repo_dir = resolve_nedo_repo_dir(context)
     if not repo_dir:
         raise RuntimeError(
@@ -716,6 +728,17 @@ def spawn_gpudock_bridge(
     ]
     if mock_bridge:
         cmd.append("--mock-bridge")
+    if draft_mode:
+        cmd.append("--draft")
+    if keep_runtime:
+        cmd.append("--keep-runtime")
+    reuse_name = str(reuse_runtime or "").strip()
+    if reuse_name:
+        cmd.extend(["--reuse-runtime", reuse_name])
+    reconnects = int(max_reconnects)
+    if reconnects < 0:
+        raise ValueError(f"max_reconnects must be >= 0, got {max_reconnects!r}.")
+    cmd.extend(["--max-reconnects", str(reconnects)])
 
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"

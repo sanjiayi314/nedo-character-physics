@@ -127,7 +127,10 @@ class PortableBaseline:
                     zf.write(path, arcname)
         os.replace(tmp.name, self.destination)
 
-    def check_order(self, digest, released, perm, inv_perm, pin_slots):
+    def check_order(self, digest, released, perm, inv_perm, pin_slots, *, compliant_cloths=()):
+        # Compliant cloths have no hard pins in any epoch. Use the same key as
+        # an equivalent release, in the legacy job-order cloth numbering.
+        released = set(released).union(compliant_cloths)
         name = signature([digest, sorted(released)]) + ".order.npz"
         if name in self.source_names:
             self.require(name)

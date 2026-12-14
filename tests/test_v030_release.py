@@ -60,7 +60,7 @@ def test_manifest_and_pyproject_v030_consistency() -> None:
 
     assert manifest["id"] == "blender_nedo"
     assert manifest["name"] == "NeDO Character Physics"
-    assert manifest["version"] == "0.5.0"
+    assert manifest["version"] == "0.6.0"
     assert manifest["blender_version_min"] == "4.2.0"
     assert manifest["type"] == "add-on"
     assert manifest["license"] == ["SPDX:Apache-2.0"]
@@ -69,7 +69,7 @@ def test_manifest_and_pyproject_v030_consistency() -> None:
 
     project = pyproject["project"]
     assert project["name"] == "nedo-character-physics"
-    assert project["version"] == manifest["version"] == "0.5.0"
+    assert project["version"] == manifest["version"] == "0.6.0"
     assert project["license"]["text"] == "Apache-2.0"
 
     # Required open-source release documents & showcase media
@@ -170,6 +170,7 @@ def test_addon_ui_operator_property_i18n_contracts() -> None:
                 "settings": "NedoSceneSettings",
                 "s_item": "NedoSoftItem",
                 "c_item": "NedoClothItem",
+                "x_item": "NedoCrossStitchItem",
             }[var_name]
             assert prop_name in prop_fields[cls_name], f"{fname}: {var_name}.{prop_name} missing from {cls_name}"
 
@@ -226,7 +227,7 @@ def test_build_release_pure_python_zip(tmp_path: Path) -> None:
     proc = _run_py([str(BUILD_SCRIPT), "--output-dir", str(tmp_path)])
     assert proc.returncode == 0, f"build_release failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
-    zip_path = tmp_path / "blender_nedo-0.5.0.zip"
+    zip_path = tmp_path / "blender_nedo-0.6.0.zip"
     assert zip_path.is_file()
     assert zip_path.stat().st_size > 20_000
 
@@ -238,11 +239,14 @@ def test_build_release_pure_python_zip(tmp_path: Path) -> None:
             "blender_manifest.toml",
             "__init__.py",
             "bake_exporter.py",
+            "deep_preflight.py",
+            "garment_transfer.py",
             "gpudock_client.py",
             "operators.py",
             "properties.py",
             "ui.py",
             "_bundled_runtime/nedo_hybrid/runner.py",
+            "_bundled_runtime/nedo_hybrid/soft_gravity.py",
             "_bundled_runtime/worker/local_runner.py",
             "_bundled_runtime/worker/gpudock_bridge.py",
             "_bundled_runtime/worker/folder_watcher.py",
@@ -261,7 +265,7 @@ def test_build_release_pure_python_zip(tmp_path: Path) -> None:
 
         manifest_data = tomllib.loads(zf.read("blender_manifest.toml").decode("utf-8"))
         assert manifest_data["id"] == "blender_nedo"
-        assert manifest_data["version"] == "0.5.0"
+        assert manifest_data["version"] == "0.6.0"
         assert manifest_data["blender_version_min"] == "4.2.0"
 
 
@@ -405,7 +409,7 @@ def test_bundled_runtime_local_runner_standalone_from_extracted_zip(tmp_path: Pa
     assert proc_build.returncode == 0, proc_build.stderr
 
     extract_dir = tmp_path / "installed_addon"
-    with zipfile.ZipFile(dist_dir / "blender_nedo-0.5.0.zip", "r") as zf:
+    with zipfile.ZipFile(dist_dir / "blender_nedo-0.6.0.zip", "r") as zf:
         zf.extractall(extract_dir)
 
     bundled_runner = extract_dir / "_bundled_runtime" / "worker" / "local_runner.py"

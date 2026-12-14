@@ -1,0 +1,1413 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Deep local pre-flight auditor (v0.6.0): five gates that catch bad jobs before a GPU run.
+
+Every check is pure NumPy (SciPy is used when importable) so it can be unit-tested and run on an
+exported ``inbox/<job_id>/`` bundle without Blender. ``run_deep_preflight_scene`` is the
+Blender-side adapter that samples keyframes from the live scene and feeds the same checks.
+
+Gates
+-----
+1. ``estimate_gravity_sag_mm``: analytical overhang sag of every soft cage.
+2. ``audit_proxy_body_divergence``: proxy surface vs. render body on non-soft vertices.
+3. ``audit_pinned_base_stretch``: edge stretch / flips of the proxy triangles pinned to each cage.
+4. ``audit_cloth_pin_cage_clearance``: kinematic cloth pins stabbing into a (rigidly tracked) cage.
+5. ``audit_rest_intersections`` (+ ``audit_exported_job_bundle``): exact rest-pose triangle-triangle
+   intersections (cloth-cloth, cloth-cage, cloth-proxy) and tet quality, matching the solver's own
+   ``count_domain_intersections`` pre-DAT check.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import math
+from pathlib import Path
+from typing import Any, Sequence
+
+import numpy as np
+
+try:
+    from scipy.spatial import cKDTree as _cKDTree
+except Exception:  # pragma: no cover - Blender's bundled Python has no SciPy
+    _cKDTree = None
+
+GRAVITY_SAG_WARN_MM = 12.0
+VALID_PIN_MODES = ("off", "audit", "correct", "rigid_kabsch")
+VALID_ATTACHMENT_MODES = ("auto", "triangle", "rigid_kabsch")
+# Only the rigid Kabsch attachment ignores per-triangle stretch/flips. "off" keeps classic triangle
+# pinning, so its stretch/flip numbers are real errors.
+_INFORMATIONAL_PIN_MODES = ("rigid_kabsch",)
+# Above this many (points x triangles) pairs a BVH (``mathutils``, Blender only) is used when importable.
+_BVH_PAIR_THRESHOLD = 50_000_000
+
+
+# ---------------------------------------------------------------------------
+# Geometry helpers
+# ---------------------------------------------------------------------------
+
+
+def _knn_idx(query: np.ndarray, ref: np.ndarray, k: int) -> np.ndarray:
+    """Indices (Q, k) of the k nearest rows of ``ref`` for every row of ``query``."""
+    k = int(min(max(k, 1), len(ref)))
+    if _cKDTree is not None:
+        _d, idx = _cKDTree(ref).query(query, k=k)
+        return np.asarray(idx, dtype=np.int64).reshape(len(query), k)
+    out = np.empty((len(query), k), dtype=np.int64)
+    # Shared local origin: |q|^2 - 2 q.r + |r|^2 cancels catastrophically at world offsets ~1e6 m.
+    ref64 = np.asarray(ref, dtype=np.float64)
+    q64 = np.asarray(query, dtype=np.float64)
+    origin = ref64.mean(axis=0)
+    ref_c = ref64 - origin
+    ref_sq = np.einsum("ij,ij->i", ref_c, ref_c)
+    step = max(1, int(4_000_000 // max(len(ref_c), 1)))
+    for s in range(0, len(q64), step):
+        q = q64[s : s + step] - origin
+        d2 = np.einsum("ij,ij->i", q, q)[:, None] - 2.0 * q @ ref_c.T + ref_sq[None, :]
+        out[s : s + step] = (
+            np.argpartition(d2, k - 1, axis=1)[:, :k] if k < len(ref_c) else np.tile(np.arange(k), (len(q), 1))
+        )
+    return out
+
+
+
+def _min_dist(query: np.ndarray, ref: np.ndarray) -> np.ndarray:
+    """Distance from every query point to its nearest ``ref`` point."""
+    idx = _knn_idx(query, ref, 1)[:, 0]
+    return np.linalg.norm(query - ref[idx], axis=1)
+
+
+def point_triangle_distance(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:
+    """Distance from paired points ``p[i]`` to triangles ``(a[i], b[i], c[i])`` (Ericson, vectorised)."""
+    ab, ac, ap = b - a, c - a, p - a
+    d1, d2 = np.einsum("ij,ij->i", ab, ap), np.einsum("ij,ij->i", ac, ap)
+    bp = p - b
+    d3, d4 = np.einsum("ij,ij->i", ab, bp), np.einsum("ij,ij->i", ac, bp)
+    cp = p - c
+    d5, d6 = np.einsum("ij,ij->i", ab, cp), np.einsum("ij,ij->i", ac, cp)
+    vc, vb, va = d1 * d4 - d3 * d2, d5 * d2 - d1 * d6, d3 * d6 - d5 * d4
+    n = len(p)
+    q = np.empty_like(p)
+    done = np.zeros(n, bool)
+
+    def put(mask, val):
+        m = mask & ~done
+        q[m] = val[m]
+        done[m] = True
+
+    put((d1 <= 0) & (d2 <= 0), a)
+    put((d3 >= 0) & (d4 <= d3), b)
+    put((d6 >= 0) & (d5 <= d6), c)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        put((vc <= 0) & (d1 >= 0) & (d3 <= 0), a + (d1 / (d1 - d3))[:, None] * ab)
+        put((vb <= 0) & (d2 >= 0) & (d6 <= 0), a + (d2 / (d2 - d6))[:, None] * ac)
+        put((va <= 0) & ((d4 - d3) >= 0) & ((d5 - d6) >= 0), b + ((d4 - d3) / ((d4 - d3) + (d5 - d6)))[:, None] * (c - b))
+        denom = 1.0 / (va + vb + vc)
+        put(np.ones(n, bool), a + (vb * denom)[:, None] * ab + (vc * denom)[:, None] * ac)
+    q = np.where(np.isfinite(q), q, a)
+    return np.linalg.norm(p - q, axis=1)
+
+
+def _reduce_pairs(
+    pts: np.ndarray,
+    tri: np.ndarray,
+    pi: np.ndarray,
+    ti: np.ndarray,
+    best: np.ndarray,
+    arg: np.ndarray,
+    chunk: int = 1 << 20,
+) -> None:
+    """Update ``best``/``arg`` (running min distance / triangle id) from (point, triangle) pairs.
+
+    ``pi`` must be non-decreasing (pairs grouped by point), which every caller guarantees.
+    """
+    for s in range(0, len(pi), chunk):
+        pc, tc = pi[s : s + chunk], ti[s : s + chunk]
+        if len(pc) == 0:
+            continue
+        d = point_triangle_distance(pts[pc], tri[tc, 0], tri[tc, 1], tri[tc, 2])
+        starts = np.flatnonzero(np.concatenate(([True], pc[1:] != pc[:-1])))
+        counts = np.diff(np.append(starts, len(pc)))
+        grp_min = np.minimum.reduceat(d, starts)
+        g = pc[starts]
+        better = grp_min < best[g]
+        if not better.any():
+            continue
+        hit = np.flatnonzero(d <= np.repeat(grp_min, counts))
+        gid = np.repeat(np.arange(len(starts)), counts)[hit]
+        first = hit[np.unique(gid, return_index=True)[1]]
+        best[g[better]] = grp_min[better]
+        arg[g[better]] = tc[first][better]
+
+
+def _bvh_nearest(pts: np.ndarray, v: np.ndarray, f: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    """Exact nearest triangle through ``mathutils.bvhtree`` (Blender only); ``None`` if unavailable."""
+    try:
+        from mathutils.bvhtree import BVHTree  # type: ignore[import-not-found]
+    except Exception:
+        return None
+    try:
+        tree = BVHTree.FromPolygons([tuple(x) for x in v.tolist()], [tuple(t) for t in f.tolist()], epsilon=0.0)
+        dist = np.full(len(pts), np.inf)
+        tri_id = np.zeros(len(pts), dtype=np.int64)
+        for i, p in enumerate(pts.tolist()):
+            loc, _n, idx, d = tree.find_nearest(p)
+            if loc is not None and idx is not None:
+                dist[i], tri_id[i] = float(d), int(idx)
+        return dist, tri_id
+    except Exception:
+        return None
+
+
+def nearest_triangles(
+    points: np.ndarray, verts: np.ndarray, faces: np.ndarray, *, k: int = 16
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact nearest-surface query -> ``(distance (P,), triangle_id (P,))`` for every point.
+
+    A ``k``-nearest-centroid pre-pass only provides an upper bound. The result is then made exact
+    by also testing every triangle whose bounding sphere (centroid, radius) can still beat that
+    bound, so a large triangle that contains the point is found even when it is surrounded by many
+    small triangles with nearer centroids. Pure NumPy (SciPy KD-tree when available; otherwise
+    chunked dense matrices); ``mathutils.bvhtree`` is used for very large problems inside Blender.
+    Coordinates are shifted to a local origin first to keep float64 accurate at huge world offsets.
+    """
+    pts0 = np.asarray(points, dtype=np.float64)
+    v0 = np.asarray(verts, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int64)
+    if len(pts0) == 0:
+        return np.zeros(0), np.zeros(0, dtype=np.int64)
+    if len(f) == 0:
+        raise ValueError("faces is empty.")
+    origin = v0.mean(axis=0)
+    pts, v = pts0 - origin, v0 - origin
+    if len(pts) * len(f) > _BVH_PAIR_THRESHOLD:
+        res = _bvh_nearest(pts, v, f)
+        if res is not None:
+            return res
+    tri = v[f]
+    cent = tri.mean(axis=1)
+    rad = np.linalg.norm(tri - cent[:, None, :], axis=2).max(axis=1)
+    n_p, n_f = len(pts), len(f)
+
+    # 1. upper bound from the k nearest centroids
+    kk = int(min(k, n_f))
+    cand = _knn_idx(pts, cent, kk)
+    best = np.full(n_p, np.inf)
+    arg = np.zeros(n_p, dtype=np.int64)
+    for j in range(kk):
+        t = cand[:, j]
+        d = point_triangle_distance(pts, tri[t, 0], tri[t, 1], tri[t, 2])
+        better = d < best
+        best[better], arg[better] = d[better], t[better]
+
+    # 2. exactness: every triangle with |p - centroid| - radius < best may still be closer
+    extent = float(max(np.ptp(v, axis=0).max(), np.ptp(pts, axis=0).max(), 1.0e-12))
+    slack = 1.0e-7 * extent + 1.0e-12
+
+    def _prune_and_reduce(pi: np.ndarray, ti: np.ndarray) -> None:
+        dc = np.linalg.norm(pts[pi] - cent[ti], axis=1)
+        keep = (dc - rad[ti]) < (best[pi] + slack)
+        _reduce_pairs(pts, tri, pi[keep], ti[keep], best, arg)
+
+    if _cKDTree is not None:
+        r_cut = max(4.0 * float(np.median(rad)), 1.0e-12)
+        small = np.flatnonzero(rad <= r_cut)
+        large = np.flatnonzero(rad > r_cut)
+        if len(small):
+            tree = _cKDTree(cent[small])
+            block = 4096
+            for s in range(0, n_p, block):
+                sl = slice(s, min(n_p, s + block))
+                lists = tree.query_ball_point(pts[sl], best[sl] + r_cut + slack)
+                lens = np.fromiter((len(x) for x in lists), dtype=np.int64, count=len(lists))
+                if lens.sum() == 0:
+                    continue
+                flat = np.fromiter((i for x in lists for i in x), dtype=np.int64, count=int(lens.sum()))
+                pi = np.repeat(np.arange(sl.start, sl.stop), lens)
+                _prune_and_reduce(pi, small[flat])
+        if len(large):
+            step = max(1, int(2_000_000 // len(large)))
+            for s in range(0, n_p, step):
+                idx = np.arange(s, min(n_p, s + step))
+                _prune_and_reduce(np.repeat(idx, len(large)), np.tile(large, len(idx)))
+    else:
+        cent_sq = np.einsum("ij,ij->i", cent, cent)
+        step = max(1, int(2_000_000 // n_f))
+        for s in range(0, n_p, step):
+            q = pts[s : s + step]
+            d2 = np.einsum("ij,ij->i", q, q)[:, None] - 2.0 * q @ cent.T + cent_sq[None, :]
+            dc = np.sqrt(np.maximum(d2, 0.0))
+            mask = (dc - rad[None, :]) < (best[s : s + step, None] + 100.0 * slack)
+            pi_l, ti = np.nonzero(mask)
+            _reduce_pairs(pts, tri, pi_l + s, ti, best, arg)
+    return best, arg
+
+
+def points_to_surface_distance(points: np.ndarray, verts: np.ndarray, faces: np.ndarray, *, k: int = 16) -> np.ndarray:
+    """Exact distance from ``points`` to the triangle surface (see :func:`nearest_triangles`)."""
+    return nearest_triangles(points, verts, faces, k=k)[0]
+
+
+
+def winding_inside(points: np.ndarray, verts: np.ndarray, faces: np.ndarray, *, chunk: int = 2_000_000) -> np.ndarray:
+    """Inside test for a closed triangle mesh via the generalised winding number (> 0.5 => inside)."""
+    p = np.asarray(points, dtype=np.float64)
+    v = np.asarray(verts, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int64)
+    out = np.zeros(len(p), dtype=bool)
+    if len(p) == 0 or len(f) == 0:
+        return out
+    a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+    step = max(1, chunk // len(f))
+    for s in range(0, len(p), step):
+        q = p[s : s + step, None, :]
+        ra, rb, rc = a[None] - q, b[None] - q, c[None] - q
+        la, lb, lc = (np.linalg.norm(r, axis=2) for r in (ra, rb, rc))
+        num = np.einsum("pfi,pfi->pf", ra, np.cross(rb, rc))
+        den = (la * lb * lc + np.einsum("pfi,pfi->pf", ra, rb) * lc
+               + np.einsum("pfi,pfi->pf", rb, rc) * la + np.einsum("pfi,pfi->pf", rc, ra) * lb)
+        omega = 2.0 * np.arctan2(num, den)
+        out[s : s + step] = np.abs(omega.sum(axis=1)) > 2.0 * np.pi
+    return out
+
+
+def kabsch(src: np.ndarray, dst: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Rigid fit ``dst ~= (src - c_src) @ R.T + c_dst`` -> ``(R, c_src, c_dst)``."""
+    s = np.asarray(src, dtype=np.float64)
+    d = np.asarray(dst, dtype=np.float64)
+    c_s, c_d = s.mean(axis=0), d.mean(axis=0)
+    if len(s) < 3:
+        return np.eye(3), c_s, c_d
+    u, _sv, vt = np.linalg.svd((s - c_s).T @ (d - c_d))
+    rot = vt.T @ u.T
+    if np.linalg.det(rot) < 0.0:
+        vt[-1] *= -1.0
+        rot = vt.T @ u.T
+    return rot, c_s, c_d
+
+
+def _sample_indices(n: int, max_samples: int) -> np.ndarray:
+    """Evenly spaced frame indices that always include the first and last frame."""
+    if n <= max_samples:
+        return np.arange(n)
+    return np.unique(np.round(np.linspace(0, n - 1, int(max_samples))).astype(int))
+
+
+def _check_frames(arr: Any, name: str) -> np.ndarray:
+    a = np.asarray(arr)
+    if a.ndim != 3 or a.shape[2] != 3:
+        raise ValueError(f"{name} must have shape (T, N, 3), got {a.shape}.")
+    if not np.all(np.isfinite(a)):
+        raise ValueError(f"{name} contains NaN/Inf.")
+    return a
+
+
+# ---------------------------------------------------------------------------
+# Gate 1: gravity sag
+# ---------------------------------------------------------------------------
+
+
+def estimate_gravity_sag_mm(
+    bbox_depth_m: float,
+    young_modulus_pa: float,
+    density_kg_m3: float,
+    gravity_scale: float = 1.0,
+    gravity: float = 9.81,
+) -> float:
+    """Analytical overhang sag ``0.5 * rho * g * s * L^2 / E`` in millimetres."""
+    for name, val in (("bbox_depth_m", bbox_depth_m), ("density_kg_m3", density_kg_m3),
+                      ("gravity_scale", gravity_scale), ("gravity", gravity)):
+        if not np.isfinite(val) or val < 0:
+            raise ValueError(f"{name} must be finite and non-negative, got {val!r}.")
+    if not np.isfinite(young_modulus_pa) or young_modulus_pa <= 0:
+        raise ValueError(f"young_modulus_pa must be finite and positive, got {young_modulus_pa!r}.")
+    return float(0.5 * density_kg_m3 * gravity * gravity_scale * float(bbox_depth_m) ** 2 / young_modulus_pa * 1000.0)
+
+
+def gravity_sag_warning(
+    name: str,
+    bbox_depth_m: float,
+    young_modulus_pa: float,
+    density_kg_m3: float,
+    gravity_scale: float = 1.0,
+    gravity: float = 9.81,
+    *,
+    warn_mm: float = GRAVITY_SAG_WARN_MM,
+) -> tuple[float, str | None]:
+    """Return ``(sag_mm, warning_or_None)``; the warning gives the gravity_scale that would be safe."""
+    sag = estimate_gravity_sag_mm(bbox_depth_m, young_modulus_pa, density_kg_m3, gravity_scale, gravity)
+    if sag <= warn_mm:
+        return sag, None
+    safe_scale = gravity_scale * warn_mm / sag
+    needed_kpa = young_modulus_pa * sag / warn_mm / 1000.0
+    # Round down so the suggested scale never lands above the safe value; never forced below it.
+    suggested = max(0.0, min(1.0, math.floor(safe_scale * 100.0 + 1.0e-9) / 100.0))
+    return sag, (
+        f"Soft cage '{name}' is estimated to sag {sag:.1f} mm under gravity (> {warn_mm:.0f} mm; "
+        f"depth {bbox_depth_m * 1000:.0f} mm, E={young_modulus_pa / 1000:.1f} kPa). "
+        f"Set gravity_scale <= {suggested:.2f} or raise stiffness to >= {needed_kpa:.1f} kPa."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Gate 2: proxy vs body divergence
+# ---------------------------------------------------------------------------
+
+
+def audit_proxy_body_divergence(
+    body_frames: np.ndarray,
+    proxy_frames: np.ndarray,
+    proxy_faces: np.ndarray,
+    non_soft_mask: np.ndarray,
+    *,
+    warn_mm: float = 3.5,
+    error_mm: float = 15.0,
+    max_samples: int = 8,
+) -> dict:
+    """Distance of non-soft render-body vertices to the proxy surface over sampled keyframes.
+
+    ``level`` is ``"error"`` when the max distance exceeds ``error_mm``, ``"warn"`` when the p95
+    or p99 distance exceeds ``warn_mm`` and ``"ok"`` otherwise.
+    """
+    body = _check_frames(body_frames, "body_frames")
+    proxy = _check_frames(proxy_frames, "proxy_frames")
+    faces = np.asarray(proxy_faces)
+    mask = np.asarray(non_soft_mask, dtype=bool)
+    if body.shape[0] != proxy.shape[0]:
+        raise ValueError("body_frames and proxy_frames must have the same number of frames.")
+    if mask.shape != (body.shape[1],):
+        raise ValueError(f"non_soft_mask must have shape ({body.shape[1]},), got {mask.shape}.")
+    if faces.ndim != 2 or faces.shape[1] != 3:
+        raise ValueError(f"proxy_faces must be (F, 3), got {faces.shape}.")
+    if not mask.any():
+        return {"ok": True, "level": "ok", "skipped": True, "p95_mm": 0.0, "p99_mm": 0.0, "max_mm": 0.0,
+                "frames_sampled": [], "per_frame": [], "message": "No non-soft vertices to compare."}
+    frames = _sample_indices(body.shape[0], max_samples)
+    per_frame = []
+    for t in frames:
+        d = points_to_surface_distance(body[t][mask], proxy[t], faces) * 1000.0
+        per_frame.append({"frame": int(t), "p95_mm": float(np.percentile(d, 95)),
+                          "p99_mm": float(np.percentile(d, 99)), "max_mm": float(d.max())})
+    p95 = max(f["p95_mm"] for f in per_frame)
+    p99 = max(f["p99_mm"] for f in per_frame)
+    mx = max(f["max_mm"] for f in per_frame)
+    level = "error" if mx > error_mm else ("warn" if max(p95, p99) > warn_mm else "ok")
+    worst = max(per_frame, key=lambda f: f["max_mm"])["frame"]
+    msg = (f"Proxy vs non-soft body divergence p95={p95:.2f} mm, p99={p99:.2f} mm, max={mx:.2f} mm "
+           f"(worst at sampled frame {worst}); limits warn>{warn_mm} mm, error>{error_mm} mm.")
+    return {"ok": level != "error", "level": level, "skipped": False, "p95_mm": p95, "p99_mm": p99,
+            "max_mm": mx, "worst_frame": int(worst), "frames_sampled": [int(t) for t in frames],
+            "per_frame": per_frame, "message": msg}
+
+
+def encode_coverage_mask(mask: np.ndarray) -> str:
+    """Pack a per-body-vertex boolean mask into a compact base64 string (custom-property friendly)."""
+    return base64.b64encode(np.packbits(np.asarray(mask, dtype=bool)).tobytes()).decode("ascii")
+
+
+def decode_coverage_mask(encoded: Any, n_verts: int) -> np.ndarray | None:
+    """Inverse of :func:`encode_coverage_mask`; ``None`` when missing, malformed or too short."""
+    if not isinstance(encoded, str) or not encoded:
+        return None
+    try:
+        raw = np.frombuffer(base64.b64decode(encoded.encode("ascii"), validate=True), dtype=np.uint8)
+    except Exception:
+        return None
+    if len(raw) * 8 < int(n_verts):
+        return None
+    return np.unpackbits(raw)[: int(n_verts)].astype(bool)
+
+
+def resolve_non_soft_audit_mask(
+    body_rest: np.ndarray,
+    soft_weights: np.ndarray,
+    *,
+    proxy_rest: np.ndarray | None = None,
+    collider_scope: str = "FULL_BODY",
+    covered_mask: np.ndarray | None = None,
+    soft_margin_m: float = 0.006,
+    soft_threshold: float = 1.0e-4,
+    aabb_margin_m: float = 0.015,
+) -> np.ndarray:
+    """Body vertices that Gate 2 compares against the proxy (non-soft, and inside the collider scope).
+
+    Non-soft means ``soft_weights <= soft_threshold`` and farther than ``soft_margin_m`` from any
+    soft-weighted vertex. A proxy cropped by ``collider_scope`` (``TORSO_AND_ARMS``, ``HEIGHT_RANGE``,
+    ...) does not model the cropped-away anatomy, so those body vertices are not auditable. The
+    covered region is, in order of preference, the exact ``covered_mask`` recorded when the proxy
+    was built, or (fallback, scope != ``FULL_BODY``) the rest-pose AABB of the proxy grown by
+    ``aabb_margin_m``. Vertices inside the covered region are never dropped, so an 18-25 mm
+    ``MONOTONIC_REMESH`` spill-over on the sternum or a thigh rim is still reported.
+    """
+    body = np.asarray(body_rest, dtype=np.float64)
+    w = np.asarray(soft_weights, dtype=np.float64)
+    if w.shape != (len(body),):
+        raise ValueError(f"soft_weights must have shape ({len(body)},), got {w.shape}.")
+    mask = w <= float(soft_threshold)
+    soft_pts = body[~mask]
+    if len(soft_pts) and mask.any():
+        mask &= _min_dist(body, soft_pts) > float(soft_margin_m)
+    scope = str(collider_scope or "FULL_BODY").upper()
+    if covered_mask is not None:
+        cov = np.asarray(covered_mask, dtype=bool)
+        if cov.shape != mask.shape:
+            raise ValueError(f"covered_mask must have shape {mask.shape}, got {cov.shape}.")
+        mask &= cov
+    elif scope != "FULL_BODY" and proxy_rest is not None and len(proxy_rest):
+        pr = np.asarray(proxy_rest, dtype=np.float64)
+        lo, hi = pr.min(axis=0) - float(aabb_margin_m), pr.max(axis=0) + float(aabb_margin_m)
+        mask &= np.all((body >= lo) & (body <= hi), axis=1)
+    return mask
+
+
+# ---------------------------------------------------------------------------
+# Gate 3: pinned base triangle stretch
+# ---------------------------------------------------------------------------
+
+
+def resolve_attachment_mode(cage_mode: Any, global_pin_mode: Any) -> str:
+    """Effective attachment of one cage: ``"rigid_kabsch"`` or ``"triangle"``.
+
+    A cage ``"rigid_kabsch"`` is rigid; a cage ``"auto"`` follows the global ``pin_mode``
+    (rigid only for ``"rigid_kabsch"``); an explicit cage ``"triangle"`` stays triangle even when
+    the global mode is ``"rigid_kabsch"`` (same rule as ``nedo_hybrid.dynamic_pins``).
+    """
+    cm = str(cage_mode if cage_mode not in (None, "") else "auto").strip().lower()
+    gm = str(global_pin_mode if global_pin_mode not in (None, "") else "off").strip().lower()
+    if cm not in VALID_ATTACHMENT_MODES:
+        raise ValueError(f"pin_attachment_mode must be one of {VALID_ATTACHMENT_MODES}, got {cage_mode!r}.")
+    effective = gm if cm == "auto" else cm
+    return "rigid_kabsch" if effective == "rigid_kabsch" else "triangle"
+
+
+def _as_triangles(entry: Any, body_faces: np.ndarray | None) -> np.ndarray:
+    arr = np.asarray(entry)
+    if arr.ndim == 2 and arr.shape[1] == 3:
+        return arr.astype(np.int64)
+    if arr.ndim == 1:
+        if body_faces is None:
+            raise ValueError("1-D attachment ids need body_faces to resolve pinned triangles.")
+        ids = np.zeros(int(np.max(body_faces)) + 1, dtype=bool)
+        ids[arr.astype(np.int64)] = True
+        return np.asarray(body_faces, dtype=np.int64)[ids[np.asarray(body_faces)].all(axis=1)]
+    raise ValueError(f"attachment entry must be (K, 3) triangles or 1-D vertex ids, got {arr.shape}.")
+
+
+def audit_pinned_base_stretch(
+    body_frames: np.ndarray,
+    attachment_body_ids_by_cage: Sequence[Any] | dict,
+    *,
+    warn_ratio: float = 1.35,
+    error_ratio: float = 2.2,
+    pin_mode: str = "audit",
+    body_faces: np.ndarray | None = None,
+    cage_modes: Sequence[Any] | dict | None = None,
+) -> dict:
+    """Edge stretch and normal flips of every cage's pinned proxy triangles across all frames.
+
+    ``attachment_body_ids_by_cage`` maps (or lists) cage -> ``(K, 3)`` proxy triangle vertex ids
+    (or 1-D vertex ids together with ``body_faces``). Stretch is ``max(edge_len_t / edge_len_0)``.
+
+    A flip is a triangle whose normal turns against its *expected* normal. The expected normal is
+    the frame-0 normal carried by the rigid motion (Kabsch fit over the cage's pinned patch) of
+    that frame, so a 120 degree rigid torso turn flips nothing while a genuinely inverted triangle
+    still does. Degenerate means area below 1e-3 of the rest area.
+
+    Severity is resolved per cage: a cage whose effective attachment is ``rigid_kabsch`` reports
+    informational numbers only (never fails, because rigid fitting ignores per-triangle motion);
+    every other cage, including every cage under global ``pin_mode`` ``"off"``, can fail. Pass
+    ``cage_modes`` (per-cage ``pin_attachment_mode`` in ``auto``/``triangle``/``rigid_kabsch``, same
+    order/keys as the attachments) to resolve cages against the global ``pin_mode``; without it
+    every cage follows the global ``pin_mode``.
+    """
+    mode = str(pin_mode).lower()
+    if mode not in VALID_PIN_MODES:
+        raise ValueError(f"pin_mode must be one of {VALID_PIN_MODES}, got {pin_mode!r}.")
+    body = _check_frames(body_frames, "body_frames")
+    items = list(attachment_body_ids_by_cage.items()) if isinstance(attachment_body_ids_by_cage, dict) \
+        else list(enumerate(attachment_body_ids_by_cage))
+    if cage_modes is None:
+        mode_of = {key: None for key, _e in items}
+    elif isinstance(cage_modes, dict):
+        mode_of = {key: cage_modes.get(key) for key, _e in items}
+    else:
+        modes_list = list(cage_modes)
+        if len(modes_list) != len(items):
+            raise ValueError("cage_modes must have one entry per cage.")
+        mode_of = {key: modes_list[i] for i, (key, _e) in enumerate(items)}
+    cages: list[dict] = []
+    errors: list[str] = []
+    warnings: list[str] = []
+    for key, entry in items:
+        effective = resolve_attachment_mode(mode_of[key], mode)
+        informational = effective in _INFORMATIONAL_PIN_MODES
+        tris = _as_triangles(entry, body_faces)
+        if len(tris) == 0:
+            cages.append({"cage": key, "num_triangles": 0, "max_stretch_ratio": 1.0, "flipped_faces": 0,
+                          "degenerate_faces": 0, "attachment_mode": effective, "informational": informational})
+            continue
+        if tris.min() < 0 or tris.max() >= body.shape[1]:
+            raise ValueError(f"attachment triangles for cage {key!r} index outside the body.")
+        p = body[:, tris].astype(np.float64)  # (T, K, 3, 3)
+        edges = np.stack([p[:, :, 1] - p[:, :, 0], p[:, :, 2] - p[:, :, 1], p[:, :, 0] - p[:, :, 2]], axis=2)
+        lens = np.linalg.norm(edges, axis=-1)  # (T, K, 3)
+        l0 = np.maximum(lens[0], 1e-12)
+        ratio = lens / l0[None]
+        nrm = np.cross(edges[:, :, 0], -edges[:, :, 2])
+        area = 0.5 * np.linalg.norm(nrm, axis=-1)
+        n0 = nrm[0] / np.maximum(np.linalg.norm(nrm[0], axis=-1, keepdims=True), 1e-30)
+        # Expected normals: frame-0 normals rotated by the rigid (Kabsch) motion of the patch.
+        patch_ids = np.unique(tris)
+        src = body[0][patch_ids].astype(np.float64)
+        flip = np.zeros(area.shape, dtype=bool)
+        for t in range(body.shape[0]):
+            rot = kabsch(src, body[t][patch_ids].astype(np.float64))[0] if t else np.eye(3)
+            flip[t] = np.einsum("ki,ki->k", nrm[t], n0 @ rot.T) < 0.0
+        degenerate = area < 1e-3 * np.maximum(area[0], 1e-30)[None]
+        frames_bad = np.flatnonzero((flip | degenerate).any(axis=1))
+        t_worst = int(np.argmax(ratio.max(axis=(1, 2))))
+        rec = {
+            "cage": key,
+            "num_triangles": int(len(tris)),
+            "max_stretch_ratio": float(ratio.max()),
+            "worst_frame": t_worst,
+            "flipped_faces": int(flip.any(axis=0).sum()),
+            "degenerate_faces": int(degenerate.any(axis=0).sum()),
+            "first_flip_frame": int(frames_bad[0]) if len(frames_bad) else None,
+            "attachment_mode": effective,
+            "informational": informational,
+        }
+        cages.append(rec)
+        label = f"cage {key}: pinned proxy base triangles"
+        detail = (f"{label} stretch up to {rec['max_stretch_ratio']:.2f}x (frame {t_worst}), "
+                  f"{rec['flipped_faces']} flipped, {rec['degenerate_faces']} degenerate")
+        if rec["max_stretch_ratio"] > error_ratio or rec["flipped_faces"] or rec["degenerate_faces"]:
+            msg = detail + f" (error > {error_ratio}x or any flip). Use pin_mode 'rigid_kabsch' or " \
+                "lock the rigid core with sync_rigid_cores_to_body_and_proxy."
+            (warnings if informational else errors).append(f"[info, attachment={effective}] {msg}" if informational else msg)
+        elif rec["max_stretch_ratio"] > warn_ratio:
+            msg = detail + f" (warn > {warn_ratio}x)."
+            warnings.append(f"[info, attachment={effective}] {msg}" if informational else msg)
+    worst = max((c["max_stretch_ratio"] for c in cages), default=1.0)
+    all_info = bool(cages) and all(c["informational"] for c in cages)
+    level = "error" if errors else ("warn" if warnings else "ok")
+    return {"ok": not errors, "level": level, "pin_mode": mode, "informational": all_info,
+            "max_stretch_ratio": float(worst), "cages": cages, "errors": errors, "warnings": warnings}
+
+
+
+# ---------------------------------------------------------------------------
+# Gate 4: cloth pins vs rigidly tracked cages
+# ---------------------------------------------------------------------------
+
+
+def _cage_entry(entry: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    if isinstance(entry, dict):
+        return (np.asarray(entry["verts"], np.float64), np.asarray(entry["faces"], np.int64),
+                None if entry.get("track_ids") is None else np.asarray(entry["track_ids"], np.int64))
+    if isinstance(entry, (tuple, list)) and len(entry) in (2, 3):
+        tr = entry[2] if len(entry) == 3 and entry[2] is not None else None
+        return np.asarray(entry[0], np.float64), np.asarray(entry[1], np.int64), \
+            None if tr is None else np.asarray(tr, np.int64)
+    raise ValueError("cage_rests entries must be {'verts','faces'[, 'track_ids']} or (verts, faces[, track_ids]).")
+
+
+def audit_cloth_pin_cage_clearance(
+    cloth_frames_list: Sequence[np.ndarray],
+    cloth_pin_masks: Sequence[np.ndarray],
+    cloth_release_frames: Sequence[int | None],
+    body_frames: np.ndarray,
+    cage_rests: Sequence[Any],
+    *,
+    depth_tol_m: float = 5.0e-4,
+    track_radius_m: float = 0.03,
+    max_samples: int = 24,
+    frame_indices: Sequence[int] | None = None,
+) -> dict:
+    """Detect kinematic cloth pins that sit inside a soft cage before the pin's release frame.
+
+    Each cage (``(verts, faces)`` rest mesh, closed) is tracked across frames with a Kabsch fit of
+    the body vertices that lie within ``track_radius_m`` of it at frame 0 (or the entry's
+    ``track_ids``). Pinned cloth vertices are mapped back into the rest cage frame and tested with
+    a winding-number inside test; a pin deeper than ``depth_tol_m`` is a stab. ``cloth_release_frames``
+    are 0-based exported frames (``None`` = never released); ``frame_indices`` gives the real frame
+    number of each row when the arrays were subsampled.
+    """
+    body = _check_frames(body_frames, "body_frames")
+    n_t = body.shape[0]
+    if not (len(cloth_frames_list) == len(cloth_pin_masks) == len(cloth_release_frames)):
+        raise ValueError("cloth_frames_list, cloth_pin_masks and cloth_release_frames must have equal length.")
+    frame_no = np.arange(n_t) if frame_indices is None else np.asarray(frame_indices, dtype=np.int64)
+    if len(frame_no) != n_t:
+        raise ValueError("frame_indices must have one entry per body frame.")
+    cloths = [_check_frames(c, f"cloth_frames_list[{i}]") for i, c in enumerate(cloth_frames_list)]
+    masks = [np.asarray(m, dtype=bool) for m in cloth_pin_masks]
+    for i, (c, m) in enumerate(zip(cloths, masks)):
+        if c.shape[0] != n_t or m.shape != (c.shape[1],):
+            raise ValueError(f"cloth {i}: frames/mask shape mismatch with body_frames.")
+
+    stabs: list[dict] = []
+    sampled = _sample_indices(n_t, max_samples)
+    for j, entry in enumerate(cage_rests):
+        verts, faces, track = _cage_entry(entry)
+        if len(verts) == 0 or len(faces) == 0:
+            continue
+        if track is None:
+            near = _min_dist(body[0].astype(np.float64), verts) <= track_radius_m
+            track = np.flatnonzero(near)
+            if len(track) < 3:
+                track = _knn_idx(verts.mean(axis=0, keepdims=True), body[0].astype(np.float64), 16)[0]
+        src = body[0][track].astype(np.float64)
+        lo, hi = verts.min(axis=0) - 0.02, verts.max(axis=0) + 0.02
+        for k, (cf, mk, rel) in enumerate(zip(cloths, masks, cloth_release_frames)):
+            if not mk.any():
+                continue
+            pin_ids = np.flatnonzero(mk)
+            worst_depth, first_frame, count_frames = 0.0, None, 0
+            n_inside_max = 0
+            for t in sampled:
+                if rel is not None and frame_no[t] >= int(rel):
+                    continue
+                rot, c_s, c_d = kabsch(src, body[t][track])
+                local = (cf[t][pin_ids].astype(np.float64) - c_d) @ rot + c_s  # back into rest-cage frame
+                cand = np.all((local >= lo) & (local <= hi), axis=1)
+                if not cand.any():
+                    continue
+                pts = local[cand]
+                inside = winding_inside(pts, verts, faces)
+                if not inside.any():
+                    continue
+                depth = points_to_surface_distance(pts[inside], verts, faces)
+                deep = depth > depth_tol_m
+                if deep.any():
+                    count_frames += 1
+                    n_inside_max = max(n_inside_max, int(deep.sum()))
+                    worst_depth = max(worst_depth, float(depth[deep].max()))
+                    if first_frame is None:
+                        first_frame = int(frame_no[t])
+            if first_frame is not None:
+                stabs.append({"cloth": k, "cage": j, "first_frame": first_frame,
+                              "frames_with_stab": count_frames, "max_pins_inside": n_inside_max,
+                              "max_depth_mm": worst_depth * 1000.0})
+    msgs = [f"Cloth {s['cloth']} pins stab into soft cage {s['cage']} from frame {s['first_frame']} "
+            f"(up to {s['max_pins_inside']} pins, {s['max_depth_mm']:.1f} mm deep) before release."
+            for s in stabs]
+    return {"ok": not stabs, "n_stabs": len(stabs), "stabs": stabs, "errors": msgs,
+            "max_depth_mm": max((s["max_depth_mm"] for s in stabs), default=0.0),
+            "frames_sampled": [int(frame_no[t]) for t in sampled]}
+
+
+# ---------------------------------------------------------------------------
+# Gate 5a: exact triangle-triangle intersections (rest pose)
+# ---------------------------------------------------------------------------
+
+
+def _interval_on_line(tri: np.ndarray, dist: np.ndarray, line: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Interval ``[lo, hi]`` of each triangle's cut with the other triangle's plane along ``line``.
+
+    ``tri`` (M, 3, 3), ``dist`` (M, 3) signed vertex distances to the other plane (zeroed within eps),
+    ``line`` (M, 3) unit direction of the plane-plane intersection line (Moller 1997).
+    """
+    s = np.einsum("mi,mki->mk", line, tri)
+    lo = np.full(len(tri), np.inf)
+    hi = np.full(len(tri), -np.inf)
+    for k in range(3):
+        on = dist[:, k] == 0.0
+        lo = np.where(on, np.minimum(lo, s[:, k]), lo)
+        hi = np.where(on, np.maximum(hi, s[:, k]), hi)
+    for a, b in ((0, 1), (1, 2), (2, 0)):
+        da, db = dist[:, a], dist[:, b]
+        opp = ((da > 0.0) & (db < 0.0)) | ((da < 0.0) & (db > 0.0))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            t = np.where(opp, da / (da - db), 0.0)
+        sv = s[:, a] + t * (s[:, b] - s[:, a])
+        lo = np.where(opp, np.minimum(lo, sv), lo)
+        hi = np.where(opp, np.maximum(hi, sv), hi)
+    return lo, hi
+
+
+def _coplanar_overlap(ta: np.ndarray, tb: np.ndarray, normal: np.ndarray, eps: float) -> np.ndarray:
+    """Separating-axis test of coplanar triangle pairs; touching within ``eps`` is not an overlap."""
+    drop = np.argmax(np.abs(normal), axis=1)
+    keep = np.array([[1, 2], [0, 2], [0, 1]])[drop]  # (M, 2) retained coordinate axes
+    gather = np.broadcast_to(keep[:, None, :], (len(ta), 3, 2))
+    a2 = np.take_along_axis(ta, gather, axis=2)
+    b2 = np.take_along_axis(tb, gather, axis=2)
+    axes = []
+    for tri2 in (a2, b2):
+        for i in range(3):
+            e = tri2[:, (i + 1) % 3] - tri2[:, i]
+            axes.append(np.stack([-e[:, 1], e[:, 0]], axis=1))
+    ax = np.stack(axes, axis=1)  # (M, 6, 2)
+    ax = ax / np.maximum(np.linalg.norm(ax, axis=2, keepdims=True), 1e-300)
+    pa = np.einsum("mkc,mac->mka", ax, a2)  # (M, 6, 3)
+    pb = np.einsum("mkc,mac->mka", ax, b2)
+    separated = (pa.max(axis=2) <= pb.min(axis=2) + eps) | (pb.max(axis=2) <= pa.min(axis=2) + eps)
+    return ~separated.any(axis=1)
+
+
+def triangle_pairs_intersect(ta: np.ndarray, tb: np.ndarray, eps: float = 1.0e-9) -> np.ndarray:
+    """Exact vectorised triangle-triangle intersection test for ``(M, 3, 3)`` triangle pairs.
+
+    Moller's plane/interval test for general position (interval overlap must exceed ``eps``, so
+    pure vertex/edge touching is not reported) and a separating-axis test for coplanar pairs. This
+    mirrors ``nedo_hybrid.hybrid_solver._triangles_intersect_exact`` used by the solver's pre-DAT
+    ``count_domain_intersections`` check. Degenerate (zero-area) triangles never intersect.
+    """
+    ta = np.asarray(ta, dtype=np.float64)
+    tb = np.asarray(tb, dtype=np.float64)
+    m = len(ta)
+    out = np.zeros(m, dtype=bool)
+    if m == 0:
+        return out
+    na = np.cross(ta[:, 1] - ta[:, 0], ta[:, 2] - ta[:, 0])
+    nb = np.cross(tb[:, 1] - tb[:, 0], tb[:, 2] - tb[:, 0])
+    la, lb = np.linalg.norm(na, axis=1), np.linalg.norm(nb, axis=1)
+    valid = (la > 1e-15) & (lb > 1e-15)
+    na_h = na / np.maximum(la, 1e-300)[:, None]
+    nb_h = nb / np.maximum(lb, 1e-300)[:, None]
+    d_b = np.einsum("mi,mki->mk", na_h, tb - ta[:, :1, :])  # B vertices vs plane A
+    d_a = np.einsum("mi,mki->mk", nb_h, ta - tb[:, :1, :])  # A vertices vs plane B
+    d_b[np.abs(d_b) < eps] = 0.0
+    d_a[np.abs(d_a) < eps] = 0.0
+    separated = (
+        np.all(d_b > 0, axis=1) | np.all(d_b < 0, axis=1) | np.all(d_a > 0, axis=1) | np.all(d_a < 0, axis=1)
+    )
+    cand = valid & ~separated
+    line = np.cross(na_h, nb_h)
+    line_len = np.linalg.norm(line, axis=1)
+    coplanar = cand & (line_len < 1e-9)
+    general = cand & ~coplanar
+    if general.any():
+        g = np.flatnonzero(general)
+        ln = line[g] / line_len[g, None]
+        lo_a, hi_a = _interval_on_line(ta[g], d_a[g], ln)
+        lo_b, hi_b = _interval_on_line(tb[g], d_b[g], ln)
+        overlap = np.minimum(hi_a, hi_b) - np.maximum(lo_a, lo_b)
+        out[g] = np.isfinite(overlap) & (overlap > eps)
+    if coplanar.any():
+        c = np.flatnonzero(coplanar)
+        out[c] = _coplanar_overlap(ta[c], tb[c], na_h[c], eps)
+    return out
+
+
+def find_triangle_intersections(
+    verts: np.ndarray,
+    faces_a: np.ndarray,
+    faces_b: np.ndarray | None = None,
+    *,
+    eps: float = 1.0e-9,
+    sewn_pairs: np.ndarray | None = None,
+    chunk: int = 200_000,
+) -> np.ndarray:
+    """Exact intersecting triangle pairs ``(K, 2)`` -> ``(face index in faces_a, face index in faces_b)``.
+
+    With ``faces_b=None`` the mesh is tested against itself (each unordered pair once). Pairs of
+    triangles that share a vertex are excluded, as are pairs linked by a ``sewn_pairs`` ``(S, 2)``
+    vertex pair (two coincident vertices stitched together are treated as one vertex), exactly like
+    the solver's pre-DAT check. Candidate pairs come from a sweep over x-sorted bounding boxes.
+    """
+    v = np.asarray(verts, dtype=np.float64)
+    fa = np.asarray(faces_a, dtype=np.int64).reshape(-1, 3)
+    same = faces_b is None
+    fb = fa if same else np.asarray(faces_b, dtype=np.int64).reshape(-1, 3)
+    if len(fa) == 0 or len(fb) == 0:
+        return np.zeros((0, 2), dtype=np.int64)
+    v = v - v.mean(axis=0)  # local origin keeps the 1e-9 tolerances meaningful at large world offsets
+    rep = np.arange(len(v), dtype=np.int64)
+    if sewn_pairs is not None and len(sewn_pairs):
+        sp = np.asarray(sewn_pairs, dtype=np.int64).reshape(-1, 2)
+        for _ in range(8):  # tiny union-find by repeated min-propagation
+            lo = np.minimum(rep[sp[:, 0]], rep[sp[:, 1]])
+            before = rep.copy()
+            np.minimum.at(rep, sp[:, 0], lo)
+            np.minimum.at(rep, sp[:, 1], lo)
+            if np.array_equal(before, rep):
+                break
+    ta, tb = v[fa], v[fb]
+    lo_a, hi_a, lo_b, hi_b = ta.min(axis=1), ta.max(axis=1), tb.min(axis=1), tb.max(axis=1)
+    order = np.argsort(lo_b[:, 0], kind="stable")
+    lo_bs, hi_bs, lo_bx = lo_b[order], hi_b[order], lo_b[order][:, 0]
+    max_w = float((hi_b[:, 0] - lo_b[:, 0]).max())
+    if same:  # sorted A == sorted B; only look "forward" in the sorted order
+        order_a = order
+    else:
+        order_a = np.argsort(lo_a[:, 0], kind="stable")
+    pa_list: list[np.ndarray] = []
+    pb_list: list[np.ndarray] = []
+    for pos_a, ia in enumerate(order_a):
+        start = int(np.searchsorted(lo_bx, lo_a[ia, 0] - max_w - eps, side="left"))
+        end = int(np.searchsorted(lo_bx, hi_a[ia, 0] + eps, side="right"))
+        if same:
+            start = max(start, pos_a + 1)
+        if start >= end:
+            continue
+        sl = slice(start, end)
+        ok = (
+            (hi_bs[sl, 0] >= lo_a[ia, 0] - eps)
+            & (lo_bs[sl, 1] <= hi_a[ia, 1] + eps)
+            & (hi_bs[sl, 1] >= lo_a[ia, 1] - eps)
+            & (lo_bs[sl, 2] <= hi_a[ia, 2] + eps)
+            & (hi_bs[sl, 2] >= lo_a[ia, 2] - eps)
+        )
+        hit = np.flatnonzero(ok)
+        if len(hit):
+            pa_list.append(np.full(len(hit), ia, dtype=np.int64))
+            pb_list.append(order[start + hit])
+    if not pa_list:
+        return np.zeros((0, 2), dtype=np.int64)
+    pa, pb = np.concatenate(pa_list), np.concatenate(pb_list)
+    ra, rb = rep[fa[pa]], rep[fb[pb]]
+    share = (ra[:, :, None] == rb[:, None, :]).any(axis=(1, 2))
+    pa, pb = pa[~share], pb[~share]
+    hits: list[np.ndarray] = []
+    for s in range(0, len(pa), chunk):
+        sel = triangle_pairs_intersect(ta[pa[s : s + chunk]], tb[pb[s : s + chunk]], eps)
+        if sel.any():
+            hits.append(np.stack([pa[s : s + chunk][sel], pb[s : s + chunk][sel]], axis=1))
+    if not hits:
+        return np.zeros((0, 2), dtype=np.int64)
+    out = np.concatenate(hits)
+    if same:
+        out = np.sort(out, axis=1)
+    return out[np.lexsort((out[:, 1], out[:, 0]))]
+
+
+def audit_rest_intersections(
+    cloth_rests: Sequence[np.ndarray],
+    cloth_faces: Sequence[np.ndarray],
+    cages: Sequence[Any] = (),
+    proxy: Any = None,
+    *,
+    sewn_pairs: Sequence[tuple[int, int, Any]] = (),
+    eps: float = 1.0e-9,
+    max_report: int = 8,
+) -> dict:
+    """Gate 5: rest-pose exact triangle intersections, as the solver's pre-DAT check would count them.
+
+    * ``cloth_cloth``: all cloths merged, self-intersections (triangles sharing a vertex or joined by
+      a stitch are excluded). ``sewn_pairs`` is ``[(cloth_a, cloth_b, (K, 2) vertex pairs), ...]``.
+    * ``cloth_cage``: cloth triangles vs every soft cage surface ``(verts, faces)``.
+    * ``cloth_proxy``: cloth triangles vs the proxy/body collider ``(verts, faces)``.
+
+    Any intersecting pair is an error (the solver refuses such a job).
+    """
+    if len(cloth_rests) != len(cloth_faces):
+        raise ValueError("cloth_rests and cloth_faces must have equal length.")
+    rests = [np.asarray(r, dtype=np.float64).reshape(-1, 3) for r in cloth_rests]
+    faces = [np.asarray(f, dtype=np.int64).reshape(-1, 3) for f in cloth_faces]
+    offsets = np.concatenate(([0], np.cumsum([len(r) for r in rests])))[: len(rests)].astype(np.int64)
+    errors: list[str] = []
+    report: dict[str, Any] = {"cloth_cloth": 0, "cloth_cage": 0, "cloth_proxy": 0, "pairs": {}}
+    if not rests or sum(len(f) for f in faces) == 0:
+        return {"ok": True, "skipped": True, "errors": errors, **report}
+    pos = np.concatenate(rests)
+    cf = np.concatenate([f + int(o) for f, o in zip(faces, offsets)])
+    sew = []
+    for a, b, pr in sewn_pairs:
+        pr = np.asarray(pr, dtype=np.int64).reshape(-1, 2)
+        if len(pr) and 0 <= int(a) < len(rests) and 0 <= int(b) < len(rests):
+            sew.append(np.stack([pr[:, 0] + offsets[int(a)], pr[:, 1] + offsets[int(b)]], axis=1))
+    sew_arr = np.concatenate(sew) if sew else None
+    cc = find_triangle_intersections(pos, cf, eps=eps, sewn_pairs=sew_arr)
+    report["cloth_cloth"] = int(len(cc))
+    report["pairs"]["cloth_cloth"] = cc[:max_report].tolist()
+    if len(cc):
+        errors.append(f"Rest pose: {len(cc)} cloth triangle pair(s) intersect each other (first: {cc[0].tolist()}); "
+                      "the solver rejects this job. Separate or re-fit the garments.")
+    for label, targets in (("cloth_cage", [_cage_entry(c)[:2] for c in cages]),
+                           ("cloth_proxy", [] if proxy is None else [_cage_entry(proxy)[:2]])):
+        total = 0
+        for j, (tv, tf) in enumerate(targets):
+            if len(tv) == 0 or len(tf) == 0:
+                continue
+            tv = np.asarray(tv, dtype=np.float64)
+            tf = np.asarray(tf, dtype=np.int64).reshape(-1, 3)
+            allv = np.concatenate([pos, tv])
+            pr = find_triangle_intersections(allv, cf, tf + len(pos), eps=eps)
+            total += len(pr)
+            if len(pr):
+                report["pairs"].setdefault(label, []).extend(pr[:max_report].tolist())
+                what = f"soft cage {j}" if label == "cloth_cage" else "the proxy collider"
+                errors.append(f"Rest pose: {len(pr)} cloth triangle(s) intersect {what} "
+                              f"(first cloth face {int(pr[0, 0])}); push the garment outward.")
+        report[label] = int(total)
+    return {"ok": not errors, "skipped": False, "errors": errors, **report}
+
+
+# ---------------------------------------------------------------------------
+# Tet quality (fast scipy)
+# ---------------------------------------------------------------------------
+
+
+def fast_cage_tet_quality(verts: np.ndarray, faces: np.ndarray, *, sliver_quality: float = 0.02) -> dict:
+    """Fast interior tet quality of a cage: SciPy Delaunay of the cage vertices, centroid-inside filter.
+
+    Quality is the normalised shape ratio ``6*sqrt(2)*V / l_rms^3`` (1 = regular tet, ~0 = sliver).
+    """
+    try:
+        from scipy.spatial import Delaunay
+    except Exception:
+        return {"skipped": True, "reason": "scipy unavailable"}
+    v = np.asarray(verts, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int64)
+    if len(v) < 5:
+        return {"skipped": True, "reason": "too few vertices"}
+    try:
+        tets = Delaunay(v).simplices
+    except Exception as exc:  # QhullError on degenerate input
+        return {"skipped": False, "num_tets": 0, "degenerate": True, "reason": str(exc), "sliver_fraction": 1.0,
+                "min_quality": 0.0, "passed": False}
+    cent = v[tets].mean(axis=1)
+    tets = tets[winding_inside(cent, v, f)]
+    if len(tets) == 0:
+        return {"skipped": False, "num_tets": 0, "degenerate": True, "sliver_fraction": 1.0,
+                "min_quality": 0.0, "passed": False}
+    p = v[tets]
+    vol = np.abs(np.einsum("ti,ti->t", p[:, 1] - p[:, 0], np.cross(p[:, 2] - p[:, 0], p[:, 3] - p[:, 0]))) / 6.0
+    pairs = ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))
+    l2 = np.stack([np.sum((p[:, a] - p[:, b]) ** 2, axis=1) for a, b in pairs], axis=1).mean(axis=1)
+    q = 6.0 * np.sqrt(2.0) * vol / np.maximum(l2 ** 1.5, 1e-30)
+    slivers = q < sliver_quality
+    return {"skipped": False, "num_tets": int(len(tets)), "min_quality": float(q.min()),
+            "median_quality": float(np.median(q)), "sliver_fraction": float(slivers.mean()),
+            "min_volume_m3": float(vol.min()), "passed": bool(vol.min() > 0.0 and slivers.mean() < 0.5)}
+
+
+# ---------------------------------------------------------------------------
+# Gate 5: exported job bundle
+# ---------------------------------------------------------------------------
+
+
+def _load_job(inbox_dir: Path) -> tuple[dict, dict[str, np.ndarray]]:
+    npz_path = inbox_dir / "job.npz"
+    if not npz_path.is_file():
+        raise FileNotFoundError(f"job.npz not found in {inbox_dir}")
+    with np.load(npz_path, allow_pickle=False) as z:
+        cfg = json.loads(bytes(z["config_json"].tolist()).decode("utf-8"))
+        arrays = {n: z[n] for n in z.files if n != "config_json"}
+    if not isinstance(cfg, dict):
+        raise ValueError("config_json must be a JSON object.")
+    return cfg, arrays
+
+
+def _check_manifest(inbox_dir: Path, errors: list[str], warnings: list[str]) -> None:
+    mpath = inbox_dir / "manifest.json"
+    if not mpath.is_file():
+        warnings.append("manifest.json is missing (bundle not committed yet?).")
+        return
+    try:
+        data = json.loads(mpath.read_text(encoding="utf-8"))
+        for ent in data["files"]:
+            fp = (inbox_dir / ent["name"]).resolve()
+            fp.relative_to(inbox_dir.resolve())
+            if not fp.is_file():
+                errors.append(f"manifest file missing: {ent['name']}")
+            elif fp.stat().st_size != ent["size"]:
+                errors.append(f"manifest size mismatch: {ent['name']}")
+            elif hashlib.sha256(fp.read_bytes()).hexdigest() != str(ent["sha256"]).lower():
+                errors.append(f"manifest SHA-256 mismatch: {ent['name']}")
+    except Exception as exc:
+        errors.append(f"manifest.json unreadable or invalid: {exc}")
+
+
+def _check_v060_config(cfg: dict, arrays: dict[str, np.ndarray], errors: list[str], warnings: list[str]) -> None:
+    solver = cfg.get("solver", {}) or {}
+    mode = str(solver.get("pin_mode", "off")).lower()
+    if mode not in VALID_PIN_MODES:
+        errors.append(f"solver.pin_mode {mode!r} is not one of {VALID_PIN_MODES}.")
+    prf = solver.get("post_release_friction")
+    if prf is not None and (not isinstance(prf, (int, float)) or not np.isfinite(prf) or prf < 0):
+        errors.append("solver.post_release_friction must be null or a finite number >= 0.")
+    nf = int(cfg.get("num_frames", 0) or 0)
+    prfr = solver.get("post_release_frame")
+    if prfr is not None and (not isinstance(prfr, int) or isinstance(prfr, bool) or prfr < 0):
+        errors.append(f"solver.post_release_frame {prfr!r} must be null or an integer >= 0.")
+    elif prfr is not None and nf and prfr >= nf:
+        warnings.append(f"solver.post_release_frame {prfr} is at or beyond the last exported frame ({nf - 1}); "
+                        "the post-release friction never takes effect.")
+    gravity = solver.get("gravity", 9.81)
+    if not isinstance(gravity, (int, float)) or isinstance(gravity, bool) or not np.isfinite(gravity) or gravity < 0:
+        errors.append("solver.gravity must be a finite number >= 0.")
+    for j, s in enumerate(cfg.get("softs", []) or []):
+        gs = s.get("gravity_scale", 1.0)
+        if not isinstance(gs, (int, float)) or isinstance(gs, bool) or not np.isfinite(gs) or gs < 0 or gs > 1.0:
+            errors.append(f"softs[{j}].gravity_scale must be finite and in [0, 1], got {gs!r}.")
+        am = str(s.get("pin_attachment_mode", "auto") or "auto")
+        if am not in VALID_ATTACHMENT_MODES:
+            errors.append(f"softs[{j}].pin_attachment_mode {am!r} must be one of {VALID_ATTACHMENT_MODES}.")
+    for k, c in enumerate(cfg.get("cloths", []) or []):
+        ps = c.get("pin_stiffness", 0.0)
+        if not isinstance(ps, (int, float)) or not np.isfinite(ps) or ps < 0:
+            errors.append(f"cloths[{k}].pin_stiffness must be finite and >= 0.")
+        ax = str(c.get("pin_axes", "XYZ"))
+        if not ax or any(ch not in "XYZ" for ch in ax) or len(set(ax)) != len(ax):
+            errors.append(f"cloths[{k}].pin_axes {ax!r} must be a non-repeating subset of 'XYZ'.")
+    n_cloth = len(cfg.get("cloths", []) or [])
+    for i, st in enumerate(cfg.get("cross_stitches", []) or []):
+        a, b = st.get("cloth_a"), st.get("cloth_b")
+        if not (isinstance(a, int) and isinstance(b, int) and 0 <= a < n_cloth and 0 <= b < n_cloth and a != b):
+            errors.append(f"cross_stitches[{i}] cloth_a/cloth_b must be distinct valid cloth indices.")
+            continue
+        pairs = np.asarray(st.get("pairs", []), dtype=np.int64).reshape(-1, 2)
+        if len(pairs) == 0:
+            errors.append(f"cross_stitches[{i}] has no vertex pairs.")
+            continue
+        na, nb = len(arrays.get(f"cloth_{a}_rest", [])), len(arrays.get(f"cloth_{b}_rest", []))
+        if pairs[:, 0].min() < 0 or pairs[:, 0].max() >= na or pairs[:, 1].min() < 0 or pairs[:, 1].max() >= nb:
+            errors.append(f"cross_stitches[{i}] pair indices are outside the cloth vertex ranges.")
+        if not isinstance(st.get("stiffness", 0.0), (int, float)) or not st.get("stiffness", 0.0) > 0:
+            errors.append(f"cross_stitches[{i}] stiffness must be > 0.")
+
+
+def audit_exported_job_bundle(
+    inbox_dir: str | Path,
+    *,
+    body_render_frames: np.ndarray | None = None,
+    non_soft_mask: np.ndarray | None = None,
+    max_samples: int = 8,
+) -> dict:
+    """Run every deep check on an exported ``inbox/<job_id>/`` bundle.
+
+    Returns ``{"passed", "errors", "warnings", "metrics"}``. The proxy-divergence gate runs only
+    when ``body_render_frames`` (T, Nb, 3 in NeDO coordinates, armature-only render body) and
+    ``non_soft_mask`` (Nb,) are given. Rest ``cloth_tet`` clearance uses ``nedo_hybrid`` when it
+    can be imported; the other checks need only NumPy/SciPy.
+    """
+    root = Path(inbox_dir)
+    errors: list[str] = []
+    warnings: list[str] = []
+    metrics: dict[str, Any] = {}
+    cfg, arrays = _load_job(root)
+    _check_manifest(root, errors, warnings)
+    _check_v060_config(cfg, arrays, errors, warnings)
+
+    solver = cfg.get("solver", {}) or {}
+    mode = str(solver.get("pin_mode", "off")).lower()
+    raw_gravity = solver.get("gravity", 9.81)
+    gravity = float(raw_gravity) if isinstance(raw_gravity, (int, float)) and not isinstance(raw_gravity, bool) \
+        and np.isfinite(raw_gravity) and raw_gravity >= 0 else 9.81
+    softs = cfg.get("softs", []) or []
+    cloths = cfg.get("cloths", []) or []
+    body_frames = arrays.get("body_frames")
+    body_faces = arrays.get("body_faces")
+    cages: list[dict] = []
+
+    # Gate 1: gravity sag
+    sags = []
+    for j, s in enumerate(softs):
+        rest = arrays.get(f"soft_{j}_cage_rest")
+        if rest is None or len(rest) == 0:
+            continue
+        depth = float(np.min(np.ptp(rest.astype(np.float64), axis=0)))
+        gs_raw = s.get("gravity_scale", 1.0)
+        gscale = float(gs_raw) if isinstance(gs_raw, (int, float)) and np.isfinite(gs_raw) and gs_raw >= 0 else 1.0
+        sag, msg = gravity_sag_warning(f"soft_{j}", depth, float(s.get("young_modulus", 6000.0)),
+                                       float(s.get("density", 1000.0)), gscale, gravity)
+        sags.append({"soft": j, "sag_mm": sag, "depth_mm": depth * 1000.0})
+        if msg:
+            warnings.append(msg)
+        am = str(s.get("pin_attachment_mode", "auto") or "auto")
+        cages.append({"verts": rest, "faces": arrays.get(f"soft_{j}_cage_faces"),
+                      "pin": arrays.get(f"soft_{j}_pin_mask"),
+                      "attachment": am if am in VALID_ATTACHMENT_MODES else "auto"})
+    metrics["gravity_sag"] = sags
+
+    # Gate 2: proxy divergence (needs render body)
+    if body_render_frames is not None and non_soft_mask is not None and body_frames is not None and body_faces is not None:
+        n = min(len(body_render_frames), body_frames.shape[0])
+        div = audit_proxy_body_divergence(np.asarray(body_render_frames)[:n], body_frames[:n], body_faces, non_soft_mask,
+                                          max_samples=max_samples)
+        metrics["proxy_divergence"] = div
+        (errors if div["level"] == "error" else warnings).extend([div["message"]] if div["level"] != "ok" else [])
+    else:
+        metrics["proxy_divergence"] = {"skipped": True}
+
+    # Gate 3: pinned base stretch (proxy triangles nearest to every cage's pinned vertices)
+    if body_frames is not None and body_faces is not None and cages:
+        bf0 = body_frames[0].astype(np.float64)
+        att = []
+        for c in cages:
+            pin = c["pin"]
+            ids = np.flatnonzero(np.asarray(pin, bool)) if pin is not None else np.arange(len(c["verts"]))
+            if len(ids) == 0:
+                att.append(np.zeros((0, 3), np.int64))
+                continue
+            near = np.unique(nearest_triangles(c["verts"][ids].astype(np.float64), bf0, body_faces)[1])
+            att.append(body_faces[near])
+        stretch = audit_pinned_base_stretch(body_frames, att, pin_mode=mode if mode in VALID_PIN_MODES else "audit",
+                                            cage_modes=[c["attachment"] for c in cages])
+        metrics["pinned_base_stretch"] = stretch
+        errors.extend(stretch["errors"])
+        warnings.extend(stretch["warnings"])
+    else:
+        metrics["pinned_base_stretch"] = {"skipped": True}
+
+    # Gate 4: cloth pins vs cages
+    if body_frames is not None and cages and cloths:
+        cl_frames, cl_masks, cl_rel = [], [], []
+        for k, c in enumerate(cloths):
+            fr = arrays.get(f"cloth_{k}_frames")
+            if fr is None:
+                continue
+            cl_frames.append(fr)
+            cl_masks.append(arrays.get(f"cloth_{k}_pin_mask", np.zeros(fr.shape[1], bool)))
+            rel = c.get("pin_release_frame")
+            cl_rel.append(None if rel is None else int(rel))
+        if cl_frames:
+            stab = audit_cloth_pin_cage_clearance(
+                cl_frames, cl_masks, cl_rel, body_frames,
+                [(c["verts"], c["faces"]) for c in cages if c["faces"] is not None], max_samples=max_samples * 3)
+            metrics["cloth_pin_cage_clearance"] = stab
+            errors.extend(stab["errors"])
+    metrics.setdefault("cloth_pin_cage_clearance", {"skipped": True})
+
+    # Tet quality
+    tet = []
+    for j, c in enumerate(cages):
+        if c["faces"] is None:
+            continue
+        q = fast_cage_tet_quality(c["verts"], c["faces"])
+        q["soft"] = j
+        tet.append(q)
+        if not q.get("skipped") and not q.get("passed", True):
+            warnings.append(f"Soft cage {j}: fast tet quality is poor (min quality {q.get('min_quality', 0):.3f}, "
+                            f"{q.get('sliver_fraction', 1.0) * 100:.0f}% slivers); remesh or raise cage voxel size.")
+    metrics["tet_quality"] = tet
+
+    # Rest cloth_tet / cloth_cloth
+    rest_rep: dict[str, Any] = {"cloth_tet": [], "cloth_cloth": []}
+    try:
+        from nedo_hybrid.sanitizer import check_cloth_body_clearance
+    except Exception:
+        check_cloth_body_clearance = None
+        rest_rep["skipped"] = "nedo_hybrid not importable"
+    if check_cloth_body_clearance is not None:
+        gap = 0.5 * float(solver.get("cloth_contact_radius", 0.005))
+        for k, _c in enumerate(cloths):
+            crest = arrays.get(f"cloth_{k}_rest")
+            if crest is None or len(crest) == 0:
+                continue
+            for j, c in enumerate(cages):
+                if c["faces"] is None:
+                    continue
+                try:
+                    r = check_cloth_body_clearance(crest, c["verts"], c["faces"], min_gap=0.0)
+                except Exception as exc:
+                    warnings.append(f"cloth {k} vs soft cage {j} rest check failed to run: {exc}")
+                    continue
+                rest_rep["cloth_tet"].append({"cloth": k, "soft": j, "min_clearance_mm": r["min_clearance"] * 1000.0,
+                                              "penetrating": r["penetrating_count"]})
+                if r["penetrating_count"] > 0:
+                    errors.append(f"Rest pose: {r['penetrating_count']} vertices of cloth {k} start inside soft cage {j} "
+                                  f"(max {r['max_penetration_mm']:.1f} mm); push the garment outward.")
+                elif r["min_clearance"] < gap:
+                    warnings.append(f"Rest pose: cloth {k} is only {r['min_clearance'] * 1000:.2f} mm from soft cage {j}.")
+    for a in range(len(cloths)):
+        for b in range(a + 1, len(cloths)):
+            ra, rb = arrays.get(f"cloth_{a}_rest"), arrays.get(f"cloth_{b}_rest")
+            fb = arrays.get(f"cloth_{b}_faces")
+            if ra is None or rb is None or fb is None or len(ra) == 0:
+                continue
+            d = float(points_to_surface_distance(ra.astype(np.float64), rb.astype(np.float64), fb).min())
+            rest_rep["cloth_cloth"].append({"a": a, "b": b, "min_distance_mm": d * 1000.0})
+            if d < 0.5 * float(solver.get("cloth_contact_radius", 0.005)):
+                warnings.append(f"Rest pose: cloth {a} and cloth {b} are only {d * 1000:.2f} mm apart "
+                                "(contact radius overlap); expect initial contact forces.")
+    metrics["rest_overlap"] = rest_rep
+
+    # Gate 5: exact rest-pose triangle intersections (cloth-cloth, cloth-cage, cloth-proxy)
+    c_rests, c_faces, c_ids = [], [], []
+    for k in range(len(cloths)):
+        r, f = arrays.get(f"cloth_{k}_rest"), arrays.get(f"cloth_{k}_faces")
+        if r is not None and f is not None and len(r) and len(f):
+            c_rests.append(r)
+            c_faces.append(f)
+            c_ids.append(k)
+    if c_rests:
+        sewn = []
+        for st in cfg.get("cross_stitches", []) or []:
+            a, b = st.get("cloth_a"), st.get("cloth_b")
+            if a in c_ids and b in c_ids:
+                sewn.append((c_ids.index(a), c_ids.index(b), st.get("pairs", [])))
+        proxy_ent = (body_frames[0], body_faces) if body_frames is not None and body_faces is not None else None
+        inter = audit_rest_intersections(
+            c_rests, c_faces, [(c["verts"], c["faces"]) for c in cages if c["faces"] is not None], proxy_ent,
+            sewn_pairs=sewn)
+        metrics["rest_intersections"] = inter
+        errors.extend(inter["errors"])
+    else:
+        metrics["rest_intersections"] = {"skipped": True}
+    return {"passed": not errors, "errors": errors, "warnings": warnings, "metrics": metrics}
+
+
+# ---------------------------------------------------------------------------
+# Blender scene adapter
+# ---------------------------------------------------------------------------
+
+
+def _cross_stitch_pairs_scene(settings, cloth_items, cloth_rest_nedo: list[np.ndarray], frame_start: int) -> list:
+    """Sewn vertex pairs ``[(cloth_a, cloth_b, pairs)]`` of the scene's cross stitches (best effort)."""
+    if not (getattr(settings, "cross_stitch_items", None) or []):
+        return []
+    from .exporter import export_cross_stitches
+
+    arrays = {f"cloth_{i}_rest": r for i, r in enumerate(cloth_rest_nedo)}
+    out = []
+    for st in export_cross_stitches(settings, cloth_items, arrays, frame_start):
+        out.append((int(st["cloth_a"]), int(st["cloth_b"]), np.asarray(st["pairs"], dtype=np.int64)))
+    return out
+
+
+def run_deep_preflight_scene(
+    context,
+    settings,
+    *,
+    max_samples: int = 6,
+    include_gravity_warnings: bool = True,
+) -> tuple[list[str], list[str], dict]:
+    """Sample keyframes from the live scene and run all five gates. Returns ``(errors, warnings, metrics)``.
+
+    ``metrics`` always holds ``gravity_sag``, ``proxy_divergence``, ``pinned_base_stretch``,
+    ``cloth_pin_cage_clearance`` and ``rest_intersections`` (``{"skipped": True, ...}`` when a gate
+    does not apply). ``include_gravity_warnings=False`` still records ``metrics["gravity_sag"]`` but
+    does not append Gate 1 warnings (the caller already reported them).
+
+    Gate 2 compares the armature-only render body (``NeDO_*`` caches muted) with the proxy over the
+    soft-free (``target_vgroup == 0``) body vertices that lie > 6 mm from any soft-weighted vertex
+    and, for a cropped collider (``nedo_collider_scope`` != ``FULL_BODY``), inside the proxy's
+    covered region. Gate 3 resolves the attachment mode per cage.
+    """
+    import bpy  # noqa: F401  (Blender only)
+
+    from .exporter import _eval_object_world_nedo, _extract_vgroup_weights, pin_release_frame_to_job
+    from .proxy_collider import disable_export_modifiers, restore_modifiers
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    metrics: dict[str, Any] = {}
+    scene = context.scene
+    f0, f1 = int(settings.frame_start), int(settings.frame_end)
+    frames = f0 + _sample_indices(f1 - f0 + 1, max_samples)
+    proxy, body = settings.proxy_collider, settings.body_object
+    softs = list(settings.soft_items)
+    clothes = [c for c in settings.cloth_items if c.obj is not None]
+    objs = [o for o in [proxy, body, *[c.obj for c in clothes], *[s.cage_obj for s in softs],
+                        *[s.target_body_obj for s in softs]] if o is not None]
+    saved = disable_export_modifiers(objs)
+    orig_frame, orig_subframe = scene.frame_current, float(scene.frame_subframe)
+    try:
+        proxy_f, body_f = [], []
+        cloth_f: list[list[np.ndarray]] = [[] for _ in clothes]
+        cloth_tris: list[np.ndarray | None] = [None for _ in clothes]
+        faces = None
+        for fr in frames:
+            scene.frame_set(int(fr))
+            dg = context.evaluated_depsgraph_get()
+            pv, _inv, tri = _eval_object_world_nedo(proxy, dg, extract_tris=(faces is None))
+            faces = tri if faces is None else faces
+            proxy_f.append(pv)
+            if body is not None:
+                body_f.append(_eval_object_world_nedo(body, dg)[0])
+            for i, c in enumerate(clothes):
+                cv, _ci, ctri = _eval_object_world_nedo(
+                    c.obj, dg, require_orig_vert_count=True, extract_tris=(cloth_tris[i] is None))
+                cloth_f[i].append(cv)
+                if cloth_tris[i] is None:
+                    cloth_tris[i] = ctri
+        scene.frame_set(f0)
+        dg = context.evaluated_depsgraph_get()
+        cage_rest = [_eval_object_world_nedo(s.cage_obj, dg, extract_tris=True) for s in softs]
+    finally:
+        restore_modifiers(saved)
+        scene.frame_set(orig_frame, subframe=orig_subframe)
+
+    proxy_a = np.stack(proxy_f)
+    # Gate 1
+    min_clear = []
+    for j, (s, (cv, _i, _t)) in enumerate(zip(softs, cage_rest)):
+        depth = float(np.min(np.ptp(cv.astype(np.float64), axis=0)))
+        sag, msg = gravity_sag_warning(s.cage_obj.name, depth, float(s.young_modulus), float(s.density),
+                                       float(getattr(s, "gravity_scale", 1.0)))
+        min_clear.append({"soft": j, "sag_mm": sag})
+        if msg and include_gravity_warnings:
+            warnings.append(msg)
+    metrics["gravity_sag"] = min_clear
+    # Gate 2
+    metrics["proxy_divergence"] = {"skipped": True}
+    if body_f and faces is not None:
+        w = np.zeros(len(body.data.vertices), dtype=np.float32)
+        for s in softs:
+            if s.target_body_obj == body and s.target_vgroup:
+                w = np.maximum(w, _extract_vgroup_weights(body, s.target_vgroup))
+        body_a = np.stack(body_f)
+        if body_a.shape[1] == w.shape[0]:
+            scope = str(proxy.get("nedo_collider_scope", "FULL_BODY") or "FULL_BODY").upper()
+            covered = None
+            if scope != "FULL_BODY":
+                covered = decode_coverage_mask(proxy.get("nedo_collider_coverage_b64"), w.shape[0])
+                if covered is not None and int(proxy.get("nedo_collider_coverage_nverts", w.shape[0])) != w.shape[0]:
+                    covered = None
+            mask = resolve_non_soft_audit_mask(body_a[0], w, proxy_rest=proxy_a[0], collider_scope=scope,
+                                               covered_mask=covered)
+            if mask.any():
+                div = audit_proxy_body_divergence(body_a, proxy_a, faces, mask)
+                div["collider_scope"] = scope
+                div["covered_mask_used"] = covered is not None
+                metrics["proxy_divergence"] = div
+                if div["level"] != "ok":
+                    (errors if div["level"] == "error" else warnings).append(div["message"])
+    # Gate 3
+    mode = str(getattr(settings, "pin_mode", "OFF")).lower()
+    metrics["pinned_base_stretch"] = {"skipped": True}
+    att, att_modes = [], []
+    for s, (cv, _i, _t) in zip(softs, cage_rest):
+        pin = _extract_vgroup_weights(s.cage_obj, s.pin_vgroup) > 0.0
+        pts = cv[pin] if pin.any() else cv
+        near = np.unique(nearest_triangles(pts.astype(np.float64), proxy_a[0].astype(np.float64), faces)[1])
+        att.append(faces[near])
+        att_modes.append(str(getattr(s, "pin_attachment_mode", "auto") or "auto").lower())
+    if att:
+        st = audit_pinned_base_stretch(proxy_a, att, pin_mode=mode, cage_modes=att_modes)
+        metrics["pinned_base_stretch"] = st
+        errors.extend(st["errors"])
+        warnings.extend(st["warnings"])
+    # Gate 4
+    metrics["cloth_pin_cage_clearance"] = {"skipped": True}
+    if softs and clothes:
+        masks = [(_extract_vgroup_weights(c.obj, c.pin_vgroup) > 0.0) if c.pin_vgroup and c.pin_vgroup in c.obj.vertex_groups
+                 else np.zeros(len(c.obj.data.vertices), bool) for c in clothes]
+        rels = [pin_release_frame_to_job(getattr(c, "pin_release_frame", -1), f0) for c in clothes]
+        stab = audit_cloth_pin_cage_clearance(
+            [np.stack(cf) for cf in cloth_f], masks, rels, proxy_a,
+            [(cv, tr) for cv, _i, tr in cage_rest], frame_indices=frames - f0)
+        metrics["cloth_pin_cage_clearance"] = stab
+        errors.extend(stab["errors"])
+    # Gate 5: local tet quality + exact rest-pose triangle intersections
+    metrics["rest_intersections"] = {"skipped": True}
+    tet = []
+    for j, (cv, _i, tr) in enumerate(cage_rest):
+        if tr is None:
+            continue
+        q = fast_cage_tet_quality(cv, tr)
+        q["soft"] = j
+        tet.append(q)
+        if not q.get("skipped") and not q.get("passed", True):
+            warnings.append(f"Soft cage {j}: fast tet quality is poor (min quality {q.get('min_quality', 0):.3f}, "
+                            f"{q.get('sliver_fraction', 1.0) * 100:.0f}% slivers); remesh or raise cage voxel size.")
+    metrics["tet_quality"] = tet
+    if clothes:
+        rests = [cf[0] for cf in cloth_f]
+        try:
+            sewn = _cross_stitch_pairs_scene(settings, clothes, rests, f0)
+        except Exception as exc:  # stitches are validated elsewhere; never let them hide the geometry check
+            sewn = []
+            warnings.append(f"Rest intersection check ignored cross-stitch exclusions: {exc}")
+        inter = audit_rest_intersections(
+            rests, cloth_tris, [(cv, tr) for cv, _i, tr in cage_rest if tr is not None], (proxy_a[0], faces),
+            sewn_pairs=sewn)
+        metrics["rest_intersections"] = inter
+        errors.extend(inter["errors"])
+    return errors, warnings, metrics
+
+
