@@ -1,7 +1,7 @@
 # AMD OpenCL preview setup (Windows x64)
 
 The preview is opt-in. It runs the resident solver on the installed AMD OpenCL
-driver and uses a separate CPU Python for host work. It needs no CUDA SDK,
+driver and uses a dedicated Python environment for CPU host work. It needs no CUDA SDK,
 NVIDIA driver, NVRTC, ZLUDA, or precompiled PTX. Use the
 [AMD driver for your GPU](https://www.amd.com/en/support/download/drivers.html);
 not every AMD card or driver is qualified. Ordinary CPU, NVIDIA CUDA, and
@@ -12,13 +12,12 @@ experimental route requires at least eight points in each learned-optimizer
 domain (the combined cloth domain and each soft-body cage independently).
 Smaller domains fail explicitly rather than silently changing arithmetic.
 
-> **Test scope:** On Windows 10 x64 build 19045 with an AMD Radeon RX 6650 XT
-> and driver 32.0.21045.16010, the conda-forge CPython 3.12.5 worker passed
-> the CPU bootstrap and a native OpenCL device challenge. Those checks are
-> not a full simulation job. Full-job qualification is a separate gate and
-> remains pending; do not infer support for other cards or drivers.
-> Python 3.11.9 is for offline table generation only. Do not use it to
-> start the worker or change system DLLs to work around device-check errors.
+> **Tested configuration:** Windows 10 x64 build 19045, AMD Radeon
+> RX 6650 XT (gfx1032), AMD display driver 32.0.21045.16010, and
+> conda-forge CPython 3.12.5. Blender 5.4 Alpha was used for the installed
+> add-on check. Other configurations have not been qualified. Python 3.11.9
+> is for offline table generation only. If the device check fails, do not
+> enable this backend or modify system DLLs.
 
 Keep dependencies, model weights, lookup files, and caches outside the add-on
 and Blender. Nothing below is bundled or installed automatically. Use a

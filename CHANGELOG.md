@@ -11,6 +11,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Added explicit hardware/setup verification and a per-job GPU execution receipt. Blender only imports caches after the worker exits successfully, the outbox checks pass, and the receipt identifies the actual device and the selected build. No silent CPU/CUDA fallback.
 - See the [OpenCL setup and limitations](docs/amd_opencl_setup.md). The preview is scoped to the tested Windows AMD Radeon RX 6650 XT configuration. Other cards, drivers, and OS builds are not qualified. It does not require NVIDIA's CUDA SDK, ZLUDA, or ROCm.
 
+### Verification
+- Verified the installed add-on in Blender 5.4 Alpha: standard local submit, automatic PC2 rebinding, save and fresh reopen, and cancellation during a real solve without publishing or binding a partial result.
+- The Windows preview is tested on an RX 6650 XT with driver 32.0.21045.16010. It requires at least eight points per independent optimizer domain and refuses smaller domains explicitly.
+
 ### Unchanged
 - AUTO, NVIDIA CUDA, CPU tools, and Colab/GPUDock keep their existing behavior. The preview is off by default and does not change existing scenes or install GPU drivers.
 
