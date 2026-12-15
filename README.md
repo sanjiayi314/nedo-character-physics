@@ -1,4 +1,4 @@
-# NeDO Character Physics (`nedo-character-physics` v0.6.0)
+# NeDO Character Physics (`nedo-character-physics` v0.6.1)
 
 **English** | [简体中文](README_CN.md)
 
@@ -42,21 +42,21 @@ Press **`N`** in the 3D Viewport and open the **`NeDO Physics`** tab. The panel 
 
 No Git checkout is needed. Works on **Blender 4.2 LTS – 5.x** across Windows, macOS, and Linux.
 
-1. Download `blender_nedo-0.6.0.zip` from [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases).
-2. In Blender, open **`Edit > Preferences > Get Extensions`**, click the top-right dropdown menu, select **`Install from Disk...`**, and choose `blender_nedo-0.6.0.zip`.
+1. Download `blender_nedo-0.6.1.zip` from [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases).
+2. In Blender, open **`Edit > Preferences > Get Extensions`**, click the top-right dropdown menu, select **`Install from Disk...`**, and choose `blender_nedo-0.6.1.zip`.
 3. Alternatively, install from the command line:
 
    - **Linux**:
      ```bash
-     blender --command extension install-file -r user_default --enable blender_nedo-0.6.0.zip
+     blender --command extension install-file -r user_default --enable blender_nedo-0.6.1.zip
      ```
    - **macOS**:
      ```bash
-     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.6.0.zip
+     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.6.1.zip
      ```
    - **Windows (PowerShell)**:
      ```powershell
-     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.6.0.zip
+     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.6.1.zip
      ```
 
 ---
@@ -103,6 +103,10 @@ pip install -e ".[solver,meshing]"
 
 In Blender (`Edit > Preferences > Add-ons > NeDO Character Physics > Local NVIDIA CUDA Solve`), optionally point **Local Python** to `.venv/bin/python` (or `.venv\Scripts\python.exe`), keep Compute Device on `AUTO` / `CUDA`, then click **`Check Local Environment`** in Step 3. Real coupled NeDO physics requires an NVIDIA CUDA GPU together with upstream `nedo`, `warp-lang`, and pretrained `.pt` weights; if any component is absent, Step 3 and `Solve` fail fast and direct you to **Colab Direct (`GPUDOCK_DIRECT`)** or **Folder / Drive Sync (`FOLDER_SYNC`)** rather than silently outputting mock geometry.
 
+### Experimental local AMD OpenCL
+
+Separate opt-in for the Windows 10 AMD Radeon RX 6650 XT configuration listed in the [setup guide](docs/amd_opencl_setup.md). It is not AUTO and does not change the NVIDIA CUDA or Colab routes. The driver runs the inner coupled solver; Blender still uses CPU for setup and PC2 I/O. Other GPUs and OS configurations are not qualified.
+
 ### 2. One-Click Colab Direct (`GPUDOCK_DIRECT`)
 
 Install `gpudock-core` in a separate local Python environment and authenticate your Colab account. In Blender Preferences, set the `gpudock` Python path (or leave blank for auto-detection), click **`Check GPUDock`** in Step 3, and click **`Solve`**. The bridge automatically queues `L4,A100,T4`, streams live progress, verifies SHA-256 manifests, and unconditionally releases the Colab GPU in a `finally:` block.
@@ -145,7 +149,7 @@ Everything below is for readers who want the measured numbers, the internals, or
   - Adds pure NumPy/SciPy k-NN IDW thin-layer PC2 transfer (`sync_thin_garment`, with active simulated-ribbon silk-compression groove) and C2 bicubic grid upsampling, plus 5-gate local pre-flight (gravity sag, cropped-proxy-aware divergence, per-cage pinned-base stretch, cloth-pin trajectory clearance, and exact rest triangle-triangle intersections).
 - **Colab Bridge Detach/Reconnect, Warm Runtime Reuse & Draft Preview (`worker/gpudock_bridge.py`, `nedo_hybrid/runner.py`)**:
   - Runs Colab solves detached behind `flock` with byte-offset log tailing and automatic WebSocket reconnect (`--max-reconnects`), adds opt-in `--keep-runtime` / `--reuse-runtime` (honored end-to-end by Blender's post-exit watcher) while preserving unconditional teardown on failure/cancel, and adds non-mutating `--draft` staged previews (`substeps <= 3`, `iterations <= 24`).
-- **Single-Zip Standalone Install**: Download `blender_nedo-0.6.0.zip` from GitHub Releases and install directly into Blender 4.2+ / 5.x—`_bundled_runtime/` is embedded, requiring zero repository clone.
+- **Single-Zip Standalone Install**: Download `blender_nedo-0.6.1.zip` from GitHub Releases and install directly into Blender 4.2+ / 5.x—`_bundled_runtime/` is embedded, requiring zero repository clone.
 
 ### Previous Highlights (`v0.5.0`)
 
@@ -266,7 +270,7 @@ python scripts/build_release.py --output-dir dist
 python scripts/build_release.py --output-dir dist --blender /path/to/blender
 ```
 
-Then install `dist/blender_nedo-0.6.0.zip` via Preferences or `--command extension install-file`.
+Then install `dist/blender_nedo-0.6.1.zip` via Preferences or `--command extension install-file`.
 
 ---
 

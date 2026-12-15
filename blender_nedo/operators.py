@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,23 @@ import time
 import bpy
 from bpy.props import BoolProperty, EnumProperty, StringProperty
 
+from .amd_opencl_client import (
+    BACKEND as AMD_OPENCL_BACKEND,
+    DEVICE as AMD_OPENCL_DEVICE,
+    DEVICE_LABEL as AMD_OPENCL_LABEL,
+    DEVICE_NAME as AMD_OPENCL_NAME,
+    RECEIPT_FILENAME as AMD_OPENCL_RECEIPT,
+    OpenCLJob,
+    begin_opencl_probe,
+    invalidate_opencl_probe,
+    opencl_probe_pending,
+    require_ready_opencl,
+    selected_local_device,
+    spawn_opencl_subprocess,
+    verified_opencl_manifest,
+    verified_opencl_terminal,
+    verified_worker_payload,
+)
 from .bake_exporter import (
     collect_baked_export_objects,
     default_export_filepath,
@@ -36,7 +54,7 @@ from .gpudock_client import (
     spawn_release_runtime_detached,
 )
 from .importer import clear_nedo_caches, import_job_result
-from .properties import _clamp_kpa, resolve_sync_dir
+from .properties import _clamp_kpa, get_addon_preferences, resolve_sync_dir
 from .proxy_collider import (
     create_watertight_proxy,
     ensure_object_mode,
@@ -97,6 +115,7 @@ class _JobWatcherState:
         self.bridge_py: str = ""
         self.bridge_proc: subprocess.Popen | None = None
         self.bridge_log_path: str = ""
+        self.opencl_job: OpenCLJob | None = None
 
 
 _WATCHER = _JobWatcherState()
@@ -280,6 +299,7 @@ def _watch_outbox_worker(
     bridge_proc: subprocess.Popen | None = None,
     bridge_log_path: str = "",
     worker_label: str = "GPUDock bridge",
+    opencl_job: OpenCLJob | None = None,
 ) -> None:
     """Background watcher thread: ONLY stdlib filesystem & Popen reads, NEVER touches bpy."""
     outbox_dir = Path(outbox_job_dir_str)
@@ -305,6 +325,15 @@ def _watch_outbox_worker(
                     progress = float(payload.get("progress", 0.0))
                     progress = max(0.0, min(1.0, progress))
                     message = str(payload.get("message", state))
+                    if opencl_job is not None and state not in ("failed", "cancelled"):
+                        progress = min(progress, 0.99)
+                        if state == "done":
+                            state, stage = "running", "verifying"
+                        if verified_worker_payload(payload, opencl_job):
+                            clean = message.removeprefix("[cpu] ").strip()
+                            message = f"{AMD_OPENCL_LABEL} | {clean}"
+                        else:
+                            message = "AMD OpenCL Preview requested. Waiting for live worker verification."
                     frame = payload.get("frame")
                     total_frames = payload.get("total_frames")
                     sig = (state, stage, round(progress, 4), message, frame, total_frames)
@@ -340,11 +369,39 @@ def _watch_outbox_worker(
                         return
 
             if done_flag.is_file():
+                opencl_manifest_sha256 = None
+                if opencl_job is not None:
+                    rc = bridge_proc.poll() if bridge_proc is not None else -1
+                    if rc is None:
+                        now = time.monotonic()
+                        done_seen_since = now if done_seen_since is None else done_seen_since
+                        if now - done_seen_since < manifest_grace_seconds:
+                            stop_event.wait(poll_interval)
+                            continue
+                    if rc != 0:
+                        event_queue.put({
+                            "kind": "error", "job_id": job_id,
+                            "message": "AMD OpenCL Preview worker did not exit successfully; caches not attached.",
+                        })
+                        return
+                    if not verified_opencl_terminal(outbox_dir, opencl_job):
+                        event_queue.put({
+                            "kind": "error", "job_id": job_id,
+                            "message": "AMD OpenCL completion marker or status is invalid, or the job was cancelled.",
+                        })
+                        return
+                    opencl_manifest_sha256 = hashlib.sha256((outbox_dir / "manifest.json").read_bytes()).hexdigest()
                 # Guard against out-of-order cloud sync (done.flag arriving before .pc2):
                 # verify manifest SHA-256 purely via stdlib before signaling main thread.
                 try:
-                    verify_manifest(outbox_dir)
+                    manifest = verify_manifest(outbox_dir)
                 except ValueError as verify_exc:
+                    if opencl_job is not None:
+                        event_queue.put({
+                            "kind": "error", "job_id": job_id,
+                            "message": f"AMD OpenCL Preview outbox verification failed: {verify_exc}",
+                        })
+                        return
                     now = time.monotonic()
                     if done_seen_since is None:
                         done_seen_since = now
@@ -367,13 +424,20 @@ def _watch_outbox_worker(
                         )
                         return
                 else:
-                    event_queue.put(
-                        {
-                            "kind": "done",
-                            "job_id": job_id,
-                            "outbox_dir": str(outbox_dir),
-                        }
-                    )
+                    event = {"kind": "done", "job_id": job_id, "outbox_dir": str(outbox_dir)}
+                    if opencl_job is not None:
+                        if (not verified_opencl_manifest(manifest, outbox_dir, opencl_job)
+                                or hashlib.sha256((outbox_dir / "manifest.json").read_bytes()).hexdigest()
+                                != opencl_manifest_sha256):
+                            event_queue.put({
+                                "kind": "error", "job_id": job_id,
+                                "message": "Missing or mismatched AMD dispatch receipt; caches not attached.",
+                            })
+                            return
+                        event["backend"] = AMD_OPENCL_BACKEND
+                        event["opencl_manifest_sha256"] = opencl_manifest_sha256
+                        event["opencl_manifest"] = manifest
+                    event_queue.put(event)
                     return
 
             # Detect unexpected solver/bridge subprocess termination so Blender never hangs
@@ -419,12 +483,19 @@ def _tag_view3d_redraw() -> None:
                 area.tag_redraw()
 
 
+def _poll_amd_opencl_probe() -> float | None:
+    # No bpy work takes place inside the external-probe thread.
+    _tag_view3d_redraw()
+    return 0.25 if opencl_probe_pending() else None
+
+
 def _poll_watcher_timer() -> float | None:
     """Main-thread timer callback draining watcher queue and triggering PC2 import."""
     with _WATCHER.lock:
         event_queue = _WATCHER.event_queue
         scene_name = _WATCHER.scene_name
         stop_event = _WATCHER.stop_event
+        opencl_job = _WATCHER.opencl_job
 
     scene = bpy.data.scenes.get(scene_name) or getattr(bpy.context, "scene", None)
     settings = getattr(scene, "nedo_settings", None) if scene is not None else None
@@ -454,11 +525,43 @@ def _poll_watcher_timer() -> float | None:
         elif kind == "done":
             outbox_dir = Path(str(msg["outbox_dir"]))
             try:
+                if opencl_job is not None:
+                    proc = _WATCHER.bridge_proc
+                    manifest = msg.get("opencl_manifest")
+                    if (
+                        msg.get("backend") != AMD_OPENCL_BACKEND
+                        or outbox_dir != _WATCHER.outbox_job_dir
+                        or proc is None or proc.poll() != 0
+                        or not isinstance(manifest, dict)
+                        or not verified_opencl_terminal(outbox_dir, opencl_job)
+                        or hashlib.sha256((outbox_dir / "manifest.json").read_bytes()).hexdigest()
+                        != msg.get("opencl_manifest_sha256")
+                        or not verified_opencl_manifest(manifest, outbox_dir, opencl_job)
+                    ):
+                        raise ValueError("AMD OpenCL worker proof changed before cache binding.")
                 attached = import_job_result(bpy.context, settings, outbox_dir)
                 settings.progress = 1.0
-                settings.status_text = f"Done: imported {len(attached)} cache(s)"
+                if opencl_job is not None:
+                    settings.status_text = f"Done: {AMD_OPENCL_LABEL} | imported {len(attached)} cache(s)"
+                    _store_report_json(settings, {
+                        "op": "nedo.submit_solve", "ok": True, "job_id": str(msg["job_id"]),
+                        "execution_mode": "LOCAL_SOLVE", "outbox_dir": str(outbox_dir),
+                        "requested_backend": AMD_OPENCL_BACKEND, "backend": AMD_OPENCL_BACKEND,
+                        "device_name": AMD_OPENCL_NAME, "gpu_verified": True,
+                        "resident_dispatched": True, "fallback": False, "cache_count": len(attached),
+                        "config_sha256": opencl_job.config_sha256,
+                        "code_manifest_sha256": opencl_job.code_manifest_sha256,
+                        "outbox_manifest_sha256": msg["opencl_manifest_sha256"],
+                    })
+                else:
+                    settings.status_text = f"Done: imported {len(attached)} cache(s)"
             except Exception as exc:
                 settings.status_text = f"Import failed: {exc}"
+                if opencl_job is not None:
+                    _store_report_json(settings, {
+                        "op": "nedo.submit_solve", "ok": False, "job_id": opencl_job.job_id,
+                        "requested_backend": AMD_OPENCL_BACKEND, "error": str(exc), "bound_caches": 0,
+                    })
             settings.is_running = False
             stop_event.set()
             with _WATCHER.lock:
@@ -474,6 +577,12 @@ def _poll_watcher_timer() -> float | None:
             keep_running = False
         elif kind == "error":
             settings.status_text = f"Failed: {msg.get('message', 'unknown error')}"
+            if opencl_job is not None:
+                _store_report_json(settings, {
+                    "op": "nedo.submit_solve", "ok": False, "job_id": opencl_job.job_id,
+                    "requested_backend": AMD_OPENCL_BACKEND,
+                    "error": str(msg.get("message", "unknown error")), "bound_caches": 0,
+                })
             settings.is_running = False
             stop_event.set()
             with _WATCHER.lock:
@@ -484,11 +593,20 @@ def _poll_watcher_timer() -> float | None:
                 err_mode = _WATCHER.execution_mode
                 if err_proc is not None and err_proc.poll() is not None:
                     _WATCHER.bridge_proc = None
-            if err_proc is not None and err_mode != "LOCAL_SOLVE":
+            if opencl_job is not None and err_proc is not None and err_proc.poll() is None:
+                _write_cancel_flag(opencl_job.inbox)
+                threading.Thread(target=_graceful_terminate_local_proc, args=(err_proc, 5.0),
+                                 name="nedo-opencl-reaper", daemon=True).start()
+            elif err_proc is not None and err_mode != "LOCAL_SOLVE":
                 _spawn_post_exit_release_check(err_proc, err_outbox, err_py, err_br)
             keep_running = False
         elif kind == "cancelled":
             settings.status_text = f"Cancelled: {msg.get('message', '')}".strip(": ")
+            if opencl_job is not None:
+                _store_report_json(settings, {
+                    "op": "nedo.submit_solve", "ok": False, "job_id": opencl_job.job_id,
+                    "requested_backend": AMD_OPENCL_BACKEND, "cancelled": True, "bound_caches": 0,
+                })
             settings.is_running = False
             stop_event.set()
             with _WATCHER.lock:
@@ -528,6 +646,7 @@ def stop_active_watcher(*, terminate_bridge: bool = False, sync_wait: bool = Fal
         bridge_py = _WATCHER.bridge_py
         if terminate_bridge:
             _WATCHER.bridge_proc = None
+            _WATCHER.opencl_job = None
             _WATCHER.execution_mode = ""
             _WATCHER.inbox_job_dir = None
             _WATCHER.outbox_job_dir = None
@@ -609,6 +728,7 @@ def _start_job_watcher(
     gpudock_py: str = "",
     bridge_py: str = "",
     execution_mode: str = "",
+    opencl_job: OpenCLJob | None = None,
 ) -> None:
     stop_active_watcher(terminate_bridge=True, sync_wait=False)
 
@@ -630,7 +750,10 @@ def _start_job_watcher(
             if not resolved_bridge_py:
                 resolved_bridge_py = str(proc_args[1])
 
-    worker_label = "Local solver" if execution_mode == "LOCAL_SOLVE" else "GPUDock bridge"
+    worker_label = (
+        "AMD OpenCL Preview worker" if opencl_job is not None
+        else ("Local solver" if execution_mode == "LOCAL_SOLVE" else "GPUDock bridge")
+    )
 
     with _WATCHER.lock:
         # P1-6: Allocate a brand-new queue per job so an orphaned old thread can NEVER pollute it.
@@ -648,6 +771,7 @@ def _start_job_watcher(
         _WATCHER.bridge_py = resolved_bridge_py
         _WATCHER.bridge_proc = bridge_proc
         _WATCHER.bridge_log_path = bridge_log_path
+        _WATCHER.opencl_job = opencl_job
         worker = threading.Thread(
             target=_watch_outbox_worker,
             args=(
@@ -659,6 +783,7 @@ def _start_job_watcher(
                 bridge_proc,
                 bridge_log_path,
                 worker_label,
+                *((opencl_job,) if opencl_job is not None else ()),
             ),
             name=f"nedo-watcher-{job_id[:8]}",
             daemon=True,
@@ -672,6 +797,7 @@ def _start_job_watcher(
 @bpy.app.handlers.persistent
 def _on_load_post(_dummy: object = None) -> None:
     """Recover FOLDER_SYNC watchers or cleanly reset stale running state after opening a .blend."""
+    invalidate_opencl_probe()
     stop_active_watcher(terminate_bridge=True, sync_wait=False)
     with _WATCHER.lock:
         _WATCHER.scene_name = ""
@@ -1017,11 +1143,27 @@ class NEDO_OT_sync_scene_frames(bpy.types.Operator):
 class NEDO_OT_check_local_env(bpy.types.Operator):
     bl_idname = "nedo.check_local_env"
     bl_label = "Check Local Environment"
-    bl_description = "Inspect local Python for PyTorch, CUDA GPU, NumPy, SciPy, and tetrahedral meshers"
+    bl_description = "Inspect the chosen local device. AMD OpenCL Preview checks real hardware without submitting a solve"
     bl_options = {"REGISTER"}
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
+        prefs = get_addon_preferences(context)
+        if selected_local_device(prefs) == AMD_OPENCL_DEVICE:
+            try:
+                with _WATCHER.lock:
+                    proc = _WATCHER.bridge_proc
+                if settings.is_running or (proc is not None and proc.poll() is None):
+                    raise ValueError("Finish or cancel the current NeDO job before checking AMD OpenCL Preview.")
+                status = begin_opencl_probe(prefs)
+            except (OSError, RuntimeError, ValueError) as exc:
+                self.report({"WARNING"}, str(exc))
+                return {"CANCELLED"}
+            if not bpy.app.timers.is_registered(_poll_amd_opencl_probe):
+                bpy.app.timers.register(_poll_amd_opencl_probe, first_interval=0.1)
+            self.report({"INFO"}, status.message)
+            return {"FINISHED"}
+
         ok, msg, info = probe_local_env(context)
         if hasattr(settings, "local_status_text"):
             settings.local_status_text = msg[:220]
@@ -1795,11 +1937,32 @@ class NEDO_OT_submit_solve(bpy.types.Operator):
         mode = str(settings.execution_mode)
         is_direct = mode == "GPUDOCK_DIRECT"
         is_local = mode == "LOCAL_SOLVE"
+        local_prefs = get_addon_preferences(context) if is_local else None
+        is_amd = is_local and selected_local_device(local_prefs) == AMD_OPENCL_DEVICE
+        opencl_runtime = None
 
         if is_direct:
             work_dir = resolve_gpudock_work_dir(context, settings)
         elif is_local:
-            if not (self.mock_solve or self.mock_bridge):
+            if is_amd:
+                try:
+                    if self.mock_solve or self.mock_bridge:
+                        raise ValueError("AMD OpenCL Preview does not allow mock solving or fallback.")
+                    with _WATCHER.lock:
+                        proc = _WATCHER.bridge_proc
+                    if settings.is_running or (proc is not None and proc.poll() is None):
+                        raise ValueError("Finish or cancel the current NeDO job first.")
+                    opencl_runtime = require_ready_opencl(local_prefs)
+                    work_dir = resolve_local_work_dir(context, settings, require_local=True)
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                    settings.status_text = f"AMD OpenCL Preview blocked: {exc}"[:220]
+                    _store_report_json(settings, {
+                        "op": self.bl_idname, "ok": False, "execution_mode": mode,
+                        "requested_backend": AMD_OPENCL_BACKEND, "error": str(exc),
+                    })
+                    self.report({"ERROR"}, str(exc))
+                    return {"CANCELLED"}
+            elif not (self.mock_solve or self.mock_bridge):
                 env_ok, env_msg, env_info = probe_local_env(context, timeout=12.0)
                 if hasattr(settings, "local_status_text"):
                     settings.local_status_text = env_msg[:220]
@@ -1817,7 +1980,8 @@ class NEDO_OT_submit_solve(bpy.types.Operator):
                     )
                     self.report({"ERROR"}, env_msg)
                     return {"CANCELLED"}
-            work_dir = resolve_local_work_dir(context, settings)
+            if not is_amd:
+                work_dir = resolve_local_work_dir(context, settings)
         else:
             work_dir = resolve_sync_dir(context, settings)
             if not work_dir:
@@ -1877,6 +2041,7 @@ class NEDO_OT_submit_solve(bpy.types.Operator):
         outbox_job_dir = Path(work_dir).resolve() / "outbox" / job_id
         bridge_proc: subprocess.Popen | None = None
         bridge_log_str = ""
+        opencl_job: OpenCLJob | None = None
 
         if is_direct:
             try:
@@ -1908,16 +2073,22 @@ class NEDO_OT_submit_solve(bpy.types.Operator):
                 return {"CANCELLED"}
         elif is_local:
             try:
-                bridge_proc, log_path = spawn_local_solve_subprocess(
-                    context,
-                    settings,
-                    inbox_job_dir,
-                    outbox_job_dir,
-                    mock_solve=bool(self.mock_solve or self.mock_bridge),
-                )
+                if is_amd:
+                    bridge_proc, log_path, opencl_job = spawn_opencl_subprocess(
+                        opencl_runtime, get_addon_preferences(context), inbox_job_dir, outbox_job_dir,
+                    )
+                else:
+                    bridge_proc, log_path = spawn_local_solve_subprocess(
+                        context,
+                        settings,
+                        inbox_job_dir,
+                        outbox_job_dir,
+                        mock_solve=bool(self.mock_solve or self.mock_bridge),
+                    )
                 bridge_log_str = str(log_path)
             except Exception as exc:
-                settings.status_text = f"Local solve launch failed: {exc}"
+                label = "AMD OpenCL Preview" if is_amd else "Local solve"
+                settings.status_text = f"{label} launch failed: {exc}"
                 _store_report_json(
                     settings,
                     {
@@ -1926,9 +2097,10 @@ class NEDO_OT_submit_solve(bpy.types.Operator):
                         "execution_mode": mode,
                         "job_id": job_id,
                         "error": str(exc),
+                        **({"requested_backend": AMD_OPENCL_BACKEND} if is_amd else {}),
                     },
                 )
-                self.report({"ERROR"}, f"Local solve launch failed: {exc}")
+                self.report({"ERROR"}, f"{label} launch failed: {exc}")
                 return {"CANCELLED"}
 
         settings.active_job_id = job_id
@@ -1937,6 +2109,9 @@ class NEDO_OT_submit_solve(bpy.types.Operator):
         if is_direct:
             settings.status_text = f"Colab Direct ({job_id[:8]})"
             mode_lbl = "GPUDock Direct Colab"
+        elif is_amd:
+            settings.status_text = f"AMD OpenCL Preview requested ({job_id[:8]}); verifying worker"
+            mode_lbl = "AMD OpenCL Preview"
         elif is_local:
             settings.status_text = f"Local Solve ({job_id[:8]})"
             mode_lbl = "Local NVIDIA CUDA Direct"
@@ -1953,6 +2128,7 @@ class NEDO_OT_submit_solve(bpy.types.Operator):
             bridge_proc=bridge_proc,
             bridge_log_path=bridge_log_str,
             execution_mode=mode,
+            **({"opencl_job": opencl_job} if opencl_job is not None else {}),
         )
         _store_report_json(
             settings,
@@ -1964,6 +2140,7 @@ class NEDO_OT_submit_solve(bpy.types.Operator):
                 "inbox_dir": str(inbox_job_dir),
                 "outbox_dir": str(outbox_job_dir),
                 "warnings": list(warnings),
+                **({"requested_backend": AMD_OPENCL_BACKEND, "gpu_verified": False} if is_amd else {}),
             },
         )
         self.report({"INFO"}, f"Submitted NeDO job {job_id} via {mode_lbl}.")
@@ -1987,6 +2164,7 @@ class NEDO_OT_cancel_job(bpy.types.Operator):
         with _WATCHER.lock:
             watcher_inbox = _WATCHER.inbox_job_dir
             watcher_mode = _WATCHER.execution_mode
+            opencl_job = _WATCHER.opencl_job
         if watcher_inbox is not None:
             _write_cancel_flag(watcher_inbox)
 
@@ -2002,6 +2180,14 @@ class NEDO_OT_cancel_job(bpy.types.Operator):
         stop_active_watcher(terminate_bridge=True, sync_wait=False)
         settings.is_running = False
         settings.status_text = "Cancelled"
+        if opencl_job is not None:
+            settings.status_text = "Cancelled: AMD OpenCL watcher stopped; no result attached"
+            _store_report_json(settings, {
+                "op": self.bl_idname, "ok": True, "job_id": opencl_job.job_id,
+                "requested_backend": AMD_OPENCL_BACKEND, "cancel_requested": True, "bound_caches": 0,
+            })
+            self.report({"INFO"}, "AMD OpenCL cancellation requested; cache binding stopped.")
+            return {"FINISHED"}
         _store_report_json(settings, {"op": self.bl_idname, "ok": True, "job_id": job_id})
         if watcher_mode == "LOCAL_SOLVE" or str(settings.execution_mode) == "LOCAL_SOLVE":
             self.report({"INFO"}, "Cancelled active NeDO local solve.")
@@ -2045,6 +2231,10 @@ class NEDO_OT_import_result(bpy.types.Operator):
             outbox_dir = Path(work_dir).resolve() / "outbox" / job_id
 
         try:
+            if ((settings.execution_mode == "LOCAL_SOLVE" and
+                 selected_local_device(get_addon_preferences(context)) == AMD_OPENCL_DEVICE)
+                    or (outbox_dir / AMD_OPENCL_RECEIPT).exists()):
+                raise ValueError("AMD OpenCL results bind only through their verified live job. Reopen the saved scene or submit again.")
             attached = import_job_result(context, settings, outbox_dir)
         except Exception as exc:
             settings.status_text = f"Import failed: {exc}"
@@ -2257,6 +2447,9 @@ def register() -> None:
 def unregister() -> None:
     while _on_load_post in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_load_post)
+    invalidate_opencl_probe()
+    if bpy.app.timers.is_registered(_poll_amd_opencl_probe):
+        bpy.app.timers.unregister(_poll_amd_opencl_probe)
     stop_active_watcher(terminate_bridge=True, sync_wait=True)
     for cls in reversed(_CLASSES):
         if getattr(cls, "is_registered", False) or hasattr(cls, "bl_rna"):

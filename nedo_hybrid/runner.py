@@ -99,6 +99,7 @@ def _write_status(
     frame: int = 0,
     total_frames: int = 0,
     error: str | None = None,
+    stage: str | None = None,
 ) -> None:
     payload: dict[str, Any] = {
         "job_id": job_id,
@@ -111,6 +112,8 @@ def _write_status(
     }
     if error is not None:
         payload["error"] = str(error)
+    if stage is not None:
+        payload["stage"] = stage
     _atomic_write_json(outbox_dir / "status.json", payload)
 
 
@@ -1267,6 +1270,8 @@ def _run_neural_solve(
     pause_after: int | None = None,
     frozen: baseline.PortableBaseline | None = None,
     cpu_checkout: Path | None = None,
+    resident_backend: Any | None = None,
+    capture_frame_state: bool = False,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Common frame driver. CPU is only for explicitly requested development comparisons."""
     import torch
@@ -1384,7 +1389,8 @@ def _run_neural_solve(
         if cpu_checkout is not None:
             cfg = default_hybrid_solver_config(iterations=iterations, allow_draft=draft,
                                                cuda_graph=False, reuse_contacts=False)
-            return CpuReferenceSolver(runtime, model, body_faces_t, config=cfg)
+            return CpuReferenceSolver(runtime, model, body_faces_t, config=cfg,
+                                      resident_backend=resident_backend)
         # Pin updates must pass through the predictor and DAT.
         return HybridSolver(model, network, body_faces_t,
                             config=default_hybrid_solver_config(iterations=iterations, allow_draft=draft),
@@ -1492,6 +1498,11 @@ def _run_neural_solve(
                           expected_ckpt_meta["run_signature"], dt) if monitor_enabled else None
     monitor_data = None
     diagnostics_log: list[dict[str, Any]] = []
+    state_reports: list[str] = []
+    if capture_frame_state:
+        from .lab_frame_state import save as save_frame_state
+        if resume_hint:
+            raise ValueError("Frame-state capture requires a single continuous run")
 
     if ckpt_path is not None and ckpt_path.is_file():
         try:
@@ -1718,6 +1729,8 @@ def _run_neural_solve(
             out_frames[f] = state.positions[inv_perm].detach().cpu().numpy()
             if not np.isfinite(out_frames[f]).all():
                 raise FloatingPointError(f"Non-finite positions in animation frame {f}. No caches published.")
+            if capture_frame_state:
+                state_reports.append(save_frame_state(outbox_dir, state, perm, f + 1))
 
             if is_diag:
                 diag_row = solver.diagnostics(
@@ -1788,6 +1801,10 @@ def _run_neural_solve(
         "diagnostics": diagnostics_log,
         "final_diagnostics": diagnostics_log[-1] if diagnostics_log else {},
     }
+    if capture_frame_state:
+        if len(state_reports) != num_frames:
+            raise RuntimeError("Incomplete capture of solver frame states")
+        metrics["lab_frame_states"] = state_reports
     if draft:
         metrics["draft_mode"] = True
     if all_releases := _pin_release_schedule(cloths):
@@ -1805,6 +1822,9 @@ def run_job_dir(
     pause_after: int | None = None,
     *,
     experimental_cpu_checkout: Path | None = None,
+    resident_backend: Any | None = None,
+    execution_receipt: Any | None = None,
+    capture_frame_state: bool = False,
 ) -> dict[str, Any]:
     """Execute one complete NeDO job from ``inbox_job_dir`` to ``outbox_job_dir``.
 
@@ -1828,6 +1848,10 @@ def run_job_dir(
         raise FileExistsError("Result already published. Choose a fresh outbox for this run.")
     if mock_solve and experimental_cpu_checkout is not None:
         raise ValueError("A CPU reference solve cannot be combined with mock_solve")
+    if resident_backend is not None and (experimental_cpu_checkout is None or execution_receipt is None):
+        raise ValueError("An explicit native backend requires its verified CPU host and receipt")
+    if execution_receipt is not None and resident_backend is None:
+        raise ValueError("A native execution receipt must come from an explicit native backend")
 
     try:
         _check_cancelled(cancel_flag)
@@ -1886,7 +1910,8 @@ def run_job_dir(
         run_info = baseline.run_identity(config, inbox_dir / "job.npz",
                                          None if mock_solve else weights_path,
                                          baseline.geometry_digest(cloths, softs))
-        run_info["mode"] = ("mock" if mock_solve else "cpu_nedo_experimental"
+        run_info["mode"] = ("amd_opencl_native" if resident_backend is not None else
+                            "mock" if mock_solve else "cpu_nedo_experimental"
                             if experimental_cpu_checkout is not None else "gpu_nedo")
         _atomic_write_json(outbox_dir / "run_identity.json", run_info)
 
@@ -1937,6 +1962,8 @@ def run_job_dir(
                 pause_after=pause_after,
                 frozen=frozen,
                 cpu_checkout=experimental_cpu_checkout,
+                resident_backend=resident_backend,
+                capture_frame_state=capture_frame_state,
             )
 
         _check_cancelled(cancel_flag)
@@ -1951,7 +1978,7 @@ def run_job_dir(
         )
 
         output_filenames: list[str] = []
-        reports = ["run_identity.json"]
+        reports = ["run_identity.json", *solve_metrics.get("lab_frame_states", [])]
         if frozen and frozen.files:
             reports.append("fixed_baseline.zip")
         if not mock_solve and run_info["solver"].get("cage_diagnostics"):
@@ -2073,6 +2100,12 @@ def run_job_dir(
         output_filenames.append("metrics.json")
         output_filenames.extend(reports)
 
+        if execution_receipt is not None:
+            _check_cancelled(cancel_flag)
+            _atomic_write_json(outbox_dir / "amd_opencl_receipt.json", execution_receipt())
+            output_filenames.append("amd_opencl_receipt.json")
+        _check_cancelled(cancel_flag)
+
         # Two-phase commit (P1-9): write manifest.json strictly BEFORE done.flag.
         write_manifest(outbox_dir, output_filenames, job_id=job_id, version=1)
         _write_status(
@@ -2083,6 +2116,7 @@ def run_job_dir(
             message=f"Completed ({elapsed:.2f}s)",
             frame=num_frames,
             total_frames=num_frames,
+            stage="done" if resident_backend is not None else None,
         )
 
         done_flag = outbox_dir / "done.flag"

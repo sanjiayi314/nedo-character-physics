@@ -16,6 +16,7 @@ from bpy.props import (
     StringProperty,
 )
 
+from .amd_opencl_client import invalidate_opencl_probe
 from .i18n import default_ui_language, get_enum_items, tr
 
 
@@ -402,6 +403,10 @@ def resolve_sync_dir(context: bpy.types.Context, settings: "NedoSceneSettings") 
     return bpy.path.abspath(raw)
 
 
+def _invalidate_amd_opencl(self, context) -> None:
+    invalidate_opencl_probe()
+
+
 class NedoAddonPreferences(bpy.types.AddonPreferences):
     bl_idname = __package__
 
@@ -477,9 +482,32 @@ class NedoAddonPreferences(bpy.types.AddonPreferences):
 
     local_device: EnumProperty(
         name="Compute Device",
-        description="Compute device setting for Local NVIDIA CUDA solve mode (real physics requires CUDA)",
+        description="Device for Local Solve; AUTO remains NVIDIA CUDA only",
         items=_items_local_device,
         default=0,  # AUTO
+    )
+
+    amd_opencl_enabled: BoolProperty(
+        name="Enable AMD OpenCL Preview",
+        description="Opt in to the experimental Windows RX 6650 XT worker; only trust reviewed local files",
+        default=False,
+        update=_invalidate_amd_opencl,
+    )
+
+    amd_opencl_python_path: StringProperty(
+        name="AMD OpenCL Preview Python",
+        description="Absolute path to the separate, reviewed AMD OpenCL Preview runtime's python.exe",
+        subtype="FILE_PATH",
+        default="",
+        update=_invalidate_amd_opencl,
+    )
+
+    amd_opencl_config_path: StringProperty(
+        name="AMD OpenCL Preview Runtime JSON",
+        description="Absolute path to a reviewed local runtime JSON; do not use job or .blend files",
+        subtype="FILE_PATH",
+        default="",
+        update=_invalidate_amd_opencl,
     )
 
     api_token: StringProperty(
@@ -499,6 +527,14 @@ class NedoAddonPreferences(bpy.types.AddonPreferences):
         box_local.label(text=tr(context, "pref_local_box"), icon="DESKTOP")
         box_local.prop(self, "local_python_path", text=tr(context, "pref_local_py"))
         box_local.prop(self, "local_device", text=tr(context, "pref_local_device"))
+
+        box_amd = layout.box()
+        box_amd.label(text=tr(context, "pref_amd_box"), icon="INFO")
+        box_amd.prop(self, "amd_opencl_enabled", text=tr(context, "pref_amd_enable"))
+        if self.amd_opencl_enabled:
+            box_amd.prop(self, "amd_opencl_python_path", text=tr(context, "pref_amd_python"))
+            box_amd.prop(self, "amd_opencl_config_path", text=tr(context, "pref_amd_config"))
+            box_amd.label(text=tr(context, "pref_amd_trusted"), icon="INFO")
 
         box_gd = layout.box()
         box_gd.label(text=tr(context, "pref_gd_box"), icon="WORLD")
@@ -730,7 +766,7 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
 
     execution_mode: EnumProperty(
         name="Mode",
-        description="How NeDO jobs are dispatched to the CUDA GPU solver",
+        description="How NeDO jobs are dispatched to a solver",
         items=_items_execution_mode,
         default=0,  # GPUDOCK_DIRECT
     )

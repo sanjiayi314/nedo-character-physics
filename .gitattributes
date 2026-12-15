@@ -1,0 +1,3 @@
+# The native OpenCL programs include byte-pinned upstream notices and source.
+# Do not alter reviewed kernel bytes when checking out on Windows or creating CI artifacts.
+amd_opencl/runtime/**/*.cl -text

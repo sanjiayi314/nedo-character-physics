@@ -1,4 +1,6 @@
-# NeDO Character Physics (`nedo-character-physics` v0.6.0)
+# NeDO Character Physics (`nedo-character-physics` v0.6.1)
+
+**AMD 本地解算预览：** 仅针对 [安装指南](docs/amd_opencl_setup.md)列出的 Windows 10 + RX 6650 XT 配置，默认关闭。GPU 执行耦合迭代，CPU 仍负责准备和缓存。其他显卡、系统和驱动未验证，现有 CUDA 和 Colab 路线不变。
 
 [English](README.md) | **简体中文**
 
@@ -42,21 +44,21 @@
 
 无需克隆仓库，支持 Windows / macOS / Linux 上的 **Blender 4.2 LTS – 5.x**。
 
-1. 前往 [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases) 下载最新版 `blender_nedo-0.6.0.zip`。
-2. 在 Blender 中打开 **`编辑 > 偏好设置 > 获取扩展（Edit > Preferences > Get Extensions）`**，点击右上角下拉菜单选择 **`从磁盘安装...（Install from Disk...）`**，选中 `blender_nedo-0.6.0.zip`。
+1. 前往 [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases) 下载最新版 `blender_nedo-0.6.1.zip`。
+2. 在 Blender 中打开 **`编辑 > 偏好设置 > 获取扩展（Edit > Preferences > Get Extensions）`**，点击右上角下拉菜单选择 **`从磁盘安装...（Install from Disk...）`**，选中 `blender_nedo-0.6.1.zip`。
 3. 或使用命令行一键安装并启用：
 
    - **Windows (PowerShell)**：
      ```powershell
-     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.6.0.zip
+     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.6.1.zip
      ```
    - **macOS**：
      ```bash
-     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.6.0.zip
+     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.6.1.zip
      ```
    - **Linux**：
      ```bash
-     blender --command extension install-file -r user_default --enable blender_nedo-0.6.0.zip
+     blender --command extension install-file -r user_default --enable blender_nedo-0.6.1.zip
      ```
 
 ---
@@ -143,7 +145,7 @@ pip install -e ".[solver,meshing]"
   - 新增纯 NumPy/SciPy k-NN IDW 薄层服装 PC2 跟随（`sync_thin_garment`，保留外层模拟织带 `NeDO_*` 缓存实现真实勒痕凹槽）与 C2 双三次升采样；新增五门本地深度预检（重力下垂解析预警、裁剪代理体感知的非软体偏离、防刚体旋转误报的分笼基底拉伸、布料钉点轨迹净空及精确三角形静息相交检测），提交求解与 `api.setup_character` 均严格生效。
 - **Colab 断线续连、暖机复用与快速草稿预览（`worker/gpudock_bridge.py`、`nedo_hybrid/runner.py`）**：
   - 远端解算升级为 `flock` 幂等分离执行 + 字节偏移日志续读与 WebSocket 瞬断自动重连（`--max-reconnects`），同时严格维持异常/取消时的 GPU 无条件释放不变式；新增可选 `--keep-runtime` / `--reuse-runtime`（与 Blender 退出监听器打通保温逻辑）以及不修改原 `inbox/job.npz` 的 `--draft` 快速预览模式（`substeps <= 3`、`iterations <= 24`）。
-- **单包 `.zip` 独立安装**：直接下载 `blender_nedo-0.6.0.zip` 安装至 Blender 4.2 LTS – 5.x（内置 `_bundled_runtime/`，无需克隆代码仓库）。
+- **单包 `.zip` 独立安装**：直接下载 `blender_nedo-0.6.1.zip` 安装至 Blender 4.2 LTS – 5.x（内置 `_bundled_runtime/`，无需克隆代码仓库）。
 
 ### 往期亮点（`v0.5.0`）
 
@@ -262,7 +264,7 @@ python scripts/build_release.py --output-dir dist
 python scripts/build_release.py --output-dir dist --blender /path/to/blender
 ```
 
-随后通过偏好设置或 `--command extension install-file` 安装 `dist/blender_nedo-0.6.0.zip`。
+随后通过偏好设置或 `--command extension install-file` 安装 `dist/blender_nedo-0.6.1.zip`。
 
 ---
 

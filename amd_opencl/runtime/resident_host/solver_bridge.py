@@ -1,0 +1,197 @@
+"""Explicit CPU-boundary adapter between NeDO model assembly and NativeOpenCL.
+
+CPU is used only for mesh setup, BVH body planes, predictor and host validation.
+No CPU fallback inside or after a failed device loop. Never select this
+backend by scene data, by a global environment flag or through AUTO.
+"""
+from pathlib import Path
+import hashlib
+import json
+import math
+import sys
+import time
+import numpy as np
+
+H=Path(__file__).resolve().parent
+sys.path[:0]=[str(H),str(H.parent/"optimizer_port/terminal"),str(H.parent/"broadphase_port")]
+from legacy_vml_tables_221 import load_legacy_tables
+from native_epoch import Epoch,EpochSpec
+from native_force import ForceSpec
+from native_optimizer import OptSpec,I,F
+
+TABLE_SHA={
+ "atan2f_public_table.json":"5530e538c50e1f9f063a08e116aa5d08329a9978dcde9f4df08fc518574b8677",
+ "Sqrt221R01.bin":"c0774fdb84709da8592ae26734d7a9efc3dc55ae0d2fe57e1ff8af75698a4110",
+}
+
+def cpu(v,f,shape=None):
+    if hasattr(v,"device"):
+        d=v.device
+        if not (getattr(d,"type",None)=="cpu" or getattr(d,"is_cpu",False)):
+            raise ValueError("Clean CPU NeDO model data required")
+        v=(v.detach() if hasattr(v,"detach") else v).numpy()
+    q=np.asarray(v,dtype=f)
+    if shape is not None:
+        q=q.reshape(shape)
+    return np.ascontiguousarray(q)
+
+def signature(t,*,omit_version=False):
+    if t is None:return None
+    if getattr(getattr(t,"device",None),"type",None)!="cpu":raise ValueError("Non-CPU model or topology")
+    return (t.data_ptr(),tuple(t.shape),str(t.dtype),None if omit_version else t._version)
+
+def body_arrays(body):
+    if body is None:return ()
+    z=tuple(cpu(getattr(body,k),F) for k in ("collision_points","collision_displacement","collision_normals"))
+    if len({tuple(x.shape) for x in z})!=1 or z[0].ndim!=3 or z[0].shape[-1]!=3:
+        raise ValueError("Unsupported collision plane bundle")
+    if not z[0].shape[1]:return ()
+    return z
+
+def fileback(root):
+    root=Path(root).resolve(strict=True)
+    def verify(label):
+        p=(root/label).resolve(strict=True)
+        if p.parent!=root:raise ValueError("Untrusted derived table location")
+        q=p.read_bytes()
+        if hashlib.sha256(q).hexdigest()!=TABLE_SHA[label]:raise ValueError("Unverified table: "+label)
+        return q
+    raw=verify("atan2f_public_table.json")
+    angle=np.array([int(v,16) for v in json.loads(raw)["uint64hex"]],dtype="<u8").view("<f8")
+    sqrt=verify("Sqrt221R01.bin")
+    return angle,load_legacy_tables(root),sqrt
+
+class OpenCLBridge:
+    backend_name="opencl_rx6650xt"
+    def __init__(self,root,*,adapter,cancel_check=None):
+        self.adapter=adapter
+        self.angle,self.table,self.sqrt=fileback(root)
+        self.last=None
+        self.closed=False
+        self.saved=[]
+        self.substeps=0
+        self.bind_seconds=0.0
+        self.cancel_check=cancel_check
+    def identity(self):
+        return {"backend":self.backend_name,"requested":self.backend_name,"experimental":True,
+                "device_bound_from_verified_context":self.last is not None,
+                "scope":"ordered geometry, contact, broadphase, network, DAT and history on one native OpenCL queue",
+                "cpu_outside_iterations":["mesh/BVH preparation","predictor and retiming","output checks and cache"],
+                "no_fallback":True,"nvidia_cuda_toolkit_used_by_opencl":False}
+    def _signature(self,sv,body):
+        m=sv.model;filtered=sv.detector.model;c=m.config;q=sv.config
+        dims=0 if not body else body[0].shape[1]
+        identity=(id(sv),id(sv.dat),id(sv.energy),id(sv.detector),id(m),id(filtered),int(dims))
+        for k in ("rest","faces","edges","pinned","vertex_mass","face_area","bending_indices","bending_weight","tets"):
+            identity+=signature(getattr(m,k,None)),
+        for k in ("vertex_triangle_filter","edge_edge_filter"):
+            identity+=signature(getattr(filtered,k)),
+        identity+=signature(m.dm_inverse,omit_version=True),
+        identity+=(c.dt,c.gravity,c.body_contact_radius,c.cloth_contact_radius,c.body_contact_stiffness,c.cloth_contact_stiffness,
+                   c.friction_eps,q.query_radius,q.dat_gamma,q.initialization,q.iterations,m.material.tri_ke,m.material.tri_ka,
+                   m.material.friction,m.material.cloth_friction)
+        return identity
+    def _setup(self,sv,body):
+        from resident_catalog_glue import BroadSpec
+        m=sv.model;cfg=sv.config;c=m.config;rt=sv.runtime
+        en=sv.energy;filtered=sv.detector.model
+        if type(sv.dat) is not rt.DAT:
+            raise ValueError("This preview does not silently ignore custom DAT constraints")
+        for k in ("faces","edges","rest","pinned"):
+            if getattr(filtered,k) is not getattr(m,k):
+                raise ValueError("Detector/model topology disagreement")
+        n=len(m.rest)
+        stitch_rows=np.empty((0,3),I);ratios=np.empty((0,),F);ks=0.
+        if type(en) is rt.StitchEnergy:
+            if "gradient" in vars(en) or len(en._ids_wp):raise ValueError("No custom or attached spring fallback")
+            stitch_rows=cpu(en._indices_wp,I,(-1,3));ratios=cpu(en._ratios_wp,F,(-1,))
+            ks=float(en.stiffness)
+            en=en.base
+        tets=np.empty((0,4),I);tet_dm=np.empty((0,3,3),F);tet_vol=np.empty((0,),F);mu=lam=0.
+        if type(en) is rt.TetEnergy:
+            if "gradient" in vars(en):raise ValueError("No custom cage gradient fallback")
+            tets=cpu(en._tets_wp,I,(-1,4));tet_dm=cpu(en._dm_inv_wp,F,(-1,3,3))
+            tet_vol=cpu(en._volume_wp,F,(-1,));mu=float(en.mu);lam=float(en.lam)
+            en=en.base
+        if type(en) is not rt.Energy or "gradient" in vars(en):
+            raise ValueError("No custom energy/soft-gravity/compliance fallback")
+        faces=cpu(m.faces,I,(-1,3));edges=cpu(m.edges,I,(-1,2))
+        surf=np.unique(faces).astype(I)
+        # Same conservative envelope as CpuDetector. Keep the DAT radius itself unchanged.
+        radius=float(cfg.query_radius)
+        margin=max(radius,float(cfg.dat_gamma)*radius+float(c.cloth_contact_radius))
+        broad=BroadSpec.from_keys(n,faces,edges,surf,cpu(filtered.vertex_triangle_filter,"<i8"),
+                                  cpu(filtered.edge_edge_filter,"<i8"),margin)
+        cloth_mu=float(m.material.tri_ke)
+        bulk=cloth_mu+float(m.material.tri_ka)
+        slope=(bulk*(1e-10-1.)-cloth_mu)/(2e-10)
+        fc=ForceSpec(n,cpu(m.vertex_mass,F),faces,edges,cpu(m.dm_inverse,F,(-1,2,2)),cpu(m.face_area,F),
+              cpu(m.bending_indices,I,(-1,4)),cpu(m.bending_weight,F),tets,tet_dm,tet_vol,
+              stitch_rows,ratios,float(c.dt),float(c.gravity),cloth_mu,bulk,slope,mu,lam,ks,
+              float(c.body_contact_radius),float(c.cloth_contact_radius),float(c.body_contact_stiffness),
+              float(c.cloth_contact_stiffness),float(m.material.friction),
+              float(m.material.friction if m.material.cloth_friction is None else m.material.cloth_friction),
+              float(c.friction_eps*c.dt),float(getattr(cfg,"edge_degenerate_eps",1e-5)),bool(en.has_cloth_elasticity))
+        cap=min(-6.5,math.log(.5*cfg.dat_gamma*cfg.query_radius))
+        opt=OptSpec.from_cpu_optimizer(sv.optimizer,m.pinned,cap)
+        return EpochSpec(broad,fc,opt,float(sv.dat.radius),float(sv.dat.gamma),body[0].shape[1] if body else 0,
+                         str(cfg.initialization),int(cfg.iterations),self.angle,self.table,self.sqrt)
+    def substep(self,solver,x,inertia,target,history,body,body_stiffness,cloth_stiffness,*,need_snapshot=False):
+        if self.closed:raise RuntimeError("OpenCL bridge no longer valid")
+        if self.cancel_check is not None:self.cancel_check()
+        clean=body_arrays(body)
+        key=self._signature(solver,clean)
+        dm=solver.model.dm_inverse
+        if self.last is None or self.last["key"]!=key:
+            self._retire()
+            start=time.perf_counter()
+            self.last={"key":key,"epoch":Epoch(self._setup(solver,clean),adapter=self.adapter),"dm_epoch":dm._version,"dm_refreshes":0}
+            self.bind_seconds+=time.perf_counter()-start
+        info=self.last;epoch=info["epoch"]
+        changed=dm._version!=info["dm_epoch"]
+        value=epoch.substep(cpu(x,F),cpu(inertia,F),cpu(target,F),
+             cpu(history.last_gradient,F,(-1,3)),cpu(history.last_update,F,(-1,3)),cpu(history.log_scale,F,(-1,3)),clean,
+             dm=cpu(dm,F,(-1,2,2)) if changed else None,body_stiffness=body_stiffness,
+             cloth_stiffness=cloth_stiffness,want_reference=need_snapshot)
+        info["dm_epoch"]=dm._version
+        info["dm_refreshes"]+=int(changed)
+        if self.cancel_check is not None:self.cancel_check()
+        import torch
+        solver.dat._fractions.copy_(torch.from_numpy(value.fraction))
+        h=type(history)(torch.from_numpy(value.last_gradient[None]),
+             torch.from_numpy(value.last_update[None]),torch.from_numpy(value.log_scale[None]))
+        snapshot=None
+        if need_snapshot:
+            snapshot=solver.detect(torch.from_numpy(value.reference))
+            q=snapshot.contacts
+            if (len(q.vertex_ids),len(q.edge_a))!=value.counts:
+                raise RuntimeError("CPU boundary diagnostics disagreed with the actual OpenCL catalogue")
+        self.substeps+=1
+        return torch.from_numpy(value.position),h,snapshot
+    def _retire(self):
+        info=self.last
+        if info is None:return
+        self.last=None
+        try:
+            e=info["epoch"]
+            if e.clean:self.saved.append({**e.metrics(),"dm_refreshes":info["dm_refreshes"]})
+        finally:
+            info["epoch"].close()
+    def metrics(self):
+        chunks=self.saved.copy()
+        if self.last is not None:
+            e=self.last["epoch"]
+            if not e.clean:raise RuntimeError("No metrics completion for failed device solve")
+            chunks.append({**e.metrics(),"dm_refreshes":self.last["dm_refreshes"]})
+        if not chunks or sum(x["solved_substeps"] for x in chunks)!=self.substeps:
+            raise RuntimeError("Missing full real device accounting")
+        for c in chunks:
+            d=c["device"]
+            if d["inner_transfer"] or d["inner_wait"] or d["cpu_fallback"] or c["optimizer_calls"]!=c["optimizer_accepted"]:
+                raise RuntimeError("Unqualified device-loop receipt")
+        return {**self.identity(),"gpu_verified":True,"fallback":False,"epoch_count":len(chunks),
+                "substeps":self.substeps,"iterations":sum(c["iterations"] for c in chunks),
+                "bind_s":self.bind_seconds,"epochs":chunks}
+    def close(self):
+        if not self.closed:self._retire()
+        self.closed=True

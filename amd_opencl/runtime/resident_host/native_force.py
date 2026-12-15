@@ -1,0 +1,180 @@
+"""OpenCL force evaluator using ordered cloth, contact, tet, and stitch phases."""
+from dataclasses import dataclass
+from pathlib import Path
+import numpy as np
+import math
+import ctypes as C
+import hashlib
+import sys
+
+H=Path(__file__).resolve().parent
+sys.path.insert(0,str(H.parent/"contact_grad_port"))
+from resident_contact_glue import Stage as OrderedContact, Inputs
+I=np.dtype("<i4");F=np.dtype("<f4");D=np.dtype("<f8")
+
+LOCK={
+ "vertex_grad_221.cl":"100c0e7f8fd215721eeb3dc23a51ace4f9ecb1546aed88762bb9000e951a674e",
+ "tet_grad_221.cl":"3cb5aaa93efeb15645b3861e56d89e34360812021de31d4ad786141622c33f05",
+ "cloth_angle_port/atan2_ref221.cl":"bffdb2bee87d8dd3fd8eaabac11469333a52c6327948c3cce95bb5d183a1cb6f",
+ "stitch_port/ordered_stitch.cl":"88dc7a71d4c17804fc601141e2ae770aee70810cca351a744763d2b035016403",
+}
+
+def read_source(name,locked=True):
+    q=H/name
+    if not q.is_file():q=H.parent/name
+    b=q.read_bytes()
+    if locked and hashlib.sha256(b).hexdigest()!=LOCK[name]:
+        raise ValueError("Changed qualified source: "+name)
+    return b.decode("utf-8-sig").encode()
+
+def expected(a,shape,dtype,name,finite=False):
+    x=np.asarray(a)
+    if x.shape!=tuple(shape) or x.dtype!=np.dtype(dtype) or (finite and not np.isfinite(x).all()):
+        raise ValueError((name,"typed shape",x.shape,x.dtype,tuple(shape),dtype))
+    return np.ascontiguousarray(x)
+
+def graph_slots(table,n):
+    flat=table.ravel()
+    ix=np.flatnonzero(flat>=0)
+    order=ix[np.argsort(flat[ix],kind="stable")].astype(I)
+    off=np.r_[0,np.cumsum(np.bincount(flat[ix],minlength=n))].astype(I)
+    if len(off)!=n+1 or off[-1]!=len(order) or len(order)>=2**31:raise ValueError("Unsafe reduction table")
+    return off,order
+
+@dataclass(frozen=True)
+class ForceSpec:
+    n:int
+    mass:np.ndarray
+    faces:np.ndarray
+    edges:np.ndarray
+    dm:np.ndarray
+    area:np.ndarray
+    hinges:np.ndarray
+    bw:np.ndarray
+    tets:np.ndarray
+    tet_dm:np.ndarray
+    tet_vol:np.ndarray
+    stitch:np.ndarray
+    ratios:np.ndarray
+    dt:float
+    gravity:float
+    cloth_mu:float
+    cloth_bulk:float
+    cloth_slope:float
+    tet_mu:float
+    tet_lam:float
+    stitch_stiffness:float
+    body_radius:float
+    contact_radius:float
+    body_stiffness:float
+    contact_stiffness:float
+    friction:float
+    contact_friction:float
+    epsilon:float
+    edge_epsilon:float
+    elastic:bool=True
+
+    def validate(self):
+        n=self.n
+        if not isinstance(n,int) or not 0<n<=32768:
+            raise ValueError("OpenCL geometry domain outside qualified range")
+        expected(self.mass,(n,),F,"mass",True)
+        if np.any(self.mass<0):raise ValueError("Negative mass")
+        for k,w in (("faces",3),("edges",2),("hinges",4),("tets",4),("stitch",3)):
+            a=getattr(self,k);expected(a,(len(a),w),I,k)
+            if len(a) and (a.min()<0 or a.max()>=n):raise ValueError("Out-of-range topology "+k)
+        if not len(self.faces) or not len(self.edges):raise ValueError("Empty collision topology")
+        expected(self.dm,(len(self.faces),2,2),F,"rest metric",True);expected(self.area,(len(self.faces),),F,"area",True)
+        expected(self.bw,(len(self.hinges),),F,"bend",True)
+        expected(self.tet_dm,(len(self.tets),3,3),F,"tet dm",True)
+        expected(self.tet_vol,(len(self.tets),),F,"tet volume",True);expected(self.ratios,(len(self.stitch),),F,"ratios",True)
+        if np.any(self.area<0) or np.any(self.bw<0) or np.any(self.tet_vol<=0):raise ValueError("Invalid rest measure")
+        if len(self.stitch):
+            s=self.stitch
+            if (not np.all(s[:,1]==s[:,2]) or not np.all(self.ratios.view(U32)==0)
+                or len(np.unique(s[:,:2]))!=2*len(s)):
+                raise ValueError("This restricted preview requires 0-ratio disjoint point seams; CPU not silently selected")
+        numbers=(self.dt,self.gravity,self.cloth_mu,self.cloth_bulk,self.cloth_slope,self.tet_mu,self.tet_lam,
+          self.stitch_stiffness,self.body_radius,self.contact_radius,self.body_stiffness,self.contact_stiffness,self.friction,
+          self.contact_friction,self.epsilon,self.edge_epsilon)
+        if not all(math.isfinite(float(q)) for q in numbers) or not (
+            self.dt>0 and self.body_radius>0 and self.contact_radius>0 and self.epsilon>0 and self.edge_epsilon>=0 and
+            self.friction>=0 and self.contact_friction>=0 and self.contact_stiffness>=0 and self.body_stiffness>=0 and
+            (not len(self.tets) or self.tet_lam>0) and self.stitch_stiffness>=0):
+            raise ValueError("Unsupported or invalid material")
+        return self
+U32=np.dtype("<u4")
+
+class NativeForce:
+    def __init__(self,arena,scalar,spec,angle,*,vc,ec,body_count,tag="force/"):
+        self.ar=arena;self.s=spec.validate();s=self.s;self.S=scalar;self.n=s.n;self.tag=tag
+        self.bc=int(body_count)
+        if not 0<=self.bc<=32:raise ValueError("Body plane capacity")
+        self.sticky=arena.reserve(tag+"contact_fault",4)
+        self.g0=arena.reserve(tag+"grad0",12*s.n);self.g1=arena.reserve(tag+"grad1",12*s.n)
+        self.mass=self.up("mass",s.mass)
+        self.faces=self.up("faces",s.faces);self.edges=self.up("edges",s.edges)
+        self.dm=self.up("dm",s.dm)
+        self.body=[arena.reserve(tag+k,max(4,12*s.n*self.bc)) for k in ("points","displacements","normals")]
+        arena.compile(read_source("vertex_grad_221.cl"),("vertex_gradient",))
+        self.ix=OrderedContact(arena,scalar,n=s.n,face_count=len(s.faces),edge_count=len(s.edges),
+                               vt_capacity=vc,ee_capacity=ec,prefix=tag+"contact",compile_kernels=True)
+        if s.elastic:
+            arena.compile(read_source("cloth_angle_port/atan2_ref221.cl")+b"\n"+read_source("cloth_elastic.cl",False),
+                          ("ordered_elastic_terms","ordered_elastic_gather"))
+            cs=max(len(s.faces),len(s.hinges))
+            model=np.full((cs,7),-1,dtype=I)
+            model[:len(s.faces),:3]=s.faces;model[:len(s.hinges),3:]=s.hinges
+            self.coff,self.cids=[self.up(k,q) for k,q in zip(("coff","cids"),graph_slots(model,s.n))]
+            self.cs=arena.reserve(tag+"cloth_slots",12*7*cs)
+            self.area=self.up("area",s.area);self.hinge=self.up("hinge",s.hinges);self.bw=self.up("bw",s.bw)
+            self.angle=self.up("angle",expected(angle,(241,),D,"angle",True))
+        if len(s.tets):
+            arena.compile(read_source("tet_grad_221.cl"),("tet_terms","tet_gather"))
+            self.tm,self.inv,self.vol=[self.up(q,getattr(s,q)) for q in ("tets","tet_dm","tet_vol")]
+            self.toff,self.tids=[self.up(k,q) for k,q in zip(("toff","tids"),graph_slots(s.tets,s.n))]
+            self.ts=arena.reserve(tag+"tet_slots",12*4*len(s.tets))
+        if len(s.stitch):
+            arena.compile(read_source("stitch_port/ordered_stitch.cl"),("stitch_grad_disjoint",))
+            self.st=self.up("st",s.stitch);self.srat=self.up("srat",s.ratios)
+    def up(self,key,a):
+        raw=np.ascontiguousarray(a).tobytes()
+        b=self.ar.reserve(self.tag+key,max(4,len(raw)))
+        self.ar.write(b,raw or bytes(4));return b
+    def qi(self,k):return self.S(C.c_int32,int(k))
+    def qf(self,k):return self.S(C.c_float,float(k))
+    def begin(self,body,changed_metric=None):
+        a=self.ar;a.write(self.sticky,bytes(4))
+        if changed_metric is not None:
+            a.write(self.dm,expected(changed_metric,(len(self.s.faces),2,2),F,"changed cloth rest",True).tobytes())
+        if self.bc:
+            if len(body)!=3:raise ValueError("Missing body planes")
+            for b,c in zip(self.body,body):
+                a.write(b,expected(c,(self.n,self.bc,3),F,"body input",True).tobytes())
+        elif len(body):raise ValueError("Declared no body planes for epoch")
+    def evaluate(self,position,inertia,previous,cat,*,body_stiffness=None,cloth_stiffness=None):
+        s=self.s;n=self.n;a=self.ar
+        bk=float(s.body_stiffness if body_stiffness is None else body_stiffness)
+        ck=float(s.contact_stiffness if cloth_stiffness is None else cloth_stiffness)
+        if not math.isfinite(bk) or not math.isfinite(ck) or min(bk,ck)<0:raise ValueError("Invalid variable stiffness")
+        out,tmp=self.g0,self.g1
+        a.dispatch("vertex_gradient",n,position,inertia,previous,self.mass,*self.body,out,self.qi(n),self.qi(self.bc),
+                  *map(self.qf,(s.dt,s.gravity,s.body_radius,bk,s.friction,s.epsilon)))
+        if s.elastic:
+            a.dispatch("ordered_elastic_terms",max(len(s.faces),len(s.hinges)),position,self.faces,self.dm,self.area,self.hinge,self.bw,
+                       self.qi(len(s.faces)),self.qi(len(s.hinges)),*map(self.qf,(s.cloth_mu,s.cloth_bulk,s.cloth_slope)),self.angle,self.cs)
+            a.dispatch("ordered_elastic_gather",n,self.coff,self.cids,self.cs,out,tmp)
+            out,tmp=tmp,out
+        self.ix.dispatch(Inputs(position,previous,out,cat.counts,self.sticky,self.faces,self.edges,
+                                cat.v_ids,cat.f_ids,cat.e_a,cat.e_b),radius=s.contact_radius,
+                         stiffness=ck,friction=s.contact_friction,epsilon=s.epsilon,edge_epsilon=s.edge_epsilon)
+        if len(s.tets):
+            a.dispatch("tet_terms",len(s.tets),position,self.tm,self.inv,self.vol,self.qf(s.tet_mu),self.qf(s.tet_lam),self.ts)
+            a.dispatch("tet_gather",n,self.toff,self.tids,self.ts,out,tmp)
+            out,tmp=tmp,out
+        if len(s.stitch):
+            a.dispatch("stitch_grad_disjoint",len(s.stitch),position,out,self.st,self.srat,self.qi(len(s.stitch)),self.qf(s.stitch_stiffness))
+        return out
+    def check(self):
+        if int.from_bytes(self.ar.read(self.sticky),"little"):
+            raise FloatingPointError("Invalid ordered contact computation")

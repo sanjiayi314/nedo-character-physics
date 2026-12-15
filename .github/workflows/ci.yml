@@ -58,6 +58,9 @@ jobs:
       - name: Build single-zip extension archive
         run: python scripts/build_release.py --output-dir dist
 
+      - name: Verify exact source-only archive without Blender
+        run: python -B scripts/build_release.py --verify-archive dist/blender_nedo-*.zip
+
       - name: Verify extension zip contents and manifest
         run: |
           python - <<'EOF'
@@ -76,6 +79,8 @@ jobs:
           required = [
               "blender_manifest.toml",
               "_bundled_runtime/worker/local_runner.py",
+              "_bundled_runtime/worker/opencl_runner.py",
+              "_bundled_runtime/amd_opencl/runtime/source_manifest.json",
               "_bundled_runtime/nedo_hybrid/runner.py",
           ]
           forbidden_substrings = ("__pycache__/", ".pyc", ".pyo", ".blend", ".glb", ".pc2")

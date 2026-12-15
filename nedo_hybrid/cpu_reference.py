@@ -197,8 +197,9 @@ class CpuReferenceSolver:
     substep so checkpoints need no unobservable broad-phase cache.
     """
 
-    def __init__(self, runtime, model, body_faces=None, *, config=None, narrow_pairs=True):
+    def __init__(self, runtime, model, body_faces=None, *, config=None, narrow_pairs=True, resident_backend=None):
         self.narrow_pairs = narrow_pairs
+        self._resident_backend = resident_backend
         self.runtime = runtime
         self.model = model
         self.config = config or runtime.config.SolverConfig(dat=True, cuda_graph=False)
@@ -217,6 +218,8 @@ class CpuReferenceSolver:
         self.iteration_graph = None
         self.detector = CpuDetector(model, cfg)
         self.dat = runtime.DAT(model, query_radius=cfg.query_radius, gamma=cfg.dat_gamma)
+        if resident_backend is not None:
+            self.dat._fractions.fill_(1.0)
         base = runtime.Energy(model, cfg)
         base.has_cloth_elasticity = self.domain_info.num_cloth_faces > 0
         self.energy = runtime.TetEnergy(base) if model.tets is not None else base
@@ -320,52 +323,57 @@ class CpuReferenceSolver:
 
         if self._relative_damping is not None:
             self._relative_damping.apply(state, inertia, target)
-        # Optimize small movements without changing DAT's query radius, step
-        # bound or refresh history. A ground wrapper may modify a proposal
-        # after this check, so keep the full list in that case.
-        budget = None
-        if self.narrow_pairs and isinstance(self.dat, self.runtime.DAT):
-            budget = min(cfg.query_radius * .025, model.config.cloth_contact_radius * .4)
-        if budget is not None and (target - x).norm(dim=-1).max() > budget:
-            budget = None
-        snapshot = self.detect(x, motion_budget=budget)
-        candidate = x
-        for _ in range(8 if gravity_step and cfg.initialization != "inertial" else 1):
-            projection = self.dat.project(snapshot, target, candidate)
-            candidate = projection.positions
-            if not projection.needs_refresh[0]:
-                break
-            budget = None
-            snapshot = self.detect(candidate)
-
         stiffness = dict(body_stiffness=body_stiffness, cloth_stiffness=cloth_stiffness)
-        upper = min(SAFE_MAX_LOG_SCALE, math.log(0.5 * cfg.dat_gamma * cfg.query_radius))
-        for _ in range(cfg.iterations):
-            gradient = self.energy.gradient(candidate, inertia, x, body,
-                                            cloth_pairs=snapshot.contacts, **stiffness)
-            if not torch.isfinite(gradient).all():
-                raise FloatingPointError("Nonfinite CPU energy gradient")
-            update, next_history = self.optimizer(
-                gradient=gradient[None], history=history, pinned=model.pinned,
-            )
-            proposal = candidate + update[0]
-            proposal[self.pin_ids] = inertia[self.pin_ids]
-            if not torch.isfinite(proposal).all() or not torch.isfinite(next_history.log_scale).all():
-                raise FloatingPointError("Nonfinite CPU optimizer update")
-            if budget is not None and (proposal - snapshot.reference).norm(dim=-1).max() > budget:
-                # Widen BEFORE projecting. Keep the same reference and budget
-                # for DAT itself, including after an optimizer spike.
+        if self._resident_backend is not None:
+            candidate, history, snapshot = self._resident_backend.substep(
+                self, x, inertia, target, history, body,
+                body_stiffness, cloth_stiffness, need_snapshot=compute_energy)
+        else:
+            # Optimize small movements without changing DAT's query radius, step
+            # bound or refresh history. A ground wrapper may modify a proposal
+            # after this check, so keep the full list in that case.
+            budget = None
+            if self.narrow_pairs and isinstance(self.dat, self.runtime.DAT):
+                budget = min(cfg.query_radius * .025, model.config.cloth_contact_radius * .4)
+            if budget is not None and (target - x).norm(dim=-1).max() > budget:
                 budget = None
-                snapshot = self.detect(snapshot.reference)
-            projection = self.dat.project(snapshot, proposal, candidate)
-            history = self.runtime.state.History(
-                next_history.last_gradient, (projection.positions - candidate)[None],
-                next_history.log_scale.clamp(SAFE_MIN_LOG_SCALE, upper),
-            )
-            candidate = projection.positions
-            if projection.needs_refresh[0]:
+            snapshot = self.detect(x, motion_budget=budget)
+            candidate = x
+            for _ in range(8 if gravity_step and cfg.initialization != "inertial" else 1):
+                projection = self.dat.project(snapshot, target, candidate)
+                candidate = projection.positions
+                if not projection.needs_refresh[0]:
+                    break
                 budget = None
                 snapshot = self.detect(candidate)
+
+            upper = min(SAFE_MAX_LOG_SCALE, math.log(0.5 * cfg.dat_gamma * cfg.query_radius))
+            for _ in range(cfg.iterations):
+                gradient = self.energy.gradient(candidate, inertia, x, body,
+                                                cloth_pairs=snapshot.contacts, **stiffness)
+                if not torch.isfinite(gradient).all():
+                    raise FloatingPointError("Nonfinite CPU energy gradient")
+                update, next_history = self.optimizer(
+                    gradient=gradient[None], history=history, pinned=model.pinned,
+                )
+                proposal = candidate + update[0]
+                proposal[self.pin_ids] = inertia[self.pin_ids]
+                if not torch.isfinite(proposal).all() or not torch.isfinite(next_history.log_scale).all():
+                    raise FloatingPointError("Nonfinite CPU optimizer update")
+                if budget is not None and (proposal - snapshot.reference).norm(dim=-1).max() > budget:
+                    # Widen BEFORE projecting. Keep the same reference and budget
+                    # for DAT itself, including after an optimizer spike.
+                    budget = None
+                    snapshot = self.detect(snapshot.reference)
+                projection = self.dat.project(snapshot, proposal, candidate)
+                history = self.runtime.state.History(
+                    next_history.last_gradient, (projection.positions - candidate)[None],
+                    next_history.log_scale.clamp(SAFE_MIN_LOG_SCALE, upper),
+                )
+                candidate = projection.positions
+                if projection.needs_refresh[0]:
+                    budget = None
+                    snapshot = self.detect(candidate)
 
         _vectors(candidate, n, "projected positions")
         if model.tets is not None:

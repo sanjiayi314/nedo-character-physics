@@ -43,12 +43,13 @@ _ENUMS_ZH: dict[str, tuple[tuple[str, str, str], ...]] = {
     "execution_mode": (
         ("GPUDOCK_DIRECT", "Colab 云端直连 (GPUDock)", "一键通过本机 GPUDock 自动申请 Colab 显卡求解并自动释放"),
         ("FOLDER_SYNC", "同步目录 (Drive / 本地)", "将作业导出到 Google Drive 或本地同步目录，由远端手动监听求解"),
-        ("LOCAL_SOLVE", "本地 NVIDIA CUDA 直算", "需要本机 NVIDIA CUDA 显卡与 NeDO 权重；无 N 卡请改用 Colab 云端直连"),
+        ("LOCAL_SOLVE", "本地解算", "默认使用 NVIDIA CUDA；AMD OpenCL 预览需要单独启用并验证"),
     ),
     "local_device": (
         ("AUTO", "自动检测 (需 NVIDIA CUDA)", "检测本机 NVIDIA CUDA 显卡与 NeDO 权重；不可用时拦截并提示改用 Colab"),
         ("CUDA", "强制 NVIDIA CUDA 显卡", "强制使用本机 NVIDIA CUDA 显卡求解"),
         ("CPU", "仅离线测试 (无真物理 — 需 Colab)", "CPU 无法运行真实 NeDO 物理，仅用于开发者离线管线测试"),
+        ("AMD_OPENCL", "AMD RX 6650 XT OpenCL 预览 (Windows)", "实验功能：须在偏好设置中明确启用，配置本地运行环境并通过实际硬件检测。不会自动回退"),
     ),
     "recess_mode": (
         ("MONOTONIC_REMESH", "无折叠单调重网格 (推荐)", "单调平整软体基底并二次重网格，彻底杜绝胸下/臀下折面穿模"),
@@ -121,12 +122,13 @@ _ENUMS_EN: dict[str, tuple[tuple[str, str, str], ...]] = {
     "execution_mode": (
         ("GPUDOCK_DIRECT", "Colab Direct (GPUDock)", "One-click Colab GPU solve via local gpudock-core with auto GPU release"),
         ("FOLDER_SYNC", "Sync Folder (Drive / Local)", "Export inbox/outbox bundles to a shared Google Drive or local folder"),
-        ("LOCAL_SOLVE", "Local NVIDIA CUDA Direct", "Requires local NVIDIA CUDA GPU + NeDO Warp & .pt weights; use Colab Direct otherwise"),
+        ("LOCAL_SOLVE", "Local Solve", "Defaults to NVIDIA CUDA; AMD OpenCL Preview requires separate opt-in and verification"),
     ),
     "local_device": (
         ("AUTO", "Auto (Requires NVIDIA CUDA)", "Require local NVIDIA CUDA GPU + NeDO weights; fails fast with Colab hint otherwise"),
         ("CUDA", "Force NVIDIA CUDA GPU", "Require local NVIDIA CUDA GPU acceleration"),
         ("CPU", "Offline Test Only (No Physics)", "CPU cannot run real NeDO physics; use Colab Direct instead"),
+        ("AMD_OPENCL", "AMD RX 6650 XT OpenCL Preview (Windows)", "Experimental: opt in, select a reviewed local runtime, and pass the live hardware check. No fallback"),
     ),
     "recess_mode": (
         ("MONOTONIC_REMESH", "Fold-Free Monotonic (Rec.)", "Monotonically flatten recess pocket + 2nd voxel remesh (0 overhang creases)"),
@@ -287,6 +289,9 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "btn_check_gd": ("检测连接", "Check GPUDock"),
     "btn_release_gd": ("紧急释放显卡", "Release GPU"),
     "btn_check_local": ("检测本地环境", "Check Local Env"),
+    "btn_check_amd": ("检测 AMD OpenCL 预览硬件", "Check AMD OpenCL Preview"),
+    "amd_opencl_autobind": ("AMD OpenCL 验证后自动回绑；不手动导入。", "AMD OpenCL results bind automatically after verification."),
+    "amd_opencl_hint": ("仅验证 Windows x64 的 RX 6650 XT；不会回退", "Windows x64 RX 6650 XT only; no fallback"),
     "local_device_lbl": ("计算设备", "Local Device"),
     "gpu_order_lbl": ("显卡队列", "GPU Order"),
     "sync_dir": ("同步目录", "Sync Folder"),
@@ -327,6 +332,7 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "sec_4_title": ("4. 开始解算与回放", "4. Solve & Playback"),
     "btn_solve_colab": ("一键云端解算 (Colab)", "Solve on Colab (GPUDock)"),
     "btn_solve_local": ("开始本地 CUDA 显卡解算", "Solve Locally (NVIDIA CUDA)"),
+    "btn_solve_amd": ("开始 AMD OpenCL 预览解算", "Solve (AMD OpenCL Preview)"),
     "local_cuda_req_hint": ("真实物理需 NVIDIA CUDA 显卡，无 N 卡请切 Colab 直连", "Real NeDO physics requires NVIDIA CUDA — use Colab Direct"),
     "btn_solve_sync": ("导出并等待解算", "Solve with NeDO"),
     "btn_cancel": ("取消", "Cancel"),
@@ -342,9 +348,14 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "progress_lbl": ("进度", "Progress"),
 
     # Preferences
-    "pref_local_box": ("本地 NVIDIA CUDA 解算设置（无 N 卡请用 Colab）", "Local NVIDIA CUDA Solve (Use Colab if No CUDA)"),
+    "pref_local_box": ("本地解算设备与 NVIDIA CUDA 设置", "Local Device & NVIDIA CUDA Settings"),
     "pref_local_py": ("本地 Python 路径", "Local Python"),
     "pref_local_device": ("计算设备", "Compute Device"),
+    "pref_amd_box": ("实验性 AMD OpenCL 预览（默认关闭）", "Experimental AMD OpenCL Preview (Off by Default)"),
+    "pref_amd_enable": ("启用 AMD OpenCL 预览", "Enable AMD OpenCL Preview"),
+    "pref_amd_python": ("AMD OpenCL 预览 Python", "AMD OpenCL Preview Python"),
+    "pref_amd_config": ("AMD OpenCL 预览运行配置 JSON", "AMD OpenCL Preview Runtime JSON"),
+    "pref_amd_trusted": ("只使用已审查的本地运行环境。不会自动安装。", "Use only a reviewed local runtime. Nothing is installed automatically."),
     "pref_gd_box": ("GPUDock 云端直连设置（通常留空自动识别）", "GPUDock Direct Colab (Auto-Detected if Blank)"),
     "pref_sync_box": ("同步目录模式设置（可选）", "Folder Sync Mode (Optional)"),
     "pref_gd_py": ("GPUDock Python 路径", "GPUDock Python"),

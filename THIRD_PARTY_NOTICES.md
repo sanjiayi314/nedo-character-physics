@@ -8,7 +8,7 @@ This document summarizes the third-party projects, runtime dependencies, and ext
 
 | Component | Upstream / Reference | License | Relationship & License Boundary |
 | --- | --- | --- | --- |
-| **NeDO (Neural Dynamic Objects)** | [`zhojyu/nedo`](https://github.com/zhojyu/nedo) | Apache-2.0 | Academic foundation and upstream neural physics solver (`LearnedOptimizer`, `TetModelBuilder`, Neo-Hookean tetrahedral & cloth elastic formulation). Upstream code and pretrained weights (`checkpoints/2026-12-05.pt`) are **not** redistributed here; users fetch them directly from the official upstream repository at runtime. |
+| **NeDO (Neural Dynamic Objects)** | [`zhojyu/nedo`](https://github.com/zhojyu/nedo) | Apache-2.0 | Academic foundation and upstream neural physics solver (`LearnedOptimizer`, `TetModelBuilder`, Neo-Hookean tetrahedral & cloth elastic formulation). The complete upstream package and pretrained weights (`checkpoints/2026-12-05.pt`) are **not** redistributed here; users fetch them directly from the official upstream repository. The opt-in OpenCL source ports of specific routines are identified below. |
 | **Blender & Blender Extensions Platform** | [`blender.org`](https://www.blender.org/) | GPL-3.0-or-later (host) / Apache-2.0 (extension source) | Blender is the external host application (`GPL-3.0-or-later`). The `blender_nedo/` extension consists of standalone Python scripts licensed under `SPDX:Apache-2.0` interacting with Blender's public Python API (`bpy`, `bmesh`, `mathutils`) and Blender Extensions specification. Note that Blender's GPL terms govern combined distributions where applicable. |
 | **PyTorch** | [`pytorch.org`](https://pytorch.org/) | BSD-3-Clause | Optional tensor and CUDA runtime used by `nedo_hybrid` and upstream NeDO (`[solver]` extra or isolated Colab environment). Installed separately by the user. |
 | **NVIDIA Warp (`warp-lang`)** | [`github.com/NVIDIA/warp`](https://github.com/NVIDIA/warp) | Apache-2.0 | GPU simulation framework required by upstream `zhojyu/nedo` in CUDA worker environments. `nedo-character-physics` ships zero custom Warp kernels and does not bundle `warp-lang`. |
@@ -24,6 +24,39 @@ This document summarizes the third-party projects, runtime dependencies, and ext
 | **Vite** | [`vite.dev`](https://vite.dev/) | MIT | Optional frontend build tool and dev server for `demo_interactive/`. |
 | **input-switch-polyfill** | [`npmjs.com/package/input-switch-polyfill`](https://www.npmjs.com/package/input-switch-polyfill) | MIT | Optional UI switch control polyfill for `demo_interactive/`. |
 | **Blender Studio Human Base Meshes (`v1.4.1`)** | [`download.blender.org/demo/asset-bundles/human-base-meshes/`](https://download.blender.org/demo/asset-bundles/human-base-meshes/human-base-meshes-bundle-v1.4.1.zip) | CC0 1.0 Public Domain | Official Blender Studio CC0 realistic female base mesh (`GEO-body_female_realistic`) used optionally at local runtime by both the full-body showcase (`scripts/build_cc0_showcase.py`) and the cropped static matte-alabaster plaster torso demos (`scripts/build_torso_interaction_demo.py`, `scripts/render_torso_demos.py`) to render the public showcase visuals and local WebGL previews. The `.blend` bundle is **not** committed to this repository; users fetch it directly from `download.blender.org` via `--download`. |
+
+## Experimental native AMD OpenCL backend
+
+The release archive includes OpenCL C kernel source plus local orchestration only. No local assets, cache files, prebaked numeric tables, proprietary AMD OpenCL/driver components, NVIDIA CUDA SDK (including NVRTC), Warp DLLs, ZLUDA, or external Python wheel are bundled. The native preview calls the system-installed AMD OpenCL driver, and uses separately sourced CPU-only Warp/NeDO for mesh preparation and diagnostics. Those external packages retain their own terms and notices.
+
+- The ported NeDO geometry routines use public [NeDO](https://github.com/zhojyu/nedo/tree/50b39c715a5ccbe2599a58eaea6a425e58de780c) and [Newton](https://github.com/newton-physics/newton) Apache-2.0 methods, with original attribution retained in individual kernels.
+- The strict AVX2 GELU port uses the public [oneDNN 3.3.2 eltwise injector](https://github.com/oneapi-src/oneDNN/blob/v3.3.2/src/cpu/x64/injectors/jit_uni_eltwise_injector.cpp), Copyright 2019–2023 Intel Corporation, Apache-2.0. Optional external Intel/PyTorch CPU binaries and locally regenerated lookup catalogs are not distributed in the archive.
+- The qualified FP32 hinge-angle arithmetic is a source port of AMD's public [win-libm atan2f](https://github.com/amd/win-libm/blob/master/atan2f.c). Its MIT notice, also supplied with the source-only builder, follows.
+
+MIT License
+
+Copyright (c) 2002-2019 Advanced Micro Devices, Inc.
+
+Public mathematical reference:
+https://github.com/amd/win-libm/blob/master/atan2f.c
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ## Zero Third-Party Copyrighted Character Assets Policy
 

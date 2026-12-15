@@ -27,11 +27,15 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BUILD_SCRIPT = REPO_ROOT / "scripts" / "build_release.py"
 LOCAL_RUNNER = REPO_ROOT / "worker" / "local_runner.py"
+RELEASE_VERSION = tomllib.loads((REPO_ROOT / "blender_nedo" / "blender_manifest.toml").read_text(encoding="utf-8"))["version"]
+RELEASE_ZIP = f"blender_nedo-{RELEASE_VERSION}.zip"
 
 
 def _run_py(args: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     run_env = os.environ.copy() if env is None else env.copy()
     run_env["PYTHONIOENCODING"] = "utf-8"
+    if args and args[0] == str(BUILD_SCRIPT):
+        run_env.pop("BLENDER_BIN", None)
     return subprocess.run(
         [sys.executable, *args],
         cwd=str(cwd or REPO_ROOT),
@@ -60,7 +64,7 @@ def test_manifest_and_pyproject_v030_consistency() -> None:
 
     assert manifest["id"] == "blender_nedo"
     assert manifest["name"] == "NeDO Character Physics"
-    assert manifest["version"] == "0.6.0"
+    assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", manifest["version"])
     assert manifest["blender_version_min"] == "4.2.0"
     assert manifest["type"] == "add-on"
     assert manifest["license"] == ["SPDX:Apache-2.0"]
@@ -69,7 +73,7 @@ def test_manifest_and_pyproject_v030_consistency() -> None:
 
     project = pyproject["project"]
     assert project["name"] == "nedo-character-physics"
-    assert project["version"] == manifest["version"] == "0.6.0"
+    assert project["version"] == manifest["version"]
     assert project["license"]["text"] == "Apache-2.0"
 
     # Required open-source release documents & showcase media
@@ -205,7 +209,8 @@ def test_addon_ui_operator_property_i18n_contracts() -> None:
     for key in enums_zh:
         assert [x[0] for x in enums_zh[key]] == [x[0] for x in enums_en[key]], f"Enum mismatch: {key}"
     assert "LOCAL_SOLVE" in [x[0] for x in enums_en["execution_mode"]]
-    assert [x[0] for x in enums_en["local_device"]] == ["AUTO", "CUDA", "CPU"]
+    # Append-only: historical Blender enum indexes stay stable.
+    assert [x[0] for x in enums_en["local_device"]] == ["AUTO", "CUDA", "CPU", "AMD_OPENCL"]
     assert "CUSTOM" in [x[0] for x in enums_en["auto_cage_preset"]]
     region_ids = [x[0] for x in enums_en["auto_cage_region"]]
     for expected_reg in ("BUST_AUTO", "AUTO_ALL", "GLUTES_AUTO", "ABDOMEN_AUTO", "THIGHS_AUTO", "ARMS_AUTO", "FROM_SELECTION", "CUSTOM"):
@@ -227,7 +232,7 @@ def test_build_release_pure_python_zip(tmp_path: Path) -> None:
     proc = _run_py([str(BUILD_SCRIPT), "--output-dir", str(tmp_path)])
     assert proc.returncode == 0, f"build_release failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
-    zip_path = tmp_path / "blender_nedo-0.6.0.zip"
+    zip_path = tmp_path / RELEASE_ZIP
     assert zip_path.is_file()
     assert zip_path.stat().st_size > 20_000
 
@@ -249,6 +254,8 @@ def test_build_release_pure_python_zip(tmp_path: Path) -> None:
             "_bundled_runtime/nedo_hybrid/soft_gravity.py",
             "_bundled_runtime/worker/local_runner.py",
             "_bundled_runtime/worker/gpudock_bridge.py",
+            "_bundled_runtime/worker/opencl_runner.py",
+            "_bundled_runtime/amd_opencl/runtime/source_manifest.json",
             "_bundled_runtime/worker/folder_watcher.py",
             "_bundled_runtime/pyproject.toml",
         ]
@@ -265,7 +272,7 @@ def test_build_release_pure_python_zip(tmp_path: Path) -> None:
 
         manifest_data = tomllib.loads(zf.read("blender_manifest.toml").decode("utf-8"))
         assert manifest_data["id"] == "blender_nedo"
-        assert manifest_data["version"] == "0.6.0"
+        assert manifest_data["version"] == RELEASE_VERSION
         assert manifest_data["blender_version_min"] == "4.2.0"
 
 
@@ -409,7 +416,7 @@ def test_bundled_runtime_local_runner_standalone_from_extracted_zip(tmp_path: Pa
     assert proc_build.returncode == 0, proc_build.stderr
 
     extract_dir = tmp_path / "installed_addon"
-    with zipfile.ZipFile(dist_dir / "blender_nedo-0.6.0.zip", "r") as zf:
+    with zipfile.ZipFile(dist_dir / RELEASE_ZIP, "r") as zf:
         zf.extractall(extract_dir)
 
     bundled_runner = extract_dir / "_bundled_runtime" / "worker" / "local_runner.py"
@@ -463,7 +470,7 @@ def test_repo_hygiene_no_personal_paths() -> None:
         "D:" + "\\Blender",
         "d:" + "/Blender",
     ]
-    scan_dirs = ("blender_nedo", "worker", "nedo_hybrid", "scripts")
+    scan_dirs = ("blender_nedo", "worker", "nedo_hybrid", "amd_opencl", "scripts")
     scan_files = (
         "README.md",
         "README_CN.md",
@@ -473,7 +480,7 @@ def test_repo_hygiene_no_personal_paths() -> None:
         ".github/workflows/ci.yml",
         "notebooks/nedo_colab_worker.ipynb",
     )
-    text_suffixes = {".py", ".toml", ".txt", ".md", ".yml", ".yaml", ".json", ".ipynb"}
+    text_suffixes = {".py", ".cl", ".toml", ".txt", ".md", ".yml", ".yaml", ".json", ".ipynb"}
 
     candidates: list[Path] = []
     for rel_dir in scan_dirs:

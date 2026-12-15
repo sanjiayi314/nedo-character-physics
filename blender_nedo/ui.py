@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import bpy
 
+from .amd_opencl_client import DEVICE as AMD_OPENCL_DEVICE, opencl_status, selected_local_device
 from .i18n import get_enum_items, localize_runtime_text, tr
 from .properties import get_addon_preferences
 
@@ -461,6 +462,7 @@ class NEDO_PT_main(bpy.types.Panel):
         row_fr.operator("nedo.sync_scene_frames", text="", icon="TIME")
 
         box3.prop(settings, "execution_mode", text=tr(context, "exec_mode"))
+        amd_check = None
         if settings.execution_mode == "GPUDOCK_DIRECT":
             row_gd = box3.row(align=True)
             row_gd.operator(
@@ -476,23 +478,29 @@ class NEDO_PT_main(bpy.types.Panel):
             if settings.gpudock_status_text:
                 box3.label(text=settings.gpudock_status_text, icon="INFO")
         elif settings.execution_mode == "LOCAL_SOLVE":
+            local_dev = selected_local_device(prefs)
             row_loc = box3.row(align=True)
+            is_amd_opencl = local_dev == AMD_OPENCL_DEVICE
+            if is_amd_opencl:
+                amd_check = opencl_status(prefs)
+                row_loc.enabled = not settings.is_running and amd_check.state not in {"disabled", "checking"}
             row_loc.operator(
                 "nedo.check_local_env",
-                text=tr(context, "btn_check_local"),
+                text=tr(context, "btn_check_amd") if is_amd_opencl else tr(context, "btn_check_local"),
                 icon="CHECKMARK",
-            )
-            local_dev = (
-                str(getattr(prefs, "local_device", "AUTO") or "AUTO")
-                if prefs is not None
-                else "AUTO"
             )
             dev_lbl = _preset_display_label("local_device", local_dev, context)
             box3.label(
                 text=f"{tr(context, 'local_device_lbl')}: {dev_lbl} [{local_dev}]",
                 icon="PREFERENCES",
             )
-            if settings.local_status_text:
+            if amd_check is not None:
+                icon = "CHECKMARK" if amd_check.ready else (
+                    "ERROR" if amd_check.state in {"disabled", "unavailable"} else "INFO"
+                )
+                box3.label(text=amd_check.message, icon=icon)
+                box3.label(text=tr(context, "amd_opencl_hint"), icon="INFO")
+            elif settings.local_status_text:
                 is_ready = settings.local_status_text.startswith("CUDA NeDO Ready")
                 box3.label(
                     text=settings.local_status_text,
@@ -617,7 +625,9 @@ class NEDO_PT_main(bpy.types.Panel):
             solve_text = tr(context, "btn_solve_colab")
             solve_icon = "EXPORT"
         elif settings.execution_mode == "LOCAL_SOLVE":
-            solve_text = tr(context, "btn_solve_local")
+            if amd_check is not None:
+                sub_solve.enabled = not settings.is_running and amd_check.ready
+            solve_text = tr(context, "btn_solve_amd") if amd_check is not None else tr(context, "btn_solve_local")
             solve_icon = "PLAY"
         else:
             solve_text = tr(context, "btn_solve_sync")
@@ -629,7 +639,10 @@ class NEDO_PT_main(bpy.types.Panel):
         box4.prop(settings, "deep_preflight", text=tr(context, "deep_preflight"))
         row_util = box4.row(align=True)
         row_util.operator("nedo.preflight_check", text=tr(context, "btn_preflight"), icon="CHECKMARK")
-        row_util.operator("nedo.import_result", text=tr(context, "btn_import"), icon="IMPORT")
+        if amd_check is None:
+            row_util.operator("nedo.import_result", text=tr(context, "btn_import"), icon="IMPORT")
+        else:
+            box4.label(text=tr(context, "amd_opencl_autobind"), icon="INFO")
         row_util.operator("nedo.clear_caches", text=tr(context, "btn_clear_cache"), icon="TRASH")
 
         row_exp = box4.row(align=True)

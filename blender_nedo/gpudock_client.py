@@ -19,6 +19,7 @@ import tempfile
 
 import bpy
 
+from .amd_opencl_client import DEVICE as AMD_OPENCL_DEVICE, opencl_status, selected_local_device
 from .properties import get_addon_preferences
 
 
@@ -188,16 +189,21 @@ def resolve_local_python(context: bpy.types.Context | None = None) -> str:
     return ""
 
 
-def resolve_local_work_dir(context: bpy.types.Context, settings) -> str:
+def resolve_local_work_dir(context: bpy.types.Context, settings, *, require_local: bool = False) -> str:
     """Resolve an isolated local work root (`inbox/` + `outbox/`) for `LOCAL_SOLVE` mode."""
     raw_cache = (getattr(settings, "cache_dir", "") or "").strip()
     if raw_cache:
         if raw_cache.startswith("//") and not bpy.data.filepath:
             base = Path(tempfile.gettempdir()) / "nedo_local_work"
         else:
-            base = Path(bpy.path.abspath(raw_cache)).resolve() / "_local_work"
+            root = Path(bpy.path.abspath(raw_cache))
+            if require_local and (not root.is_absolute() or str(root).startswith(("\\\\", "//"))):
+                raise ValueError("Choose a local AMD OpenCL Preview cache folder before submitting.")
+            base = root.resolve() / "_local_work"
     else:
         base = Path(tempfile.gettempdir()) / "nedo_local_work"
+    if require_local and str(base.resolve()).startswith(("\\\\", "//")):
+        raise ValueError("AMD OpenCL Preview work folders cannot be on a network path.")
     base.mkdir(parents=True, exist_ok=True)
     return str(base)
 
@@ -277,14 +283,18 @@ def probe_local_env(
     timeout: float = 15.0,
 ) -> tuple[bool, str, dict[str, object]]:
     """Fast subprocess diagnostic of local Python (`torch`, CUDA, GPU, `numpy`, `scipy`, mesher)."""
+    prefs = get_addon_preferences(context)
+    device_pref = selected_local_device(prefs)
+    if device_pref == AMD_OPENCL_DEVICE:
+        result = opencl_status(prefs)
+        return result.ready, result.message, {
+            "ok": result.ready, "requested_device": device_pref,
+            "solver_mode": "amd_opencl", "preview_state": result.state,
+            "full_gpu_nedo": False,  # Do not identify an AMD probe as the NVIDIA CUDA path.
+        }
+
     py_exe = resolve_local_python(context)
     repo_dir = resolve_nedo_repo_dir(context)
-    prefs = get_addon_preferences(context)
-    device_pref = (
-        str(getattr(prefs, "local_device", "AUTO") or "AUTO").strip().upper()
-        if prefs is not None
-        else "AUTO"
-    )
 
     if not py_exe:
         msg = "Local Python not found. Set 'Local Python' in NeDO Add-on Preferences."
@@ -408,6 +418,12 @@ def spawn_local_solve_subprocess(
     mock_solve: bool = False,
 ) -> tuple[subprocess.Popen, Path]:
     """Launch `worker/local_runner.py` in a non-blocking background subprocess."""
+    prefs = get_addon_preferences(context)
+    raw_dev = device if device is not None else selected_local_device(prefs)
+    device_arg = str(raw_dev or "auto").strip().lower()
+    if device_arg == AMD_OPENCL_DEVICE.lower():
+        raise RuntimeError("AMD OpenCL Preview must use the verified external worker, not the legacy local solver.")
+
     repo_dir = resolve_nedo_repo_dir(context)
     if not repo_dir:
         raise RuntimeError(
@@ -432,13 +448,6 @@ def spawn_local_solve_subprocess(
                 "Add-ons -> NeDO Character Physics."
             )
 
-    prefs = get_addon_preferences(context)
-    raw_dev = (
-        device
-        if device is not None
-        else (getattr(prefs, "local_device", "AUTO") if prefs is not None else "AUTO")
-    )
-    device_arg = str(raw_dev or "auto").strip().lower()
     if device_arg not in ("auto", "cuda", "cpu"):
         device_arg = "auto"
 

@@ -4,6 +4,16 @@ All notable changes to `nedo-character-physics` (Blender extension `blender_nedo
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-16
+
+### Added
+- Added an experimental, opt-in Windows AMD OpenCL backend for the RX 6650 XT. The selected device shares its iteration buffers across cloth and soft-body forces, contact detection, the learned optimizer, distance-aware step truncation, and position updates. Mesh preparation, body proxy queries at substep boundaries, validation, and PC2 export remain on the CPU.
+- Added explicit hardware/setup verification and a per-job GPU execution receipt. Blender only imports caches after the worker exits successfully, the outbox checks pass, and the receipt identifies the actual device and the selected build. No silent CPU/CUDA fallback.
+- See the [OpenCL setup and limitations](docs/amd_opencl_setup.md). The preview is scoped to the tested Windows AMD Radeon RX 6650 XT configuration. Other cards, drivers, and OS builds are not qualified. It does not require NVIDIA's CUDA SDK, ZLUDA, or ROCm.
+
+### Unchanged
+- AUTO, NVIDIA CUDA, CPU tools, and Colab/GPUDock keep their existing behavior. The preview is off by default and does not change existing scenes or install GPU drivers.
+
 ## [0.6.0] - 2026-12-15
 
 ### Added
