@@ -1,0 +1,378 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise the ordinary manual Blender operator using mocked bpy and no solver."""
+from __future__ import annotations
+
+import hashlib
+import importlib
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+from types import SimpleNamespace as NS
+from unittest import mock
+
+import numpy as np
+import pytest
+
+from test_blender_amd_opencl_client import modules  # only the mocked bpy import fixture
+
+
+class Values(list):
+    def foreach_get(self, key, values):
+        seq = []
+        for x in self:
+            datum = getattr(x, key)
+            seq.extend(datum if isinstance(datum, tuple) else (datum,))
+        for i, x in enumerate(seq):
+            values[i] = x
+
+
+class Modifiers(list):
+    def get(self, name):
+        return next((m for m in self if m.name == name), None)
+
+    def new(self, name, kind):
+        m = NS(name=name, type=kind, invert_vertex_group=False)
+        self.append(m)
+        return m
+
+
+class Scene(dict):
+    def as_pointer(self):
+        return id(self)
+
+
+def obj(name, *, masked=False):
+    verts = Values([NS(index=i,co=(float(i&1),float((i>>1)&1),float((i>>2)&1)),
+                       groups=[NS(group=i//4,weight=1.)] if masked else []) for i in range(8)])
+    faces = ((0,1,2),(2,1,3))
+    mesh = NS(name=name+"-mesh",vertices=verts,
+              edges=Values([NS(vertices=x) for x in ((0,1),(1,2),(0,2),(1,3),(2,3))]),
+              polygons=Values([NS(loop_start=k*3,loop_total=3) for k in range(2)]),
+              loops=Values([NS(vertex_index=i) for f in faces for i in f]))
+    return NS(name=name,type="MESH",data=mesh,vertex_groups={"L":NS(index=0),"R":NS(index=1)} if masked else {},
+              mode="OBJECT",as_pointer=lambda:id(mesh),
+              modifiers=Modifiers([NS(name="rig",type="ARMATURE",show_viewport=True,show_render=True)]))
+
+
+def jwrite(path, obj):
+    path.write_text(json.dumps(obj,sort_keys=True),encoding="utf8")
+
+
+def md(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f,"sha256").hexdigest()
+
+
+def manifest(directory, jid, names):
+    m = {"job_id":jid,"version":1,
+         "files":[{"name":f,"size":(directory/f).stat().st_size,"sha256":md(directory/f)} for f in names]}
+    jwrite(directory/"manifest.json",m)
+    return m
+
+
+@pytest.fixture
+def completed(modules, monkeypatch, tmp_path):
+    client, ops, _, _ = modules
+    rebind = ops.amd_rebind
+    importer = importlib.import_module(ops.__package__ + ".importer")
+    profile = tmp_path/"private-profile"
+    profile.mkdir()
+    monkeypatch.setattr(rebind,"_store",lambda create: profile)
+    monkeypatch.setattr(rebind,"_dpapi",lambda value, protect: b"mock-user-profile:"+value if protect else value.removeprefix(b"mock-user-profile:"))
+    monkeypatch.setattr(importer,"bpy",NS(data=NS(filepath=""),path=NS(abspath=lambda raw:raw)))
+    monkeypatch.setattr(importer,"_move_modifier_to_index",lambda _ctx,o,name,i:o.modifiers.insert(i,o.modifiers.pop(o.modifiers.index(o.modifiers.get(name)))))
+
+    jid = "a"*32
+    src, out = [tmp_path/"work"/x/jid for x in ("inbox","outbox")]
+    cache = tmp_path/"cache"
+    for dir in (src,out,cache):dir.mkdir(parents=True)
+    c, t, a, b = obj("panel"),obj("body-target",masked=True),obj("left"),obj("right")
+    s = NS(execution_mode="LOCAL_SOLVE",active_job_id=jid,is_running=True,progress=.25,
+           status_text="Starting", last_report_json="", frame_start=3,frame_end=6, cache_dir=str(cache),soft_cache_influence=.375,
+           cloth_items=[NS(obj=c,pin_vgroup="")],
+           soft_items=[NS(cage_obj=a,target_body_obj=t,pin_vgroup="",target_vgroup="L"),
+                       NS(cage_obj=b,target_body_obj=t,pin_vgroup="",target_vgroup="R")])
+    scene = Scene()
+    scene.name, scene.objects, scene.nedo_settings = "Neutral", {x.name:x for x in (c,t,a,b)},s
+    scene.render,scene.frame_start,scene.frame_end = NS(fps=30,fps_base=1.),3,6
+    context = NS(scene=scene,view_layer=mock.Mock())
+    monkeypatch.setattr(ops.bpy,"context",context)
+    monkeypatch.setattr(ops.bpy.data.scenes,"get",lambda _:scene)
+    prefs = NS(local_device="AMD_OPENCL", amd_opencl_enabled=True,
+               amd_opencl_experimental_normalization=False)
+    monkeypatch.setattr(ops,"get_addon_preferences",lambda _:prefs)
+    cfg = {"job_id":jid,"schema_version":1,"frame_start":3,"frame_end":6,"fps":30.,"num_frames":4,
+           "solver":{"normalization_mode":"per_cage"},
+           "cloths":[{"index":0,"name":"panel","pin_vgroup":"","num_vertices":8,"output_pc2":"cloth_0.pc2"}],
+           "softs":[{"index":i,"cage_name":n,"target_body_name":t.name,"pin_vgroup":"","target_vgroup":g,
+                     "num_cage_vertices":8,"num_target_vertices":8,"output_pc2":f"soft_{i}_body.pc2"}
+                    for i,(n,g) in enumerate([("left","L"),("right","R")])]}
+    np.savez_compressed(src/"job.npz",config_json=np.frombuffer(json.dumps(cfg).encode("utf8"),dtype=np.uint8))
+    manifest(src,jid,["job.npz"])
+    (src/"ready.flag").write_text(jid)
+    pending = ops._seal_amd_live_binding(context,s,src,out,
+                                        rebind.scene_targets(scene,s),ops._amd_consent_state(context,s))
+    job = client.OpenCLJob(jid,"c"*64,"d"*64,"e"*64,src)
+    receipt = {"schema":client.SCHEMA,"job_id":jid,"backend":client.BACKEND,"status":"complete","launch_nonce":job.nonce,
+               "config_sha256":job.config_sha256,"code_manifest_sha256":job.code_manifest_sha256,"device_name":client.DEVICE_NAME,
+               "gpu_verified":True,"fallback":False,"ready_to_solve":True,"resident_dispatched":True,"normalization_mode":"per_cage"}
+    jwrite(out/client.RECEIPT_FILENAME,receipt)
+    jwrite(out/"status.json",{"job_id":jid,"state":"done","stage":"done","progress":1.})
+    (out/"done.flag").write_text(jid)
+    jwrite(out/"run_identity.json",{"mode":"amd_opencl_native","input_sha256":md(src/"job.npz"),"solver":cfg["solver"]})
+    jwrite(out/"metrics.json",{"job_id":jid,"frame_start":3,"num_frames":4,"combined_soft_targets":{}})
+    leaves = ("cloth_0.pc2","soft_0_body.pc2","soft_1_body.pc2")
+    for i, name in enumerate(leaves):
+        (out/name).write_bytes(struct.pack("<12siiffi",b"POINTCACHE2\0",1,8,0.,1.,4)+struct.pack("<96f",*(i+j/100 for j in range(96))))
+    m = manifest(out,jid,[*leaves,client.RECEIPT_FILENAME,"run_identity.json","metrics.json"])
+
+    def ordinary_auto_attach(_context, _s, where, *, expected_manifest_sha256, expected_cache_root):
+        assert where == out and expected_manifest_sha256 == md(out/"manifest.json") and expected_cache_root == cache
+        return importer.import_job_result(_context, _s, where, expected_manifest_sha256=expected_manifest_sha256,
+                                          expected_cache_root=expected_cache_root)
+
+    monkeypatch.setattr(ops,"import_job_result",ordinary_auto_attach)
+    proc=mock.Mock();proc.poll.return_value=0
+    w=ops._WATCHER
+    w.scene_name,w.job_id,w.opencl_job,w.bridge_proc,w.outbox_job_dir,w.amd_rebind_pending = scene.name,jid,job,proc,out,pending
+    w.event_queue.put({"kind":"done","job_id":jid,"outbox_dir":str(out),"backend":client.BACKEND,"opencl_manifest":m,
+                       "opencl_manifest_sha256":md(out/"manifest.json")})
+    assert ops._poll_watcher_timer() is None
+    report=json.loads(s.last_report_json)
+    assert report["ok"] is True and report["manual_amd_rebind_ready"] is True and rebind.scene_claim(scene,jid)
+    for k in ("spawn_opencl_subprocess","begin_opencl_probe","import_job_result"):
+        monkeypatch.setattr(ops,k,mock.Mock(side_effect=AssertionError("manual rebind may not launch, probe or use arbitrary import")))
+    return NS(client=client,ops=ops,rebind=rebind,sc=scene,s=s,context=context,job=job,src=src,out=out,cache=cache/jid,
+              profile=profile,c=c,t=t,receipt=receipt,prefs=prefs,importer=importer)
+
+
+def invoke(d, *, explicit=""):
+    op=d.ops.NEDO_OT_import_result()
+    op.job_dir=explicit
+    op.report=mock.Mock()
+    return op.execute(d.context), json.loads(d.s.last_report_json)
+
+
+def test_actual_import_entry_restores_only_removed_slot_in_original_order(completed):
+    d=completed
+    names=lambda o:[m.name for m in o.modifiers]
+    original=names(d.t)
+    retained=d.t.modifiers.get("NeDO_SoftBody_1_Cache")
+    removed=d.t.modifiers.get("NeDO_SoftBody_Cache")
+    d.t.modifiers.remove(removed)
+    d.s.cache_dir=r"X:\does-not-control-a-signed-job"
+    d.s.soft_cache_influence=.875
+    d.prefs.local_device="AUTO"
+    d.prefs.amd_opencl_enabled=False
+    d.s.normalization_mode="UNIFIED" # current preference cannot change this already signed output
+    result, report=invoke(d)
+    assert result=={"FINISHED"} and report["manual_amd_rebind"] is True and report["job_id"]==d.job.job_id
+    assert report["worker_started"] is False and report["newly_bound_caches"]==1 and report["verified_cache_count"]==3
+    assert report["normalization_mode"]=="per_cage"
+    assert names(d.t)==original and retained is d.t.modifiers.get(retained.name)
+    restored = d.t.modifiers.get(removed.name)
+    assert Path(restored.filepath)==d.cache/"soft_0_body.pc2"
+    assert restored.factor==retained.factor==.375
+    assert restored.show_viewport and restored.show_render and not restored.invert_vertex_group
+    assert invoke(d)[1]["newly_bound_caches"]==0
+
+
+@pytest.mark.parametrize("kind", ["missing_ticket","forged_ticket","explicit","deleted_cache","changed_cache","changed_input",
+                                  "changed_manifest","changed_nonce","changed_done","cancel","changed_scene","same_count_topology",
+                                  "same_count_rest_order","changed_weight","changed_clock","cache_collision","changed_cache_time",
+                                  "changed_cache_factor","changed_cache_visibility","changed_cache_invert"])
+def test_manual_entry_refuses_untrusted_or_mutated_inputs(completed, monkeypatch, kind):
+    d=completed
+    locator=d.rebind.scene_claim(d.sc,d.job.job_id)
+    explicit=""
+    if kind=="missing_ticket":
+        del d.sc[d.rebind.SCENE_KEY]
+        monkeypatch.setattr(d.ops,"get_addon_preferences",lambda _:NS(local_device="AMD_OPENCL"))
+    elif kind=="forged_ticket":
+        bad=d.profile/(locator+".json")
+        envelope=json.loads(bad.read_text())
+        envelope["payload"]["work"]=r"D:\arbitrary-source"
+        jwrite(bad,envelope)
+        monkeypatch.setattr(d.rebind,"_result",mock.Mock(side_effect=AssertionError("inadmissible path read")))
+    elif kind=="explicit":
+        explicit=r"D:\arbitrary-outbox"
+        monkeypatch.setattr(d.ops.bpy.path,"abspath",mock.Mock(side_effect=AssertionError("cannot even resolve an explicit AMD folder")))
+    elif kind=="deleted_cache":
+        (d.cache/"cloth_0.pc2").unlink()
+    elif kind=="changed_cache":
+        f=d.cache/"cloth_0.pc2";f.write_bytes(f.read_bytes()[:-1]+b"x")
+    elif kind=="changed_input":
+        f=d.src/"job.npz";f.write_bytes(f.read_bytes()+b"x")
+    elif kind=="changed_manifest":
+        f=d.out/"manifest.json";f.write_bytes(f.read_bytes()+b" ")
+    elif kind=="changed_nonce":
+        jwrite(d.out/d.client.RECEIPT_FILENAME,d.receipt|{"launch_nonce":"0"*64})
+    elif kind=="changed_done":
+        (d.out/"done.flag").write_text("f"*32)
+    elif kind=="cancel":
+        (d.src/"cancel.flag").touch()
+    elif kind=="changed_scene":
+        d.sc.name="Another Scene"
+    elif kind=="same_count_topology":
+        d.c.data.loops[1].vertex_index=3
+    elif kind=="same_count_rest_order":
+        v=d.c.data.vertices
+        v[0].co,v[1].co=v[1].co,v[0].co
+    elif kind=="changed_weight":
+        d.t.data.vertices[0].groups[0].weight=.9
+    elif kind=="changed_clock":
+        d.sc.render.fps=25
+    elif kind=="cache_collision":
+        d.t.modifiers.new("NeDO_Different_Cache","MESH_CACHE")
+    elif kind=="changed_cache_time":
+        d.t.modifiers.get("NeDO_SoftBody_1_Cache").frame_start=99
+    elif kind=="changed_cache_factor":
+        d.t.modifiers.get("NeDO_SoftBody_1_Cache").factor=.75
+    elif kind=="changed_cache_visibility":
+        d.t.modifiers.get("NeDO_SoftBody_1_Cache").show_viewport=False
+    elif kind=="changed_cache_invert":
+        d.t.modifiers.get("NeDO_SoftBody_1_Cache").invert_vertex_group=True
+    before=[list(d.c.modifiers),list(d.t.modifiers)]
+    code, report=invoke(d,explicit=explicit)
+    assert code=={"CANCELLED"} and report["ok"] is False and report["bound_caches"]==0
+    assert before==[list(d.c.modifiers),list(d.t.modifiers)]
+
+
+def test_current_scene_cache_path_is_never_resolved_or_opened(completed, monkeypatch):
+    d = completed
+    remote = Path(r"\\untrusted.invalid\work\cache.pc2")
+    d.t.modifiers.get("NeDO_SoftBody_1_Cache").filepath = str(remote)
+    original_resolve, original_open, original_stat = Path.resolve, Path.open, Path.stat
+
+    def forbid_this_path(fn):
+        def check(p, *args, **kwargs):
+            if p == remote:
+                pytest.fail("Editable Blender filepath must not be resolved, read, or stat'ed")
+            return fn(p, *args, **kwargs)
+        return check
+
+    monkeypatch.setattr(Path, "resolve", forbid_this_path(original_resolve))
+    monkeypatch.setattr(Path, "open", forbid_this_path(original_open))
+    monkeypatch.setattr(Path, "stat", forbid_this_path(original_stat))
+    result, report = invoke(d)
+    assert result == {"CANCELLED"} and "existing AMD cache binding was changed" in report["error"]
+
+
+@pytest.mark.parametrize("leaf", ["status.json", "done.flag", "amd_opencl_receipt.json"])
+def test_reparse_worker_sidecar_rejected_before_open_or_legacy_lookup(completed, monkeypatch, leaf):
+    d = completed
+    control = d.out / leaf
+    original_lstat, original_open = Path.lstat, Path.open
+    row = original_lstat(control)
+
+    def reparse(p, *args, **kwargs):
+        if p == control:
+            return NS(st_mode=row.st_mode, st_nlink=1, st_file_attributes=d.rebind.REPARSE)
+        return original_lstat(p, *args, **kwargs)
+
+    def checked_open(p, *args, **kwargs):
+        if p == control:
+            pytest.fail("Untrusted worker control file was opened")
+        return original_open(p, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", reparse)
+    monkeypatch.setattr(Path, "open", checked_open)
+    helper = mock.Mock(side_effect=AssertionError("Do not call the native helper with an unvalidated file"))
+    monkeypatch.setattr(d.rebind.native, "verified_opencl_terminal", helper)
+    result, report = invoke(d)
+    assert result == {"CANCELLED"} and "redirected" in report["error"]
+    helper.assert_not_called()
+
+
+@pytest.mark.parametrize("leaf,size", [("done.flag",129),("status.json",(256 << 10)+1)])
+def test_oversize_terminal_sidecar_rejected_before_native_lookup(completed, monkeypatch, leaf, size):
+    d = completed
+    (d.out/leaf).write_bytes(b"x"*size)
+    helper = mock.Mock(side_effect=AssertionError("The native helper should never read the oversized control"))
+    monkeypatch.setattr(d.rebind.native, "verified_opencl_terminal", helper)
+    result, report = invoke(d)
+    assert result == {"CANCELLED"} and "too large" in report["error"]
+    helper.assert_not_called()
+
+
+def test_linked_dir_refused_before_any_child_stat(completed, monkeypatch):
+    d = completed
+    unsafe = d.out.parent.parent
+    genuine_lstat = Path.lstat
+    row = genuine_lstat(unsafe)
+
+    def guarded(p, *args, **kwargs):
+        if p == unsafe:
+            return NS(st_mode=row.st_mode, st_file_attributes=d.rebind.REPARSE)
+        if p.is_relative_to(unsafe):
+            pytest.fail("Must reject the redirected ancestor before even probing its children")
+        return genuine_lstat(p, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", guarded)
+    result, report = invoke(d)
+    assert result == {"CANCELLED"} and "original local directory" in report["error"]
+
+
+def test_hardlinked_artifact_rejected_without_reading_payload(completed, monkeypatch):
+    d = completed
+    control = d.cache/"soft_0_body.pc2"
+    genuine_lstat = Path.lstat
+    row = genuine_lstat(control)
+
+    def hardlink(p, *args, **kwargs):
+        if p == control:
+            return NS(st_mode=row.st_mode, st_nlink=2, st_file_attributes=0)
+        return genuine_lstat(p, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", hardlink)
+    result, report = invoke(d)
+    assert result == {"CANCELLED"} and "multiply linked" in report["error"]
+
+
+def test_live_pc2_header_drift_fails_before_staging_even_with_consistent_manifest(completed):
+    d = completed
+    path = d.out/"cloth_0.pc2"
+    bytes_ = bytearray(path.read_bytes())
+    struct.pack_into("<f", bytes_, 24, 2.0)   # not the frozen sample-rate ABI
+    path.write_bytes(bytes_)
+    m = json.loads((d.out/"manifest.json").read_bytes())
+    manifest(d.out,d.job.job_id,[r["name"] for r in m["files"]])
+    s = d.rebind.capture_submission(d.rebind.scene_targets(d.sc,d.s),d.src)
+    s["cache_root"] = str(d.cache.parent)
+    with pytest.raises(ValueError, match="PC2 indices or timeline"):
+        d.rebind.validate_live_completion(d.job,d.out,s,md(d.out/"manifest.json"))
+    assert not list(d.cache.parent.glob(".staging_*"))
+
+
+def test_sealed_live_import_never_overwrites_preexisting_job_cache(completed):
+    d = completed
+    before = {p.name:md(p) for p in d.cache.iterdir()}
+    with pytest.raises(ValueError, match="fresh per-job cache directory"):
+        d.importer.import_job_result(d.context,d.s,d.out,expected_manifest_sha256=md(d.out/"manifest.json"),
+                                     expected_cache_root=d.cache.parent)
+    assert before == {p.name:md(p) for p in d.cache.iterdir()}
+    assert not list(d.cache.parent.glob(".staging_*"))
+
+
+def test_unc_cache_root_refused_before_adding_or_probing_root(completed, monkeypatch):
+    d = completed
+    d.s.cache_dir = r"\\untrusted.invalid\share\cache"
+    touched = mock.Mock(side_effect=AssertionError("Untrusted location must not be probed"))
+    monkeypatch.setattr(Path, "lstat", touched)
+    with pytest.raises(ValueError, match="original local directory"):
+        d.rebind.lock_cache_root(d.s,d.out)
+    touched.assert_not_called()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows user-scope DPAPI")
+def test_windows_dpapi_memory_roundtrip_never_reads_or_writes_profile(modules):
+    _,ops,_,_=modules
+    r=ops.amd_rebind
+    raw=os.urandom(32)
+    wrapped=r._dpapi(raw,True)
+    assert len(wrapped)>len(raw) and raw not in wrapped and r._dpapi(wrapped,False)==raw
+    with pytest.raises(ValueError):
+        r._dpapi(wrapped[:-1]+bytes([wrapped[-1]^1]),False)
+

@@ -73,6 +73,10 @@ class ForceSpec:
     epsilon:float
     edge_epsilon:float
     elastic:bool=True
+    order:tuple=()
+    amendments:object=None
+    stitch_plan:object=None
+    attachment_stiffness:float=0.0
 
     def validate(self):
         n=self.n
@@ -89,7 +93,7 @@ class ForceSpec:
         expected(self.tet_dm,(len(self.tets),3,3),F,"tet dm",True)
         expected(self.tet_vol,(len(self.tets),),F,"tet volume",True);expected(self.ratios,(len(self.stitch),),F,"ratios",True)
         if np.any(self.area<0) or np.any(self.bw<0) or np.any(self.tet_vol<=0):raise ValueError("Invalid rest measure")
-        if len(self.stitch):
+        if len(self.stitch) and self.stitch_plan is None:
             s=self.stitch
             if (not np.all(s[:,1]==s[:,2]) or not np.all(self.ratios.view(U32)==0)
                 or len(np.unique(s[:,:2]))!=2*len(s)):
@@ -106,13 +110,33 @@ class ForceSpec:
 U32=np.dtype("<u4")
 
 class NativeForce:
-    def __init__(self,arena,scalar,spec,angle,*,vc,ec,body_count,tag="force/"):
+    def __init__(self,arena,scalar,spec,angle,*,vc,ec,body_count,tag="force/",ground=None):
         self.ar=arena;self.s=spec.validate();s=self.s;self.S=scalar;self.n=s.n;self.tag=tag
         self.bc=int(body_count)
         if not 0<=self.bc<=32:raise ValueError("Body plane capacity")
         self.sticky=arena.reserve(tag+"contact_fault",4)
         self.g0=arena.reserve(tag+"grad0",12*s.n);self.g1=arena.reserve(tag+"grad1",12*s.n)
         self.mass=self.up("mass",s.mass)
+        self.ground=ground
+        self.amendments=None
+        if s.amendments is not None:
+            from force_amendments import NativeForceAmendments
+            self.amendments=NativeForceAmendments(arena,scalar,s.amendments,tag=tag+"amend/",fault=self.sticky)
+        self.stitch_stage=None
+        if s.stitch_plan is not None:
+            sys.path.insert(0,str(H.parent/"stitch_port"))
+            from resident_stitch import StitchStage
+            self.stitch_stage=StitchStage(arena,scalar,s.stitch_plan,stiffness=s.stitch_stiffness,
+                           attachment_stiffness=s.attachment_stiffness,prefix=tag+"sparse_stitch/")
+        has_stitch=bool(len(s.stitch) or self.stitch_stage)
+        order=s.order or (("stitch",) if has_stitch else ())
+        valid={"stitch","ground_friction","ground_kkt","compliant","soft_gravity"}
+        if (any(k not in valid for k in order) or order.count("stitch")!=has_stitch
+                or order.count("ground_friction")!=bool(ground)
+                or (ground is None and "ground_kkt" in order)
+                or (self.amendments is None and ({"compliant","soft_gravity"} & set(order)))):
+            raise ValueError("Unverified ordered OpenCL force-stage inventory")
+        self.order=order
         self.faces=self.up("faces",s.faces);self.edges=self.up("edges",s.edges)
         self.dm=self.up("dm",s.dm)
         self.body=[arena.reserve(tag+k,max(4,12*s.n*self.bc)) for k in ("points","displacements","normals")]
@@ -134,7 +158,7 @@ class NativeForce:
             self.tm,self.inv,self.vol=[self.up(q,getattr(s,q)) for q in ("tets","tet_dm","tet_vol")]
             self.toff,self.tids=[self.up(k,q) for k,q in zip(("toff","tids"),graph_slots(s.tets,s.n))]
             self.ts=arena.reserve(tag+"tet_slots",12*4*len(s.tets))
-        if len(s.stitch):
+        if len(s.stitch) and self.stitch_stage is None:
             arena.compile(read_source("stitch_port/ordered_stitch.cl"),("stitch_grad_disjoint",))
             self.st=self.up("st",s.stitch);self.srat=self.up("srat",s.ratios)
     def up(self,key,a):
@@ -143,8 +167,16 @@ class NativeForce:
         self.ar.write(b,raw or bytes(4));return b
     def qi(self,k):return self.S(C.c_int32,int(k))
     def qf(self,k):return self.S(C.c_float,float(k))
-    def begin(self,body,changed_metric=None):
+    def begin(self,body,changed_metric=None,*,pin_boundary=None,attachment_targets=None):
         a=self.ar;a.write(self.sticky,bytes(4))
+        if self.stitch_stage is not None:
+            self.stitch_stage.begin(attachment_targets)
+        elif attachment_targets is not None:
+            raise ValueError("Attachment targets supplied without an enabled native stitch stage")
+        if self.amendments is not None:
+            self.amendments.begin(pin_boundary)
+        elif pin_boundary is not None:
+            raise ValueError("Pin boundary supplied to an epoch without a native pin stage")
         if changed_metric is not None:
             a.write(self.dm,expected(changed_metric,(len(self.s.faces),2,2),F,"changed cloth rest",True).tobytes())
         if self.bc:
@@ -172,9 +204,23 @@ class NativeForce:
             a.dispatch("tet_terms",len(s.tets),position,self.tm,self.inv,self.vol,self.qf(s.tet_mu),self.qf(s.tet_lam),self.ts)
             a.dispatch("tet_gather",n,self.toff,self.tids,self.ts,out,tmp)
             out,tmp=tmp,out
-        if len(s.stitch):
-            a.dispatch("stitch_grad_disjoint",len(s.stitch),position,out,self.st,self.srat,self.qi(len(s.stitch)),self.qf(s.stitch_stiffness))
+        for stage in self.order:
+            if stage=="stitch":
+                if self.stitch_stage is not None:
+                    self.stitch_stage.dispatch(position,out)
+                else:
+                    a.dispatch("stitch_grad_disjoint",len(s.stitch),position,out,self.st,self.srat,self.qi(len(s.stitch)),self.qf(s.stitch_stiffness))
+            elif stage=="ground_friction":
+                self.ground.friction(position,inertia,previous,self.mass,out)
+            elif stage=="ground_kkt":
+                self.ground.kkt(position,out)
+            elif stage=="soft_gravity":
+                self.amendments.gravity(out)
+            elif stage=="compliant":
+                self.amendments.compliant(position,out)
         return out
     def check(self):
         if int.from_bytes(self.ar.read(self.sticky),"little"):
-            raise FloatingPointError("Invalid ordered contact computation")
+            raise FloatingPointError("Invalid ordered contact or force-amendment computation")
+        if self.stitch_stage is not None:
+            self.stitch_stage.end()

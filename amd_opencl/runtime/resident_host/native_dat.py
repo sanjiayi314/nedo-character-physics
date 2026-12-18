@@ -93,12 +93,15 @@ def make_dat_source():
     return tuple(q.encode() for q in (v,e,p+"\n"+BOUNDARY))
 
 class NativeDAT:
-    def __init__(self,arena,scalar,n,nf,ne,vc,ec,*,radius,gamma,tag="dat/"):
+    def __init__(self,arena,scalar,n,nf,ne,vc,ec,*,radius,gamma,tag="dat/",ground=None):
         if (not all(isinstance(t,int) and t>0 for t in (n,nf,ne,vc,ec)) or not all(map(math.isfinite,(radius,gamma)))
             or radius<=0 or not 0<gamma<1):
             raise ValueError("Unsupported DAT domain")
         self.n,self.nf,self.ne,self.vc,self.ec=n,nf,ne,vc,ec
         self.a=arena;self.S=scalar
+        if ground is not None and (ground.a is not arena or ground.n!=n):
+            raise ValueError("GroundDAT must share the DAT queue and vertex order")
+        self.ground=ground
         self.radius=float(radius);self.gamma=float(gamma)
         v,e,p=make_dat_source()
         arena.compile(v,("init_vt_projection","build_vt_face_bounds","resident_vt_clip"))
@@ -117,12 +120,31 @@ class NativeDAT:
     def begin(self):
         self.a.write(self.fault,bytes(4))
         self.a.write(self.refresh,bytes(8))
+        if self.ground is not None:self.ground.begin()
+    def prepare_initial_target(self,target):
+        g=self.ground
+        return target if g is None else g.clip(target,g.initial_target)
     def choose(self,target,current):
+        if self.ground is not None and target is not self.ground.initial_target:
+            raise ValueError("The predictor target must be clipped before DAT refresh selection")
         self.a.dispatch("choose_initial_now",self.n,target,current,self.refresh,self.choice)
         return self.choice
-    def step(self,current,proposed,after,reference,faces,edges,counts,vt_pairs,ee_pairs,broad_fault,*,track=-1):
+    def step(self,current,proposed,after,reference,faces,edges,counts,vt_pairs,ee_pairs,broad_fault,*,track=-1,
+             initial=False):
         if len({b.name for b in (current,proposed,after,reference)})!=4 or not -1<=track<self.n:
             raise ValueError("Disjoint DAT buffers required")
+        g=self.ground
+        if g is not None:
+            if initial:
+                if proposed is not g.initial_target and proposed is not self.choice:
+                    raise ValueError("The initial DAT pass requires a prepared target")
+                # A no-refresh selection already chose current. Clamping it
+                # now could move an admissible (within tolerance) resting row
+                # after the CPU path would have stopped initializing.
+            else:
+                if any(b.name==g.clipped.name for b in (current,proposed,after,reference)):
+                    raise ValueError("The GroundDAT scratch may not alias physical DAT state")
+                proposed=g.clip(proposed,g.clipped)
         L=self.a.dispatch
         L("reset_dat_refresh",1,self.refresh)
         L("init_vt_projection",self.n,current,proposed,self.d,self.vb,self.fraction)
@@ -134,6 +156,8 @@ class NativeDAT:
           counts,broad_fault,self.qi(self.ec),self.qi(self.n),self.qi(self.ne),self.qf(self.gamma))
         L("apply_dat_truncation",self.n,reference,current,self.d,self.fraction,self.qf(self.radius),
           after,self.qf(self.radius*(1.-1e-6)),self.qi(track),self.refresh,self.budget)
+        if g is not None:g.inspect_accepted(after)
         return self.refresh
     def check(self):
         if int.from_bytes(self.a.read(self.fault),"little"):raise FloatingPointError("Invalid resident DAT fraction/candidate")
+        if self.ground is not None:self.ground.check()

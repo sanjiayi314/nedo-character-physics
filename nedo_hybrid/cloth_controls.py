@@ -256,6 +256,16 @@ def _reject_unwrapped_energy_attr(wrapper_name: str, name: str) -> None:
         raise AttributeError(f"{wrapper_name} does not wrap {name!r}")
 
 
+class _GroundStitchGradient:
+    """Callable KKT tag retaining the original StitchEnergy object and method."""
+    def __init__(self, gradient, free, level):
+        self.gradient, self.free, self.level = gradient, free, level
+
+    def __call__(self, candidate, *args, **kwargs):
+        value = self.gradient(candidate, *args, **kwargs)
+        return _apply_ground_kkt(value, candidate, self.free, self.level)
+
+
 class _GroundEnergy:
     def __init__(self, base, model, free, level, mu, *, apply_kkt: bool = True):
         self.base = base
@@ -602,12 +612,7 @@ class ClothControls:
                 if self._stitch_outermost:
                     # Ground runs eagerly. Project the assembled gradient on
                     # the stitch object so it remains visible to NeDO as StitchEnergy.
-                    stitched_gradient = solver.energy.gradient
-
-                    def gradient(candidate, *args, **kwargs):
-                        return _apply_ground_kkt(stitched_gradient(candidate, *args, **kwargs), candidate, free, level)
-
-                    solver.energy.gradient = gradient
+                    solver.energy.gradient = _GroundStitchGradient(solver.energy.gradient, free, level)
                 else:
                     solver.energy = _GroundComplementarity(solver.energy, free, level)
         solver.detector = type(solver.detector)(model, solver.config)

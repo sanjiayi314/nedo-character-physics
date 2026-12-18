@@ -1787,3 +1787,15 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def test_ground_preflight_rejects_a_soft_only_job_before_export():
+    ex = _blender_module("exporter")
+    for cloth_items, expects_error in (
+        ([], True), ([SimpleNamespace(obj=None)], True),
+        ([SimpleNamespace(obj=SimpleNamespace(type="MESH"))], False),
+    ):
+        errors, warnings = [], []
+        settings = SimpleNamespace(soft_items=[], cloth_items=cloth_items, ground_enabled=True)
+        ex._check_v060_settings(settings, errors, warnings)
+        assert any("Disable Ground Contact" in x for x in errors) is expects_error

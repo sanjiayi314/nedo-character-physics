@@ -67,7 +67,7 @@ class _JobPaused(Exception):
     """A requested diagnostic cut has been checkpointed but must never be imported."""
 
 
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+def _atomic_write_json(path: Path, payload: dict[str, Any], *, strict: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
     tmp = path.parent / f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp"
@@ -83,6 +83,8 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
                 tmp.unlink()
         except OSError:
             pass
+        if strict:
+            raise
         with open(path, "w", encoding="utf-8") as handle:
             handle.write(text)
             handle.flush()
@@ -128,11 +130,15 @@ def _validate_output_pc2_name(raw_name: Any, outbox_dir: Path, seen: set[str]) -
         raise ValueError(f"Invalid output_pc2 filename: {raw_name!r}")
     if "/" in raw_name or "\\" in raw_name or ":" in raw_name or ".." in raw_name:
         raise ValueError(f"Unsafe output_pc2 filename (path traversal forbidden): {raw_name!r}")
-    if not _SAFE_PC2_BASENAME_RE.match(raw_name):
+    if not _SAFE_PC2_BASENAME_RE.fullmatch(raw_name):
         raise ValueError(
             f"Unsafe output_pc2 filename {raw_name!r}: must be a single safe basename ending in '.pc2'"
         )
-    if raw_name in seen:
+    key = raw_name.casefold()
+    dos_stem = key.split(".",1)[0]
+    if dos_stem in {"con","prn","aux","nul"} or re.fullmatch(r"(?:com|lpt)[1-9]",dos_stem):
+        raise ValueError(f"Reserved Windows output_pc2 device filename: {raw_name!r}")
+    if key in seen:
         raise ValueError(f"Duplicate output_pc2 filename in job config: {raw_name!r}")
 
     resolved_outbox = outbox_dir.resolve()
@@ -140,7 +146,7 @@ def _validate_output_pc2_name(raw_name: Any, outbox_dir: Path, seen: set[str]) -
     if target.parent != resolved_outbox:
         raise ValueError(f"output_pc2 escapes outbox directory: {raw_name!r}")
 
-    seen.add(raw_name)
+    seen.add(key)
     return raw_name
 
 
@@ -924,6 +930,79 @@ def _apply_soft_viscoelastic_damping(
         solver.iteration_graph.resident = None
 
 
+@dataclass(frozen=True)
+class _NormalizationSelection:
+    requested: str | None  # None means the manifest-verified job omitted the setting.
+    effective: str
+
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "normalization_mode_requested": self.requested,
+            "normalization_mode": self.effective,
+        }
+
+
+def _select_normalization_mode(solver_cfg, *, cpu_host: bool, cage_count: int,
+                               experimental_modes: bool = False) -> _NormalizationSelection:
+    """Resolve once, without rewriting the signed job or changing legacy defaults."""
+    requested = solver_cfg.get("normalization_mode")
+    if "normalization_mode" in solver_cfg and (
+        not isinstance(requested, str) or requested not in ("dual_domain", "per_cage", "unified")
+    ):
+        raise ValueError(
+            "normalization_mode must be 'dual_domain', 'per_cage' or 'unified', "
+            f"got {requested!r}"
+        )
+    mode = "dual_domain" if requested is None else requested
+    if not cpu_host or mode == "per_cage" or (experimental_modes and requested is not None):
+        return _NormalizationSelection(requested, mode)
+    if mode == "dual_domain" and cage_count <= 1:
+        # Preserve the previously qualified CPU/native implementation for this
+        # equivalent partition. Report the alias without rewriting the job.
+        return _NormalizationSelection(requested, "per_cage")
+    raise ValueError("CPU comparison requires per_cage (or dual_domain with at most one cage)")
+
+
+def _require_native_normalization(resident_backend, mode: str) -> None:
+    if resident_backend is None or mode == "per_cage":
+        return
+    supported = getattr(resident_backend, "supported_normalization_modes", ())
+    if not isinstance(supported, (tuple, list, set, frozenset)) or mode not in supported:
+        raise ValueError(f"Native AMD backend has not advertised normalization_mode={mode!r}")
+
+
+def _cpu_normalization_slots(solver, mode: str) -> dict[str, Any]:
+    """Attest the network's built groups, not an assumed shape inferred from settings."""
+    info = solver.domain_info
+    order = list(solver.domain_order)
+    sizes = [int(indices.numel()) for indices, _, _ in solver.optimizer.domains]
+    hybrid_dual = mode == "dual_domain" and info.is_hybrid
+    expected = (list(info.per_cage_order) if mode == "per_cage"
+                else ["cloth", "tet"] if hybrid_dual else ["unified"])
+    if (order != expected or len(sizes) != len(order) or not sizes or any(n <= 0 for n in sizes)
+            or sum(sizes) != info.num_total_verts
+            or (hybrid_dual and sizes != [info.num_cloth_verts, info.num_tet_verts])):
+        raise RuntimeError(f"CPU host built incompatible optimizer domains for normalization_mode={mode!r}")
+    return {"optimizer_domain_order": order, "optimizer_domain_sizes": sizes}
+
+
+def _check_native_normalization_receipt(receipt, mode: str, slot_metadata: dict[str, Any]) -> None:
+    """An experimental mode cannot publish a result without its mode-matched device receipt."""
+    if not isinstance(receipt, dict):
+        raise ValueError("Native AMD backend did not produce a result receipt")
+    if mode == "per_cage" and "normalization_mode" not in receipt:
+        return  # Preserve the published per-cage receipt contract.
+    if receipt.get("normalization_mode") != mode:
+        raise ValueError(f"Native AMD receipt did not attest normalization_mode={mode!r}")
+    if mode != "per_cage":
+        for field in ("optimizer_domain_order", "optimizer_domain_sizes"):
+            claimed = receipt.get(field)
+            if (not isinstance(claimed, list) or not claimed
+                    or claimed != slot_metadata.get(field)
+                    or (field == "optimizer_domain_sizes" and any(type(v) is not int for v in claimed))):
+                raise ValueError(f"Native AMD receipt does not match solved {field}")
+
+
 def _solver_budget(cfg):
     draft = bool(cfg.get("draft_mode", False))
     substeps = max(int(cfg.get("substeps", 5)), 1)
@@ -1272,8 +1351,21 @@ def _run_neural_solve(
     cpu_checkout: Path | None = None,
     resident_backend: Any | None = None,
     capture_frame_state: bool = False,
+    normalization: _NormalizationSelection | None = None,
+    native_checkpoint: Any | None = None,
+    native_attachment: Any | None = None,
+    diagnostics_dir: Path | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Common frame driver. CPU is only for explicitly requested development comparisons."""
+    diagnostics_dir = outbox_dir if diagnostics_dir is None else diagnostics_dir
+    solver_cfg_dict = config.get("solver") or {}
+    if normalization is None:
+        normalization = _select_normalization_mode(
+            solver_cfg_dict, cpu_host=cpu_checkout is not None, cage_count=len(softs)
+        )
+        _require_native_normalization(resident_backend, normalization.effective)
+    norm_mode = normalization.effective
+
     import torch
     if cpu_checkout is None:
         from nedo.config import (
@@ -1298,17 +1390,11 @@ def _run_neural_solve(
     from .hybrid_model import HybridModelBuilder, reorder_hybrid
     from .hybrid_solver import HybridSolver, default_hybrid_solver_config, transfer_state_to_new_ordering
 
-    solver_cfg_dict = config.get("solver") or {}
     num_frames = int(config["num_frames"])
     fps = max(float(config.get("fps", 30.0)), 1.0)
     substeps, iterations, draft = _solver_budget(solver_cfg_dict)
     dt = 1.0 / (fps * substeps)
     pre_roll_seconds = float(solver_cfg_dict.get("pre_roll_seconds", 0.6))
-    norm_mode = str(solver_cfg_dict.get("normalization_mode", "dual_domain"))
-    if cpu_checkout is not None:
-        if norm_mode != "per_cage" and not (norm_mode == "dual_domain" and len(softs) <= 1):
-            raise ValueError("CPU comparison requires per_cage (or dual_domain with at most one cage)")
-        norm_mode = "per_cage"
     global_friction = float(solver_cfg_dict.get("global_friction", 0.6))
     global_poisson = float(solver_cfg_dict.get("global_poisson", 0.42))
     damping_rate = max(0.0, float(solver_cfg_dict.get("damping_rate", 0.0)))
@@ -1324,7 +1410,7 @@ def _run_neural_solve(
     relative = bool(solver_cfg_dict.get("relative_damping", False)) and bool(softs)
     monitor_enabled = bool(solver_cfg_dict.get("cage_diagnostics", False))
     cloth_controls = ClothControls(config, cloths)
-    pin_motion = prepare_pin_motion(config, softs, body_frames_np, body_faces_np, outbox_dir, device,
+    pin_motion = prepare_pin_motion(config, softs, body_frames_np, body_faces_np, diagnostics_dir, device,
                                     check_cancel=lambda: _check_cancelled(cancel_flag))
     release_schedule = _pin_release_schedule(cloths, hard_only=True)
     # frame_index counts completed frames. Build the previous epoch *before* loading its history.
@@ -1334,7 +1420,7 @@ def _run_neural_solve(
         ckpt_dir.mkdir(parents=True, exist_ok=True)
         ckpt_path = ckpt_dir / f"{job_id}_state.pt"
         frames_ckpt_path = ckpt_dir / f"{job_id}_frames.npy"
-    resume_hint = _peek_checkpoint_frame_index(ckpt_path) or 0
+    resume_hint = native_checkpoint.start if native_checkpoint is not None else (_peek_checkpoint_frame_index(ckpt_path) or 0)
     released_now = _released_cloths_at(release_schedule, max(0, resume_hint - 1))
 
     bundle, base_young = _build_hybrid_bundle_torch(
@@ -1389,21 +1475,37 @@ def _run_neural_solve(
         if cpu_checkout is not None:
             cfg = default_hybrid_solver_config(iterations=iterations, allow_draft=draft,
                                                cuda_graph=False, reuse_contacts=False)
-            return CpuReferenceSolver(runtime, model, body_faces_t, config=cfg,
-                                      resident_backend=resident_backend)
+            created = CpuReferenceSolver(
+                runtime, model, body_faces_t, config=cfg, resident_backend=resident_backend,
+                normalization_mode=norm_mode,
+            )
+            if created.normalization_mode != norm_mode:
+                raise RuntimeError(f"CPU host silently changed normalization_mode={norm_mode!r}")
+            return created
         # Pin updates must pass through the predictor and DAT.
         return HybridSolver(model, network, body_faces_t,
                             config=default_hybrid_solver_config(iterations=iterations, allow_draft=draft),
                             prescribe_pins=False, normalization_mode=norm_mode, domain_info=domain_info)
 
     solver = new_solver()
+    slot_metadata = _cpu_normalization_slots(solver, norm_mode) if cpu_checkout is not None else {}
     compliant_cloths = {pos for pos, c in enumerate(cloths) if c.pin_stiffness > 0.0}
+    native_attachment_targets = None
+    if native_attachment is not None:
+        load_upstream = CpuRuntime._source(cpu_checkout)
+        attachment_filter = load_upstream("collision.topology").stitch_contact_filter_keys
+        attachment_target = load_upstream("scene").attachment_targets
 
     def bind_epoch(positions=None, frame=0):
+        nonlocal native_attachment_targets
         if relative:
             solver.enable_relative_damping(softs, nc, perm, soft_damping)
         _enable_soft_gravity(solver, softs, nc, perm)
         cloth_controls.bind(solver, inv_perm, positions=positions, frame=frame)
+        if native_attachment is not None:
+            native_attachment_targets = native_attachment.bind(
+                solver, inv_perm, stitch_filter_keys=attachment_filter, attachment_targets=attachment_target,
+            )
         if frozen:
             frozen.check_order(run_info["mesh_sha256"], released_now, perm, inv_perm, bundle.pin_slot_perm,
                                compliant_cloths=compliant_cloths)
@@ -1470,9 +1572,11 @@ def _run_neural_solve(
 
     perm_sha256 = _array_sha256(perm.detach().cpu().numpy())
     tets_sha256 = _array_sha256(model.tets.detach().cpu().numpy()) if model.tets is not None else ""
+    experimental_mode = cpu_checkout is not None and norm_mode != "per_cage"
     expected_ckpt_meta = {
         "job_id": job_id,
         "normalization_mode": norm_mode,
+        **({**normalization.metadata(), **slot_metadata} if experimental_mode else {}),
         "num_cloth_verts": domain_info.num_cloth_verts,
         "num_tet_verts": domain_info.num_tet_verts,
         "perm_sha256": perm_sha256,
@@ -1494,15 +1598,34 @@ def _run_neural_solve(
     start_frame = 0
     pre_roll_done = False
     pre_roll_stats: dict[str, Any] = {"pre_roll_steps": 0, "pre_roll_seconds": 0.0}
-    monitor = CageMonitor(config, softs, nc, device, outbox_dir,
+    monitor = CageMonitor(config, softs, nc, device, diagnostics_dir,
                           expected_ckpt_meta["run_signature"], dt) if monitor_enabled else None
     monitor_data = None
     diagnostics_log: list[dict[str, Any]] = []
     state_reports: list[str] = []
     if capture_frame_state:
         from .lab_frame_state import save as save_frame_state
-        if resume_hint:
+        if resume_hint and native_checkpoint is None:
             raise ValueError("Frame-state capture requires a single continuous run")
+
+    if native_checkpoint is not None:
+        native_checkpoint.bind(
+            run_info, substeps=substeps, iterations=iterations, slots={**normalization.metadata(), **slot_metadata},
+            pre_roll_steps=int(round(max(0., pre_roll_seconds) / dt)),
+        )
+        if resume_hint:
+            boundary = native_checkpoint.boundary(solver, expected_ckpt_meta, perm)
+            loaded = native_checkpoint.restore(solver, boundary, perm, diagnostics_dir)
+            state, saved_meta, state_reports = loaded.state, loaded.driver, loaded.reports
+            cloth_controls.validate_ground_positions(state.positions, label="resumes")
+            start_frame = resume_hint
+            cloth_controls.restore(saved_meta, start_frame, substeps)
+            if monitor:
+                monitor_data = saved_meta["monitor"]
+            diagnostics_log = saved_meta["diagnostics"]
+            pre_roll_stats = saved_meta["pre_roll"]
+            pre_roll_done = saved_meta["pre_roll_done"]
+            out_frames[:start_frame] = loaded.frames
 
     if ckpt_path is not None and ckpt_path.is_file():
         try:
@@ -1634,6 +1757,8 @@ def _run_neural_solve(
                         global_friction=global_friction,
                     )
                     solver = new_solver()
+                    if cpu_checkout is not None and _cpu_normalization_slots(solver, norm_mode) != slot_metadata:
+                        raise RuntimeError("Optimizer scale-slot layout changed during pin release")
                     state = transfer_state_to_new_ordering(solver, state, old_inv_perm, perm,
                                                            old_solver=old_solver)
                     del old_solver
@@ -1665,7 +1790,9 @@ def _run_neural_solve(
                         body_frames_t[f - 1], body_frames_t[f], alpha
                     )
                     pins = _pin_targets_at(f - 1, f, alpha, next_body)
-                    controls.append(Control(prev_body, next_body, pins, None))
+                    attachment = (native_attachment_targets.targets(next_body)
+                                  if native_attachment_targets is not None else None)
+                    controls.append(Control(prev_body, next_body, pins, attachment))
                     prev_body = next_body
                 active_kicks: list[tuple[torch.Tensor, torch.Tensor]] = []
                 if (
@@ -1730,7 +1857,7 @@ def _run_neural_solve(
             if not np.isfinite(out_frames[f]).all():
                 raise FloatingPointError(f"Non-finite positions in animation frame {f}. No caches published.")
             if capture_frame_state:
-                state_reports.append(save_frame_state(outbox_dir, state, perm, f + 1))
+                state_reports.append(save_frame_state(diagnostics_dir, state, perm, f + 1))
 
             if is_diag:
                 diag_row = solver.diagnostics(
@@ -1741,6 +1868,16 @@ def _run_neural_solve(
                 )
                 diag_row["anim_frame"] = int(f)
                 diagnostics_log.append(diag_row)
+
+            if native_checkpoint is not None and f + 1 == pause_after:
+                native_checkpoint.pause(
+                    solver, state, native_checkpoint.boundary(solver, expected_ckpt_meta, perm),
+                    perm, out_frames, {**cloth_controls.checkpoint(), "diagnostics": diagnostics_log,
+                                       "pre_roll": pre_roll_stats, "pre_roll_done": pre_roll_done,
+                                       "monitor": monitor.data if monitor else None},
+                    f + 1, diagnostics_dir, state_reports,
+                )
+                raise _JobPaused(f"Native checkpoint saved after {f+1} completed frames.")
 
             if ckpt_path is not None and frames_ckpt_path is not None and (
                 (f + 1) % ckpt_stride == 0 or (f + 1) == num_frames or (f + 1) == pause_after
@@ -1774,6 +1911,8 @@ def _run_neural_solve(
 
     if monitor:
         monitor.write()
+    if native_checkpoint is not None:
+        native_checkpoint.finish_boundary = native_checkpoint.boundary(solver, expected_ckpt_meta, perm)
     added_vt, added_ee = getattr(domain_info, "short_tet_added_counts", (0, 0))
     metrics = {
         "mode": "gpu_nedo" if cpu_checkout is None else "cpu_nedo_experimental",
@@ -1782,7 +1921,8 @@ def _run_neural_solve(
         "short_tet_contact_filter": bool(solver_cfg_dict.get("short_tet_contact_filter", False)),
         "short_tet_excluded_vt": int(added_vt),
         "short_tet_excluded_ee": int(added_ee),
-        "normalization_mode": norm_mode,
+        **normalization.metadata(),
+        **slot_metadata,
         "has_soft_external_accel": bool(soft_external_accel is not None),
         "dt": dt,
         "substeps": substeps,
@@ -1801,6 +1941,8 @@ def _run_neural_solve(
         "diagnostics": diagnostics_log,
         "final_diagnostics": diagnostics_log[-1] if diagnostics_log else {},
     }
+    if native_attachment is not None:
+        metrics.update(native_attachment.source.metrics())
     if capture_frame_state:
         if len(state_reports) != num_frames:
             raise RuntimeError("Incomplete capture of solver frame states")
@@ -1825,6 +1967,9 @@ def run_job_dir(
     resident_backend: Any | None = None,
     execution_receipt: Any | None = None,
     capture_frame_state: bool = False,
+    experimental_normalization_modes: bool = False,
+    native_checkpoint: Any | None = None,
+    experimental_native_stitch_attachments: bool = False,
 ) -> dict[str, Any]:
     """Execute one complete NeDO job from ``inbox_job_dir`` to ``outbox_job_dir``.
 
@@ -1834,13 +1979,31 @@ def run_job_dir(
     3. GPU ``HybridSolver`` by default. Development callers can explicitly opt into
        trained CPU inference with ``experimental_cpu_checkout`` or use the deterministic
        test stub with ``mock_solve=True``. Neither is an automatic fallback.
+        The trusted caller may opt into unqualified normalization modes via
+        experimental_normalization_modes=True. An explicit job setting is
+        required; the job cannot grant itself this capability.
+    A trusted native CLI may supply a separate hash-pinned frame-boundary
+    session. The legacy periodic CPU/CUDA checkpoint format is not accepted for
+    a native device and a pause never exports a cache.
+
     4. Exact ``sim_to_orig`` restoration, barycentric skinning onto target bodies,
        ``nedo_to_bl`` + ``world_to_local_frames`` conversion, PC2 writing, ``metrics.json``,
        ``manifest.json``, and finally ``done.flag`` (two-phase commit per P1-9).
     """
     t_start = time.monotonic()
-    inbox_dir = Path(inbox_job_dir).resolve()
-    outbox_dir = Path(outbox_job_dir).resolve()
+    raw_inbox_dir = Path(inbox_job_dir).absolute()
+    raw_outbox_dir = Path(outbox_job_dir).absolute()
+    if experimental_native_stitch_attachments is True and os.name=="nt" and any(
+        not p.drive or p.drive.startswith(chr(92)*2) for p in (raw_inbox_dir,raw_outbox_dir)
+    ):
+        raise ValueError("Special stitch needs local inbox/outbox drives")
+    inbox_dir = raw_inbox_dir.resolve()
+    outbox_dir = raw_outbox_dir.resolve()
+    if experimental_native_stitch_attachments is True and (
+        raw_inbox_dir != inbox_dir or outbox_dir==inbox_dir or inbox_dir in outbox_dir.parents
+        or outbox_dir in inbox_dir.parents
+    ):
+        raise ValueError("Special stitch needs a canonical inbox and a separate local outbox")
     outbox_dir.mkdir(parents=True, exist_ok=True)
     cancel_flag = Path(cancel_flag_path) if cancel_flag_path is not None else (inbox_dir / "cancel.flag")
     job_id = inbox_dir.name
@@ -1852,15 +2015,36 @@ def run_job_dir(
         raise ValueError("An explicit native backend requires its verified CPU host and receipt")
     if execution_receipt is not None and resident_backend is None:
         raise ValueError("A native execution receipt must come from an explicit native backend")
+    if native_checkpoint is not None and (resident_backend is None or mock_solve or checkpoint_dir is not None):
+        raise ValueError("Native checkpoints require an explicit native device and no legacy checkpoint directory")
+    if resident_backend is not None and checkpoint_dir is not None:
+        raise ValueError("The native device does not accept legacy checkpoints")
+    if not isinstance(experimental_normalization_modes, bool) or (
+        experimental_normalization_modes and (mock_solve or experimental_cpu_checkout is None)
+    ):
+        raise ValueError("experimental_normalization_modes is only an explicit CPU-host development option")
+    if not isinstance(experimental_native_stitch_attachments, bool) or (
+        experimental_native_stitch_attachments and
+        (mock_solve or experimental_cpu_checkout is None or checkpoint_dir is not None or native_checkpoint is not None)
+    ):
+        raise ValueError("Special stitch attachments require explicit CPU-host opt-in without any checkpoint")
 
     try:
         _check_cancelled(cancel_flag)
-        manifest = verify_manifest(inbox_dir)
-        job_id = validate_safe_job_id(str(manifest["job_id"]))
-        _write_status(outbox_dir, job_id, "queued", progress=0.02, message="Manifest verified; loading job.npz")
+        from .native_attachment_input import load_verified_special_job, parse_native_attachment
+        verified_input_sha = None
+        if experimental_native_stitch_attachments:
+            manifest, config, arrays, verified_input_sha = load_verified_special_job(raw_inbox_dir)
+            job_id = validate_safe_job_id(str(manifest["job_id"]))
+            _write_status(outbox_dir, job_id, "queued", progress=0.02, message="Verified sealed special stitch input")
+        else:
+            manifest = verify_manifest(inbox_dir)
+            job_id = validate_safe_job_id(str(manifest["job_id"]))
+            _write_status(outbox_dir, job_id, "queued", progress=0.02, message="Manifest verified; loading job.npz")
+            config, arrays = load_job_npz(inbox_dir / "job.npz")
 
-        config, arrays = load_job_npz(inbox_dir / "job.npz")
         validate_sparse_targets(config, arrays)
+        attachment_input = parse_native_attachment(config, arrays, allow=experimental_native_stitch_attachments)
         cfg_job_id = config.get("job_id")
         if cfg_job_id is not None and str(cfg_job_id) != job_id:
             raise ValueError(f"job.npz config job_id {cfg_job_id!r} != manifest job_id {job_id!r}")
@@ -1868,8 +2052,28 @@ def run_job_dir(
         num_frames = int(config["num_frames"])
         if num_frames <= 0:
             raise ValueError(f"config num_frames must be positive, got {num_frames}")
-        if pause_after is not None and (mock_solve or checkpoint_dir is None or not 0 < pause_after < num_frames):
-            raise ValueError("--pause-after requires a real solve, checkpoint directory and a cut before the last frame")
+        if pause_after is not None and (mock_solve or (checkpoint_dir is None and native_checkpoint is None)
+                                        or not 0 < pause_after < num_frames):
+            raise ValueError("--pause-after requires a real solve, a checkpoint target and a cut before the last frame")
+        if native_checkpoint is not None:
+            from .manifest import sha256_file
+
+            if (job_id != inbox_dir.name or sha256_file(inbox_dir / "manifest.json") !=
+                    native_checkpoint.identity["input_manifest_sha256"]):
+                raise ValueError("Native checkpoint input manifest changed during startup")
+            native_checkpoint.prepare(
+                job_id=job_id, num_frames=num_frames, pause_after=pause_after,
+                fixed_baseline=bool((config.get("solver") or {}).get("fixed_baseline")),
+            )
+
+        # Pauses and rejected resumes leave no diagnostic sidecars in the
+        # shared outbox. A successful final resume promotes the same reports
+        # as a continuous run only after the live receipt has been verified.
+        native_pause = native_checkpoint is not None and native_checkpoint.target is not None
+        diagnostics_dir = outbox_dir
+        if native_checkpoint is not None:
+            diagnostics_dir = native_checkpoint.scratch / "checkpoint-diagnostics"
+            diagnostics_dir.mkdir(parents=True, exist_ok=False)
 
         _check_cancelled(cancel_flag)
         _write_status(
@@ -1891,7 +2095,11 @@ def run_job_dir(
                 if (src.name not in {f["name"] for f in manifest["files"]}
                         or baseline.sha256_file(src) != config["fixed_baseline_sha256"]):
                     raise ValueError("Missing or incompatible fixed baseline bundle")
-            frozen = baseline.PortableBaseline(baseline.baseline_root(ckpt_dir_path, outbox_dir), outbox_dir, src)
+            frozen_root = (native_checkpoint.scratch / "baseline" if native_checkpoint is not None
+                           else baseline.baseline_root(ckpt_dir_path, outbox_dir))
+            frozen = baseline.PortableBaseline(frozen_root, diagnostics_dir, src)
+            if native_checkpoint is not None:
+                native_checkpoint.seed_baseline(frozen)
         cloths, softs, nc, nt = _prepare_job_meshes(
             config,
             arrays,
@@ -1903,17 +2111,33 @@ def run_job_dir(
         )
         if nc == 0 and nt == 0:
             raise ValueError("Job contains neither cloth meshes nor soft-body cages")
+        native_attachment = attachment_input.prepare(cloths) if attachment_input is not None else None
 
         body_frames = np.asarray(arrays["body_frames"], dtype=np.float32)
         body_faces = np.asarray(arrays["body_faces"], dtype=np.int64)
         soft_external_accel = _normalize_soft_external_accel(arrays, num_frames, len(softs))
         run_info = baseline.run_identity(config, inbox_dir / "job.npz",
                                          None if mock_solve else weights_path,
-                                         baseline.geometry_digest(cloths, softs))
+                                         baseline.geometry_digest(cloths, softs),
+                                         **({"input_sha256": verified_input_sha}
+                                            if verified_input_sha is not None else {}))
         run_info["mode"] = ("amd_opencl_native" if resident_backend is not None else
                             "mock" if mock_solve else "cpu_nedo_experimental"
                             if experimental_cpu_checkout is not None else "gpu_nedo")
-        _atomic_write_json(outbox_dir / "run_identity.json", run_info)
+        normalization = None
+        if not mock_solve:
+            normalization = _select_normalization_mode(
+                config.get("solver") or {}, cpu_host=experimental_cpu_checkout is not None,
+                cage_count=len(softs), experimental_modes=experimental_normalization_modes,
+            )
+            _require_native_normalization(resident_backend, normalization.effective)
+            if experimental_cpu_checkout is not None and normalization.effective != "per_cage":
+                # Keep the established checkpoint/run-identity schema unchanged.
+                run_info.update(normalization.metadata())
+        if attachment_input is not None:
+            run_info.update(attachment_input.metrics())
+        if not native_pause:
+            _atomic_write_json(diagnostics_dir / "run_identity.json", run_info)
 
         _check_cancelled(cancel_flag)
         _write_status(
@@ -1964,7 +2188,19 @@ def run_job_dir(
                 cpu_checkout=experimental_cpu_checkout,
                 resident_backend=resident_backend,
                 capture_frame_state=capture_frame_state,
+                normalization=normalization,
+                **({"native_checkpoint": native_checkpoint} if native_checkpoint is not None else {}),
+                **({"native_attachment": native_attachment} if native_attachment is not None else {}),
+                **({"diagnostics_dir": diagnostics_dir} if native_checkpoint is not None else {}),
             )
+
+        native_receipt = None
+        if execution_receipt is not None:
+            _check_cancelled(cancel_flag)
+            # Refuse unproven device results before writing any PC2 cache,
+            # including old per-cage mode and new attachment jobs.
+            native_receipt = execution_receipt()
+            _check_native_normalization_receipt(native_receipt, normalization.effective, solve_metrics)
 
         _check_cancelled(cancel_flag)
         _write_status(
@@ -1987,8 +2223,24 @@ def run_job_dir(
 
         pin_report = (any(rigid_attachment_mask(config, softs))
                       or (not mock_solve and run_info["solver"].get("pin_mode", "off") != "off"))
-        if pin_report and (outbox_dir / "dynamic_pins.json").is_file():
+        if pin_report and (diagnostics_dir / "dynamic_pins.json").is_file():
             reports.append("dynamic_pins.json")
+
+        if native_checkpoint is not None:
+            if native_pause:
+                raise RuntimeError("A native pause cannot publish solver diagnostics")
+            if solve_metrics.get("lab_frame_states"):
+                (outbox_dir / "frame_states").mkdir(exist_ok=False)
+            for name in reports:
+                _check_cancelled(cancel_flag)
+                # Worker scratch and the shared outbox may be on different
+                # volumes. Copy only this job's reports, never overwrite any.
+                with (diagnostics_dir / name).open("rb") as src, (outbox_dir / name).open("xb") as dst:
+                    while chunk := src.read(1 << 20):
+                        _check_cancelled(cancel_flag)
+                        dst.write(chunk)
+                    dst.flush()
+                    os.fsync(dst.fileno())
 
         # Export cloth_{k}.pc2 in Blender object-local coordinates via sim_to_orig + nedo_to_bl + inv_world.
         for c in cloths:
@@ -2102,7 +2354,7 @@ def run_job_dir(
 
         if execution_receipt is not None:
             _check_cancelled(cancel_flag)
-            _atomic_write_json(outbox_dir / "amd_opencl_receipt.json", execution_receipt())
+            _atomic_write_json(outbox_dir / "amd_opencl_receipt.json", native_receipt)
             output_filenames.append("amd_opencl_receipt.json")
         _check_cancelled(cancel_flag)
 
@@ -2120,10 +2372,22 @@ def run_job_dir(
         )
 
         done_flag = outbox_dir / "done.flag"
-        with open(done_flag, "w", encoding="utf-8") as handle:
-            handle.write(f"{job_id}\n")
-            handle.flush()
-            os.fsync(handle.fileno())
+        if native_checkpoint is not None:
+            tmp_marker = outbox_dir / f".done.{os.getpid()}.{time.time_ns()}.tmp"
+            try:
+                with tmp_marker.open("x", encoding="utf-8") as handle:
+                    handle.write(f"{job_id}\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                _check_cancelled(cancel_flag)
+                os.replace(tmp_marker, done_flag)
+            finally:
+                tmp_marker.unlink(missing_ok=True)
+        else:
+            with open(done_flag, "w", encoding="utf-8") as handle:
+                handle.write(f"{job_id}\n")
+                handle.flush()
+                os.fsync(handle.fileno())
 
         # Remove transient resume checkpoints only AFTER done.flag is safely committed.
         _cleanup_job_checkpoints(ckpt_dir_path, job_id)
@@ -2137,6 +2401,18 @@ def run_job_dir(
         }
 
     except _JobPaused as exc:
+        if native_checkpoint is not None:
+            checkpoint = native_checkpoint.pause_result
+            if checkpoint is None:
+                raise RuntimeError("Native pause has no committed checkpoint") from exc
+            _atomic_write_json(outbox_dir / "status.json", {
+                "job_id": job_id, "state": "paused", "stage": "paused",
+                "frame": checkpoint["completed_frames"], "total_frames": num_frames,
+                "progress": round(checkpoint["completed_frames"] / num_frames, 4),
+                "message": str(exc), "updated_at": round(time.time(), 3), "checkpoint": checkpoint,
+            }, strict=True)
+            return {"job_id": job_id, "state": "paused", "outbox_dir": str(outbox_dir),
+                    "checkpoint": checkpoint}
         _write_status(outbox_dir, job_id, "paused", progress=pause_after / num_frames, message=str(exc))
         return {"job_id": job_id, "state": "paused", "outbox_dir": str(outbox_dir)}
 

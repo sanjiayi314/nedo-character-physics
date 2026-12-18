@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import hashlib
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -40,6 +40,7 @@ from .bake_exporter import (
     export_baked_cache,
 )
 from .exporter import (
+    amd_requires_per_cage,
     export_job_bundle,
     run_preflight_checks,
     run_preflight_structured,
@@ -75,8 +76,15 @@ from .gpudock_client import (
     spawn_local_solve_subprocess,
     spawn_release_runtime_detached,
 )
-from .importer import clear_nedo_caches, import_job_result
-from .properties import _clamp_kpa, get_addon_preferences, resolve_sync_dir
+from . import amd_rebind
+from .i18n import tr
+from .importer import clear_nedo_caches, import_job_result, rebind_verified_amd_caches
+from .properties import (
+    _clamp_kpa,
+    amd_opencl_experimental_normalization_enabled,
+    get_addon_preferences,
+    resolve_sync_dir,
+)
 from .proxy_collider import (
     create_watertight_proxy,
     ensure_object_mode,
@@ -121,6 +129,104 @@ def _read_selected_vert_indices(body_obj: bpy.types.Object) -> list[int]:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _AmdConsent:
+    normalization_mode: str
+    experimental_normalization: bool
+    python_path: str
+    config_path: str
+
+
+@dataclass(frozen=True)
+class _AmdLiveBinding:
+    scene_pointer: int
+    job_id: str
+    cache_root: Path
+    consent: _AmdConsent
+    submission: dict
+
+
+def _amd_consent_state(context, settings) -> _AmdConsent:
+    prefs = get_addon_preferences(context)
+    if (str(settings.execution_mode) != "LOCAL_SOLVE" or selected_local_device(prefs) != AMD_OPENCL_DEVICE
+            or getattr(prefs, "amd_opencl_enabled", False) is not True):
+        raise ValueError("The local AMD OpenCL opt-in was withdrawn or the execution mode changed.")
+    norm_mode = str(getattr(settings, "normalization_mode", "DUAL_DOMAIN")).upper()
+    if norm_mode not in {"PER_CAGE", "DUAL_DOMAIN", "UNIFIED"}:
+        raise ValueError("The AMD normalization setting is invalid.")
+    return _AmdConsent(
+        norm_mode, amd_opencl_experimental_normalization_enabled(prefs),
+        str(getattr(prefs, "amd_opencl_python_path", "") or "").strip(),
+        str(getattr(prefs, "amd_opencl_config_path", "") or "").strip(),
+    )
+
+
+def _amd_scene_pointer(scene) -> int:
+    pointer = int(scene.as_pointer())
+    if pointer <= 0:
+        raise ValueError("The original AMD scene is no longer open.")
+    return pointer
+
+
+def _seal_amd_live_binding(context, settings, inbox, outbox, scene_snapshot, consent, *,
+                           scene_pointer=None, initial_cache_root=None):
+    scene = context.scene
+    current_pointer = _amd_scene_pointer(scene)
+    if ((scene_pointer is not None and current_pointer != scene_pointer)
+            or scene.nedo_settings != settings or _amd_consent_state(context, settings) != consent
+            or amd_rebind.scene_targets(scene, settings) != scene_snapshot):
+        raise ValueError("The original AMD scene or local consent changed during export.")
+    cache_root = amd_rebind.lock_cache_root(settings, outbox)
+    if initial_cache_root is not None and cache_root != initial_cache_root:
+        raise ValueError("The original AMD cache destination changed during export.")
+    submission = amd_rebind.capture_submission(scene_snapshot, Path(inbox))
+    return _AmdLiveBinding(current_pointer, Path(inbox).name, cache_root, consent,
+                           {**submission, "cache_root": str(cache_root)})
+
+
+def _authorize_amd_live_binding(context, scene, settings, job, outbox, manifest_sha, binding):
+    if (not isinstance(binding, _AmdLiveBinding) or binding.job_id != job.job_id
+            or not settings.is_running or settings.active_job_id != job.job_id
+            or context.scene != scene or _amd_scene_pointer(scene) != binding.scene_pointer
+            or _amd_consent_state(context, settings) != binding.consent):
+        raise ValueError("No unchanged, authorized AMD submission for the current scene and job.")
+    expected_mode = binding.consent.normalization_mode.lower() if binding.consent.experimental_normalization else None
+    if job.normalization_mode != expected_mode or amd_rebind.scene_targets(scene, settings) != binding.submission["scene"]:
+        raise ValueError("The original AMD scene topology, slots, clock or optimizer mode changed during the solve.")
+    if amd_rebind.lock_cache_root(settings, outbox) != binding.cache_root:
+        raise ValueError("The original AMD cache destination changed during the solve.")
+    amd_rebind.validate_live_completion(job, outbox, binding.submission, manifest_sha)
+    return binding.cache_root
+
+
+def _require_ordinary_outbox(outbox, scene, job_id):
+    """Deny known AMD results to legacy imports; never infer native consent from a file."""
+    reject = "AMD cache folders cannot self-authorize. Use the scene that recorded the verified live job."
+    if amd_rebind.scene_claim(scene, job_id) or os.path.lexists(outbox / AMD_OPENCL_RECEIPT):
+        raise ValueError(reject)
+    for name in ("run_identity.json", "status.json"):
+        path = outbox / name
+        if not path.is_file():
+            continue
+        # This discriminator is not an alternate proof path. Do not follow a
+        # redirected metadata leaf merely to decide whether it claims AMD.
+        if path.resolve(strict=True) != path:
+            raise ValueError("Result metadata does not reside in the original outbox.")
+        try:
+            with path.open("rb") as f:
+                raw = f.read((1 << 20) + 1)
+            if len(raw) > 1 << 20:
+                raise ValueError("Result metadata exceeds the supported size.")
+            payload = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue  # Legacy import validates its own result independently.
+        if (isinstance(payload, dict) and
+            (payload.get("mode") == "amd_opencl_native" or payload.get("backend") == AMD_OPENCL_BACKEND
+             or (isinstance(payload.get("checkpoint"), dict)
+                 and payload["checkpoint"].get("schema") == "nedo-amd-opencl-checkpoint-1"))):
+            raise ValueError(reject)
+
+
 class _JobWatcherState:
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -138,6 +244,7 @@ class _JobWatcherState:
         self.bridge_proc: subprocess.Popen | None = None
         self.bridge_log_path: str = ""
         self.opencl_job: OpenCLJob | None = None
+        self.amd_rebind_pending: _AmdLiveBinding | None = None
 
 
 _WATCHER = _JobWatcherState()
@@ -334,10 +441,15 @@ def _watch_outbox_worker(
 
     while not stop_event.is_set():
         try:
-            if status_path.is_file():
+            if (os.path.lexists(status_path) if opencl_job is not None else status_path.is_file()):
                 try:
-                    raw = status_path.read_text(encoding="utf-8")
-                    payload = json.loads(raw)
+                    if opencl_job is not None:
+                        native_root = amd_rebind._dir(outbox_dir)
+                        raw = amd_rebind._small(amd_rebind._file(native_root, "status.json"))
+                        payload = amd_rebind._json(raw)
+                    else:
+                        raw = status_path.read_text(encoding="utf-8")
+                        payload = json.loads(raw)
                 except (OSError, json.JSONDecodeError):
                     payload = None
 
@@ -390,8 +502,7 @@ def _watch_outbox_worker(
                         )
                         return
 
-            if done_flag.is_file():
-                opencl_manifest_sha256 = None
+            if (os.path.lexists(done_flag) if opencl_job is not None else done_flag.is_file()):
                 if opencl_job is not None:
                     rc = bridge_proc.poll() if bridge_proc is not None else -1
                     if rc is None:
@@ -406,24 +517,23 @@ def _watch_outbox_worker(
                             "message": "AMD OpenCL Preview worker did not exit successfully; caches not attached.",
                         })
                         return
-                    if not verified_opencl_terminal(outbox_dir, opencl_job):
-                        event_queue.put({
-                            "kind": "error", "job_id": job_id,
-                            "message": "AMD OpenCL completion marker or status is invalid, or the job was cancelled.",
-                        })
-                        return
-                    opencl_manifest_sha256 = hashlib.sha256((outbox_dir / "manifest.json").read_bytes()).hexdigest()
+                    native_root = amd_rebind._dir(outbox_dir)
+                    amd_rebind._file(native_root, "done.flag")
+                    amd_rebind._file(native_root, "status.json")
+                    if not verified_opencl_terminal(native_root, opencl_job):
+                        raise ValueError("AMD completion marker or status is invalid, or the job was cancelled.")
+                    digest, manifest, _ = amd_rebind._manifest(native_root, job_id)
+                    if not verified_opencl_manifest(manifest, native_root, opencl_job):
+                        raise ValueError("Missing or mismatched AMD device receipt; caches not attached.")
+                    event_queue.put({"kind": "done", "job_id": job_id, "outbox_dir": str(native_root),
+                                     "backend": AMD_OPENCL_BACKEND, "opencl_manifest_sha256": digest,
+                                     "opencl_manifest": manifest})
+                    return
                 # Guard against out-of-order cloud sync (done.flag arriving before .pc2):
                 # verify manifest SHA-256 purely via stdlib before signaling main thread.
                 try:
                     manifest = verify_manifest(outbox_dir)
                 except ValueError as verify_exc:
-                    if opencl_job is not None:
-                        event_queue.put({
-                            "kind": "error", "job_id": job_id,
-                            "message": f"AMD OpenCL Preview outbox verification failed: {verify_exc}",
-                        })
-                        return
                     now = time.monotonic()
                     if done_seen_since is None:
                         done_seen_since = now
@@ -446,20 +556,7 @@ def _watch_outbox_worker(
                         )
                         return
                 else:
-                    event = {"kind": "done", "job_id": job_id, "outbox_dir": str(outbox_dir)}
-                    if opencl_job is not None:
-                        if (not verified_opencl_manifest(manifest, outbox_dir, opencl_job)
-                                or hashlib.sha256((outbox_dir / "manifest.json").read_bytes()).hexdigest()
-                                != opencl_manifest_sha256):
-                            event_queue.put({
-                                "kind": "error", "job_id": job_id,
-                                "message": "Missing or mismatched AMD dispatch receipt; caches not attached.",
-                            })
-                            return
-                        event["backend"] = AMD_OPENCL_BACKEND
-                        event["opencl_manifest_sha256"] = opencl_manifest_sha256
-                        event["opencl_manifest"] = manifest
-                    event_queue.put(event)
+                    event_queue.put({"kind": "done", "job_id": job_id, "outbox_dir": str(outbox_dir)})
                     return
 
             # Detect unexpected solver/bridge subprocess termination so Blender never hangs
@@ -518,6 +615,7 @@ def _poll_watcher_timer() -> float | None:
         scene_name = _WATCHER.scene_name
         stop_event = _WATCHER.stop_event
         opencl_job = _WATCHER.opencl_job
+        amd_rebind_pending = _WATCHER.amd_rebind_pending
 
     scene = bpy.data.scenes.get(scene_name) or getattr(bpy.context, "scene", None)
     settings = getattr(scene, "nedo_settings", None) if scene is not None else None
@@ -555,15 +653,35 @@ def _poll_watcher_timer() -> float | None:
                         or outbox_dir != _WATCHER.outbox_job_dir
                         or proc is None or proc.poll() != 0
                         or not isinstance(manifest, dict)
-                        or not verified_opencl_terminal(outbox_dir, opencl_job)
-                        or hashlib.sha256((outbox_dir / "manifest.json").read_bytes()).hexdigest()
-                        != msg.get("opencl_manifest_sha256")
-                        or not verified_opencl_manifest(manifest, outbox_dir, opencl_job)
+                        or not amd_rebind._hex(msg.get("opencl_manifest_sha256"))
                     ):
                         raise ValueError("AMD OpenCL worker proof changed before cache binding.")
-                attached = import_job_result(bpy.context, settings, outbox_dir)
+                    locked_cache = _authorize_amd_live_binding(
+                        bpy.context, scene, settings, opencl_job, outbox_dir,
+                        msg["opencl_manifest_sha256"], amd_rebind_pending,
+                    )
+                    attached = import_job_result(
+                        bpy.context, settings, outbox_dir, expected_manifest_sha256=msg["opencl_manifest_sha256"],
+                        expected_cache_root=locked_cache,
+                    )
+                else:
+                    _require_ordinary_outbox(outbox_dir, scene, str(msg["job_id"]))
+                    attached = import_job_result(bpy.context, settings, outbox_dir)
                 settings.progress = 1.0
                 if opencl_job is not None:
+                    manual_rebind_ready = False
+                    rebind_error = ""
+                    try:
+                        amd_rebind.record_completion(
+                            bpy.context, settings, opencl_job, outbox_dir, msg["opencl_manifest_sha256"],
+                            amd_rebind_pending.submission, child_exit=proc.poll(),
+                        )
+                        manual_rebind_ready = True
+                    except Exception as exc:
+                        # A successfully verified and attached job can still lack
+                        # the local protected ticket; that never authorizes manual rebind.
+                        rebind_error = (str(exc)[:220] if isinstance(exc, ValueError) else
+                                        "Could not protect AMD rebind evidence in this Windows profile.")
                     settings.status_text = f"Done: {AMD_OPENCL_LABEL} | imported {len(attached)} cache(s)"
                     _store_report_json(settings, {
                         "op": "nedo.submit_solve", "ok": True, "job_id": str(msg["job_id"]),
@@ -574,6 +692,12 @@ def _poll_watcher_timer() -> float | None:
                         "config_sha256": opencl_job.config_sha256,
                         "code_manifest_sha256": opencl_job.code_manifest_sha256,
                         "outbox_manifest_sha256": msg["opencl_manifest_sha256"],
+                        "manual_amd_rebind_ready": manual_rebind_ready,
+                        **({"manual_amd_rebind_error": rebind_error} if rebind_error else {}),
+                        **({
+                            "normalization_mode_requested": opencl_job.normalization_mode,
+                            "normalization_mode": opencl_job.normalization_mode,
+                        } if opencl_job.normalization_mode is not None else {}),
                     })
                 else:
                     settings.status_text = f"Done: imported {len(attached)} cache(s)"
@@ -592,6 +716,7 @@ def _poll_watcher_timer() -> float | None:
                 done_py = _WATCHER.gpudock_py
                 done_br = _WATCHER.bridge_py
                 done_mode = _WATCHER.execution_mode
+                _WATCHER.amd_rebind_pending = None
                 if done_proc is not None and done_proc.poll() is not None:
                     _WATCHER.bridge_proc = None
             if done_proc is not None and done_mode != "LOCAL_SOLVE":
@@ -669,6 +794,7 @@ def stop_active_watcher(*, terminate_bridge: bool = False, sync_wait: bool = Fal
         if terminate_bridge:
             _WATCHER.bridge_proc = None
             _WATCHER.opencl_job = None
+            _WATCHER.amd_rebind_pending = None
             _WATCHER.execution_mode = ""
             _WATCHER.inbox_job_dir = None
             _WATCHER.outbox_job_dir = None
@@ -751,7 +877,13 @@ def _start_job_watcher(
     bridge_py: str = "",
     execution_mode: str = "",
     opencl_job: OpenCLJob | None = None,
+    amd_rebind_pending: _AmdLiveBinding | None = None,
 ) -> None:
+    if opencl_job is not None and (
+        not isinstance(amd_rebind_pending, _AmdLiveBinding) or amd_rebind_pending.job_id != job_id
+        or opencl_job.job_id != job_id or bridge_proc is None
+    ):
+        raise ValueError("The AMD watcher requires a sealed live submission and its owned child.")
     stop_active_watcher(terminate_bridge=True, sync_wait=False)
 
     resolved_outbox = Path(outbox_job_dir)
@@ -794,6 +926,7 @@ def _start_job_watcher(
         _WATCHER.bridge_proc = bridge_proc
         _WATCHER.bridge_log_path = bridge_log_path
         _WATCHER.opencl_job = opencl_job
+        _WATCHER.amd_rebind_pending = amd_rebind_pending
         worker = threading.Thread(
             target=_watch_outbox_worker,
             args=(
@@ -839,6 +972,10 @@ def _on_load_post(_dummy: object = None) -> None:
         job_id = str(getattr(settings, "active_job_id", "") or "").strip()
 
         if mode == "FOLDER_SYNC" and job_id and not watcher_attached:
+            if amd_rebind.scene_claim(scene, job_id):
+                settings.is_running = False
+                settings.status_text = "AMD results can only be restored by verified rebind."
+                continue
             work_dir = ""
             if ctx is not None:
                 try:
@@ -2101,8 +2238,35 @@ class NEDO_OT_submit_solve(bpy.types.Operator):
             return {"CANCELLED"}
 
         settings.last_preflight_summary = f"OK ({len(warnings)} warning(s))"
+        amd_normalization_mode = None
+        amd_rebind_pending = None
+        submitted_amd_scene = None
+        if is_amd:
+            try:
+                if getattr(settings, "sparse_target_transfer", False) and len(settings.soft_items):
+                    raise ValueError("AMD cache binding requires ordinary PC2 target transfer. Turn off sparse target transfer.")
+                submitted_amd_pointer = _amd_scene_pointer(context.scene)
+                submitted_amd_scene = amd_rebind.scene_targets(context.scene, settings)
+                submitted_amd_consent = _amd_consent_state(context, settings)
+                # The exporter creates the UUID. The parent path is already
+                # known, and the cache-root resolver does not depend on the leaf.
+                work_root = Path(work_dir).resolve(strict=True)
+                submitted_cache_root = amd_rebind.lock_cache_root(settings, work_root / "outbox" / ("0" * 32))
+                if submitted_amd_consent.experimental_normalization:
+                    amd_normalization_mode = submitted_amd_consent.normalization_mode
+            except Exception as exc:
+                settings.status_text = f"AMD submission blocked: {exc}"[:220]
+                _store_report_json(settings, {"op": self.bl_idname, "ok": False, "execution_mode": mode,
+                                              "requested_backend": AMD_OPENCL_BACKEND, "error": str(exc)})
+                self.report({"ERROR"}, settings.status_text)
+                return {"CANCELLED"}
         try:
-            job_id, inbox_job_dir = export_job_bundle(context, settings, work_dir)
+            if amd_normalization_mode is None:
+                job_id, inbox_job_dir = export_job_bundle(context, settings, work_dir)
+            else:
+                job_id, inbox_job_dir = export_job_bundle(
+                    context, settings, work_dir, frozen_normalization_mode=amd_normalization_mode,
+                )
         except Exception as exc:
             settings.status_text = f"Export failed: {exc}"
             _store_report_json(
@@ -2113,6 +2277,20 @@ class NEDO_OT_submit_solve(bpy.types.Operator):
             return {"CANCELLED"}
 
         outbox_job_dir = Path(work_dir).resolve() / "outbox" / job_id
+        if is_amd:
+            try:
+                amd_rebind_pending = _seal_amd_live_binding(
+                    context, settings, inbox_job_dir, outbox_job_dir, submitted_amd_scene,
+                    submitted_amd_consent, scene_pointer=submitted_amd_pointer,
+                    initial_cache_root=submitted_cache_root,
+                )
+            except Exception as exc:
+                settings.status_text = f"AMD submission blocked: {exc}"[:220]
+                _store_report_json(settings, {"op": self.bl_idname, "ok": False, "execution_mode": mode,
+                                              "requested_backend": AMD_OPENCL_BACKEND, "job_id": job_id,
+                                              "error": str(exc)})
+                self.report({"ERROR"}, settings.status_text)
+                return {"CANCELLED"}
         bridge_proc: subprocess.Popen | None = None
         bridge_log_str = ""
         opencl_job: OpenCLJob | None = None
@@ -2148,8 +2326,12 @@ class NEDO_OT_submit_solve(bpy.types.Operator):
         elif is_local:
             try:
                 if is_amd:
+                    amd_prefs = get_addon_preferences(context)
+                    if _amd_consent_state(context, settings) != amd_rebind_pending.consent:
+                        raise ValueError(tr(context, "amd_norm_changed_during_export"))
                     bridge_proc, log_path, opencl_job = spawn_opencl_subprocess(
-                        opencl_runtime, get_addon_preferences(context), inbox_job_dir, outbox_job_dir,
+                        opencl_runtime, amd_prefs, inbox_job_dir, outbox_job_dir,
+                        normalization_mode=amd_normalization_mode,
                     )
                 else:
                     bridge_proc, log_path = spawn_local_solve_subprocess(
@@ -2203,6 +2385,7 @@ class NEDO_OT_submit_solve(bpy.types.Operator):
             bridge_log_path=bridge_log_str,
             execution_mode=mode,
             **({"opencl_job": opencl_job} if opencl_job is not None else {}),
+            **({"amd_rebind_pending": amd_rebind_pending} if amd_rebind_pending is not None else {}),
         )
         _store_report_json(
             settings,
@@ -2273,12 +2456,12 @@ class NEDO_OT_cancel_job(bpy.types.Operator):
 class NEDO_OT_import_result(bpy.types.Operator):
     bl_idname = "nedo.import_result"
     bl_label = "Import Result"
-    bl_description = "Verify manifest/SHA-256 and attach PC2 MESH_CACHE modifiers from outbox"
+    bl_description = "Import ordinary result caches, or restore this scene's previously verified AMD caches"
     bl_options = {"REGISTER", "UNDO"}
 
     job_dir: StringProperty(
         name="Outbox Job Directory",
-        description="Optional explicit outbox job directory; uses active_job_id if blank",
+        description="Optional outbox for non-AMD results only; AMD restores the verified active scene job",
         subtype="DIR_PATH",
         default="",
     )
@@ -2286,6 +2469,32 @@ class NEDO_OT_import_result(bpy.types.Operator):
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
         explicit = (self.job_dir or "").strip()
+        native_selected = (settings.execution_mode == "LOCAL_SOLVE" and
+                           selected_local_device(get_addon_preferences(context)) == AMD_OPENCL_DEVICE)
+        has_native_claim = amd_rebind.scene_claim(context.scene, getattr(settings, "active_job_id", "")) is not None
+        if native_selected or has_native_claim:
+            try:
+                if explicit:
+                    raise ValueError("AMD rebind uses only this scene's verified completed job. Do not choose an outbox folder.")
+                proof = amd_rebind.authenticate_rebind(context, settings)
+                restored = rebind_verified_amd_caches(context, settings, proof)
+            except Exception as exc:
+                detail = str(exc) if isinstance(exc, ValueError) else "The original locally verified AMD evidence or cache is unavailable."
+                settings.status_text = f"AMD rebind refused: {detail}"
+                _store_report_json(settings, {"op": self.bl_idname, "ok": False, "backend": AMD_OPENCL_BACKEND,
+                                              "manual_amd_rebind": True, "error": detail, "bound_caches": 0})
+                self.report({"ERROR"}, detail)
+                return {"CANCELLED"}
+            settings.progress = 1.0
+            settings.status_text = (f"Rebound {len(restored)} verified AMD cache(s)" if restored
+                                    else "Verified AMD caches are already bound.")
+            _store_report_json(settings, {"op": self.bl_idname, "ok": True, "job_id": proof.job_id,
+                                          "backend": proof.backend, "manual_amd_rebind": True,
+                                          "normalization_mode": proof.mode, "newly_bound_caches": len(restored),
+                                          "verified_cache_count": len(proof.rows), "attached": list(restored),
+                                          "worker_started": False})
+            self.report({"INFO"}, settings.status_text)
+            return {"FINISHED"}
         if explicit:
             outbox_dir = Path(bpy.path.abspath(explicit)).resolve()
         else:
@@ -2305,10 +2514,7 @@ class NEDO_OT_import_result(bpy.types.Operator):
             outbox_dir = Path(work_dir).resolve() / "outbox" / job_id
 
         try:
-            if ((settings.execution_mode == "LOCAL_SOLVE" and
-                 selected_local_device(get_addon_preferences(context)) == AMD_OPENCL_DEVICE)
-                    or (outbox_dir / AMD_OPENCL_RECEIPT).exists()):
-                raise ValueError("AMD OpenCL results bind only through their verified live job. Reopen the saved scene or submit again.")
+            _require_ordinary_outbox(outbox_dir, context.scene, outbox_dir.name)
             attached = import_job_result(context, settings, outbox_dir)
         except Exception as exc:
             settings.status_text = f"Import failed: {exc}"
@@ -2750,14 +2956,8 @@ class NEDO_OT_express_prepare(bpy.types.Operator):
             settings.auto_cage_region = prev_region
             settings.auto_cage_rebuild_proxy = prev_rebuild
 
-        # 2b. Auto-select PER_CAGE when running AMD OpenCL Preview with >1 soft cage
-        prefs = get_addon_preferences(context)
-        if (
-            str(settings.execution_mode) == "LOCAL_SOLVE"
-            and selected_local_device(prefs) == AMD_OPENCL_DEVICE
-            and len(settings.soft_items) > 1
-            and str(settings.normalization_mode).upper() != "PER_CAGE"
-        ):
+        # 2b. Only the legacy AMD gate may select PER_CAGE automatically.
+        if amd_requires_per_cage(context, settings):
             settings.normalization_mode = "PER_CAGE"
             self.report({"INFO"}, "Switched Optimizer Mode to Per-Cage for AMD OpenCL multi-cage compatibility.")
 

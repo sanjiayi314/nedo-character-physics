@@ -407,6 +407,14 @@ def get_addon_preferences(context: bpy.types.Context | None = None) -> "NedoAddo
     return addon.preferences
 
 
+def amd_opencl_experimental_normalization_enabled(prefs) -> bool:
+    """An extra user-local opt-in, not a capability granted by a scene or job."""
+    return (
+        getattr(prefs, "amd_opencl_enabled", False) is True
+        and getattr(prefs, "amd_opencl_experimental_normalization", False) is True
+    )
+
+
 def resolve_sync_dir(context: bpy.types.Context, settings: "NedoSceneSettings") -> str:
     """Resolve active sync directory from Scene settings, falling back to AddonPreferences."""
     raw = (settings.sync_dir or "").strip()
@@ -510,6 +518,16 @@ class NedoAddonPreferences(bpy.types.AddonPreferences):
         update=_invalidate_amd_opencl,
     )
 
+    amd_opencl_experimental_normalization: BoolProperty(
+        name="Allow Dual-Domain / Unified (Experimental)",
+        description=(
+            "Allow the selected optimizer mode on experimental AMD OpenCL only. "
+            "Does not relax the hardware or other solver checks; no fallback"
+        ),
+        default=False,
+        update=_invalidate_amd_opencl,
+    )
+
     amd_opencl_python_path: StringProperty(
         name="AMD OpenCL Preview Python",
         description="Absolute path to the separate, reviewed AMD OpenCL Preview runtime's python.exe",
@@ -552,6 +570,12 @@ class NedoAddonPreferences(bpy.types.AddonPreferences):
                 box_amd.label(text=tr(context, "pref_amd_select_hint"), icon="ERROR")
             box_amd.prop(self, "amd_opencl_python_path", text=tr(context, "pref_amd_python"))
             box_amd.prop(self, "amd_opencl_config_path", text=tr(context, "pref_amd_config"))
+            box_amd.prop(
+                self, "amd_opencl_experimental_normalization",
+                text=tr(context, "pref_amd_experimental_normalization"),
+            )
+            if self.amd_opencl_experimental_normalization:
+                box_amd.label(text=tr(context, "pref_amd_experimental_normalization_hint"), icon="INFO")
             box_amd.label(text=tr(context, "pref_amd_trusted"), icon="INFO")
 
         box_gd = layout.box()

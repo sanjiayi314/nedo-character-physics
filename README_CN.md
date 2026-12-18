@@ -1,4 +1,7 @@
-# NeDO Character Physics (`nedo-character-physics` v0.6.2)
+# NeDO Character Physics (`nedo-character-physics` v0.7.0)
+
+> v0.7.0 新增 Windows AMD OpenCL 实验功能：落地摩擦、Z/XY 弹性钉、逐笼重力、双域/统一归一化、特定缝线附着 CLI、帧边界暂停续算及已验证缓存手动重挂。[安装及验收范围](docs/amd_opencl_setup.md)；仅验证 RX 6650 XT。
+
 
 **AMD 本地解算预览：** 仅针对 [安装指南](docs/amd_opencl_setup.md)列出的 Windows 10 + RX 6650 XT 配置，默认关闭。GPU 执行耦合迭代，CPU 仍负责准备和缓存。其他显卡、系统和驱动未验证，现有 CUDA 和 Colab 路线不变。
 
@@ -44,21 +47,21 @@
 
 无需克隆仓库，支持 Windows / macOS / Linux 上的 **Blender 4.2 LTS – 5.x**。
 
-1. 前往 [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases) 下载最新版 `blender_nedo-0.6.2.zip`。
-2. 在 Blender 中打开 **`编辑 > 偏好设置 > 获取扩展（Edit > Preferences > Get Extensions）`**，点击右上角下拉菜单选择 **`从磁盘安装...（Install from Disk...）`**，选中 `blender_nedo-0.6.2.zip`。
+1. 前往 [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases) 下载最新版 `blender_nedo-0.7.0.zip`。
+2. 在 Blender 中打开 **`编辑 > 偏好设置 > 获取扩展（Edit > Preferences > Get Extensions）`**，点击右上角下拉菜单选择 **`从磁盘安装...（Install from Disk...）`**，选中 `blender_nedo-0.7.0.zip`。
 3. 或使用命令行一键安装并启用：
 
    - **Windows (PowerShell)**：
      ```powershell
-     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.6.2.zip
+     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.7.0.zip
      ```
    - **macOS**：
      ```bash
-     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.6.2.zip
+     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.7.0.zip
      ```
    - **Linux**：
      ```bash
-     blender --command extension install-file -r user_default --enable blender_nedo-0.6.2.zip
+     blender --command extension install-file -r user_default --enable blender_nedo-0.7.0.zip
      ```
 
 ---
@@ -150,7 +153,7 @@ pip install -e ".[solver,meshing]"
   - 新增布料与软体笼残余三角形相交局部 1-ring 外推修复，自带共享网格单用户分离、手动 Pin 保护与自相交回滚保护。
 - **默认本地 GPU 解算与 AMD OpenCL 体验优化（`blender_nedo/properties.py`、`exporter.py`、`amd_opencl_client.py`、`worker/local_runner.py`）**：
   - 新场景默认使用 `LOCAL_SOLVE` 并保留旧 `.blend` 枚举序号 `0/1/2`（已显式保存的值保持不变；从未显式保存该字段的旧场景升级后沿用新默认 `LOCAL_SOLVE`），AMD 多笼场景自动切 `PER_CAGE` 并提供体检一键修复，AMD OpenCL 探测缓存有效期延长至 15 分钟，新增简易模式 GPU 设置直达入口，并修复 `worker/local_runner.py` 的 `stage=` 参数转发报错。
-- **单包 `.zip` 独立安装**：直接下载 `blender_nedo-0.6.2.zip` 安装至 Blender 4.2 LTS – 5.x（内置 `_bundled_runtime/`，无需克隆代码仓库）。
+- **单包 `.zip` 独立安装**：直接下载 `blender_nedo-0.7.0.zip` 安装至 Blender 4.2 LTS – 5.x（内置 `_bundled_runtime/`，无需克隆代码仓库）。
 
 ### 往期亮点（`v0.6.0` – `v0.6.1`）
 
@@ -283,7 +286,7 @@ python scripts/build_release.py --output-dir dist
 python scripts/build_release.py --output-dir dist --blender /path/to/blender
 ```
 
-随后通过偏好设置或 `--command extension install-file` 安装 `dist/blender_nedo-0.6.2.zip`。
+随后通过偏好设置或 `--command extension install-file` 安装 `dist/blender_nedo-0.7.0.zip`。
 
 ---
 
@@ -292,7 +295,7 @@ python scripts/build_release.py --output-dir dist --blender /path/to/blender
 ```text
 nedo-character-physics/
 ├── blender_nedo/                  # 零外部依赖 Blender 4.2–5.x 扩展插件（内部扩展 ID: blender_nedo）
-│   ├── blender_manifest.toml      # 扩展清单（v0.6.2, blender_version_min = "4.2.0"）
+│   ├── blender_manifest.toml      # 扩展清单（v0.7.0, blender_version_min = "4.2.0"）
 │   ├── properties.py              # 场景与软体属性（简易/专业模式、kPa 滑块、L/R 镜像、幅度滑块）
 │   ├── ui.py / i18n.py            # 简易模式与四步专业中英双语 N-Panel 界面
 │   ├── express_tools.py           # 自动识别分诊、避笼 Auto-Pin、拆部件、测试动作与快速 MP4 导出

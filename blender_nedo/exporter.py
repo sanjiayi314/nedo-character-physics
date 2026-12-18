@@ -38,6 +38,19 @@ _HEIGHT_ERR_MAX_M = 3.5
 _ZERO_AREA_EPS = 1.0e-12
 
 
+def amd_requires_per_cage(context, settings) -> bool:
+    """Legacy multi-cage restriction for Local AMD, unless separately opted in."""
+    if (str(getattr(settings, "execution_mode", "")) != "LOCAL_SOLVE"
+            or len(settings.soft_items) <= 1
+            or str(getattr(settings, "normalization_mode", "DUAL_DOMAIN")).upper() == "PER_CAGE"):
+        return False
+    from .amd_opencl_client import DEVICE, selected_local_device
+    from .properties import amd_opencl_experimental_normalization_enabled, get_addon_preferences
+
+    prefs = get_addon_preferences(context)
+    return selected_local_device(prefs) == DEVICE and not amd_opencl_experimental_normalization_enabled(prefs)
+
+
 # ---------------------------------------------------------------------------
 # Self-contained coordinate & manifest protocol (matches nedo_hybrid 100%)
 # ---------------------------------------------------------------------------
@@ -911,22 +924,13 @@ def run_preflight_structured(
     for msg in v060_warnings:
         _warn("SOLVER_SETTING_WARNING", msg)
 
-    if str(getattr(settings, "execution_mode", "")) == "LOCAL_SOLVE" and len(settings.soft_items) > 1:
-        try:
-            from .amd_opencl_client import DEVICE as _AMD_DEV, selected_local_device as _sel_dev
-            from .properties import get_addon_preferences as _get_prefs
-
-            if _sel_dev(_get_prefs(context)) == _AMD_DEV and str(getattr(settings, "normalization_mode", "DUAL_DOMAIN")).upper() != "PER_CAGE":
-                _err(
-                    "AMD_REQUIRES_PER_CAGE",
-                    "AMD OpenCL Preview with >1 soft cage requires Optimizer Mode = Per-Cage (PER_CAGE).",
-                    fix_op="nedo.fix_preflight_issue",
-                    fix_label_key="fix_amd_per_cage",
-                )
-        except Exception as exc:
-            import logging as _logging
-
-            _logging.getLogger(__name__).warning("AMD multi-cage preflight check skipped: %s", exc)
+    if amd_requires_per_cage(context, settings):
+        _err(
+            "AMD_REQUIRES_PER_CAGE",
+            "AMD OpenCL Preview with >1 soft cage requires Optimizer Mode = Per-Cage (PER_CAGE).",
+            fix_op="nedo.fix_preflight_issue",
+            fix_label_key="fix_amd_per_cage",
+        )
 
     has_errors = any(it.severity == "error" for it in issues)
     if deep:
@@ -1109,6 +1113,10 @@ def _check_v060_settings(settings, errors: list[str], warnings: list[str]) -> No
         except ValueError as exc:
             errors.append(f"Cloth item #{idx + 1}: {exc}")
     cloth_items = settings.cloth_items
+    if getattr(settings, "ground_enabled", False) and not any(
+        getattr(getattr(item, "obj", None), "type", None) == "MESH" for item in cloth_items
+    ):
+        errors.append("Ground contact needs a registered cloth mesh. Disable Ground Contact for a Soft-Body Only solve.")
     stitches = getattr(settings, "cross_stitch_items", ()) or ()
     n_cloth = len(cloth_items)
     stiffnesses = set()
@@ -1167,10 +1175,20 @@ def _check_v060_settings(settings, errors: list[str], warnings: list[str]) -> No
 # ---------------------------------------------------------------------------
 
 
+def _job_normalization_mode(settings, frozen_normalization_mode: str | None = None) -> str:
+    selected = settings.normalization_mode if frozen_normalization_mode is None else frozen_normalization_mode
+    mode = str(selected).lower()
+    if mode not in {"dual_domain", "unified", "per_cage"}:
+        raise ValueError(f"Unsupported optimizer mode: {mode}")
+    return mode
+
+
 def export_job_bundle(
     context: bpy.types.Context,
     settings,
     sync_dir: str | Path,
+    *,
+    frozen_normalization_mode: str | None = None,
 ) -> tuple[str, Path]:
     """Export animated proxy collider, cloth garments, and soft cages to inbox/<job_id>/."""
     scene = context.scene
@@ -1392,9 +1410,9 @@ def export_job_bundle(
             arrays[f"soft_{ref_j}_target_frames"] = tgt_frames
             arrays[f"soft_{ref_j}_target_inv_world"] = tgt_invs
 
-        norm_mode = str(settings.normalization_mode).lower()
-        if norm_mode not in {"dual_domain", "unified", "per_cage"}:
-            raise ValueError(f"Unsupported optimizer mode: {norm_mode}")
+        # The explicit AMD submission captures this before sampling frames.
+        # No permission bit goes into the job: only the existing mode field.
+        norm_mode = _job_normalization_mode(settings, frozen_normalization_mode)
         config = {
             "schema_version": 1,
             "job_id": job_id,

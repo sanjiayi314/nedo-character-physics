@@ -25,7 +25,8 @@ import numpy as np
 import torch
 
 from .hybrid_solver import (
-    HybridSolver, PerCageOptimizer, SAFE_MAX_LOG_SCALE, SAFE_MIN_LOG_SCALE,
+    DualDomainOptimizer, HybridSolver, PerCageOptimizer, SAFE_MAX_LOG_SCALE,
+    SAFE_MIN_LOG_SCALE, _SafeScaleOptimizer, _build_domain_graph,
     validate_hybrid_solver_config,
 )
 
@@ -188,8 +189,48 @@ class _CpuLauncher:
         wp.launch(kernel, dim=count, inputs=[convert(arg) for arg in inputs], device="cpu")
 
 
+class _CpuUnifiedOptimizer:
+    """One eager learned-optimizer call and one history scale slot."""
+
+    domain_order = ("unified",)
+    is_fused = False
+
+    def __init__(self, network, model):
+        self.network = network
+        self.n = len(model.rest)
+        device = model.rest.device
+        # Match upstream Solver: use all tet graph edges, not just boundary edges.
+        edges = model.edges if model.graph_edges is None else model.graph_edges
+        graph = _build_domain_graph(edges, self.n, device)
+        self.domains = ((torch.arange(self.n, device=device), graph,
+                         _SafeScaleOptimizer(network)),)
+
+    def __call__(self, *, gradient, history, pinned, graph=None):
+        _, local_graph, inner = self.domains[0]
+        return inner(gradient=gradient, history=history, pinned=pinned, graph=local_graph)
+
+
+class _CpuDualDomainOptimizer(DualDomainOptimizer):
+    """Reuse the canonical dual arithmetic and expose its exact graphs to OpenCL."""
+
+    domain_order = ("cloth", "tet")
+
+    def __init__(self, network, info, device):
+        super().__init__(
+            network, info.cloth_edges, info.tet_graph_edges,
+            info.num_cloth_verts, info.num_tet_verts, device, use_fused=False,
+        )
+        self.n = self.nc + self.nt
+        safe = _SafeScaleOptimizer(network, min_log_scale=self.min_log_scale,
+                                   max_log_scale=self.max_log_scale)
+        self.domains = (
+            (torch.arange(self.nc, device=self.device), self.graph_c, safe),
+            (torch.arange(self.nc, self.n, device=self.device), self.graph_t, safe),
+        )
+
+
 class CpuReferenceSolver:
-    """Eager, per-cage NeDO inference. No mock updates or fallback to CUDA.
+    """Eager, mode-matched NeDO inference. No mock updates or fallback to CUDA.
 
     Supply a HybridModelBuilder model and upstream Control (runtime.state.Control).
     The caller owns frame/substep sampling, pin-release rebuilds and checkpoint
@@ -197,7 +238,12 @@ class CpuReferenceSolver:
     substep so checkpoints need no unobservable broad-phase cache.
     """
 
-    def __init__(self, runtime, model, body_faces=None, *, config=None, narrow_pairs=True, resident_backend=None):
+    def __init__(self, runtime, model, body_faces=None, *, config=None, narrow_pairs=True,
+                 resident_backend=None, normalization_mode: str = "per_cage"):
+        if normalization_mode not in ("dual_domain", "per_cage", "unified"):
+            raise ValueError(
+                f"normalization_mode must be 'dual_domain', 'per_cage' or 'unified', got {normalization_mode!r}"
+            )
         self.narrow_pairs = narrow_pairs
         self._resident_backend = resident_backend
         self.runtime = runtime
@@ -212,8 +258,24 @@ class CpuReferenceSolver:
             raise ValueError("Invalid CPU DAT or time-step settings")
         _vectors(model.rest, len(model.rest), "rest")
         self.domain_info = model.hybrid_info
+        n = len(model.rest)
+        if not n:
+            raise ValueError("CPU reference requires at least one nonempty optimizer domain")
+        if self.domain_info.num_total_verts != n:
+            raise ValueError("CPU optimizer domains must cover exactly the model vertices")
         self.network = runtime.network
-        self.optimizer = PerCageOptimizer(self.network, self.domain_info, use_fused=False)
+        self.normalization_mode = normalization_mode
+        self.is_dual_domain = normalization_mode == "dual_domain" and self.domain_info.is_hybrid
+        self.is_per_cage = normalization_mode == "per_cage"
+        if self.is_per_cage:
+            self.optimizer = PerCageOptimizer(self.network, self.domain_info, use_fused=False)
+            ids = self.domain_info.tet_cage_ids
+            self._cage_digest = hashlib.sha256(b"" if ids is None else ids.cpu().numpy().tobytes()).hexdigest()
+        elif self.is_dual_domain:
+            self.optimizer = _CpuDualDomainOptimizer(self.network, self.domain_info, model.rest.device)
+        else:
+            # Dual with an absent cloth/tet side follows HybridSolver's unified path.
+            self.optimizer = _CpuUnifiedOptimizer(self.network, model)
         self.domain_order = self.optimizer.domain_order
         self.iteration_graph = None
         self.detector = CpuDetector(model, cfg)
@@ -235,10 +297,6 @@ class CpuReferenceSolver:
         self.pin_ids = model.pinned.nonzero().flatten()
         self.pin_indices = self.pin_ids
         self.control_type = runtime.state.Control
-        self.is_per_cage = True
-        self.normalization_mode = "per_cage"
-        ids = self.domain_info.tet_cage_ids
-        self._cage_digest = hashlib.sha256(b"" if ids is None else ids.cpu().numpy().tobytes()).hexdigest()
         self.has_pins = bool(len(self.pin_ids))
         self._relative_damping = None
 
@@ -278,8 +336,11 @@ class CpuReferenceSolver:
         n = len(self.model.rest)
         x = _vectors(x, n, "positions").detach().clone()
         v = _vectors(v, n, "velocity").detach().clone()
-        scale = x.new_full((1, len(self.domain_order), 3), math.log(self.network.initial_scale))
-        history = self.runtime.state.History(torch.zeros_like(x[None]), torch.zeros_like(x[None]), scale)
+        if self.is_dual_domain or self.is_per_cage:
+            scale = x.new_full((1, len(self.domain_order), 3), math.log(self.network.initial_scale))
+            history = self.runtime.state.History(torch.zeros_like(x[None]), torch.zeros_like(x[None]), scale)
+        else:
+            history = self.network.initial_history(x[None])
         return self.runtime.state.State(x, v, history=history)
 
     def detect(self, x, *, motion_budget=None):
@@ -297,7 +358,7 @@ class CpuReferenceSolver:
         v = _vectors(state.velocity, n, "velocity")
         history = state.history
         if history is None or history.log_scale.shape != (1, len(self.domain_order), 3):
-            raise ValueError("Mismatched per-cage CPU history")
+            raise ValueError(f"Mismatched {self.normalization_mode} CPU history for {self.domain_order}")
         body = None
         if self.body_query is not None:
             count = len(control.body_next)
@@ -305,9 +366,18 @@ class CpuReferenceSolver:
                 raise ValueError("Body topology exceeds available vertices")
             body = self.body_query.query(x, _vectors(control.body_next, count, "body_next"),
                                          _vectors(control.body_current, count, "body_current"))
-        if isinstance(self.energy, self.runtime.StitchEnergy) and len(self.energy.attachment_ids):
-            self.energy.targets = _vectors(control.attachment_targets, len(self.energy.attachment_ids),
-                                            "attachment_targets")
+        # Match the upstream moving spring target at this particular substep. In
+        # the add-on, standard Ground KKT may wrap StitchEnergy; never let that
+        # change whether its attachment receives the current body-space target.
+        energy = self.energy
+        from .cloth_controls import _GroundComplementarity, _GroundEnergy
+        while type(energy) in (_GroundComplementarity, _GroundEnergy):
+            energy = energy.base
+        attachment_targets = getattr(control, "attachment_targets", None)
+        if isinstance(energy, self.runtime.StitchEnergy) and len(energy.attachment_ids):
+            energy.targets = _vectors(attachment_targets, len(energy.attachment_ids), "attachment_targets")
+        elif attachment_targets is not None and len(attachment_targets):
+            raise ValueError("Attachment targets supplied without a configured stitch-attachment energy")
         inertia = x + dt * math.exp(-model.config.damping_rate * dt) * v
         if len(self.pin_ids):
             targets = _vectors(control.pin_targets, len(self.pin_ids), "pin_targets")

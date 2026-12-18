@@ -5,7 +5,7 @@ Keep the ordinary CPU/CUDA/GPUDock workers and the opt-in native OpenCL entry po
 
     python -B scripts/build_release.py --output-dir dist
     python -B scripts/build_release.py --refresh-opencl-source-manifest
-    python -B scripts/build_release.py --verify-archive dist/blender_nedo-0.6.2.zip
+    python -B scripts/build_release.py --verify-archive dist/blender_nedo-0.7.0.zip
     python -B scripts/build_release.py --output-dir dist --blender /path/to/blender
 """
 
@@ -30,14 +30,14 @@ import zipfile
 # Exact, case-sensitive inventories; no globs, suffix-only allowances, untracked
 # assets, vendor runtime directories, dynamic Git inventory, or local config.
 _ADDON = """
-__init__.py amd_opencl_client.py api.py bake_exporter.py blender_manifest.toml
+__init__.py amd_opencl_client.py amd_rebind.py api.py bake_exporter.py blender_manifest.toml
 cloth_controls.py deep_preflight.py exporter.py express_tools.py garment_transfer.py
 gpudock_client.py i18n.py importer.py operators.py properties.py proxy_collider.py
 proxy_motion.py soft_cage_builder.py sparse_transport.py ui.py
 """.split()
 _HYBRID = """
 __init__.py baseline.py cloth_controls.py coords.py cpu_reference.py dynamic_pins.py
-hybrid_model.py hybrid_solver.py lab_frame_state.py manifest.py pc2.py relative_damping.py runner.py
+hybrid_model.py hybrid_solver.py lab_frame_state.py manifest.py native_attachment_input.py native_checkpoint.py pc2.py relative_damping.py runner.py
 sanitizer.py soft_gravity.py sparse_transport.py stability.py tet_builder.py
 """.split()
 _WORKER = """
@@ -67,14 +67,19 @@ resident_host/arena.py
 resident_host/cloth_elastic.cl
 resident_host/features_221.cl
 resident_host/free_rms.cl
+resident_host/force_amendments.py
+resident_host/force_amendments_221.cl
+resident_host/ground_221.cl
 resident_host/native_dat.py
 resident_host/native_epoch.py
 resident_host/native_force.py
+resident_host/native_ground.py
 resident_host/native_optimizer.py
 resident_host/solver_bridge.py
 resident_host/tet_grad_221.cl
 resident_host/vertex_grad_221.cl
 stitch_port/ordered_stitch.cl
+stitch_port/resident_stitch.py
 vt_port/vt_dat_active.cl
 """.split())
 _OPENCL_RUNTIME = "amd_opencl/runtime/"

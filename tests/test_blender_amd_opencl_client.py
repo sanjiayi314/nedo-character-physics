@@ -248,7 +248,7 @@ def test_other_local_commands_still_use_legacy_runner(modules, monkeypatch, tmp_
 
 
 def _operator_context(settings):
-    return SimpleNamespace(scene=SimpleNamespace(nedo_settings=settings, name="Mock Blender"))
+    return SimpleNamespace(scene=SimpleNamespace(nedo_settings=settings, name="Mock Blender", as_pointer=lambda: 12345))
 
 
 def _settings(mode="LOCAL_SOLVE"):
@@ -256,6 +256,7 @@ def _settings(mode="LOCAL_SOLVE"):
         execution_mode=mode, is_running=False, status_text="", local_status_text="NVIDIA stale",
         last_report_json="", body_object=None, proxy_collider=None, cloth_items=[], soft_items=[],
         draft_mode=False, keep_remote_runtime=False, reuse_remote_runtime="", max_reconnects=0,
+        active_job_id="", cache_dir="", normalization_mode="DUAL_DOMAIN",
     )
 
 
@@ -291,7 +292,8 @@ def test_amd_failures_stop_before_export_and_cannot_fall_back(modules, configure
     legacy.assert_not_called()
 
 
-def test_mocked_blender_submit_uses_native_watch_and_preserves_gpudock(modules, configured, monkeypatch, tmp_path):
+@pytest.mark.parametrize("problem", [None, "missing_snapshot", "not_enrolled", "cache_changed", "consent_changed"])
+def test_mocked_blender_submit_uses_native_watch_and_preserves_gpudock(modules, configured, monkeypatch, tmp_path, problem):
     client, ops, _, _ = modules
     prefs, runtime = configured
     _ready(client, runtime, monkeypatch)
@@ -303,7 +305,24 @@ def test_mocked_blender_submit_uses_native_watch_and_preserves_gpudock(modules, 
     monkeypatch.setattr(ops, "run_preflight_checks", lambda *_args, **_kwargs: (True, [], []))
     job_id = "4" * 32
     inbox = tmp_path / "inbox" / job_id
-    monkeypatch.setattr(ops, "export_job_bundle", mock.Mock(return_value=(job_id, inbox)))
+    def export(_ctx, settings, _work_dir):
+        if problem == "cache_changed":
+            settings.cache_dir = str(tmp_path / "alternate")
+        if problem == "consent_changed":
+            prefs.amd_opencl_enabled = False
+        return job_id, inbox
+    exported = mock.Mock(side_effect=export)
+    monkeypatch.setattr(ops, "export_job_bundle", exported)
+    snapshot = mock.Mock(return_value={"scene": "neutral"})
+    if problem == "missing_snapshot":
+        snapshot.side_effect = ValueError("Scene no longer eligible")
+    monkeypatch.setattr(ops.amd_rebind, "scene_targets", snapshot)
+    enroll = mock.Mock(return_value={"scene": {"scene": "neutral"}})
+    if problem == "not_enrolled":
+        enroll.side_effect = ValueError("Input manifest cannot be enrolled")
+    monkeypatch.setattr(ops.amd_rebind, "capture_submission", enroll)
+    monkeypatch.setattr(ops.amd_rebind, "lock_cache_root",
+                        lambda s, _o: Path(s.cache_dir) if s.cache_dir else tmp_path / "cache")
     proof = client.OpenCLJob(job_id, "3" * 64, runtime.config_sha256, runtime.code_manifest_sha256, inbox)
     native = mock.Mock(return_value=(mock.Mock(), tmp_path / "amd_opencl.log", proof))
     legacy = mock.Mock(side_effect=AssertionError("legacy solve called"))
@@ -314,10 +333,20 @@ def test_mocked_blender_submit_uses_native_watch_and_preserves_gpudock(modules, 
     monkeypatch.setattr(ops, "spawn_gpudock_bridge", gd)
     monkeypatch.setattr(ops, "_start_job_watcher", watch)
     settings = _settings()
-    assert _submit(ops, settings) == {"FINISHED"}
+    assert _submit(ops, settings) == ({"FINISHED"} if problem is None else {"CANCELLED"})
+    if problem is not None:
+        assert exported.call_count == (0 if problem == "missing_snapshot" else 1)
+        native.assert_not_called()
+        legacy.assert_not_called()
+        watch.assert_not_called()
+        assert json.loads(settings.last_report_json)["ok"] is False
+        return
     assert native.call_args.args == (runtime, prefs, inbox, tmp_path / "outbox" / job_id)
     assert watch.call_args.kwargs["execution_mode"] == "LOCAL_SOLVE"
     assert watch.call_args.kwargs["opencl_job"] == proof
+    bound = watch.call_args.kwargs["amd_rebind_pending"]
+    assert bound.cache_root == tmp_path / "cache" and bound.job_id == job_id
+    assert bound.submission["cache_root"] == str(tmp_path / "cache")
     assert "verifying worker" in settings.status_text
     assert json.loads(settings.last_report_json)["gpu_verified"] is False
     assert len(calls) == 1 and "--validate-config" in calls[0][0]
@@ -407,7 +436,10 @@ def test_opencl_watcher_requires_child_exit_and_bound_hash_checked_receipt(modul
         assert emitted[-1]["kind"] in {"error", "cancelled"} and not any(e["kind"] == "done" for e in emitted)
 
 
-@pytest.mark.parametrize("late_change", [None, "cancel_after_done_queued", "manifest_after_done_queued", "unsigned_event"])
+@pytest.mark.parametrize("late_change", [
+    None, "cancel_after_done_queued", "manifest_after_done_queued", "unsigned_event", "lost_enrollment",
+    "changed_scene", "changed_job", "changed_cache", "disabled_consent", "wrong_mode", "wrong_targets",
+])
 def test_main_thread_rechecks_before_auto_import_and_reports_actual_opencl(modules, monkeypatch, tmp_path, late_change):
     client, ops, _, _ = modules
     settings = _settings()
@@ -415,15 +447,25 @@ def test_main_thread_rechecks_before_auto_import_and_reports_actual_opencl(modul
     settings.progress = 0.25
     context = _operator_context(settings)
     jid = "7" * 32
+    settings.active_job_id = jid
+    prefs = SimpleNamespace(local_device=client.DEVICE, amd_opencl_enabled=True)
+    monkeypatch.setattr(ops, "get_addon_preferences", lambda _: prefs)
+    scene_snapshot = {"object_order": [0, 1, 2]}
+    monkeypatch.setattr(ops.amd_rebind, "scene_targets", lambda *_: scene_snapshot)
+    cache = tmp_path / "cache"
+    monkeypatch.setattr(ops.amd_rebind, "lock_cache_root", lambda s, _: Path(s.cache_dir) if s.cache_dir else cache)
     outbox = tmp_path / "outbox" / jid
     job = client.OpenCLJob(jid, "a" * 64, "b" * 64, "d" * 64, tmp_path / "inbox" / jid)
     _output(client, outbox, job)
+    submission = {"scene": scene_snapshot, "cache_root": str(cache)}
+    consent = ops._amd_consent_state(context, settings)
     watcher = ops._WATCHER
     watcher.scene_name = context.scene.name
     watcher.job_id = jid
     watcher.execution_mode = "LOCAL_SOLVE"
     watcher.opencl_job = job
     watcher.outbox_job_dir = outbox
+    watcher.amd_rebind_pending = ops._AmdLiveBinding(12345, jid, cache, consent, submission)
     watcher.bridge_proc = mock.Mock()
     watcher.bridge_proc.poll.return_value = 0
     watcher.event_queue.put({"kind": "done", "job_id": "another job", "outbox_dir": str(outbox)})
@@ -438,7 +480,31 @@ def test_main_thread_rechecks_before_auto_import_and_reports_actual_opencl(modul
     if late_change == "manifest_after_done_queued":
         p = outbox / "manifest.json"
         p.write_bytes(p.read_bytes() + b" ")
+    if late_change == "lost_enrollment":
+        watcher.amd_rebind_pending = None
+    elif late_change == "changed_scene":
+        context.scene.as_pointer = lambda: 99888
+    elif late_change == "changed_job":
+        settings.active_job_id = "5" * 32
+    elif late_change == "changed_cache":
+        settings.cache_dir = str(tmp_path / "different")
+    elif late_change == "disabled_consent":
+        prefs.amd_opencl_enabled = False
+    elif late_change == "wrong_mode":
+        settings.normalization_mode = "UNIFIED"
+    elif late_change == "wrong_targets":
+        monkeypatch.setattr(ops.amd_rebind, "scene_targets", lambda *_: {"object_order": [2, 1, 0]})
+
     attach = mock.Mock(return_value=["first", "second", "third"])
+    def stage_validate(j, out, p, expected_sha):
+        assert j == job and out == outbox and p == submission
+        if not client.verified_opencl_terminal(out, j):
+            raise ValueError("Did not see a current complete result.")
+        _, manifest, _ = ops.amd_rebind._manifest(out, jid, expected_sha)
+        if not client.verified_opencl_manifest(manifest, out, j):
+            raise ValueError("Did not see a verified manifest.")
+    monkeypatch.setattr(ops.amd_rebind, "validate_live_completion", stage_validate)
+    monkeypatch.setattr(ops.amd_rebind, "record_completion", mock.Mock())
     monkeypatch.setattr(ops.bpy.data.scenes, "get", lambda _: context.scene)
     monkeypatch.setattr(ops.bpy, "context", context)
     monkeypatch.setattr(ops, "import_job_result", attach)
@@ -449,7 +515,10 @@ def test_main_thread_rechecks_before_auto_import_and_reports_actual_opencl(modul
         assert settings.status_text.startswith("Import failed:") and done["ok"] is False
         assert done["bound_caches"] == 0
     else:
-        attach.assert_called_once_with(context, settings, outbox)
+        attach.assert_called_once_with(
+            context, settings, outbox, expected_cache_root=cache,
+            expected_manifest_sha256=hashlib.sha256((outbox / "manifest.json").read_bytes()).hexdigest(),
+        )
         assert settings.status_text == f"Done: {client.DEVICE_LABEL} | imported 3 cache(s)"
         assert settings.progress == 1.0 and done["ok"] is True
         assert done["backend"] == client.BACKEND and done["job_id"] == jid and done["cache_count"] == 3
@@ -544,3 +613,94 @@ def test_unsigned_status_never_displays_an_amdgpu_success(modules, tmp_path):
     update, final = list(events.queue)
     assert "Waiting for live worker verification" in update["message"] and update["progress"] < 1
     assert client.DEVICE_LABEL not in update["message"] and final["kind"] == "error"
+
+
+@pytest.mark.parametrize("selected,enabled,ok", [
+    (None, False, True), ("DUAL_DOMAIN", False, False),
+    ("UNIFIED", True, True), ("PER_CAGE", True, True), ("bogus", True, False),
+])
+def test_amd_normalization_is_an_explicit_job_only_opt_in(
+    modules, configured, monkeypatch, tmp_path, selected, enabled, ok,
+):
+    client, *_ = modules
+    prefs, runtime = configured
+    prefs.amd_opencl_experimental_normalization = enabled
+    jid = "8" * 32
+    inbox, outbox = (tmp_path / "lane" / name / jid for name in ("inbox", "outbox"))
+    inbox.mkdir(parents=True)
+    (inbox / "job.npz").touch()
+    (inbox / "manifest.json").touch()
+    spawn = mock.Mock()
+    monkeypatch.setattr(client.subprocess, "Popen", spawn)
+    if not ok:
+        with pytest.raises(ValueError):
+            client.spawn_opencl_subprocess(runtime, prefs, inbox, outbox, normalization_mode=selected)
+        spawn.assert_not_called()
+        assert not outbox.exists()
+        return
+    _, _, proof = client.spawn_opencl_subprocess(runtime, prefs, inbox, outbox, normalization_mode=selected)
+    assert proof.normalization_mode == (selected.lower() if selected else None)
+    command = spawn.call_args.args[0]
+    assert ("--experimental-normalization-modes" in command) == (selected is not None)
+
+
+@pytest.mark.parametrize("alter", [
+    None, "wrongmode", "wrongorder", "wrongsize", "epochsize", "fallback", "transfer",
+    "wait", "calls", "count", "wronglayoutdigest", "noepochs",
+])
+def test_amd_opt_in_requires_actual_requested_layout_before_automatic_bind(modules, tmp_path, alter):
+    client, *_ = modules
+    jid = "9" * 32
+    bind = client.OpenCLJob(jid, "a" * 64, "b" * 64, "c" * 64, tmp_path / "inbox" / jid, "dual_domain")
+    epoch = {
+        "normalization_mode": "dual_domain", "optimizer_domain_order": ["cloth", "tet"],
+        "optimizer_domain_sizes": [32, 16], "optimizer_layout_sha256": "6" * 64,
+        "cpu_fallback": False, "solved_substeps": 1, "iterations": 30, "optimizer_calls": 30,
+        "optimizer_accepted": 30,
+        "device": {"cpu_fallback": False, "inner_wait": 0, "inner_transfer": 0, "inner_dispatch_count": 1500},
+    }
+    receipt = {
+        "schema": client.SCHEMA, "job_id": jid, "launch_nonce": bind.nonce,
+        "config_sha256": bind.config_sha256, "code_manifest_sha256": bind.code_manifest_sha256,
+        "backend": client.BACKEND, "gpu_verified": True, "fallback": False,
+        "ready_to_solve": True, "resident_dispatched": True, "device_name": client.DEVICE_NAME,
+        "status": "complete", "normalization_mode": "dual_domain", "optimizer_domain_order": ["cloth", "tet"],
+        "optimizer_domain_sizes": [32, 16], "substeps": 1, "iterations": 30, "epoch_count": 1, "epochs": [epoch],
+    }
+    if alter:
+        switch = {
+            "wrongmode": (receipt, "normalization_mode", "per_cage"),
+            "wrongorder": (receipt, "optimizer_domain_order", ["tet", "cloth"]),
+            "wrongsize": (receipt, "optimizer_domain_sizes", [41, 7]),
+            "epochsize": (epoch, "optimizer_domain_sizes", [31, 17]),
+            "fallback": (epoch["device"], "cpu_fallback", True),
+            "transfer": (epoch["device"], "inner_transfer", 1),
+            "wait": (epoch["device"], "inner_wait", 1),
+            "calls": (epoch, "optimizer_accepted", 29),
+            "count": (receipt, "epoch_count", 2),
+            "wronglayoutdigest": (epoch, "optimizer_layout_sha256", "f"),
+            "noepochs": (receipt, "epochs", []),
+        }
+        obj, key, value = switch[alter]
+        obj[key] = value
+    assert client.verified_worker_payload(receipt, bind, complete=True) is (alter is None)
+
+
+@pytest.mark.parametrize(("leaf", "claim"), [
+    ("run_identity.json", {"mode": "amd_opencl_native"}),
+    ("status.json", {"state": "paused", "checkpoint": {"schema": "nedo-amd-opencl-checkpoint-1"}}),
+])
+def test_ordinary_import_does_not_attach_a_known_native_job(modules, monkeypatch, tmp_path, leaf, claim):
+    _, ops, _, _ = modules
+    ctx = _operator_context(_settings("FOLDER_SYNC"))
+    result = tmp_path / "cache-result"
+    result.mkdir()
+    (result / leaf).write_text(json.dumps(claim), encoding="utf-8")
+    monkeypatch.setattr(ops.bpy.path, "abspath", lambda p: p)
+    monkeypatch.setattr(ops, "get_addon_preferences", lambda _: SimpleNamespace(local_device="AUTO"))
+    attach = mock.Mock()
+    monkeypatch.setattr(ops, "import_job_result", attach)
+    op = ops.NEDO_OT_import_result()
+    op.job_dir, op.report = str(result), mock.Mock()
+    assert op.execute(ctx) == {"CANCELLED"}
+    attach.assert_not_called()

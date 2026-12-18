@@ -4,6 +4,20 @@ All notable changes to `nedo-character-physics` (Blender extension `blender_nedo
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-18
+
+This release includes the Express workflow changes already recorded under 0.6.2.
+
+### Added
+- Windows AMD OpenCL preview: cloth ground projection and friction, per-axis compliant cloth pins with release, per-cage gravity compensation, and explicit opt-in for dual-domain or unified normalization. Default workflows do not silently switch device or mode.
+- Experimental explicit worker CLI for curated point-to-edge stitches with moving body attachment targets. The standard Blender exporter does not author this format. This path cannot be combined with native checkpoints in this release.
+- Local OpenCL CLI complete-frame checkpoints. A paused run publishes no PC2 cache; continuation verifies the checkpoint and the same job, implementation, backend and device, and writes a manifest only on completion.
+- Blender can manually rebind an existing verified AMD cache from an owned completed local job without rerunning a worker. Rebinding does not reconstruct missing files or accept a changed target mesh or frame range.
+
+### Validation and limits
+- Validated on Windows 10 x64 / Radeon RX 6650 XT with matched CPU references and installed Blender short fixtures. Other non-CUDA devices, long production jobs and arbitrary feature combinations are not qualified.
+- AMD OpenCL remains opt-in and uses an externally prepared, vetted runtime. The ZIP includes no drivers, worker Python environment, model weights, lookup binaries or private scene assets. See [AMD setup and validation](docs/amd_opencl_setup.md).
+
 ## [0.6.2] - 2026-12-18
 
 ### Added

@@ -69,10 +69,14 @@ def pin_ordering(root, mesh_digest, released, perm, inv_perm, pin_slot_perm):
     return key
 
 
-def run_identity(config, inbox_path, weights_path, mesh_digest):
+def run_identity(config, inbox_path, weights_path, mesh_digest, *, input_sha256=None):
+    """The optional digest must identify the caller's verified immutable input snapshot."""
+    if input_sha256 is not None and (not isinstance(input_sha256,str)
+        or re.fullmatch(r"[0-9a-f]{64}",input_sha256) is None):
+        raise ValueError("Verified input_sha256 must contain exactly 64 lowercase hex digits")
     return {
         "mesh_sha256": mesh_digest,
-        "input_sha256": sha256_file(inbox_path),
+        "input_sha256": sha256_file(inbox_path) if input_sha256 is None else input_sha256,
         "weights_sha256": sha256_file(weights_path) if weights_path else None,
         "implementation_sha256": implementation_digest(),
         "configuration_sha256": signature(config),

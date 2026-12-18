@@ -9,7 +9,8 @@ GPUDock setups do not need these instructions.
 
 Use short local paths for the Blender profile and job cache on Windows. This
 experimental route requires at least eight points in each learned-optimizer
-domain (the combined cloth domain and each soft-body cage independently).
+domain: the cloth and each cage for per-cage mode, cloth and all soft-body
+vertices for a mixed dual-domain solve, or all vertices for unified mode.
 Smaller domains fail explicitly rather than silently changing arithmetic.
 
 > **Tested configuration:** Windows 10 x64 build 19045, AMD Radeon
@@ -186,7 +187,63 @@ If it fails, correct the reported dependency or driver issue before solving.
 The CPU bootstrap and table checks above do not qualify GPU performance,
 simulation quality, or Blender rendering.
 
+## 6. Use the v0.7.0 preview features
 
+A test profile is recommended before replacing an existing installation. Install
+the extension ZIP from disk, choose **AMD OpenCL Preview** and the reviewed
+external interpreter/config in the add-on preferences, and run **Check AMD
+Hardware**. The extension has the same Blender ID as earlier releases. For
+multi-cage dual-domain or unified normalization explicitly enable **Allow
+Dual-Domain / Unified (Experimental)** in add-on preferences, select your
+optimizer mode, then recheck hardware. Per-cage remains the safe default for
+automatic preparation when this option is off. Ground/friction, compliant
+cloth-pin stiffness and axes, and soft cage gravity retain their existing
+Blender controls. Ground contact affects free cloth, not the soft cages.
+Disable Ground Contact before submitting a Soft-Body Only solve.
+Soft-body attachment motion is separate from the special
+stitch-input format below.
 
+**Manual rebind.** After a normal local AMD job completes and Blender records its
+verified result, save the scene. With the same Blender user profile and original
+input, result and local PC2 files, **Rebind Verified AMD Caches** can restore a
+missing binding without a solve. Existing working bindings are left alone.
+This will not vouch for old uncertified outputs, re-create deleted/altered PC2
+files, reuse a stale target topology/vertex-group/frame mapping, or transfer a
+verification ticket across user profiles.
 
+**Curated special stitch / body attachment CLI.** This is a separate trusted
+work-order path, not an option exposed by the Blender exporter. An otherwise
+valid manifest-verified job with the schema defined in
+[the parser](../nedo_hybrid/native_attachment_input.py) requires the explicit
+worker flag `--experimental-native-stitch-attachments`. Targets are evaluated
+from the authored body triangles at each substep. Ordinary cloth seams do
+not require the flag. Keep the work order in a trusted local directory; this is an opt-in testing format with deliberately bounded topology, frame counts and source sizes, not a general importer for third-party bundles. Only the supported curated input subset is accepted; in
+particular do not combine it with native checkpoints. The normal strict initial
+intersection and ordered-contact checks still apply.
 
+**CLI pause/resume.** Use the same job inbox and unchanged inputs/build, weights,
+configuration and GPU. Run the native worker with a fresh job outbox, unique
+launch nonce and pinned config hash as usual. To stop after a complete output
+frame, add `--pause-after N --checkpoint-out NEW.NPZ`. Choose a new local path
+outside the inbox and outbox. A successful pause reports the checkpoint SHA-256
+and publishes no PC2 or completion marker. Verify the SHA-256 from the trusted
+pause output, then launch another worker with a different fresh outbox and nonce
+and `--resume-checkpoint CHECKPOINT.NPZ --expect-checkpoint-sha256 HEX`. Keep
+`--acceptance-frame-state` and experimental normalization options identical
+across segments if originally used. Only the final completed run produces
+bindable PC2 files. A pause is not a completed Blender task.
+
+## 7. What was actually tested
+
+| Path | Short fixture evidence |
+| --- | --- |
+| Z / XY compliant pins and per-cage gravity | Three Windows RX 6650 XT work orders (pin axes and timed releases, gravity factors 0.29 and 0.73, and the combined case). 12 PC2 files and 12 full frame-state files matched CPU references byte-for-byte. |
+| Ground and friction | Two same-input arms (positive and zero friction), with ground contact and other forces active, matched CPU references in eight PC2 and eight frame-state files. Ground contact was observed in solved frames; this fixture did not exercise cloth pressing back on a cage resting on the floor. |
+| Moving spring attachment | Two stitch rows and four changing body targets, 240 resident sparse stitch iterations. Two PC2 and five full frame states matched the same input on CPU. |
+| Native checkpoint | Independent four-frame two-cloth/two-cage dual-domain CLI runs: continuous, paused at frame 2, and resumed in a fresh process. Final four PC2 and four frame states matched byte-for-byte. The sample tests pin releases, not a long active-contact sequence. |
+| Blender registration, solve and manual rebind | Separate private Blender 5.4 profiles for dual and unified normalization. Ordinary AMD submit and automatic initial binding succeeded. In a fresh Blender process one known binding was removed and manually restored without a worker launch. All four caches evaluated consistently, with zero observed vertex error after rebind. |
+
+These are limited numerical and workflow checks on the configuration above.
+No benchmark speed guarantee, general GPU-vendor or OS support, production scene
+coverage, or all-feature combination claim is made. Do not overwrite your only
+working configuration or rely on this experimental route for critical jobs.

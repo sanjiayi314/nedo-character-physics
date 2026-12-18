@@ -12,6 +12,7 @@ sys.path[:0]=[str(H),str(H.parent/"broadphase_port")]
 from arena import Arena,Scalar
 from native_dat import NativeDAT
 from native_force import ForceSpec,NativeForce,expected
+from native_ground import GroundSpec,GroundStage
 from native_optimizer import NativeOptimizer,OptSpec,F,checked
 
 @dataclass(frozen=True)
@@ -27,6 +28,7 @@ class EpochSpec:
     angle: object
     lut: dict
     sqrt: bytes
+    ground: GroundSpec | None=None
 
     def validate(self):
         if (not 0<self.iterations<=512 or self.initial_strategy not in ("adaptive","gravity","inertial")
@@ -35,6 +37,15 @@ class EpochSpec:
           or not np.array_equal(self.force.faces,self.broad.faces) or not np.array_equal(self.force.edges,self.broad.edges)):
             raise ValueError("Incompatible NativeOpenCL epoch configuration")
         self.force.validate();self.optimizer.validate()
+        if self.ground is not None:
+            g=self.ground
+            if type(g) is not GroundSpec:raise ValueError("Explicit GroundDAT specification required")
+            g.validate(self.force.n)
+            if (not np.array_equal(g.free,self.optimizer.pins[:g.cloth_count]==0)
+                or np.any(self.force.tets<g.cloth_count)
+                or g.dt!=self.force.dt or g.gravity!=self.force.gravity
+                or g.friction_eps*g.dt!=self.force.epsilon):
+                raise ValueError("GroundDAT cloth, pins or physics disagree with the resident epoch")
         return self
 
 @dataclass(frozen=True)
@@ -61,9 +72,11 @@ class Epoch:
             self.broad=BroadStage(a,s.broad,scalar=Scalar,prefix=tag.replace("/", "_")+"broad")
             vc,ec=s.broad.vt_capacity,s.broad.ee_capacity
             n=s.force.n
-            self.force=NativeForce(a,Scalar,s.force,s.angle,vc=vc,ec=ec,body_count=s.body_count,tag=tag+"force/")
+            self.ground=None if s.ground is None else GroundStage(a,Scalar,s.ground,n=n,tag=tag+"ground/")
+            self.force=NativeForce(a,Scalar,s.force,s.angle,vc=vc,ec=ec,body_count=s.body_count,tag=tag+"force/",
+                                   **({} if self.ground is None else {"ground":self.ground}))
             self.dat=NativeDAT(a,Scalar,n,len(s.force.faces),len(s.force.edges),vc,ec,
-                               radius=s.dat_radius,gamma=s.dat_gamma,tag=tag+"dat/")
+                               radius=s.dat_radius,gamma=s.dat_gamma,tag=tag+"dat/",ground=self.ground)
             self.opt=NativeOptimizer(a,s.optimizer,tables=s.lut,sqrt_bytes=s.sqrt,tag=tag+"opt/")
             self.x,self.inertia,self.target,self.ps0,self.ps1=[a.reserve(tag+k,12*n) for k in
                     ("initial_state","inertia","target","ping","pong")]
@@ -72,12 +85,12 @@ class Epoch:
         except BaseException:
             if self.owned:a.close()
             raise
-    def _project(self,current,proposed,after):
+    def _project(self,current,proposed,after,*,initial=False):
         cat=self.broad
         self.dat.step(current,proposed,after,cat.reference,self.force.faces,self.force.edges,
-                       cat.counts,cat.vt_pairs,cat.ee_pairs,cat.fault,track=-1)
+                       cat.counts,cat.vt_pairs,cat.ee_pairs,cat.fault,track=-1,initial=initial)
     def substep(self,x,inertia,target,hgrad,hupdate,hscale,planes,*,dm=None,body_stiffness=None,
-                cloth_stiffness=None,want_reference=False,iterations=None):
+                cloth_stiffness=None,want_reference=False,iterations=None,pin_boundary=None,attachment_targets=None):
         if not self.clean:raise RuntimeError("Discard poisoned epoch before continuing")
         self.clean=False
         s=self.s;a=self.a;n=s.force.n
@@ -86,13 +99,28 @@ class Epoch:
         tick=time.perf_counter()
         x=checked(x,(n,3),F,"initial",True)
         target=checked(target,(n,3),F,"target",True)
+        g=self.ground
+        if g is not None:g.check_start(x)
         for dev,cpu in ((self.x,x),(self.inertia,checked(inertia,(n,3),F,"inertia",True)),(self.target,target)):
             a.write(dev,cpu.tobytes())
-        self.force.begin(planes,changed_metric=dm);self.dat.begin()
+        amendments={}
+        if pin_boundary is not None:amendments["pin_boundary"]=pin_boundary
+        if attachment_targets is not None:amendments["attachment_targets"]=attachment_targets
+        self.force.begin(planes,changed_metric=dm,**amendments)
+        self.dat.begin()
         self.opt.begin(hgrad,hupdate,hscale)
         limit=8 if s.force.gravity and s.initial_strategy!="inertial" else 1
         pose=float(np.abs(x).max())+float(np.abs(target).max())+1.0
-        dist=np.linalg.norm(target.astype("f8")-x.astype("f8"),axis=1).max()
+        delta=target.astype("f8")-x.astype("f8")
+        if g is not None:
+            # The boundary-only reseed shortcut must bound the *clipped*
+            # target motion. Across iterations all actual clipping stays on
+            # the device; this updates only the host's conservative bound.
+            m=g.free & (target[:g.nc,1]<g.level)
+            if np.any(m):
+                delta[:g.nc,1][m]=g.level-x[:g.nc,1][m].astype("f8")
+                pose+=abs(g.level)
+        dist=np.linalg.norm(delta,axis=1).max()
         if float(dist)+1e-5*pose < s.dat_radius*.5:limit=1
         cur,after=self.x,self.ps0
         with a.resident():
@@ -100,9 +128,10 @@ class Epoch:
                 self.broad.reseed(cur)
             else:
                 self.broad.initialize(cur)
+            initial_target=self.dat.prepare_initial_target(self.target)
             for j in range(limit):
-                proposed=self.target if j==0 else self.dat.choose(self.target,cur)
-                self._project(cur,proposed,after)
+                proposed=initial_target if j==0 else self.dat.choose(initial_target,cur)
+                self._project(cur,proposed,after,initial=True)
                 self.broad.enqueue(after,self.dat.refresh)
                 cur,after=after,self.ps1 if after is self.ps0 else self.ps0
             for _ in range(it):

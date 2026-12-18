@@ -26,7 +26,8 @@ from mathutils import Euler, Matrix, Quaternion, Vector
 from mathutils.bvhtree import BVHTree
 import numpy as np
 
-from .exporter import TOPOLOGY_CHANGING_MODIFIER_TYPES
+from .exporter import TOPOLOGY_CHANGING_MODIFIER_TYPES, amd_requires_per_cage
+from .i18n import tr
 from .proxy_collider import (
     create_watertight_proxy,
     disable_export_modifiers,
@@ -2073,6 +2074,8 @@ def apply_preflight_fix(context: bpy.types.Context, settings, code: str, target:
             settings.body_contact_radius, settings.cloth_contact_radius = 0.002, 0.0015
             res = {"body_contact_radius": 0.002, "cloth_contact_radius": 0.0015}
         elif code_u == "AMD_REQUIRES_PER_CAGE":
+            if not amd_requires_per_cage(context, settings):
+                raise ValueError(tr(context, "fix_amd_per_cage_stale"))
             settings.normalization_mode = "PER_CAGE"
             res = {"normalization_mode": "PER_CAGE"}
         elif code_u == "PROXY_DIVERGENCE":

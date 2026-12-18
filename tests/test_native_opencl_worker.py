@@ -403,7 +403,12 @@ def test_real_outbox_commit_and_no_fallback_under_worker_entry(
         assert code == (0 if outcome == "live cancel" else 2)
         assert state == ("cancelled" if outcome == "live cancel" else "failed")
         assert not client.verified_opencl_terminal(out, expected)
-        assert {p.name for p in out.iterdir()} == {"status.json"}
+        assert not (out / ".native-worker-owner").exists()
+        if outcome in {"partial exception", "live cancel"}:
+            assert (out / "cloth_0.pc2").read_bytes() == b"partial cache"
+            assert (out / "frame_states/f00001.npz").read_bytes() == b"partial trace"
+        if outcome not in {"partial exception", "live cancel", "late close", "bad marker"}:
+            assert {"status.json"} <= {p.name for p in out.iterdir()} <= {"status.json", "run_identity.json"}
         assert (inbox / "job.npz").is_file()
         if outcome != "live cancel":
             assert emitted["ready_to_solve"] is False
@@ -442,3 +447,21 @@ def test_device_affine_preview_minimum_is_eight(monkeypatch):
     with pytest.raises(ValueError, match="at least eight"):
         case(7).validate()
 
+
+
+def test_native_outbox_lease_rejects_swapped_directory_even_with_same_marker(worker, tmp_path):
+    out = tmp_path / "outbox"
+    out.mkdir()
+    owner = out / ".native-worker-owner"
+    owner.write_text(NONCE, encoding="ascii")
+    original = worker._plain(out, directory=True)
+    claim = worker._plain(owner, directory=False)
+    assert worker._has_outbox_lease(out, owner, original, claim, NONCE)
+
+    out.rename(tmp_path / "previous")
+    out.mkdir()
+    owner.write_text(NONCE, encoding="ascii")
+    unrelated = out / "user-note.txt"
+    unrelated.write_text("keep user data", encoding="utf-8")
+    assert not worker._has_outbox_lease(out, owner, original, claim, NONCE)
+    assert unrelated.read_text(encoding="utf-8") == "keep user data"

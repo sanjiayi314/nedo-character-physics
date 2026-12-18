@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import hashlib
 import json
 import os
 import shutil
@@ -88,16 +89,21 @@ def read_pc2(path: str | Path) -> tuple[dict[str, object], np.ndarray]:
     return header, frames
 
 
-def _resolve_local_cache_root(settings, outbox_job_dir: Path) -> Path:
-    """Resolve local cache_dir cleanly even when the current .blend file is unsaved."""
+def _local_cache_candidate(settings, outbox_job_dir: Path) -> Path:
+    """Compute the cache destination lexically, without following filesystem links."""
     raw = (getattr(settings, "cache_dir", "") or "//nedo_cache").strip()
     if raw.startswith("//") and not bpy.data.filepath:
         rel_suffix = raw[2:].lstrip("/\\") or "nedo_cache"
         # Place adjacent to sync root if outbox_job_dir lives inside <sync>/outbox/<id>, else temp
         if outbox_job_dir.parent.name == "outbox":
-            return (outbox_job_dir.parent.parent / rel_suffix).resolve()
-        return (Path(tempfile.gettempdir()) / rel_suffix).resolve()
-    return Path(bpy.path.abspath(raw)).resolve()
+            return outbox_job_dir.parent.parent / rel_suffix
+        return Path(tempfile.gettempdir()) / rel_suffix
+    return Path(bpy.path.abspath(raw))
+
+
+def _resolve_local_cache_root(settings, outbox_job_dir: Path) -> Path:
+    """Historical resolver for ordinary CPU/CUDA/GPUDock imports."""
+    return _local_cache_candidate(settings, outbox_job_dir).resolve()
 
 
 def _move_modifier_to_index(
@@ -264,27 +270,51 @@ def upsample_ribbon_sim_to_pc2(
     return {"num_points": int(dense.shape[1]), "num_samples": int(dense.shape[0]), "path": str(out_pc2_path)}
 
 
+def _bounded_pc2_header(path: Path) -> dict[str, object]:
+    """Validate all coordinate words with bounded memory on the strict local route."""
+    header = read_pc2_header(path)
+    with path.open("rb") as f:
+        f.seek(PC2_HEADER_SIZE)
+        while raw := f.read(1 << 20):
+            if len(raw) % 4 or not np.isfinite(np.frombuffer(raw, dtype="<f4")).all():
+                raise ValueError("AMD PC2 has invalid coordinate words: " + path.name)
+    return header
+
+
 def _copy_and_verify_outbox_locally(
     outbox_dir: Path,
     cache_root: Path,
     settings=None,
+    *,
+    expected_manifest_sha256: str | None = None,
+    locked_amd_destination: bool = False,
 ) -> tuple[dict, Path, dict[str, Path], dict[str, dict[str, object]]]:
     """Copy manifest + listed files to local cache FIRST, then verify SHA-256 & PC2 locally.
 
     Eliminates TOCTOU races where remote/Drive files change between verification and copy/read.
     """
-    src_manifest_path = outbox_dir / "manifest.json"
-    if not src_manifest_path.is_file():
-        raise ValueError(f"Missing manifest.json in {outbox_dir}")
+    if locked_amd_destination:
+        from .amd_rebind import _dir as _amd_dir, _file as _amd_file, _json as _amd_json, _small as _amd_small
+        outbox_dir = _amd_dir(outbox_dir)
+        cache_root = _amd_dir(cache_root, allow_missing=True)
+        src_manifest_path = _amd_file(outbox_dir, "manifest.json")
+    else:
+        src_manifest_path = outbox_dir / "manifest.json"
+        if not src_manifest_path.is_file():
+            raise ValueError(f"Missing manifest.json in {outbox_dir}")
     try:
-        manifest_bytes = src_manifest_path.read_bytes()
-        raw_manifest = json.loads(manifest_bytes.decode("utf-8"))
+        manifest_bytes = _amd_small(src_manifest_path) if locked_amd_destination else src_manifest_path.read_bytes()
+        if expected_manifest_sha256 is not None and hashlib.sha256(manifest_bytes).hexdigest() != expected_manifest_sha256:
+            raise ValueError("The live AMD outbox manifest changed before staging.")
+        raw_manifest = _amd_json(manifest_bytes) if locked_amd_destination else json.loads(manifest_bytes.decode("utf-8"))
     except Exception as exc:
         raise ValueError(f"Corrupt manifest.json in {outbox_dir}: {exc}") from exc
     if not isinstance(raw_manifest, dict):
         raise ValueError("manifest.json root must be a JSON object.")
 
     job_id = validate_job_id(raw_manifest.get("job_id"))
+    if locked_amd_destination and (job_id != outbox_dir.name or os.path.lexists(cache_root / job_id)):
+        raise ValueError("The AMD result requires a fresh per-job cache directory.")
     files = raw_manifest.get("files")
     if not isinstance(files, list) or len(files) == 0:
         raise ValueError("manifest.json must contain a non-empty 'files' list.")
@@ -298,32 +328,48 @@ def _copy_and_verify_outbox_locally(
         if rel in seen:
             raise ValueError(f"Duplicate filename in manifest: {rel!r}")
         seen.add(rel)
-        src = (outbox_dir / rel).resolve()
-        try:
-            src.relative_to(outbox_dir)
-        except ValueError as exc:
-            raise ValueError(f"Path traversal detected for {rel!r}") from exc
-        if not src.is_file():
-            raise ValueError(f"Manifest file missing: {rel}")
+        if locked_amd_destination:
+            _amd_file(outbox_dir, rel)
+        else:
+            src = (outbox_dir / rel).resolve()
+            try:
+                src.relative_to(outbox_dir)
+            except ValueError as exc:
+                raise ValueError(f"Path traversal detected for {rel!r}") from exc
+            if not src.is_file():
+                raise ValueError(f"Manifest file missing: {rel}")
         rel_names.append(rel)
 
-    from .sparse_transport import baseline_root, expand_verified
-    sparse = (any(name.endswith(".sparse.pc2") for name in rel_names)
-              or (baseline_root() / job_id / "targets.json").is_file())
-    if sparse and outbox_dir.parent.name == "outbox" and cache_root.is_relative_to(outbox_dir.parent.parent):
-        cache_root = baseline_root().parent / "cache"
+    if locked_amd_destination:
+        if any(name.lower().endswith(".sparse.pc2") for name in rel_names):
+            raise ValueError("AMD verified caches require ordinary PC2 output.")
+        sparse = False
+    else:
+        from .sparse_transport import baseline_root, expand_verified
+        sparse = (any(name.endswith(".sparse.pc2") for name in rel_names)
+                  or (baseline_root() / job_id / "targets.json").is_file())
+        if sparse and outbox_dir.parent.name == "outbox" and cache_root.is_relative_to(outbox_dir.parent.parent):
+            cache_root = baseline_root().parent / "cache"
     cache_root.mkdir(parents=True, exist_ok=True)
-    staging_dir = (cache_root / f".staging_{job_id}_{uuid.uuid4().hex[:8]}").resolve()
+    if locked_amd_destination:
+        _amd_dir(cache_root)
+    staging_dir = cache_root / f".staging_{job_id}_{uuid.uuid4().hex[:8]}"
+    if not locked_amd_destination:
+        staging_dir = staging_dir.resolve()
     staging_dir.mkdir(parents=True, exist_ok=False)
 
     try:
         # Write the exact manifest_bytes read once above (zero TOCTOU re-read of remote manifest)
         (staging_dir / "manifest.json").write_bytes(manifest_bytes)
         for rel in rel_names:
-            src = (outbox_dir / rel).resolve()
-            dst = (staging_dir / rel).resolve()
-            dst.relative_to(staging_dir)
-            dst.parent.mkdir(parents=True, exist_ok=True)
+            if locked_amd_destination:
+                src = _amd_file(outbox_dir, rel)
+                dst = staging_dir / rel
+            else:
+                src = (outbox_dir / rel).resolve()
+                dst = (staging_dir / rel).resolve()
+                dst.relative_to(staging_dir)
+                dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
 
         # Verify exact byte sizes & SHA-256 strictly on the immutable local copies
@@ -342,25 +388,42 @@ def _copy_and_verify_outbox_locally(
         pc2_headers: dict[str, dict[str, object]] = {}
         for rel in rel_names:
             if rel.lower().endswith(".pc2"):
-                header, _frames = read_pc2(staging_dir / rel)
-                pc2_headers[rel] = header
+                if locked_amd_destination:
+                    pc2_headers[rel] = _bounded_pc2_header(staging_dir / rel)
+                else:
+                    header, _frames = read_pc2(staging_dir / rel)
+                    pc2_headers[rel] = header
 
-        local_job_cache = (cache_root / job_id).resolve()
-        local_job_cache.mkdir(parents=True, exist_ok=True)
+        local_job_cache = cache_root / job_id
+        if locked_amd_destination:
+            # Never overwrite or follow a pre-existing destination.
+            local_job_cache.mkdir(exist_ok=False)
+        else:
+            local_job_cache = local_job_cache.resolve()
+            local_job_cache.mkdir(parents=True, exist_ok=True)
         final_paths: dict[str, Path] = {}
         for rel in rel_names:
             if rel.lower().endswith(".pc2") or rel == "metrics.json" or rel in RESULT_REPORTS:
-                src_staged = (staging_dir / rel).resolve()
-                dst_final = (local_job_cache / rel).resolve()
-                dst_final.relative_to(local_job_cache)
-                dst_final.parent.mkdir(parents=True, exist_ok=True)
+                src_staged, dst_final = staging_dir / rel, local_job_cache / rel
+                if not locked_amd_destination:
+                    src_staged, dst_final = src_staged.resolve(), dst_final.resolve()
+                    dst_final.relative_to(local_job_cache)
+                    dst_final.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(src_staged, dst_final)
                 final_paths[rel] = dst_final
 
         os.replace(staging_dir / "manifest.json", local_job_cache / "manifest.json")
         return manifest, local_job_cache, final_paths, pc2_headers
     finally:
-        if staging_dir.exists():
+        if locked_amd_destination:
+            # Staging is the exact owned child. Do not follow a replacement.
+            try:
+                _amd_dir(staging_dir)
+            except (OSError, ValueError):
+                pass
+            else:
+                shutil.rmtree(staging_dir, ignore_errors=True)
+        elif staging_dir.exists():
             shutil.rmtree(staging_dir, ignore_errors=True)
 
 
@@ -417,13 +480,24 @@ def import_job_result(
     context: bpy.types.Context,
     settings,
     outbox_job_dir: str | Path,
+    *,
+    expected_manifest_sha256: str | None = None,
+    expected_cache_root: Path | None = None,
 ) -> list[str]:
-    """Copy & verify outbox manifest/SHA-256 locally, clear stale caches, and attach MESH_CACHE."""
-    outbox_dir = Path(outbox_job_dir).resolve()
-    cache_root = _resolve_local_cache_root(settings, outbox_dir)
+    """Verify and bind caches. A live AMD import uses only its sealed paths and manifest."""
+    locked_amd = expected_cache_root is not None
+    if locked_amd:
+        if expected_manifest_sha256 is None:
+            raise ValueError("The original AMD manifest and cache destination must both be frozen.")
+        outbox_dir, cache_root = Path(outbox_job_dir), Path(expected_cache_root)
+    else:
+        outbox_dir = Path(outbox_job_dir).resolve()
+        cache_root = _resolve_local_cache_root(settings, outbox_dir)
 
     manifest, _local_job_cache, copied_paths, pc2_headers = _copy_and_verify_outbox_locally(
-        outbox_dir, cache_root, settings
+        outbox_dir, cache_root, settings,
+        **({"expected_manifest_sha256": expected_manifest_sha256} if expected_manifest_sha256 is not None else {}),
+        **({"locked_amd_destination": True} if locked_amd else {}),
     )
 
     # Pre-validate all target objects, vertex counts, and vertex groups BEFORE mutating scene
@@ -446,7 +520,14 @@ def import_job_result(
 
     combined_soft_keys: set[str] = set()
     metrics_fp = copied_paths.get("metrics.json")
-    if metrics_fp is not None and metrics_fp.is_file():
+    if locked_amd:
+        from .amd_rebind import _json as _amd_json, _small as _amd_small
+        m_data = _amd_json(_amd_small(metrics_fp))
+        frame_start = m_data["frame_start"]
+        if type(frame_start) is not int:
+            raise ValueError("No exact AMD frame start in the verified output.")
+        combined_soft_keys = set(m_data.get("combined_soft_targets", {}))
+    elif metrics_fp is not None and metrics_fp.is_file():
         try:
             m_data = json.loads(metrics_fp.read_text(encoding="utf-8"))
             cst = m_data.get("combined_soft_targets")
@@ -492,8 +573,9 @@ def import_job_result(
         for mod in stale:
             obj.modifiers.remove(mod)
 
-    job_id = str(manifest.get("job_id", "") or outbox_dir.name)
-    frame_start = _resolve_exported_frame_start(outbox_dir, copied_paths, job_id, settings)
+    if not locked_amd:
+        job_id = str(manifest.get("job_id", "") or outbox_dir.name)
+        frame_start = _resolve_exported_frame_start(outbox_dir, copied_paths, job_id, settings)
     attached: list[str] = []
 
     # Attach NeDO_Cloth_Cache on each cloth item
@@ -533,6 +615,94 @@ def import_job_result(
         attached.append(f"{tgt_obj.name}:{mod.name} ({pc2_name}, vg={target_vgroup})")
 
     context.view_layer.update()
+    return attached
+
+
+
+def rebind_verified_amd_caches(context, settings, proof) -> list[str]:
+    """Restore original local PC2 playback; this does not revalidate world animation.
+
+    Do not copy from a user-selected path or clear an unrelated modifier.
+    All bytes, index-ordered scene targets and original worker evidence were
+    checked by amd_rebind.authenticate_rebind before passing this internal plan.
+    """
+    from .amd_rebind import _cache_playback
+    by_object: dict[str, list[dict]] = {}
+    targets: dict[str, bpy.types.Object] = {}
+    missing = []
+    for row in proof.rows:
+        by_object.setdefault(row["object"], []).append(row)
+    for name, rows in by_object.items():
+        ob = context.scene.objects.get(name)
+        if ob is None or ob.type != "MESH" or getattr(ob, "mode", "OBJECT") != "OBJECT":
+            raise ValueError("Use Object Mode on the original AMD cache targets before rebinding.")
+        targets[name] = ob
+        intended = {r["modifier"] for r in rows}
+        if any(m.type == "MESH_CACHE" and m.name.startswith("NeDO_") and m.name not in intended for m in ob.modifiers):
+            raise ValueError("This target has a different NeDO cache. Clear it explicitly before rebinding.")
+        absent = [r for r in rows if ob.modifiers.get(r["modifier"]) is None]
+        indices = [r["index"] for r in rows]
+        if len(set(indices)) != len(indices) or any(
+            type(i) is not int or not 0 <= i < len(ob.modifiers) + len(absent) for i in indices
+        ):
+            raise ValueError("The original AMD cache order cannot be restored safely.")
+        for r in rows:
+            mod = ob.modifiers.get(r["modifier"])
+            pc2_path = proof.cache / r["leaf"]
+            if len(ob.data.vertices) != r["points"]:
+                raise ValueError("AMD target indices changed before rebind.")
+            if mod is None:
+                missing.append((name, ob, r, pc2_path))
+                continue
+            current_index = next(j for j, m in enumerate(ob.modifiers) if m == mod)
+            if (
+                mod.type != "MESH_CACHE"
+                or mod.cache_format != "PC2"
+                # This path comes from the current .blend, not the authenticated plan.
+                # Blender's relative-path expansion and the comparison must remain lexical.
+                or Path(bpy.path.abspath(mod.filepath)) != pc2_path
+                or mod.vertex_group != r["group"]
+                or _cache_playback(mod) != r["playback"]
+                or mod.frame_start != proof.frame_start
+                or mod.frame_scale != 1.0
+                or (mod.deform_mode, mod.interpolation, mod.time_mode, mod.play_mode) != ("OVERWRITE", "LINEAR", "FRAME", "SCENE")
+                or (mod.forward_axis, mod.up_axis, tuple(mod.flip_axis)) != ("POS_Y", "POS_Z", (False, False, False))
+                or current_index != r["index"] - sum(q["index"] < r["index"] for q in absent)
+            ):
+                raise ValueError("An existing AMD cache binding was changed. Remove that binding explicitly to restore it.")
+    created: list[tuple[bpy.types.Object, str]] = []
+    attached: list[str] = []
+    try:
+        for name, ob, r, pc2_path in sorted(missing, key=lambda x: (x[0], x[2]["index"])):
+            if ob.modifiers.get(r["modifier"]) is not None:
+                raise ValueError("A target changed while rebinding the verified AMD cache.")
+            created.append((ob, r["modifier"]))
+            mod = _configure_mesh_cache_modifier(
+                context, ob, r["modifier"], pc2_path, frame_start=proof.frame_start,
+                vertex_group=r["group"], factor=r["playback"]["factor"],
+                place_after_armature=r["soft"], soft_slot_offset=r["slot"],
+            )
+            if hasattr(mod, "invert_vertex_group"):
+                mod.invert_vertex_group = r["playback"]["invert_group"]
+            mod.show_viewport = r["playback"]["show_viewport"]
+            mod.show_render = r["playback"]["show_render"]
+            if _cache_playback(mod) != r["playback"]:
+                raise ValueError("Could not restore the exact AMD modifier playback settings.")
+            _move_modifier_to_index(context, ob, r["modifier"], r["index"])
+            attached.append(f"{name}:{mod.name} ({r['leaf']})")
+        for name, rows in by_object.items():
+            ob = targets[name]
+            stack = [mod.name for mod in ob.modifiers]
+            if any(stack[r["index"]] != r["modifier"] for r in rows):
+                raise ValueError("Could not restore the exact AMD cache stack order.")
+        context.view_layer.update()
+    except Exception:
+        for ob, name in reversed(created):
+            mod = ob.modifiers.get(name)
+            if mod is not None:
+                ob.modifiers.remove(mod)
+        context.view_layer.update()
+        raise
     return attached
 
 

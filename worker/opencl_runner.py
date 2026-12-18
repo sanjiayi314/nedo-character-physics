@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import ctypes as C
 from ctypes import wintypes as W
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import stat
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import uuid
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ROOT / "amd_opencl" / "runtime"
@@ -334,9 +339,39 @@ def emit(obj):
 def publish_status(out, job, status, message):
     obj = {"job_id": job, "state": status, "stage": status, "progress": 0.0,
            "message": message, "updated_at": time.time()}
-    tmp = out / "status.worker.tmp"
-    tmp.write_text(json.dumps(obj), encoding="utf-8")
+    # Unique exclusive creation prevents following a pre-existing staging name.
+    with tempfile.NamedTemporaryFile(dir=out, prefix=".native-status-", delete=False) as stream:
+        stream.write(json.dumps(obj).encode("utf-8"))
+        tmp = Path(stream.name)
     os.replace(tmp, out / "status.json")
+
+
+def _plain(path, *, directory):
+    st = path.lstat()
+    check = stat.S_ISDIR if directory else stat.S_ISREG
+    require(check(st.st_mode) and not (getattr(st, "st_file_attributes", 0) & 0x400),
+            "Native outbox path must not be redirected")
+    require(st.st_ino != 0, "Native outbox requires a stable local file identity")
+    return st.st_dev, st.st_ino
+
+
+def _outbox_location(raw, canonical):
+    # Validate lexical ancestors before accepting any caller-owned directory.
+    path = Path(raw)
+    require(path.is_absolute() and path == canonical and ".." not in path.parts and not str(path).startswith("\\\\"),
+            "Native outbox must be a canonical absolute directory")
+    for part in (*reversed(path.parents), path):
+        _plain(part, directory=True)
+
+
+def _has_outbox_lease(out, owner, folder_identity, marker_identity, nonce):
+    try:
+        _outbox_location(str(out), out)
+        return (_plain(out, directory=True) == folder_identity
+                and _plain(owner, directory=False) == marker_identity
+                and owner.stat().st_size == 64 and owner.read_bytes() == nonce.encode("ascii"))
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 def ready(first):
@@ -344,73 +379,274 @@ def ready(first):
             "device_name": DEVICE, "fallback": False, "backend": BACKEND}
 
 
+# The offline transport checks occur before any device challenge. The separate
+# checkpoint decoder later validates array payloads against the reassembled solver.
+_MAX_NATIVE_CHECKPOINT = 2 << 30
+
+
+def _checkpoint_options(args, inbox, out):
+    source = getattr(args, "resume_checkpoint", None)
+    target = getattr(args, "checkpoint_out", None)
+    expected = getattr(args, "expect_checkpoint_sha256", None)
+    cut = getattr(args, "pause_after", None)
+    require((source is None) == (expected is None) and (expected is None or HEX.fullmatch(expected)),
+            "Resume requires --resume-checkpoint and its trusted --expect-checkpoint-sha256")
+    require((cut is None) == (target is None) and (cut is None or type(cut) is int and cut > 0),
+            "Pause requires a positive --pause-after and a fresh --checkpoint-out")
+    if not (source or target):
+        return None
+
+    def outside(s, file):
+        p = Path(s)
+        require(p.is_absolute() and p.drive and not p.drive.startswith(chr(92) * 2)
+                and p.suffix.lower() == ".npz" and ".." not in p.parts and ":" not in p.name,
+                "A private absolute local .npz checkpoint path is required")
+        parent = explicit(str(p.parent), directory=True)
+        require(parent == p.parent and all(parent != k and not parent.is_relative_to(k) for k in (inbox, out)),
+                "Checkpoint must be outside the inbox, outbox and redirected folders")
+        if file:
+            p = explicit(str(p))
+            require(p.parent == parent and p.name == Path(s).name and 0 < p.stat().st_size <= _MAX_NATIVE_CHECKPOINT,
+                    "Missing, redirected or oversized checkpoint")
+        else:
+            require(not os.path.lexists(p), "Checkpoint target already exists; never overwrite a checkpoint")
+        return p
+
+    source = outside(source, True) if source else None
+    target = outside(target, False) if target else None
+    ready_path = inbox / "ready.flag"
+    require(ready_path.is_file() and ready_path.resolve(strict=True) == ready_path
+            and ready_path.stat().st_size <= 256 and ready_path.read_text(encoding="utf-8").strip() == inbox.name,
+            "Checkpoint runs require a committed ready.flag for the exact same job")
+    m = locked(inbox, "manifest.json")
+    require(0 < m.stat().st_size <= 4 << 20, "Invalid job manifest size")
+    raw = m.read_bytes()
+    j = parsed(raw)
+    require(j.get("job_id") == inbox.name and type(j.get("version")) is int and j["version"] == 1
+            and isinstance(j.get("files"), list) and 1 <= len(j["files"]) <= 64, "Wrong checkpoint job manifest")
+    seen = set()
+    for e in j["files"]:
+        name = e["name"]
+        require(name not in seen and type(e["size"]) is int and e["size"] >= 0
+                and isinstance(e["sha256"], str) and HEX.fullmatch(e["sha256"]),
+                "Invalid input manifest member")
+        f = locked(inbox, name)
+        require(f.stat().st_size == e["size"] and sha(f) == e["sha256"], "Checkpoint input payload changed")
+        seen.add(name)
+    require("job.npz" in seen, "Checkpoint input manifest does not bind job.npz")
+    with zipfile.ZipFile(locked(inbox, "job.npz")) as z:
+        entries = [i for i in z.infolist() if i.filename == "config_json.npy"]
+        require(len(entries) == 1 and 0 < entries[0].file_size <= 65536,
+                "Checkpoint job must supply one bounded config header")
+        cfg_bytes = z.read(entries[0])
+    require(cfg_bytes.startswith(b"\x93NUMPY") and cfg_bytes[6:8] in (b"\x01\x00", b"\x02\x00"),
+            "Unrecognized checkpoint job config NPY header")
+    off = 10 if cfg_bytes[6] == 1 else 12
+    end = off + int.from_bytes(cfg_bytes[8:off], "little")
+    head = ast.literal_eval(cfg_bytes[off:end].decode("ascii").strip())
+    require(head == {"descr": "|u1", "fortran_order": False, "shape": (len(cfg_bytes)-end,)},
+            "Invalid checkpoint job config array type")
+    job_cfg = parsed(cfg_bytes[end:])
+    frames = job_cfg["num_frames"]
+    require(job_cfg["job_id"] == inbox.name and type(frames) is int and frames >= 2
+            and (cut is None or cut < frames), "Checkpoint cut must precede the final frame in this exact job")
+    require("native_stitch" not in job_cfg, "Special stitch attachments cannot use the native checkpoint path")
+    return SimpleNamespace(source=source, target=target, source_sha=expected, cut=cut, frames=frames,
+                           capture=bool(args.acceptance_frame_state), opt_in=bool(args.experimental_normalization_modes),
+                           manifest_sha=hashlib.sha256(raw).hexdigest())
+
+
+def _stage_checkpoint(plan, directory, cfg, job_id, nonce):
+    if plan.source is None:
+        return None
+    stage = directory / "hash-verified-resume.npz"
+    h = hashlib.sha256()
+    total = 0
+    with plan.source.open("rb") as src, stage.open("xb") as dst:
+        for chunk in iter(lambda: src.read(1 << 20), b""):
+            total += len(chunk)
+            require(total <= _MAX_NATIVE_CHECKPOINT, "Resume checkpoint grew past its size limit")
+            h.update(chunk)
+            dst.write(chunk)
+    require(total > 0 and h.hexdigest() == plan.source_sha, "Resume checkpoint SHA-256 does not match its trusted digest")
+    with zipfile.ZipFile(stage) as z:
+        row = z.getinfo("checkpoint.json")
+        require(row.compress_type == zipfile.ZIP_STORED and 0 < row.file_size <= 32 << 20
+                and z.namelist().count(row.filename) == 1, "Invalid resume checkpoint header")
+        meta = parsed(z.read(row))
+    ident = meta["identity"]
+    require(meta.get("schema") == "nedo-amd-opencl-checkpoint-1" and ident.get("job_id") == job_id
+            and ident.get("input_manifest_sha256") == plan.manifest_sha
+            and ident.get("config_sha256") == cfg["config_sha256"]
+            and ident.get("code_manifest_sha256") == cfg["code_manifest_sha256"]
+            and ident.get("worker_sha256") == sha(Path(__file__).resolve(strict=True)),
+            "Resume checkpoint does not bind this job, manifest, configuration or worker build")
+    start = meta.get("completed_frames")
+    require(type(start) is int and 1 <= start < plan.frames and (plan.cut is None or start < plan.cut)
+            and meta.get("capture_frame_state") is plan.capture
+            and ident.get("experimental_normalization_modes") is plan.opt_in,
+            "Resume uses an incompatible frame cut, capture setting or optimizer opt-in")
+    require(isinstance(meta.get("segments"), list) and 0 < len(meta["segments"]) <= min(start, 1024),
+            "Invalid checkpoint launch lineage")
+    for part in meta["segments"]:
+        old = part["worker_receipt"]["launch_nonce"]
+        require(valid_nonce(old) and old[:8] != nonce[:8], "Resume requires a fresh device challenge")
+    return stage
+
+
 def solution(args, cfg, first):
     inbox = explicit(args.job_dir, directory=True)
-    out = explicit(args.outbox_dir, directory=True)
+    out = Path(args.outbox_dir)
+    _outbox_location(args.outbox_dir, out)
+    require(out == explicit(args.outbox_dir, directory=True), "Native outbox path changed")
+    folder_identity = _plain(out, directory=True)
     require(inbox != out and inbox not in out.parents and out not in inbox.parents
             and not any(out.iterdir()), "A fresh separate outbox is required")
     require(valid_nonce(args.launch_nonce) and args.expect_config_sha256 == cfg["config_sha256"],
             "Config changed after the hardware probe")
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", inbox.name), "Invalid job identifier")
+    plan = _checkpoint_options(args, inbox, out)
     cancel = inbox / "cancel.flag"
-    result, published = None, False
-    if cancel.is_file():
-        publish_status(out, inbox.name, "cancelled", "Cancelled before startup")
-        return 0
-    publish_status(out, inbox.name, "solving", "Preparing the verified AMD OpenCL worker")
+    result = None
+    # Claim the exclusively empty volume before any worker writes. A second
+    # worker must not enter, even if both saw an empty directory initially.
+    owner = out / ".native-worker-owner"
+    with owner.open("xb") as f:
+        f.write(args.launch_nonce.encode("ascii"))
+    marker_identity = _plain(owner, directory=False)
+    def holds_lease():
+        return _has_outbox_lease(out, owner, folder_identity, marker_identity, args.launch_nonce)
+    require(holds_lease(), "Native outbox ownership changed")
+    if any(p != owner for p in out.iterdir()):
+        if holds_lease():
+            owner.unlink(missing_ok=True)
+        raise RuntimeError("The outbox is no longer fresh")
     try:
-        adapter, evidence = proof(cfg, args.launch_nonce)
-        first = ready(first)
+        if cancel.is_file():
+            publish_status(out, inbox.name, "cancelled", "Cancelled before startup")
+            return 0
+        publish_status(out, inbox.name, "solving", "Preparing the verified AMD OpenCL worker")
         with tempfile.TemporaryDirectory(prefix="nedo-opencl-") as tmp:
-            sys.pycache_prefix = str(Path(tmp) / "no-bytecode")
-            host_identity = host(cfg, Path(tmp) / "warp")
+            scratch = Path(tmp)
+            staged = _stage_checkpoint(plan, scratch, cfg, inbox.name, args.launch_nonce) if plan else None
+            adapter, evidence = proof(cfg, args.launch_nonce)
+            first = ready(first)
+            sys.pycache_prefix = str(scratch / "no-bytecode")
+            host_identity = host(cfg, scratch / "warp")
             from nedo_hybrid import runner
             import solver_bridge
             origin(runner, ROOT / "nedo_hybrid" / "runner.py")
             origin(solver_bridge, SOURCES / "resident_host" / "solver_bridge.py")
+            def guard_live_job():
+                require(holds_lease(), "Native outbox ownership changed during solve")
+                runner._check_cancelled(cancel)
+
             bridge = solver_bridge.OpenCLBridge(cfg["lut_dir"], adapter=adapter,
-                                                cancel_check=lambda: runner._check_cancelled(cancel))
+                                                cancel_check=guard_live_job)
             try:
+                def wrap_receipt(m, status, dispatched):
+                    return {**first, **m, "status": status, "job_id": inbox.name,
+                            "launch_nonce": args.launch_nonce, "resident_dispatched": dispatched,
+                            "hardware_evidence": evidence, "host_evidence": host_identity,
+                            "requested_backend": BACKEND}
+
                 def receipt():
+                    guard_live_job()
+                    if checkpoint is not None:
+                        return checkpoint.complete(checkpoint.finish_boundary)
                     m = bridge.metrics()
                     require(m["substeps"] > 0 and m["iterations"] > 0, "No real resident solve dispatched")
                     modules()
                     # A GPU close failure must abort before the canonical two-phase outbox commit.
                     bridge.close()
-                    return {**first, **m, "status": "complete", "job_id": inbox.name,
-                            "launch_nonce": args.launch_nonce, "resident_dispatched": True,
-                            "hardware_evidence": evidence, "host_evidence": host_identity,
-                            "requested_backend": BACKEND}
+                    return wrap_receipt(m, "complete", True)
+
+                checkpoint = None
+                if plan is not None:
+                    from nedo_hybrid import native_checkpoint
+                    origin(native_checkpoint, ROOT / "nedo_hybrid" / "native_checkpoint.py")
+
+                    def read_layout(solver):
+                        # Same validated layout construction as the bridge. This
+                        # runs only at the CPU frame boundary and dispatches no GPU work.
+                        q = solver.config
+                        cap = min(-6.5, math.log(.5 * q.dat_gamma * q.query_radius))
+                        opt = solver_bridge.OptSpec.from_cpu_optimizer(solver.optimizer, solver.model.pinned, cap)
+                        return bridge._normalization_record(solver, SimpleNamespace(optimizer=opt))
+
+                    def seal_segment(expected, slots):
+                        if expected:
+                            m = bridge.metrics()
+                            require(m["substeps"] == expected and m["iterations"] > 0,
+                                    "Checkpoint segment disagrees with actual resident work")
+                        else:
+                            # The first animation pose may be saved before any
+                            # solver substep. The probe is real; do not invent a
+                            # resident epoch or count the two challenge kernels.
+                            require(bridge.substeps == 0, "Unexpected device work before the first pose")
+                            mode, order, sizes = slots
+                            m = {**bridge.identity(), "normalization_mode": mode, "optimizer_domain_order": order,
+                                 "optimizer_domain_sizes": sizes, "epoch_count": 0, "epochs": [], "substeps": 0,
+                                 "iterations": 0, "bind_s": 0.0}
+                        modules()
+                        bridge.close()
+                        return wrap_receipt(m, "segment_complete", bool(expected))
+
+                    checkpoint = native_checkpoint.NativeCheckpoint(
+                        staged=staged, source_sha256=plan.source_sha, target=plan.target,
+                        scratch=scratch / "native-checkpoint",
+                        identity={"job_id": inbox.name, "input_manifest_sha256": plan.manifest_sha,
+                                  "config_sha256": cfg["config_sha256"],
+                                  "code_manifest_sha256": cfg["code_manifest_sha256"],
+                                  "worker_sha256": sha(Path(__file__).resolve(strict=True)),
+                                  "experimental_normalization_modes": bool(args.experimental_normalization_modes),
+                                  "hardware": {k: evidence[k] for k in ("adapter", "device")},
+                                  "host": host_identity},
+                        launch_nonce=args.launch_nonce, hardware_evidence=evidence, read_layout=read_layout,
+                        seal_segment=seal_segment, capture=args.acceptance_frame_state,
+                        cancel=lambda: runner._check_cancelled(cancel),
+                    )
+                guard_live_job()
                 result = runner.run_job_dir(inbox, out, cfg["weights"], cancel_flag_path=cancel,
                                      experimental_cpu_checkout=cfg["upstream_root"],
                                      resident_backend=bridge, execution_receipt=receipt,
-                                     capture_frame_state=args.acceptance_frame_state)
+                                     capture_frame_state=args.acceptance_frame_state,
+                                     **({"experimental_normalization_modes": True}
+                                        if getattr(args, "experimental_normalization_modes", False) else {}),
+                                     **({"native_checkpoint": checkpoint, "pause_after": plan.cut}
+                                        if checkpoint is not None else {}),
+                                     **({"experimental_native_stitch_attachments": True}
+                                        if getattr(args, "experimental_native_stitch_attachments", False) else {}))
             finally:
                 bridge.close()
+        require(holds_lease(), "Native outbox ownership changed before completion")
         if result["state"] == "done":
+            _plain(out / "done.flag", directory=False)
             require((out / "done.flag").read_text().strip() == inbox.name, "Result commit did not finish")
-            published = True
+            return 0
+        if result["state"] == "paused":
+            info = result.get("checkpoint")
+            require(plan and plan.target is not None and isinstance(info, dict) and plan.target.is_file()
+                    and info["file"] == str(plan.target) and info["completed_frames"] == plan.cut
+                    and info["launch_nonce"] == args.launch_nonce
+                    and not (out / "done.flag").exists() and not (out / "manifest.json").exists()
+                    and not any(out.glob("*.pc2")), "Invalid native pause, resident output must be unpublished")
+            emit({"schema": SCHEMA, "status": "paused", "ready_to_solve": False, "job_id": inbox.name,
+                  "checkpoint": info})
             return 0
         require(result["state"] == "cancelled", "Unexpected native solver terminal state")
         return 0
     except Exception as e:
-        publish_status(out, inbox.name, "failed", str(e)[:1200])
+        if holds_lease():
+            publish_status(out, inbox.name, "failed", str(e)[:1200])
         raise
     finally:
-        if not published:
-            # This job exclusively owned an initially empty outbox. Never leave a
-            # readable cache or done marker after an exception/cancellation.
-            (out / "done.flag").unlink(missing_ok=True)
-            trace = out / "frame_states"
-            if trace.is_dir() and trace.resolve(strict=True) == trace:
-                for path in trace.iterdir():
-                    if re.fullmatch(r"f[0-9]{5,}\.(?:npz|tmp)",path.name) and path.is_file():
-                        path.unlink(missing_ok=True)
-                if not any(trace.iterdir()):
-                    trace.rmdir()
-            for path in out.iterdir():
-                if path.is_file() and path.name != "status.json":
-                    path.unlink(missing_ok=True)
+        # Leave partial outputs uncommitted for diagnosis. Never enumerate and
+        # remove caller files based on the earlier empty-directory observation.
+        # The client requires terminal success, an exited-zero worker, and a
+        # nonce-bound signed manifest before binding anything.
+        if holds_lease():
+            owner.unlink(missing_ok=True)
 
 
 def main():
@@ -424,15 +660,29 @@ def main():
     p.add_argument("--outbox-dir")
     p.add_argument("--launch-nonce")
     p.add_argument("--expect-config-sha256")
+    p.add_argument("--pause-after", type=int, metavar="N", help="Pause after N complete output frames; publish no PC2.")
+    p.add_argument("--checkpoint-out", metavar="NEW.NPZ", help="New local checkpoint outside the job inbox and outbox.")
+    p.add_argument("--resume-checkpoint", metavar="CHECKPOINT.NPZ", help="Resume a previously paused native job.")
+    p.add_argument("--expect-checkpoint-sha256", metavar="HEX", help="Trusted digest emitted by the previous pause.")
     p.add_argument("--acceptance-frame-state", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--experimental-normalization-modes", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--experimental-native-stitch-attachments", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args()
     try:
         if args.job_dir:
             require(args.outbox_dir and valid_nonce(args.launch_nonce) and not args.probe_nonce,
                     "Native solve requires an outbox and unique launch challenge")
+            require(not (args.experimental_native_stitch_attachments and
+                         (args.checkpoint_out is not None or args.resume_checkpoint is not None
+                          or args.pause_after is not None or args.expect_checkpoint_sha256 is not None)),
+                    "Special stitch attachments are not admitted to the native checkpoint path")
         else:
             require(not (args.outbox_dir or args.launch_nonce or args.expect_config_sha256
-                         or args.acceptance_frame_state), "Unexpected option for config or probe")
+                         or args.acceptance_frame_state or args.experimental_normalization_modes
+                         or args.experimental_native_stitch_attachments
+                         or args.pause_after is not None or args.checkpoint_out is not None
+                         or args.resume_checkpoint is not None or args.expect_checkpoint_sha256 is not None),
+                         "Unexpected option for config or probe")
         cfg = config(args.config)
         first = {"schema": SCHEMA, "config_verified": True, "gpu_verified": False, "ready_to_probe": True,
                  "ready_to_solve": False, "config_sha256": cfg["config_sha256"],

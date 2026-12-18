@@ -63,6 +63,7 @@ def fileback(root):
 
 class OpenCLBridge:
     backend_name="opencl_rx6650xt"
+    supported_normalization_modes=frozenset(("per_cage","dual_domain","unified"))
     def __init__(self,root,*,adapter,cancel_check=None):
         self.adapter=adapter
         self.angle,self.table,self.sqrt=fileback(root)
@@ -81,7 +82,7 @@ class OpenCLBridge:
     def _signature(self,sv,body):
         m=sv.model;filtered=sv.detector.model;c=m.config;q=sv.config
         dims=0 if not body else body[0].shape[1]
-        identity=(id(sv),id(sv.dat),id(sv.energy),id(sv.detector),id(m),id(filtered),int(dims))
+        identity=(id(sv),id(sv.optimizer),sv.normalization_mode,tuple(sv.domain_order),id(sv.dat),id(sv.energy),id(sv.detector),id(m),id(filtered),int(dims))
         for k in ("rest","faces","edges","pinned","vertex_mass","face_area","bending_indices","bending_weight","tets"):
             identity+=signature(getattr(m,k,None)),
         for k in ("vertex_triangle_filter","edge_edge_filter"):
@@ -91,22 +92,118 @@ class OpenCLBridge:
                    c.friction_eps,q.query_radius,q.dat_gamma,q.initialization,q.iterations,m.material.tri_ke,m.material.tri_ka,
                    m.material.friction,m.material.cloth_friction)
         return identity
-    def _setup(self,sv,body):
+    @staticmethod
+    def _wrappers(sv):
+        from nedo_hybrid.cloth_controls import (
+            CompliantPinEnergy, _GroundComplementarity, _GroundEnergy, _GroundStitchGradient,
+        )
+        from nedo_hybrid.soft_gravity import SoftGravityCompensationEnergy
+        rt=sv.runtime
+        en=sv.energy
+        tape=[]
+        seen=set()
+        kkt_tags=[]
+        ground=stitch=pins=gravity=None
+        while type(en) not in (rt.TetEnergy,rt.Energy):
+            if id(en) in seen:
+                raise ValueError("Cyclic native force chain")
+            seen.add(id(en))
+            cls=type(en)
+            hook=vars(en).get("gradient")
+            if cls is rt.StitchEnergy and stitch is None:
+                if hook is not None:
+                    orig=getattr(hook,"gradient",None)
+                    if (type(hook) is not _GroundStitchGradient or getattr(orig,"__self__",None) is not en
+                            or getattr(orig,"__func__",None) is not rt.StitchEnergy.gradient):
+                        raise ValueError("Unverified stitched gradient override")
+                    kkt_tags.append(hook)
+                    tape.append("ground_kkt")
+                stitch=en
+                if len(stitch.indices) or len(stitch.attachment_ids):
+                    tape.append("stitch")
+            elif hook is not None:
+                raise ValueError("Unverified gradient override")
+            elif cls is _GroundComplementarity:
+                kkt_tags.append(en)
+                tape.append("ground_kkt")
+            elif cls is _GroundEnergy and ground is None:
+                ground=en
+                if en.apply_kkt:
+                    tape.append("ground_kkt")
+                tape.append("ground_friction")
+            elif cls is CompliantPinEnergy and pins is None:
+                pins=en
+                tape.append("compliant")
+            elif cls is SoftGravityCompensationEnergy and gravity is None:
+                gravity=en
+                tape.append("soft_gravity")
+            else:
+                raise ValueError("Unsupported or repeated native force wrapper")
+            en=en.base
+        return en,tuple(reversed(tape)),ground,stitch,pins,gravity,tuple(kkt_tags)
+
+    def _ground(self, sv, wrapper, kkt_tags, order):
+        from nedo_hybrid.cloth_controls import _GroundDAT
+        rt=sv.runtime
+        if wrapper is None:
+            if type(sv.dat) is not rt.DAT or kkt_tags:
+                raise ValueError("This preview does not silently ignore custom DAT constraints")
+            return None
+        if type(sv.dat) is not _GroundDAT or type(sv.dat.dat) is not rt.DAT or "ground_kkt" not in order:
+            raise ValueError("Expected authoritative matching native ground projection and forces")
+        from native_ground import GroundSpec
+        mass,free,level,mu,dt,g,eps=wrapper.args
+        m=sv.model
+        nc=int(sv.domain_info.num_cloth_verts)
+        mask=cpu(free,np.bool_)
+        if (mass is not m.vertex_mass or not 0<nc<=len(m.rest)
+                or mask.shape!=(nc,) or getattr(free,"dtype",None)!=m.pinned.dtype
+                or not np.array_equal(mask,~cpu(m.pinned,np.bool_)[:nc])
+                or not np.array_equal(mask,cpu(sv.dat.free,np.bool_))
+                or float(sv.dat.level)!=float(level)
+                or (dt,g,eps)!=(m.config.dt,m.config.gravity,m.config.friction_eps)
+                or any(float(k.level)!=float(level) or not np.array_equal(mask,cpu(k.free,np.bool_)) for k in kkt_tags)):
+            raise ValueError("Ground force/projector mask, units, or parameters disagree")
+        return GroundSpec(nc,mask,float(level),float(mu),float(dt),float(g),float(eps))
+
+    def _setup(self,sv,body,chain=None):
         from resident_catalog_glue import BroadSpec
         m=sv.model;cfg=sv.config;c=m.config;rt=sv.runtime
-        en=sv.energy;filtered=sv.detector.model
-        if type(sv.dat) is not rt.DAT:
-            raise ValueError("This preview does not silently ignore custom DAT constraints")
+        filtered=sv.detector.model
+        en,order,gnd,st,pins,gravity,kkt_tags=chain if chain is not None else self._wrappers(sv)
+        ground=self._ground(sv,gnd,kkt_tags,order)
+        amendments=None
+        if pins is not None or gravity is not None:
+            from force_amendments import ForceAmendmentSpec
+            amendments=ForceAmendmentSpec.from_wrappers(len(m.rest),sv.domain_info.num_cloth_verts,
+                    cpu(m.pinned,np.bool_),soft_gravity=gravity,compliant_pins=pins)
         for k in ("faces","edges","rest","pinned"):
             if getattr(filtered,k) is not getattr(m,k):
                 raise ValueError("Detector/model topology disagreement")
         n=len(m.rest)
         stitch_rows=np.empty((0,3),I);ratios=np.empty((0,),F);ks=0.
-        if type(en) is rt.StitchEnergy:
-            if "gradient" in vars(en) or len(en._ids_wp):raise ValueError("No custom or attached spring fallback")
-            stitch_rows=cpu(en._indices_wp,I,(-1,3));ratios=cpu(en._ratios_wp,F,(-1,))
-            ks=float(en.stiffness)
-            en=en.base
+        stitch_plan=None
+        attachment_stiffness=0.0
+        if st is not None:
+            if hasattr(st.indices,"dtype") and str(st.indices.dtype) not in ("torch.int32","torch.int64"):
+                raise ValueError("Expected integer stitch indices")
+            original_rows=cpu(st.indices,"<i8",(-1,3))
+            ratios=cpu(st.ratios,F,(-1,))
+            if str(st.attachment_ids.dtype) not in ("torch.int32","torch.int64"):
+                raise ValueError("Expected integer attachment indices")
+            ids=cpu(st.attachment_ids,"<i8",(-1,))
+            if np.any(original_rows<0) or np.any(original_rows>=n) or np.any(ids<0) or np.any(ids>=n):
+                raise ValueError("Stitch or attachment indices outside the physical mesh")
+            stitch_rows=original_rows.astype(I)
+            ks=float(st.stiffness)
+            # Preserve the exact historical disjoint kernel when possible.
+            if (len(ids) or (len(stitch_rows) and
+                    (not np.all(stitch_rows[:,1]==stitch_rows[:,2]) or not np.all(ratios.view("<u4")==0)
+                     or len(np.unique(stitch_rows[:,:2]))!=2*len(stitch_rows)))):
+                sys.path.insert(0,str(H.parent/"stitch_port"))
+                from resident_stitch import build_plan
+                stitch_plan=build_plan(n,original_rows,ratios,ids,allow_ordered=True)
+                attachment_stiffness=float(st.attachment_stiffness)
         tets=np.empty((0,4),I);tet_dm=np.empty((0,3,3),F);tet_vol=np.empty((0,),F);mu=lam=0.
         if type(en) is rt.TetEnergy:
             if "gradient" in vars(en):raise ValueError("No custom cage gradient fallback")
@@ -131,28 +228,84 @@ class OpenCLBridge:
               float(c.body_contact_radius),float(c.cloth_contact_radius),float(c.body_contact_stiffness),
               float(c.cloth_contact_stiffness),float(m.material.friction),
               float(m.material.friction if m.material.cloth_friction is None else m.material.cloth_friction),
-              float(c.friction_eps*c.dt),float(getattr(cfg,"edge_degenerate_eps",1e-5)),bool(en.has_cloth_elasticity))
+              float(c.friction_eps*c.dt),float(getattr(cfg,"edge_degenerate_eps",1e-5)),bool(en.has_cloth_elasticity),order,amendments,stitch_plan,attachment_stiffness)
         cap=min(-6.5,math.log(.5*cfg.dat_gamma*cfg.query_radius))
         opt=OptSpec.from_cpu_optimizer(sv.optimizer,m.pinned,cap)
-        return EpochSpec(broad,fc,opt,float(sv.dat.radius),float(sv.dat.gamma),body[0].shape[1] if body else 0,
-                         str(cfg.initialization),int(cfg.iterations),self.angle,self.table,self.sqrt)
+        args=(broad,fc,opt,float(sv.dat.radius),float(sv.dat.gamma),body[0].shape[1] if body else 0,
+              str(cfg.initialization),int(cfg.iterations),self.angle,self.table,self.sqrt)
+        return EpochSpec(*args) if ground is None else EpochSpec(*args,ground=ground)
+    @classmethod
+    def _normalization_record(cls, solver, spec):
+        mode=solver.normalization_mode
+        if mode not in cls.supported_normalization_modes:
+            raise ValueError("Unsupported optimizer normalization mode")
+        info=solver.domain_info
+        nc,nt=int(info.num_cloth_verts),int(info.num_tet_verts)
+        if mode=="per_cage":
+            order=tuple(info.per_cage_order)
+        elif mode=="dual_domain" and nc and nt:
+            order=("cloth","tet")
+        else:
+            order=("unified",)
+        sizes=tuple(int(v) for v in np.diff(spec.optimizer.off))
+        if (tuple(solver.domain_order)!=order or len(sizes)!=len(order)
+                or sum(sizes)!=nc+nt or any(s<8 for s in sizes)):
+            raise ValueError("AMD optimizer layout does not match its selected mode")
+        if mode!="per_cage" and sizes!=((nc,nt) if order==("cloth","tet") else (nc+nt,)):
+            raise ValueError("AMD optimizer domain sizes do not match the physical groups")
+        digest=hashlib.sha256()
+        for block in (spec.optimizer.ids,spec.optimizer.off,spec.optimizer.row,spec.optimizer.src):
+            digest.update(len(block).to_bytes(8,"little"));digest.update(block.tobytes())
+        return {"normalization_mode":mode,"optimizer_domain_order":list(order),
+                "optimizer_domain_sizes":list(sizes),"optimizer_layout_sha256":digest.hexdigest()}
+
     def substep(self,solver,x,inertia,target,history,body,body_stiffness,cloth_stiffness,*,need_snapshot=False):
         if self.closed:raise RuntimeError("OpenCL bridge no longer valid")
         if self.cancel_check is not None:self.cancel_check()
         clean=body_arrays(body)
-        key=self._signature(solver,clean)
+        chain=self._wrappers(solver)
+        base,order,ground,stitch,pins,gravity,kkt_tags=chain
+        key=self._signature(solver,clean)+(order,id(base),id(ground),id(stitch),id(pins),id(gravity))
+        if ground is not None:
+            _,free,level,mu,dt,g,eps=ground.args
+            key+=(signature(free),float(level),float(mu),dt,g,eps,
+                  signature(solver.dat.free),float(solver.dat.level),
+                  tuple((signature(t.free),float(t.level)) for t in kkt_tags))
+        if stitch is not None:
+            key+=(float(stitch.stiffness),float(stitch.attachment_stiffness),
+                  signature(stitch.indices),signature(stitch.ratios),signature(stitch.attachment_ids))
+        if pins is not None:
+            key+=(signature(pins.indices),)
+        if gravity is not None:
+            key+=(signature(gravity.free_indices),signature(gravity.comp_force_y),
+                  tuple(sorted(gravity.scale_by_cage.items())))
         dm=solver.model.dm_inverse
         if self.last is None or self.last["key"]!=key:
             self._retire()
             start=time.perf_counter()
-            self.last={"key":key,"epoch":Epoch(self._setup(solver,clean),adapter=self.adapter),"dm_epoch":dm._version,"dm_refreshes":0}
+            spec=self._setup(solver,clean,chain)
+            layout=self._normalization_record(solver,spec)
+            if set(order)-{"stitch"} or spec.force.stitch_plan is not None:
+                layout["force_stage_order"]=list(order)
+            if spec.force.stitch_plan is not None:
+                layout["ordered_stitch"]=spec.force.stitch_plan.metrics()
+            self.last={"key":key,"epoch":Epoch(spec,adapter=self.adapter),"dm_epoch":dm._version,
+                       "dm_refreshes":0,"optimizer_layout":layout}
             self.bind_seconds+=time.perf_counter()-start
         info=self.last;epoch=info["epoch"]
         changed=dm._version!=info["dm_epoch"]
+        boundary={}
+        if pins is not None:
+            from force_amendments import PinAmendmentBoundary
+            boundary["pin_boundary"]=PinAmendmentBoundary.from_wrapper(pins)
+        if stitch is not None and len(stitch.attachment_ids):
+            if stitch.targets is None or str(stitch.targets.dtype)!="torch.float32":
+                raise ValueError("A finite FP32 attachment target is required each substep")
+            boundary["attachment_targets"]=cpu(stitch.targets,F)
         value=epoch.substep(cpu(x,F),cpu(inertia,F),cpu(target,F),
              cpu(history.last_gradient,F,(-1,3)),cpu(history.last_update,F,(-1,3)),cpu(history.log_scale,F,(-1,3)),clean,
              dm=cpu(dm,F,(-1,2,2)) if changed else None,body_stiffness=body_stiffness,
-             cloth_stiffness=cloth_stiffness,want_reference=need_snapshot)
+             cloth_stiffness=cloth_stiffness,want_reference=need_snapshot,**boundary)
         info["dm_epoch"]=dm._version
         info["dm_refreshes"]+=int(changed)
         if self.cancel_check is not None:self.cancel_check()
@@ -174,7 +327,7 @@ class OpenCLBridge:
         self.last=None
         try:
             e=info["epoch"]
-            if e.clean:self.saved.append({**e.metrics(),"dm_refreshes":info["dm_refreshes"]})
+            if e.clean:self.saved.append({**e.metrics(),**info["optimizer_layout"],"dm_refreshes":info["dm_refreshes"]})
         finally:
             info["epoch"].close()
     def metrics(self):
@@ -182,14 +335,17 @@ class OpenCLBridge:
         if self.last is not None:
             e=self.last["epoch"]
             if not e.clean:raise RuntimeError("No metrics completion for failed device solve")
-            chunks.append({**e.metrics(),"dm_refreshes":self.last["dm_refreshes"]})
+            chunks.append({**e.metrics(),**self.last["optimizer_layout"],"dm_refreshes":self.last["dm_refreshes"]})
         if not chunks or sum(x["solved_substeps"] for x in chunks)!=self.substeps:
             raise RuntimeError("Missing full real device accounting")
         for c in chunks:
             d=c["device"]
             if d["inner_transfer"] or d["inner_wait"] or d["cpu_fallback"] or c["optimizer_calls"]!=c["optimizer_accepted"]:
                 raise RuntimeError("Unqualified device-loop receipt")
-        return {**self.identity(),"gpu_verified":True,"fallback":False,"epoch_count":len(chunks),
+        layout={k:chunks[0][k] for k in ("normalization_mode","optimizer_domain_order","optimizer_domain_sizes")}
+        if any(any(e[k]!=v for k,v in layout.items()) for e in chunks):
+            raise RuntimeError("Optimizer domains changed during the solved job")
+        return {**self.identity(),**layout,"gpu_verified":True,"fallback":False,"epoch_count":len(chunks),
                 "substeps":self.substeps,"iterations":sum(c["iterations"] for c in chunks),
                 "bind_s":self.bind_seconds,"epochs":chunks}
     def close(self):

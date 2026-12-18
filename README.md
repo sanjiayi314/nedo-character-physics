@@ -1,4 +1,4 @@
-# NeDO Character Physics (`nedo-character-physics` v0.6.2)
+# NeDO Character Physics (`nedo-character-physics` v0.7.0)
 
 **English** | [简体中文](README_CN.md)
 
@@ -42,21 +42,21 @@ Press **`N`** in the 3D Viewport and open the **`NeDO Physics`** tab. The panel 
 
 No Git checkout is needed. Works on **Blender 4.2 LTS – 5.x** across Windows, macOS, and Linux.
 
-1. Download `blender_nedo-0.6.2.zip` from [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases).
-2. In Blender, open **`Edit > Preferences > Get Extensions`**, click the top-right dropdown menu, select **`Install from Disk...`**, and choose `blender_nedo-0.6.2.zip`.
+1. Download `blender_nedo-0.7.0.zip` from [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases).
+2. In Blender, open **`Edit > Preferences > Get Extensions`**, click the top-right dropdown menu, select **`Install from Disk...`**, and choose `blender_nedo-0.7.0.zip`.
 3. Alternatively, install from the command line:
 
    - **Linux**:
      ```bash
-     blender --command extension install-file -r user_default --enable blender_nedo-0.6.2.zip
+     blender --command extension install-file -r user_default --enable blender_nedo-0.7.0.zip
      ```
    - **macOS**:
      ```bash
-     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.6.2.zip
+     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.7.0.zip
      ```
    - **Windows (PowerShell)**:
      ```powershell
-     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.6.2.zip
+     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.7.0.zip
      ```
 
 ---
@@ -113,6 +113,8 @@ In Blender (`Edit > Preferences > Add-ons > NeDO Character Physics > Local NVIDI
 
 ### Experimental local AMD OpenCL
 
+In v0.7.0 this preview adds cloth ground contact/friction, axis-specific compliant pins, per-cage gravity, opt-in dual/unified normalization, curated attachment CLI input, frame-boundary CLI checkpoints, and verified manual cache rebind. See [qualification and usage](docs/amd_opencl_setup.md#6-use-the-v070-preview-features).
+
 Separate opt-in for the Windows 10 AMD Radeon RX 6650 XT configuration listed in the [setup guide](docs/amd_opencl_setup.md). It is not AUTO and does not change the NVIDIA CUDA or Colab routes. The driver runs the inner coupled solver; Blender still uses CPU for setup and PC2 I/O. Other GPUs and OS configurations are not qualified.
 
 ### 2. One-Click Colab Direct (`GPUDOCK_DIRECT`)
@@ -154,7 +156,7 @@ Everything below is for readers who want the measured numbers, the internals, or
   - Adds local 1-ring residual cloth-vs-soft-cage triangle-intersection repair with single-user mesh detachment, manual-pin protection, and self-intersection rollback guards.
 - **Local GPU Default & AMD OpenCL Quality-of-Life (`blender_nedo/properties.py`, `exporter.py`, `amd_opencl_client.py`, `worker/local_runner.py`)**:
   - Defaults new scenes to `LOCAL_SOLVE` while preserving legacy enum indices (`0/1/2`) for explicitly saved `.blend` scenes (scenes without a saved `execution_mode` inherit `LOCAL_SOLVE`), auto-switches AMD multi-cage solves to `PER_CAGE` with explicit Pre-Flight fix, extends AMD OpenCL probe cache TTL to 15 min, adds an Express GPU Setup shortcut, and fixes `stage=` forwarding in `worker/local_runner.py`.
-- **Single-Zip Standalone Install**: Download `blender_nedo-0.6.2.zip` from GitHub Releases and install directly into Blender 4.2+ / 5.x—`_bundled_runtime/` is embedded, requiring zero repository clone.
+- **Single-Zip Standalone Install**: Download `blender_nedo-0.7.0.zip` from GitHub Releases and install directly into Blender 4.2+ / 5.x—`_bundled_runtime/` is embedded, requiring zero repository clone.
 
 ### Previous Highlights (`v0.6.0` – `v0.6.1`)
 
@@ -289,7 +291,7 @@ python scripts/build_release.py --output-dir dist
 python scripts/build_release.py --output-dir dist --blender /path/to/blender
 ```
 
-Then install `dist/blender_nedo-0.6.2.zip` via Preferences or `--command extension install-file`.
+Then install `dist/blender_nedo-0.7.0.zip` via Preferences or `--command extension install-file`.
 
 ---
 
@@ -298,7 +300,7 @@ Then install `dist/blender_nedo-0.6.2.zip` via Preferences or `--command extensi
 ```text
 nedo-character-physics/
 ├── blender_nedo/                  # Zero-dependency Blender 4.2–5.x extension (internal id: blender_nedo)
-│   ├── blender_manifest.toml      # Extension metadata (v0.6.2, blender_version_min = "4.2.0")
+│   ├── blender_manifest.toml      # Extension metadata (v0.7.0, blender_version_min = "4.2.0")
 │   ├── properties.py              # Scene/item properties (Easy/Pro mode, kPa sliders, L/R mirror, amplitude)
 │   ├── ui.py / i18n.py            # Express Easy Mode & 4-step Pro bilingual (EN / ZH) N-Panel
 │   ├── express_tools.py           # Auto-detect triage, cage-aware Auto-Pin, split islands, test motions, MP4

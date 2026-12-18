@@ -32,6 +32,7 @@ RECEIPT_FILENAME = "amd_opencl_receipt.json"
 _SOURCE_MANIFEST = Path("amd_opencl/runtime/source_manifest.json")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _UUID = re.compile(r"[0-9a-f]{32}\Z")
+_OPT_MODES = frozenset({"per_cage", "dual_domain", "unified"})
 
 # A separate reviewed Python/bootstrap is responsible for its own driver and
 # package paths. The built-in CPU/CUDA/GPUDock launch environments are untouched.
@@ -370,17 +371,20 @@ class OpenCLJob:
     config_sha256: str
     code_manifest_sha256: str
     inbox: Path
+    normalization_mode: str | None = None
 
     def __post_init__(self) -> None:
         if (not _UUID.fullmatch(self.job_id) or self.inbox.name != self.job_id
                 or not all(_SHA256.fullmatch(x) for x in
                            (self.nonce, self.config_sha256, self.code_manifest_sha256))
-                or self.nonce == "0" * 64):
+                or self.nonce == "0" * 64
+                or (self.normalization_mode is not None and self.normalization_mode not in _OPT_MODES)):
             raise ValueError("AMD OpenCL job identity is not a fresh canonical job binding.")
 
 
 def spawn_opencl_subprocess(
     runtime: OpenCLRuntime, prefs, inbox_job_dir: Path, outbox_job_dir: Path,
+    *, normalization_mode: str | None = None,
 ) -> tuple[subprocess.Popen, Path, OpenCLJob]:
     """Launch only the explicit external AMD worker, never the legacy local runner."""
     try:
@@ -404,8 +408,15 @@ def spawn_opencl_subprocess(
         or (inbox / "cancel.flag").exists()
     ):
         raise ValueError("AMD OpenCL Preview requires the fresh, local exported inbox/outbox pair.")
+    mode = None
+    if normalization_mode is not None:
+        if getattr(prefs, "amd_opencl_experimental_normalization", False) is not True:
+            raise ValueError("Enable experimental AMD normalization before launching this mode.")
+        mode = str(normalization_mode).strip().lower()
+        if mode not in _OPT_MODES:
+            raise ValueError("Unknown requested AMD normalization mode.")
     proof = OpenCLJob(inbox.name, secrets.token_hex(32), runtime.config_sha256,
-                      runtime.code_manifest_sha256, inbox)
+                      runtime.code_manifest_sha256, inbox, mode)
     # A private, fresh outbox avoids confusing a receipt from a previous job.
     outbox.mkdir(parents=True, exist_ok=False)
     # The worker owns the result directory. The live Windows log handle must
@@ -421,6 +432,8 @@ def spawn_opencl_subprocess(
         "--launch-nonce", proof.nonce,
         "--expect-config-sha256", proof.config_sha256,
     ]
+    if proof.normalization_mode is not None:
+        command.append("--experimental-normalization-modes")
     with log_path.open("x", encoding="utf-8") as log:
         proc = subprocess.Popen(
             command, stdout=log, stderr=subprocess.STDOUT, **_process_kwargs(runtime),
@@ -430,6 +443,39 @@ def spawn_opencl_subprocess(
 
 def _verified_card(name: object) -> bool:
     return name == DEVICE_NAME
+
+
+def _verified_optimizer_receipt(payload: dict, mode: str) -> bool:
+    if payload.get("normalization_mode") != mode:
+        return False
+    order, sizes, epochs = (payload.get(k) for k in ("optimizer_domain_order", "optimizer_domain_sizes", "epochs"))
+    if (not isinstance(order, list) or not isinstance(sizes, list) or not order or len(order) != len(sizes)
+            or any(type(n) is not int or n < 8 for n in sizes)
+            or not isinstance(epochs, list) or not epochs or type(payload.get("epoch_count")) is not int
+            or len(epochs) != payload["epoch_count"]):
+        return False
+    if mode == "dual_domain" and order not in (["cloth", "tet"], ["unified"]):
+        return False
+    if mode == "unified" and order != ["unified"]:
+        return False
+    step_count = iteration_count = 0
+    for e in epochs:
+        if not isinstance(e, dict):
+            return False
+        d, steps, iterations = e.get("device"), e.get("solved_substeps"), e.get("iterations")
+        if (e.get("normalization_mode") != mode or e.get("optimizer_domain_order") != order
+                or e.get("optimizer_domain_sizes") != sizes or e.get("cpu_fallback") is not False
+                or not isinstance(e.get("optimizer_layout_sha256"), str)
+                or not _SHA256.fullmatch(e["optimizer_layout_sha256"])
+                or type(steps) is not int or steps <= 0 or type(iterations) is not int or iterations <= 0
+                or e.get("optimizer_calls") != iterations or e.get("optimizer_accepted") != iterations
+                or not isinstance(d, dict) or d.get("cpu_fallback") is not False
+                or d.get("inner_transfer") != 0 or d.get("inner_wait") != 0
+                or type(d.get("inner_dispatch_count")) is not int or d["inner_dispatch_count"] <= 0):
+            return False
+        step_count += steps
+        iteration_count += iterations
+    return payload.get("substeps") == step_count and payload.get("iterations") == iteration_count
 
 
 def verified_worker_payload(payload: object, expected: OpenCLJob, *, complete: bool = False) -> bool:
@@ -446,7 +492,9 @@ def verified_worker_payload(payload: object, expected: OpenCLJob, *, complete: b
         and _verified_card(payload.get("device_name"))
         and (not complete or (payload.get("status") == "complete"
                               and payload.get("ready_to_solve") is True
-                              and payload.get("resident_dispatched") is True))
+                              and payload.get("resident_dispatched") is True
+                              and (expected.normalization_mode is None
+                                   or _verified_optimizer_receipt(payload, expected.normalization_mode))))
     )
 
 
