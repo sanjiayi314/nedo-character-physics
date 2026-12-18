@@ -15,7 +15,7 @@ import threading
 import time
 
 import bpy
-from bpy.props import BoolProperty, EnumProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
 
 from .amd_opencl_client import (
     BACKEND as AMD_OPENCL_BACKEND,
@@ -39,7 +39,29 @@ from .bake_exporter import (
     default_export_filepath,
     export_baked_cache,
 )
-from .exporter import export_job_bundle, run_preflight_checks, validate_job_id, verify_manifest
+from .exporter import (
+    export_job_bundle,
+    run_preflight_checks,
+    run_preflight_structured,
+    validate_job_id,
+    verify_manifest,
+)
+from .express_tools import (
+    apply_preflight_fix,
+    apply_test_motion,
+    auto_pin_garment,
+    clear_pin_preview,
+    clear_test_motion,
+    ensure_cloth_armature_binding,
+    hide_helper_keep_depsgraph,
+    inspect_cloth_candidate,
+    prune_stabbing_auto_pins,
+    render_preview_mp4,
+    repair_residual_cloth_cage_intersections,
+    setup_preview_camera,
+    show_helper_wireframe,
+    split_cloth_loose_islands,
+)
 from .gpudock_client import (
     check_gpudock_status,
     probe_local_env,
@@ -1165,6 +1187,8 @@ class NEDO_OT_check_local_env(bpy.types.Operator):
             return {"FINISHED"}
 
         ok, msg, info = probe_local_env(context)
+        if hasattr(settings, "local_env_ready"):
+            settings.local_env_ready = bool(ok)
         if hasattr(settings, "local_status_text"):
             settings.local_status_text = msg[:220]
         _store_report_json(
@@ -1203,21 +1227,22 @@ class NEDO_OT_toggle_helpers(bpy.types.Operator):
             self.report({"INFO"}, "No NeDO proxy collider or soft-body cages to toggle.")
             return {"CANCELLED"}
 
-        any_visible = any(not obj.hide_viewport for obj in helpers)
+        def _is_helper_visible(ob: bpy.types.Object) -> bool:
+            if ob.hide_viewport:
+                return False
+            try:
+                return not ob.hide_get(view_layer=context.view_layer)
+            except RuntimeError:
+                return True
+
+        any_visible = any(_is_helper_visible(obj) for obj in helpers)
         if any_visible:
             for obj in helpers:
-                obj.hide_viewport = True
-                obj.hide_render = True
-            self.report({"INFO"}, f"Hidden {len(helpers)} NeDO helper mesh(es).")
+                hide_helper_keep_depsgraph(context, obj)
+            self.report({"INFO"}, f"Hidden {len(helpers)} NeDO helper mesh(es) (Depsgraph active).")
         else:
             for obj in helpers:
-                obj.hide_viewport = False
-                obj.hide_render = True
-                obj.display_type = "WIRE"
-                try:
-                    obj.hide_set(False)
-                except RuntimeError:
-                    pass
+                show_helper_wireframe(context, obj)
             self.report({"INFO"}, f"Shown {len(helpers)} NeDO helper mesh(es) (wireframe).")
 
         _store_report_json(
@@ -1322,21 +1347,64 @@ class NEDO_OT_smart_detect_scene(bpy.types.Operator):
             if best_obj is not None:
                 settings.body_object = best_obj
                 info = inspect_scene(context)
-        if self.assign_clothes and len(settings.cloth_items) == 0:
+        triage_list: list[dict[str, object]] = []
+        skipped_dirty = 0
+        if self.assign_clothes:
+            existing_ptrs = {
+                it.obj.as_pointer() for it in settings.cloth_items if it.obj is not None
+            }
+            added_any = False
             for c_meta in info.get("candidate_clothes") or []:
                 c_obj = bpy.data.objects.get(str(c_meta["name"]))
-                if c_obj is not None and c_obj != settings.body_object:
-                    slot = settings.cloth_items.add()
-                    slot.obj = c_obj
-                    if "Pin" in c_obj.vertex_groups:
-                        slot.pin_vgroup = "Pin"
-            info = inspect_scene(context)
+                if c_obj is None or c_obj == settings.body_object:
+                    continue
+                try:
+                    triage = inspect_cloth_candidate(context, c_obj, max_pairs=100)
+                except Exception as exc:
+                    triage = {
+                        "name": c_obj.name,
+                        "tris": 0,
+                        "loose_islands": 0,
+                        "non_manifold_edges": 0,
+                        "self_intersections": 0,
+                        "self_intersections_capped": False,
+                        "suitability": "UNSUITABLE",
+                        "error": str(exc),
+                    }
+                triage_list.append(triage)
+                if triage["suitability"] == "UNSUITABLE":
+                    skipped_dirty += 1
+                    continue
+                ptr = c_obj.as_pointer()
+                if ptr in existing_ptrs:
+                    continue
+                existing_ptrs.add(ptr)
+                slot = settings.cloth_items.add()
+                slot.obj = c_obj
+                if "Pin" in c_obj.vertex_groups:
+                    slot.pin_vgroup = "Pin"
+                added_any = True
+            if hasattr(settings, "last_cloth_triage_json"):
+                settings.last_cloth_triage_json = json.dumps(
+                    triage_list, ensure_ascii=False, separators=(",", ":")
+                )
+            if added_any:
+                info = inspect_scene(context)
 
-        _store_report_json(settings, {"op": self.bl_idname, "ok": True, **info})
+        _store_report_json(
+            settings,
+            {"op": self.bl_idname, "ok": True, "cloth_triage": triage_list, **info},
+        )
         body_name = settings.body_object.name if settings.body_object is not None else "None"
         detected = info.get("detected_soft_regions") or []
         settings.status_text = f"Detected body={body_name}, soft={len(detected)}"
-        self.report({"INFO"}, f"Smart Detect: body={body_name}, soft_regions={detected}")
+        if skipped_dirty > 0:
+            self.report(
+                {"WARNING"},
+                f"Smart Detect: body={body_name}, skipped {skipped_dirty} self-intersecting/heavy garment(s) (see suitability card).",
+            )
+        else:
+            self.report({"INFO"}, f"Smart Detect: body={body_name}, soft_regions={detected}")
         return {"FINISHED"}
 
 
@@ -1878,7 +1946,10 @@ class NEDO_OT_preflight_check(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
-        ok, errors, warnings = run_preflight_checks(context, settings, deep=bool(settings.deep_preflight))
+        issues = run_preflight_structured(context, settings, deep=bool(settings.deep_preflight))
+        errors = [it.message for it in issues if it.severity == "error"]
+        warnings = [it.message for it in issues if it.severity == "warning"]
+        ok = len(errors) == 0
         settings.last_preflight_ok = ok
         _store_report_json(
             settings,
@@ -1888,6 +1959,7 @@ class NEDO_OT_preflight_check(bpy.types.Operator):
                 "deep": bool(settings.deep_preflight),
                 "errors": list(errors),
                 "warnings": list(warnings),
+                "issues": [it.to_dict() for it in issues],
             },
         )
         if ok:
@@ -1964,6 +2036,8 @@ class NEDO_OT_submit_solve(bpy.types.Operator):
                     return {"CANCELLED"}
             elif not (self.mock_solve or self.mock_bridge):
                 env_ok, env_msg, env_info = probe_local_env(context, timeout=12.0)
+                if hasattr(settings, "local_env_ready"):
+                    settings.local_env_ready = bool(env_ok)
                 if hasattr(settings, "local_status_text"):
                     settings.local_status_text = env_msg[:220]
                 if not env_ok:
@@ -2405,6 +2479,587 @@ class NEDO_OT_export_usd(bpy.types.Operator):
         return {"FINISHED"}
 
 
+# ---------------------------------------------------------------------------
+# Express Easy Mode & 1-Click Ergonomic Operators
+# ---------------------------------------------------------------------------
+
+
+class NEDO_OT_fix_preflight_issue(bpy.types.Operator):
+    bl_idname = "nedo.fix_preflight_issue"
+    bl_label = "Auto-Fix Issue"
+    bl_description = "Automatically repair a detected pre-flight issue and re-run the check"
+    bl_options = {"REGISTER", "UNDO"}
+
+    code: StringProperty(name="Issue Code", default="")
+    target: StringProperty(name="Target Object", default="")
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        from .express_tools import run_preflight_fix_and_recheck  # noqa: PLC0415
+
+        settings = context.scene.nedo_settings
+        try:
+            res = run_preflight_fix_and_recheck(context, settings, self.code, target=self.target)
+        except Exception as exc:
+            _store_report_json(
+                settings,
+                {"op": self.bl_idname, "ok": False, "code": self.code, "error": str(exc)},
+            )
+            self.report({"ERROR"}, f"Auto-fix failed ({self.code}): {exc}")
+            return {"CANCELLED"}
+
+        if not res.get("ok", False):
+            err_msg = str(res.get("error", "Auto-fix failed"))
+            _store_report_json(
+                settings,
+                {"op": self.bl_idname, "ok": False, "code": self.code, "fix": res.get("fix"), "error": err_msg},
+            )
+            self.report({"ERROR"}, f"Auto-fix failed ({self.code}): {err_msg}")
+            return {"CANCELLED"}
+
+        _store_report_json(
+            settings,
+            {
+                "op": self.bl_idname,
+                "ok": True,
+                "fix": res["fix"],
+                "preflight_ok": bool(res["preflight_ok"]),
+                "deep_rechecked": bool(res.get("deep_rechecked", False)),
+                "issues": res["issues"],
+            },
+        )
+        self.report({"INFO"}, f"Auto-fixed {self.code} ({settings.last_preflight_summary}).")
+        _tag_view3d_redraw()
+        return {"FINISHED"}
+
+
+class NEDO_OT_auto_pin_cloth(bpy.types.Operator):
+    bl_idname = "nedo.auto_pin_cloth"
+    bl_label = "Auto-Pin Garment"
+    bl_description = "Automatically generate a garment pin vertex group and highlight pinned vertices in orange"
+    bl_options = {"REGISTER", "UNDO"}
+
+    expand_delta: IntProperty(
+        name="Expand Delta",
+        description="Adjust pin width rings (+1 = more pinned, -1 = less pinned, 0 = keep current)",
+        default=0,
+    )
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        if not (0 <= settings.cloth_active_index < len(settings.cloth_items)):
+            self.report({"WARNING"}, "Select a cloth garment first.")
+            return {"CANCELLED"}
+        c_item = settings.cloth_items[settings.cloth_active_index]
+        c_obj = c_item.obj
+        if c_obj is None or c_obj.type != "MESH":
+            self.report({"WARNING"}, "Active cloth item has no valid mesh assigned.")
+            return {"CANCELLED"}
+
+        new_expand = max(0, min(6, int(c_item.express_pin_expand) + int(self.expand_delta)))
+
+        try:
+            res = auto_pin_garment(
+                context,
+                settings.body_object,
+                c_obj,
+                garment_type=str(c_item.express_garment_type),
+                expand_rings=new_expand,
+                auto_bind_armature=True,
+                highlight=True,
+            )
+        except Exception as exc:
+            _store_report_json(settings, {"op": self.bl_idname, "ok": False, "error": str(exc)})
+            self.report({"ERROR"}, f"Auto-Pin failed: {exc}")
+            return {"CANCELLED"}
+
+        c_item.express_pin_expand = new_expand
+        c_item.pin_vgroup = str(res.get("pin_vgroup", "") or "")
+        _store_report_json(settings, {"op": self.bl_idname, **res})
+        self.report(
+            {"INFO"},
+            f"Auto-Pin '{c_obj.name}': {res['pinned_verts']}/{res['total_verts']} verts pinned ({res['garment_type']}).",
+        )
+        _tag_view3d_redraw()
+        return {"FINISHED"}
+
+
+class NEDO_OT_clear_pin_preview(bpy.types.Operator):
+    bl_idname = "nedo.clear_pin_preview"
+    bl_label = "Hide Pin Preview"
+    bl_description = "Remove the orange/gray pin preview color overlay from registered cloth garments"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        cleared = 0
+        for c_item in settings.cloth_items:
+            if clear_pin_preview(c_item.obj):
+                cleared += 1
+        _store_report_json(settings, {"op": self.bl_idname, "ok": True, "cleared": cleared})
+        self.report({"INFO"}, f"Cleared pin preview on {cleared} garment(s).")
+        _tag_view3d_redraw()
+        return {"FINISHED"}
+
+
+class NEDO_OT_apply_test_motion(bpy.types.Operator):
+    bl_idname = "nedo.apply_test_motion"
+    bl_label = "Add Test Motion"
+    bl_description = "Apply a universal Bounce / Twist / Jog test animation to the character root"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        if settings.body_object is None or settings.body_object.type != "MESH":
+            self.report({"WARNING"}, "Assign or auto-detect a Body Mesh first.")
+            return {"CANCELLED"}
+        f0 = int(settings.frame_start)
+        f1 = max(f0 + 59, int(settings.frame_end))
+        try:
+            res = apply_test_motion(
+                context,
+                settings.body_object,
+                preset=str(settings.express_test_motion),
+                frame_start=f0,
+                frame_end=f1,
+            )
+        except Exception as exc:
+            _store_report_json(settings, {"op": self.bl_idname, "ok": False, "error": str(exc)})
+            self.report({"ERROR"}, f"Test motion failed: {exc}")
+            return {"CANCELLED"}
+        settings.frame_start = int(res["frame_range"][0])
+        settings.frame_end = int(res["frame_range"][1])
+        settings.status_text = f"Test motion: {res['preset']} ({f0}-{f1})"
+        _store_report_json(settings, {"op": self.bl_idname, **res})
+        self.report({"INFO"}, f"Applied {res['preset']} test motion to '{res['target']}'.")
+        _tag_view3d_redraw()
+        return {"FINISHED"}
+
+
+class NEDO_OT_clear_test_motion(bpy.types.Operator):
+    bl_idname = "nedo.clear_test_motion"
+    bl_label = "Clear Test Motion"
+    bl_description = "Remove the NeDO test motion and restore the character's original rest transform"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        try:
+            res = clear_test_motion(context, settings.body_object)
+        except Exception as exc:
+            _store_report_json(settings, {"op": self.bl_idname, "ok": False, "error": str(exc)})
+            self.report({"ERROR"}, f"Clear test motion failed: {exc}")
+            return {"CANCELLED"}
+        _store_report_json(settings, {"op": self.bl_idname, **res})
+        skipped = res.get("skipped_targets") or {}
+        if res.get("restored"):
+            tgt = str(res.get("target") or "character")
+            if skipped:
+                self.report({"WARNING"}, f"Cleared test motion on '{tgt}', but protected: {skipped}")
+            else:
+                self.report({"INFO"}, f"Cleared test motion on '{tgt}'.")
+        elif skipped:
+            self.report({"WARNING"}, f"Protected user animation — did not overwrite: {skipped}")
+            _tag_view3d_redraw()
+            return {"CANCELLED"}
+        else:
+            self.report({"INFO"}, "No active NeDO test motion to clear.")
+        _tag_view3d_redraw()
+        return {"FINISHED"}
+
+
+class NEDO_OT_express_prepare(bpy.types.Operator):
+    bl_idname = "nedo.express_prepare"
+    bl_label = "One-Click Prepare All"
+    bl_description = (
+        "Auto-detect character if needed, build soft cages & watertight proxy, auto-pin/bind clothes, "
+        "repair seams, clear rest penetration, hide helper meshes, and run pre-flight check"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        from .api import inspect_scene  # noqa: PLC0415
+
+        settings = context.scene.nedo_settings
+
+        # 1. Auto-detect body & recommended clothes if body is missing
+        if settings.body_object is None:
+            info = inspect_scene(context)
+            cands = info.get("candidate_bodies") or []
+            if not cands:
+                self.report({"ERROR"}, "No character body mesh detected in the scene.")
+                return {"CANCELLED"}
+            settings.body_object = bpy.data.objects.get(str(cands[0]["name"]))
+            if len(settings.cloth_items) == 0:
+                info = inspect_scene(context)
+                init_triage: list[dict[str, object]] = []
+                for c_meta in info.get("candidate_clothes") or []:
+                    c_obj = bpy.data.objects.get(str(c_meta["name"]))
+                    if c_obj is None or c_obj == settings.body_object:
+                        continue
+                    triage = inspect_cloth_candidate(context, c_obj, max_pairs=100)
+                    init_triage.append(triage)
+                    if triage["suitability"] != "UNSUITABLE":
+                        slot = settings.cloth_items.add()
+                        slot.obj = c_obj
+                        if "Pin" in c_obj.vertex_groups:
+                            slot.pin_vgroup = "Pin"
+                if hasattr(settings, "last_cloth_triage_json") and init_triage:
+                    settings.last_cloth_triage_json = json.dumps(
+                        init_triage, ensure_ascii=False, separators=(",", ":")
+                    )
+
+        body_obj = settings.body_object
+        if body_obj is None or body_obj.type != "MESH":
+            self.report({"ERROR"}, "Assign a valid Body Mesh first.")
+            return {"CANCELLED"}
+
+        ensure_object_mode(context, [body_obj, *(c.obj for c in settings.cloth_items)])
+
+        # 2. Build soft cages & proxy collider (prefer FOOTPRINT_REMESH in Express to avoid sternum spillover)
+        soft_built = 0
+        soft_fallback_reason = ""
+        prev_region = str(settings.auto_cage_region)
+        prev_rebuild = bool(settings.auto_cage_rebuild_proxy)
+        if str(getattr(settings, "recess_mode", "")) == "MONOTONIC_REMESH":
+            settings.recess_mode = "FOOTPRINT_REMESH"
+        try:
+            if prev_region in {"FROM_SELECTION", "CUSTOM"}:
+                settings.auto_cage_region = "BUST_AUTO"
+            settings.auto_cage_rebuild_proxy = True
+            soft_res = auto_build_soft_cages(context, settings)
+            soft_built = len(soft_res.get("cages") or [])
+        except (ValueError, RuntimeError) as exc:
+            soft_fallback_reason = str(exc)
+            self.report({"WARNING"}, f"Soft-cage auto-build skipped ({soft_fallback_reason}); using proxy collider only.")
+            proxy_obj = create_watertight_proxy(
+                context,
+                body_obj,
+                voxel_size=float(settings.proxy_voxel_size),
+                recess_vgroup=str(settings.recess_vgroup or ""),
+                recess_depth=float(settings.recess_depth),
+                rest_frame=int(settings.frame_start),
+                recess_mode=str(settings.recess_mode),
+                collider_scope=str(settings.proxy_collider_scope),
+                collider_vgroup=str(settings.proxy_collider_vgroup or ""),
+                collider_z_min=float(settings.proxy_z_min),
+                collider_z_max=float(settings.proxy_z_max),
+                surface_offset_m=float(settings.proxy_surface_offset_mm) / 1000.0,
+            )
+            settings.proxy_collider = proxy_obj
+        finally:
+            settings.auto_cage_region = prev_region
+            settings.auto_cage_rebuild_proxy = prev_rebuild
+
+        # 2b. Auto-select PER_CAGE when running AMD OpenCL Preview with >1 soft cage
+        prefs = get_addon_preferences(context)
+        if (
+            str(settings.execution_mode) == "LOCAL_SOLVE"
+            and selected_local_device(prefs) == AMD_OPENCL_DEVICE
+            and len(settings.soft_items) > 1
+            and str(settings.normalization_mode).upper() != "PER_CAGE"
+        ):
+            settings.normalization_mode = "PER_CAGE"
+            self.report({"INFO"}, "Switched Optimizer Mode to Per-Cage for AMD OpenCL multi-cage compatibility.")
+
+        # 3. Triage registered garments first; skip self-intersecting outfits before clearance/pinning
+        cloth_objs: list[bpy.types.Object] = []
+        clean_cloth_slots: list[object] = []
+        triage_results: list[dict[str, object]] = []
+        unsuitable_names: list[str] = []
+        per_cloth_errors: dict[str, str] = {}
+        for c_item in settings.cloth_items:
+            c_obj = c_item.obj
+            if c_obj is None or c_obj.type != "MESH":
+                continue
+            cloth_objs.append(c_obj)
+            try:
+                triage = inspect_cloth_candidate(context, c_obj, max_pairs=100)
+                triage_results.append(triage)
+                if triage["suitability"] == "UNSUITABLE":
+                    unsuitable_names.append(c_obj.name)
+                    continue
+                from .express_tools import _ensure_single_user_editable_mesh  # noqa: PLC0415
+
+                _ensure_single_user_editable_mesh(c_obj)
+                repair_cloth_non_manifold_edges(c_obj)
+                ensure_cloth_armature_binding(context, body_obj, c_obj)
+                clean_cloth_slots.append(c_item)
+            except Exception as exc:
+                per_cloth_errors[c_obj.name] = str(exc)
+
+        if hasattr(settings, "last_cloth_triage_json") and triage_results:
+            settings.last_cloth_triage_json = json.dumps(
+                triage_results, ensure_ascii=False, separators=(",", ":")
+            )
+
+        clean_cloth_objs = [slot.obj for slot in clean_cloth_slots if slot.obj is not None]
+
+        # 4. Clearance FIRST -> exact residual cloth-cage triangle repair -> THEN cage-aware Auto-Pin & prune!
+        if clean_cloth_objs and settings.proxy_collider is not None:
+            try:
+                enforce_cloth_rest_clearance(
+                    context,
+                    settings,
+                    clean_cloth_objs,
+                    min_gap_m=float(settings.cloth_clearance_gap_mm) / 1000.0,
+                    max_iters=10,
+                )
+            except Exception as exc:
+                per_cloth_errors["__clearance__"] = str(exc)
+            try:
+                repair_residual_cloth_cage_intersections(context, settings, clean_cloth_objs)
+            except Exception as exc:
+                per_cloth_errors["__residual_cage_repair__"] = str(exc)
+
+        for c_item in clean_cloth_slots:
+            c_obj = c_item.obj
+            if c_obj is None:
+                continue
+            try:
+                if not c_item.pin_vgroup and str(c_item.express_garment_type) != "FREE_SCARF":
+                    pin_res = auto_pin_garment(
+                        context,
+                        body_obj,
+                        c_obj,
+                        garment_type=str(c_item.express_garment_type),
+                        expand_rings=int(c_item.express_pin_expand),
+                        auto_bind_armature=True,
+                        highlight=False,
+                    )
+                    c_item.pin_vgroup = str(pin_res.get("pin_vgroup", "") or "")
+                if c_item.pin_vgroup == "NeDO_AutoPin":
+                    prune_stabbing_auto_pins(context, settings, c_obj)
+            except Exception as exc:
+                per_cloth_errors[c_obj.name] = str(exc)
+
+        # 5. Visually hide helpers with Outliner Eye icon (keeps Depsgraph alive during animation!)
+        if settings.proxy_collider is not None:
+            hide_helper_keep_depsgraph(context, settings.proxy_collider)
+        for s_item in settings.soft_items:
+            if s_item.cage_obj is not None:
+                hide_helper_keep_depsgraph(context, s_item.cage_obj)
+
+        # 6. Run structured deep pre-flight check (Gate 2 + Gate 4 + Gate 5) right inside Prepare!
+        from .exporter import PreflightIssue  # noqa: PLC0415
+
+        issues = run_preflight_structured(context, settings, deep=True)
+        if per_cloth_errors:
+            for err_k, err_v in per_cloth_errors.items():
+                issues.append(
+                    PreflightIssue(
+                        code="EXPRESS_PREPARE_ERROR",
+                        severity="error",
+                        message=f"Preparation failed ({err_k}): {err_v}",
+                        target="" if err_k.startswith("__") else err_k,
+                    )
+                )
+            if hasattr(settings, "last_preflight_issues_json"):
+                settings.last_preflight_issues_json = json.dumps(
+                    [it.to_dict() for it in issues], ensure_ascii=False, separators=(",", ":")
+                )
+        n_err = sum(1 for it in issues if it.severity == "error")
+        n_warn = sum(1 for it in issues if it.severity == "warning")
+        ok = n_err == 0
+        settings.last_preflight_ok = ok
+        settings.last_preflight_summary = (
+            f"OK ({n_warn} warning(s))" if ok else f"FAILED ({n_err} error(s), {n_warn} warning(s))"
+        )
+        settings.status_text = f"Pre-flight: {settings.last_preflight_summary}"
+        _store_report_json(
+            settings,
+            {
+                "op": self.bl_idname,
+                "ok": ok,
+                "soft_cages": soft_built,
+                "soft_fallback_reason": soft_fallback_reason,
+                "clothes": len(cloth_objs),
+                "unsuitable_clothes": unsuitable_names,
+                "cloth_triage": triage_results,
+                "per_cloth_errors": per_cloth_errors,
+                "issues": [it.to_dict() for it in issues],
+            },
+        )
+        if unsuitable_names:
+            self.report(
+                {"WARNING"},
+                f"Self-intersecting garment(s) {unsuitable_names}: use 'Soft-Body Only' or 'Split Cloth Parts'.",
+            )
+        if per_cloth_errors:
+            self.report({"WARNING"}, f"Some garments had preparation warnings: {per_cloth_errors}")
+        self.report(
+            {"INFO" if (ok and not per_cloth_errors) else "WARNING"},
+            f"Prepared body '{body_obj.name}' ({soft_built} cage(s), {len(cloth_objs)} garment(s)) — {settings.last_preflight_summary}.",
+        )
+        _tag_view3d_redraw()
+        return {"FINISHED"}
+
+
+class NEDO_OT_express_soft_only(bpy.types.Operator):
+    bl_idname = "nedo.express_soft_only"
+    bl_label = "Soft-Body Only"
+    bl_description = (
+        "Disable cloth simulation (leaving original rigged garments visually intact) "
+        "so soft-body physics can run immediately even when a game outfit has self-intersections"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        removed = len(settings.cloth_items)
+        settings.cloth_items.clear()
+        settings.cross_stitch_items.clear()
+        settings.cloth_active_index = 0
+        settings.cross_stitch_active_index = 0
+        issues = run_preflight_structured(context, settings, deep=True)
+        n_err = sum(1 for it in issues if it.severity == "error")
+        n_warn = sum(1 for it in issues if it.severity == "warning")
+        ok = n_err == 0
+        settings.last_preflight_ok = ok
+        settings.last_preflight_summary = (
+            f"OK ({n_warn} warning(s))" if ok else f"FAILED ({n_err} error(s), {n_warn} warning(s))"
+        )
+        settings.status_text = f"Pre-flight: {settings.last_preflight_summary}"
+        _store_report_json(
+            settings,
+            {"op": self.bl_idname, "ok": ok, "removed_clothes": removed, "issues": [it.to_dict() for it in issues]},
+        )
+        self.report({"INFO"}, f"Soft-Body Only mode enabled ({removed} cloth slot(s) cleared, meshes kept intact).")
+        _tag_view3d_redraw()
+        return {"FINISHED"}
+
+
+class NEDO_OT_split_cloth_islands(bpy.types.Operator):
+    bl_idname = "nedo.split_cloth_islands"
+    bl_label = "Split Cloth Parts"
+    bl_description = (
+        "Non-destructively duplicate and separate disconnected garment islands into clean candidate "
+        "meshes sorted by area, evaluating which individual parts are self-intersection free"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    target: bpy.props.StringProperty(
+        name="Target Cloth",
+        description="Optional exact cloth object name to split; falls back to active or flagged cloth when empty",
+        default="",
+    )
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        c_obj: bpy.types.Object | None = None
+        if self.target:
+            c_obj = bpy.data.objects.get(self.target)
+            if c_obj is None or c_obj.type != "MESH":
+                self.report({"WARNING"}, f"Target cloth '{self.target}' not found.")
+                return {"CANCELLED"}
+        if c_obj is None and 0 <= settings.cloth_active_index < len(settings.cloth_items):
+            c_obj = settings.cloth_items[settings.cloth_active_index].obj
+        if c_obj is None and getattr(settings, "last_cloth_triage_json", ""):
+            try:
+                triage = json.loads(settings.last_cloth_triage_json)
+                if isinstance(triage, list) and triage:
+                    c_obj = bpy.data.objects.get(str(triage[0].get("name", "")))
+            except Exception:
+                pass
+        if c_obj is None or c_obj.type != "MESH":
+            self.report({"WARNING"}, "Select or detect a cloth garment to split first.")
+            return {"CANCELLED"}
+        try:
+            res = split_cloth_loose_islands(context, c_obj, max_parts=8, min_faces=24)
+        except Exception as exc:
+            _store_report_json(settings, {"op": self.bl_idname, "ok": False, "error": str(exc)})
+            self.report({"ERROR"}, f"Split Cloth Parts failed: {exc}")
+            return {"CANCELLED"}
+
+        parts = res.get("parts") or []
+        clean_parts = [p for p in parts if p.get("suitability") == "RECOMMENDED"]
+        if hasattr(settings, "last_cloth_triage_json") and parts:
+            settings.last_cloth_triage_json = json.dumps(
+                parts, ensure_ascii=False, separators=(",", ":")
+            )
+        _store_report_json(settings, {"op": self.bl_idname, **res})
+        self.report(
+            {"INFO"},
+            f"Split '{c_obj.name}' into {len(parts)} part(s) ({len(clean_parts)} clean & recommended).",
+        )
+        _tag_view3d_redraw()
+        return {"FINISHED"}
+
+
+class NEDO_OT_setup_preview_camera(bpy.types.Operator):
+    bl_idname = "nedo.setup_preview_camera"
+    bl_label = "Frame Preview Camera"
+    bl_description = "Position the dedicated NeDO Studio Preview Camera to frame the character cleanly"
+    bl_options = {"REGISTER", "UNDO"}
+
+    framing: StringProperty(name="Framing", default="")
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        chosen = (self.framing or str(settings.express_camera_framing) or "FULL").upper()
+        if chosen in {"FULL", "UPPER", "CLOSEUP"}:
+            settings.express_camera_framing = chosen
+        try:
+            res = setup_preview_camera(context, settings, framing=chosen)
+        except Exception as exc:
+            _store_report_json(settings, {"op": self.bl_idname, "ok": False, "error": str(exc)})
+            self.report({"ERROR"}, f"Camera setup failed: {exc}")
+            return {"CANCELLED"}
+        _store_report_json(settings, {"op": self.bl_idname, **res})
+        self.report({"INFO"}, f"Framed preview camera ({res['framing']}).")
+        _tag_view3d_redraw()
+        return {"FINISHED"}
+
+
+class NEDO_OT_export_preview_mp4(bpy.types.Operator):
+    bl_idname = "nedo.export_preview_mp4"
+    bl_label = "Export Preview MP4"
+    bl_description = "Render a fast Workbench H.264 preview video (.mp4) with NeDO helper meshes automatically hidden"
+    bl_options = {"REGISTER", "UNDO"}
+
+    filepath: StringProperty(
+        name="File Path",
+        description="Destination .mp4 preview video path",
+        subtype="FILE_PATH",
+        default="",
+    )
+    filter_glob: StringProperty(default="*.mp4", options={"HIDDEN"})
+    filename_ext = ".mp4"
+
+    def invoke(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
+        settings = context.scene.nedo_settings
+        if not self.filepath:
+            self.filepath = default_export_filepath(context, settings, ".mp4")
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        target_path = self.filepath or default_export_filepath(context, settings, ".mp4")
+        try:
+            res = render_preview_mp4(
+                context,
+                settings,
+                target_path,
+                framing=str(settings.express_camera_framing),
+                frame_start=int(settings.frame_start),
+                frame_end=int(settings.frame_end),
+            )
+        except Exception as exc:
+            settings.status_text = f"MP4 export failed: {exc}"[:220]
+            _store_report_json(settings, {"op": self.bl_idname, "ok": False, "error": str(exc)})
+            self.report({"ERROR"}, f"MP4 export failed: {exc}")
+            return {"CANCELLED"}
+
+        out_name = Path(str(res["filepath"])).name
+        settings.status_text = f"Exported MP4: {out_name}"
+        _store_report_json(settings, {"op": self.bl_idname, **res})
+        self.report(
+            {"INFO"},
+            f"Exported Preview MP4 ({int(res['size_bytes']):,} B): {res['filepath']}",
+        )
+        return {"FINISHED"}
+
+
 _CLASSES = (
     NEDO_OT_cloth_add,
     NEDO_OT_cloth_remove,
@@ -2433,6 +3088,16 @@ _CLASSES = (
     NEDO_OT_clear_caches,
     NEDO_OT_export_alembic,
     NEDO_OT_export_usd,
+    NEDO_OT_fix_preflight_issue,
+    NEDO_OT_auto_pin_cloth,
+    NEDO_OT_clear_pin_preview,
+    NEDO_OT_apply_test_motion,
+    NEDO_OT_clear_test_motion,
+    NEDO_OT_express_prepare,
+    NEDO_OT_express_soft_only,
+    NEDO_OT_split_cloth_islands,
+    NEDO_OT_setup_preview_camera,
+    NEDO_OT_export_preview_mp4,
 )
 
 

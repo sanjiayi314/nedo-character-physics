@@ -16,14 +16,16 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+import re
 from typing import Iterable, Sequence
 
 import bpy
 import numpy as np
 from mathutils import Vector
+from mathutils.bvhtree import BVHTree
 
 from .bake_exporter import export_baked_cache as _export_baked_cache_impl
-from .exporter import _extract_vgroup_weights, run_preflight_checks
+from .exporter import _extract_vgroup_weights, run_preflight_checks, run_preflight_structured
 from .properties import _clamp_kpa
 from .proxy_collider import (
     create_watertight_proxy,
@@ -142,15 +144,224 @@ def _is_helper_mesh(obj: bpy.types.Object) -> bool:
     )
 
 
+_CLOTH_WORDS = frozenset(
+    {
+        "dress",
+        "skirt",
+        "shirt",
+        "jacket",
+        "coat",
+        "cloth",
+        "outfit",
+        "top",
+        "pants",
+        "trousers",
+        "shorts",
+        "cape",
+        "vest",
+        "bra",
+        "bikini",
+        "hoodie",
+        "sweater",
+        "blouse",
+        "kimono",
+        "robe",
+        "apron",
+        "scarf",
+        "shawl",
+        "tunic",
+        "corset",
+        "garment",
+        "wear",
+        "uniform",
+        "swimsuit",
+        "lingerie",
+        "panties",
+        "stockings",
+        "socks",
+        "duduo",
+        "tube",
+        "bandeau",
+    }
+)
+_CLOTH_SUBSTRINGS = (
+    "dress",
+    "skirt",
+    "shirt",
+    "jacket",
+    "cloth",
+    "outfit",
+    "pants",
+    "trouser",
+    "hoodie",
+    "sweater",
+    "blouse",
+    "kimono",
+    "bikini",
+    "lingerie",
+    "swimwear",
+    "swimsuit",
+    "underwear",
+    "jumpsuit",
+    "garment",
+    "stockings",
+    "corset",
+    "bandeau",
+    "duduo",
+    "tanktop",
+)
+_CLOTH_CJK = (
+    "衣",
+    "裙",
+    "裤",
+    "衫",
+    "外套",
+    "披风",
+    "围巾",
+    "肚兜",
+    "抹胸",
+    "胸衣",
+    "内衣",
+    "服饰",
+    "服装",
+    "袖",
+    "スカート",
+    "ドレス",
+    "シャツ",
+    "ジャケット",
+    "パンツ",
+    "コート",
+    "マント",
+)
+_BODY_WORDS = frozenset(
+    {
+        "body",
+        "skin",
+        "figure",
+        "avatar",
+        "base",
+        "mannequin",
+        "character",
+        "torso",
+        "human",
+        "nude",
+    }
+)
+_BODY_CJK = ("身体", "素体", "裸模", "人体", "躯干", "素體")
+_IGNORE_CLOTH_WORDS = frozenset(
+    {
+        "hair",
+        "eye",
+        "eyes",
+        "eyebrow",
+        "eyebrows",
+        "eyelash",
+        "eyelashes",
+        "lashes",
+        "teeth",
+        "tongue",
+        "mouth",
+        "nail",
+        "nails",
+        "shoe",
+        "shoes",
+        "boot",
+        "boots",
+        "hat",
+        "glasses",
+        "ring",
+        "earring",
+        "necklace",
+        "weapon",
+        "sword",
+        "gun",
+        "bag",
+        "chair",
+        "floor",
+        "ground",
+        "wall",
+        "cube",
+        "laptop",
+        "desk",
+        "table",
+        "camera",
+        "light",
+        "prop",
+        "stage",
+    }
+)
+_IGNORE_CLOTH_CJK = (
+    "头发",
+    "发丝",
+    "眼睛",
+    "眼球",
+    "眉毛",
+    "睫毛",
+    "牙齿",
+    "舌头",
+    "鞋",
+    "靴",
+    "帽",
+    "眼镜",
+    "武器",
+    "背景",
+    "地面",
+    "地板",
+    "舞台",
+    "髪",
+)
+
+
+def _name_tokens(name: str) -> set[str]:
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(name or ""))
+    return set(re.findall(r"[a-z]+|[0-9]+", spaced.lower()))
+
+
+def _build_world_bvh(obj: bpy.types.Object) -> BVHTree | None:
+    if obj.type != "MESH" or obj.data is None or len(obj.data.polygons) == 0:
+        return None
+    mesh = obj.data
+    mesh.calc_loop_triangles()
+    if len(mesh.loop_triangles) == 0:
+        return None
+    mw = obj.matrix_world
+    verts = [mw @ v.co for v in mesh.vertices]
+    tris = [tuple(lt.vertices) for lt in mesh.loop_triangles]
+    return BVHTree.FromPolygons(verts, tris)
+
+
+def _surface_proximity_ratio(
+    obj: bpy.types.Object,
+    body_bvh: BVHTree | None,
+    *,
+    max_dist_m: float = 0.055,
+    max_samples: int = 256,
+) -> float:
+    if body_bvh is None or obj.type != "MESH" or obj.data is None:
+        return 0.0
+    nv = len(obj.data.vertices)
+    if nv == 0:
+        return 0.0
+    step = max(1, nv // max_samples)
+    mw = obj.matrix_world
+    hits = 0
+    total = 0
+    for idx in range(0, nv, step):
+        pt = mw @ obj.data.vertices[idx].co
+        _loc, _norm, _fidx, dist = body_bvh.find_nearest(pt)
+        if dist is not None and dist <= max_dist_m:
+            hits += 1
+        total += 1
+    return float(hits / total) if total > 0 else 0.0
+
+
 def inspect_scene(context: bpy.types.Context | None = None) -> dict[str, object]:
     """Inspect active Blender scene and return a complete JSON-safe inventory."""
     ctx = _resolve_context(context)
     scene = ctx.scene
     settings = scene.nedo_settings
 
-    candidate_bodies: list[dict[str, object]] = []
-    candidate_clothes: list[dict[str, object]] = []
-
+    raw_items: list[tuple[bpy.types.Object, dict[str, object], bool, bool, bool]] = []
     for obj in scene.objects:
         if obj.type != "MESH" or _is_helper_mesh(obj) or obj.data is None:
             continue
@@ -161,11 +372,16 @@ def inspect_scene(context: bpy.types.Context | None = None) -> dict[str, object]
         b_edges, nm_edges, _ = inspect_mesh_manifold(obj.data)
         has_arm = any(m.type == "ARMATURE" and m.object is not None for m in obj.modifiers)
         z0, z1, height = _world_z_span(obj)
-        low = obj.name.lower()
-
-        is_likely_cloth = (
-            any(tok in low for tok in ("dress", "skirt", "shirt", "jacket", "coat", "cloth", "outfit", "top", "pants", "cape"))
-            or (b_edges > 0 and height < 1.35)
+        tokens = _name_tokens(obj.name)
+        low_name = obj.name.lower()
+        is_cloth_name = (
+            bool(tokens & _CLOTH_WORDS)
+            or any(sub in low_name for sub in _CLOTH_SUBSTRINGS)
+            or any(cjk in obj.name for cjk in _CLOTH_CJK)
+        )
+        is_body_name = bool(tokens & _BODY_WORDS) or any(cjk in obj.name for cjk in _BODY_CJK)
+        is_ignored_cloth = bool(tokens & _IGNORE_CLOTH_WORDS) or any(
+            cjk in obj.name for cjk in _IGNORE_CLOTH_CJK
         )
         entry = {
             "name": obj.name,
@@ -181,14 +397,78 @@ def inspect_scene(context: bpy.types.Context | None = None) -> dict[str, object]
             "shape_keys": len(obj.data.shape_keys.key_blocks) if obj.data.shape_keys else 0,
             "has_pin_vgroup": "Pin" in obj.vertex_groups,
         }
-        if is_likely_cloth and not any(tok in low for tok in ("body", "skin", "figure", "avatar")):
+        raw_items.append((obj, entry, is_cloth_name, is_body_name, is_ignored_cloth))
+
+    # Pass 1: Identify primary body mesh before classifying garments via BVH proximity.
+    primary_body: bpy.types.Object | None = (
+        settings.body_object
+        if (settings.body_object is not None and settings.body_object.type == "MESH")
+        else None
+    )
+    if primary_body is None and raw_items:
+        body_ranked = sorted(
+            raw_items,
+            key=lambda it: (
+                1 if (it[3] and not it[2]) else 0,
+                0 if (it[2] or it[4]) else 1,
+                1 if (1.05 <= float(it[1]["height_m"]) <= 2.35) else 0,
+                1 if it[1]["has_armature"] else 0,
+                1 if int(it[1]["boundary_edges"]) == 0 else 0,
+                int(it[1]["verts"]),
+            ),
+            reverse=True,
+        )
+        top_obj, _top_entry, top_is_cloth, _top_is_body, top_is_ignored = body_ranked[0]
+        if not (top_is_cloth and not _top_is_body) and not top_is_ignored:
+            primary_body = top_obj
+
+    body_bvh = _build_world_bvh(primary_body) if primary_body is not None else None
+    primary_height = _world_z_span(primary_body)[2] if primary_body is not None else 0.0
+    primary_verts = len(primary_body.data.vertices) if (primary_body is not None and primary_body.data) else 0
+
+    candidate_bodies: list[dict[str, object]] = []
+    candidate_clothes: list[dict[str, object]] = []
+
+    # Pass 2: Classify bodies vs garments using token rules + BVH surface proximity.
+    for obj, entry, is_cloth_name, is_body_name, is_ignored_cloth in raw_items:
+        if primary_body is not None and obj == primary_body:
+            candidate_bodies.append(entry)
+            continue
+        if is_ignored_cloth and not is_cloth_name:
+            continue
+        if is_body_name and not is_cloth_name:
+            candidate_bodies.append(entry)
+            continue
+
+        prox = _surface_proximity_ratio(obj, body_bvh) if body_bvh is not None else 0.0
+        bvh_proximal = prox >= 0.75
+        h_val = float(entry["height_m"])
+        b_edges = int(entry["boundary_edges"])
+        nv = int(entry["verts"])
+
+        if primary_body is not None:
+            is_likely_cloth = is_cloth_name or (
+                bvh_proximal
+                and (
+                    b_edges > 0
+                    or (
+                        h_val <= max(1.35, primary_height * 0.92)
+                        and (primary_verts == 0 or nv <= int(primary_verts * 1.5))
+                    )
+                )
+            )
+        else:
+            is_likely_cloth = is_cloth_name or (b_edges > 0 and h_val < 1.35)
+
+        if is_likely_cloth:
             candidate_clothes.append(entry)
         else:
             candidate_bodies.append(entry)
 
-    # Sort bodies: prefer humanoid height [1.1, 2.3], rigged, watertight, higher vert count
+    # Sort bodies: prefer current active body / body-named / humanoid height / rigged / watertight
     candidate_bodies.sort(
         key=lambda e: (
+            1 if (primary_body is not None and e["name"] == primary_body.name) else 0,
             1 if (1.05 <= float(e["height_m"]) <= 2.35) else 0,
             1 if e["has_armature"] else 0,
             1 if int(e["boundary_edges"]) == 0 else 0,
@@ -584,25 +864,39 @@ def add_cloth(
             raise ValueError(f"Cloth mesh '{cloth_name}' not found.")
         stiffness_v = _validated_pin_stiffness(pin_stiffness) if pin_stiffness is not None else None
         axes_v = _validated_pin_axes(pin_axes) if pin_axes is not None else None
-        slot = settings.cloth_items.add()
-        slot.obj = c_obj
+        existing_idx = next(
+            (i for i, it in enumerate(settings.cloth_items) if it.obj == c_obj),
+            None,
+        )
+        if existing_idx is not None:
+            slot = settings.cloth_items[existing_idx]
+            idx = existing_idx
+            already_registered = True
+        else:
+            slot = settings.cloth_items.add()
+            slot.obj = c_obj
+            idx = len(settings.cloth_items) - 1
+            already_registered = False
         if pin_vgroup is not None:
             slot.pin_vgroup = str(pin_vgroup)
-        elif "Pin" in c_obj.vertex_groups:
+        elif not slot.pin_vgroup and "Pin" in c_obj.vertex_groups:
             slot.pin_vgroup = "Pin"
-        slot.pin_release_frame = _normalize_pin_release_frame(pin_release_frame)
+        norm_rel = _normalize_pin_release_frame(pin_release_frame)
+        if not already_registered or norm_rel >= 1:
+            slot.pin_release_frame = norm_rel
         if stiffness_v is not None:
             slot.pin_stiffness = stiffness_v
         if axes_v is not None:
             slot.pin_axes = axes_v
-        settings.cloth_active_index = len(settings.cloth_items) - 1
+        settings.cloth_active_index = idx
         return _store_last_report(
             settings,
             {
                 "op": "api.add_cloth",
                 "ok": True,
                 "cloth": c_obj.name,
-                "index": len(settings.cloth_items) - 1,
+                "index": idx,
+                "already_registered": already_registered,
                 "pin_vgroup": str(slot.pin_vgroup),
                 "pin_release_frame": int(slot.pin_release_frame),
                 "pin_stiffness": float(slot.pin_stiffness),
@@ -838,18 +1132,36 @@ def setup_character(
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
-        # 1. Resolve body object
+        # 1. Validate body & cloth inputs atomically BEFORE mutating scene state
         if body_name:
-            body_obj = bpy.data.objects.get(str(body_name))
-            if body_obj is None or body_obj.type != "MESH":
+            resolved_body = bpy.data.objects.get(str(body_name))
+            if resolved_body is None or resolved_body.type != "MESH":
                 raise ValueError(f"Body mesh '{body_name}' not found.")
-            settings.body_object = body_obj
-        elif settings.body_object is None:
+        elif settings.body_object is not None and settings.body_object.type == "MESH":
+            resolved_body = settings.body_object
+        else:
             scene_info = inspect_scene(ctx)
             cands = scene_info.get("candidate_bodies") or []
             if not cands:
                 raise ValueError("No suitable humanoid body mesh detected in scene.")
-            settings.body_object = bpy.data.objects[str(cands[0]["name"])]
+            resolved_body = bpy.data.objects[str(cands[0]["name"])]
+
+        resolved_cloth_objs: list[bpy.types.Object] | None = None
+        if cloth_names is not None:
+            seen_cloth_ptrs: set[int] = set()
+            resolved_cloth_objs = []
+            for cname in cloth_names:
+                c_obj = bpy.data.objects.get(str(cname))
+                if c_obj is None or c_obj.type != "MESH":
+                    raise ValueError(f"Cloth mesh '{cname}' not found.")
+                if c_obj == resolved_body:
+                    raise ValueError(f"Cloth mesh '{cname}' cannot be the same object as body '{resolved_body.name}'.")
+                ptr = c_obj.as_pointer()
+                if ptr not in seen_cloth_ptrs:
+                    seen_cloth_ptrs.add(ptr)
+                    resolved_cloth_objs.append(c_obj)
+
+        settings.body_object = resolved_body
         body_obj = settings.body_object
         ensure_object_mode(ctx, [body_obj])
 
@@ -890,21 +1202,19 @@ def setup_character(
                 context=ctx,
             )
 
-        # 4. Register cloth meshes
+        # 4. Register validated, deduplicated cloth meshes
         cloth_objs: list[bpy.types.Object] = []
-        if cloth_names is not None:
+        if resolved_cloth_objs is not None:
             settings.cloth_items.clear()
             settings.cross_stitch_items.clear()
             settings.cross_stitch_active_index = 0
-            for cname in cloth_names:
-                c_obj = bpy.data.objects.get(str(cname))
-                if c_obj is None or c_obj.type != "MESH":
-                    raise ValueError(f"Cloth mesh '{cname}' not found.")
+            for c_obj in resolved_cloth_objs:
                 slot = settings.cloth_items.add()
                 slot.obj = c_obj
                 if "Pin" in c_obj.vertex_groups:
                     slot.pin_vgroup = "Pin"
                 cloth_objs.append(c_obj)
+            settings.cloth_active_index = 0
         else:
             for slot in settings.cloth_items:
                 if slot.obj is not None and slot.obj.type == "MESH":
@@ -982,6 +1292,216 @@ def export_baked_cache(
         return _store_last_report(settings, {"op": "api.export_baked_cache", **res})
     except Exception as exc:
         _store_last_report(settings, {"op": "api.export_baked_cache", "ok": False, "error": str(exc)})
+        raise
+
+
+def auto_pin_cloth(
+    cloth_name: str,
+    *,
+    garment_type: str = "TOP_STRAPS",
+    expand_rings: int = 1,
+    auto_bind_armature: bool = True,
+    highlight: bool = True,
+    context: bpy.types.Context | None = None,
+) -> dict[str, object]:
+    """Automatically generate a garment pin vertex group and optionally bind unrigged cloth."""
+    from .express_tools import auto_pin_garment  # noqa: PLC0415
+
+    ctx = _resolve_context(context)
+    settings = ctx.scene.nedo_settings
+    try:
+        body_obj = settings.body_object
+        c_obj = bpy.data.objects.get(str(cloth_name))
+        if c_obj is None or c_obj.type != "MESH":
+            raise ValueError(f"Cloth mesh '{cloth_name}' not found.")
+        res = auto_pin_garment(
+            ctx,
+            body_obj,
+            c_obj,
+            garment_type=garment_type,
+            expand_rings=int(expand_rings),
+            auto_bind_armature=bool(auto_bind_armature),
+            highlight=bool(highlight),
+        )
+        for slot in settings.cloth_items:
+            if slot.obj == c_obj:
+                slot.pin_vgroup = str(res.get("pin_vgroup", "") or "")
+                slot.express_garment_type = str(res.get("garment_type", garment_type))
+                slot.express_pin_expand = max(0, min(6, int(expand_rings)))
+        return _store_last_report(settings, {"op": "api.auto_pin_cloth", **_json_safe(res)})
+    except Exception as exc:
+        _store_last_report(settings, {"op": "api.auto_pin_cloth", "ok": False, "error": str(exc)})
+        raise
+
+
+def apply_test_motion(
+    *,
+    preset: str = "BOUNCE",
+    frame_start: int = 1,
+    frame_end: int = 60,
+    context: bpy.types.Context | None = None,
+) -> dict[str, object]:
+    """Apply a universal object-level test motion to the character armature or body."""
+    from .express_tools import apply_test_motion as _apply_test_motion  # noqa: PLC0415
+
+    ctx = _resolve_context(context)
+    settings = ctx.scene.nedo_settings
+    try:
+        body_obj = settings.body_object
+        if body_obj is None or body_obj.type != "MESH":
+            raise ValueError("Assign settings.body_object first.")
+        res = _apply_test_motion(
+            ctx,
+            body_obj,
+            preset=preset,
+            frame_start=int(frame_start),
+            frame_end=int(frame_end),
+        )
+        settings.frame_start = int(frame_start)
+        settings.frame_end = int(frame_end)
+        return _store_last_report(settings, {"op": "api.apply_test_motion", **_json_safe(res)})
+    except Exception as exc:
+        _store_last_report(settings, {"op": "api.apply_test_motion", "ok": False, "error": str(exc)})
+        raise
+
+
+def clear_test_motion(*, context: bpy.types.Context | None = None) -> dict[str, object]:
+    """Remove any NeDO test motion and restore the character's original rest transform."""
+    from .express_tools import clear_test_motion as _clear_test_motion  # noqa: PLC0415
+
+    ctx = _resolve_context(context)
+    settings = ctx.scene.nedo_settings
+    try:
+        body_obj = settings.body_object
+        if body_obj is None or body_obj.type != "MESH":
+            raise ValueError("Assign settings.body_object first.")
+        res = _clear_test_motion(ctx, body_obj)
+        return _store_last_report(settings, {"op": "api.clear_test_motion", **_json_safe(res)})
+    except Exception as exc:
+        _store_last_report(settings, {"op": "api.clear_test_motion", "ok": False, "error": str(exc)})
+        raise
+
+
+def fix_preflight_issue(
+    code: str,
+    *,
+    target: str = "",
+    context: bpy.types.Context | None = None,
+) -> dict[str, object]:
+    """Run an automated 1-click fix for a structured preflight issue code and re-check."""
+    from .express_tools import run_preflight_fix_and_recheck  # noqa: PLC0415
+
+    ctx = _resolve_context(context)
+    settings = ctx.scene.nedo_settings
+    try:
+        res = run_preflight_fix_and_recheck(ctx, settings, str(code), target=str(target or ""))
+        return _store_last_report(
+            settings,
+            {
+                "op": "api.fix_preflight_issue",
+                "ok": bool(res.get("ok", False)),
+                "fix": _json_safe(res.get("fix", {})),
+                "preflight_ok": bool(res.get("preflight_ok", False)),
+                "deep_rechecked": bool(res.get("deep_rechecked", False)),
+                "issues": res.get("issues", []),
+                **({"error": str(res["error"])} if res.get("error") else {}),
+            },
+        )
+    except Exception as exc:
+        _store_last_report(settings, {"op": "api.fix_preflight_issue", "ok": False, "error": str(exc)})
+        raise
+
+
+def setup_preview_camera(
+    *,
+    framing: str = "FULL",
+    context: bpy.types.Context | None = None,
+) -> dict[str, object]:
+    """Create or frame the non-destructive NeDO studio preview camera."""
+    from .express_tools import setup_preview_camera as _setup_preview_camera  # noqa: PLC0415
+
+    ctx = _resolve_context(context)
+    settings = ctx.scene.nedo_settings
+    try:
+        res = _setup_preview_camera(ctx, settings, framing=framing)
+        return _store_last_report(settings, {"op": "api.setup_preview_camera", **_json_safe(res)})
+    except Exception as exc:
+        _store_last_report(settings, {"op": "api.setup_preview_camera", "ok": False, "error": str(exc)})
+        raise
+
+
+def render_preview_mp4(
+    filepath: str,
+    *,
+    framing: str = "FULL",
+    resolution_y: int = 720,
+    frame_start: int | None = None,
+    frame_end: int | None = None,
+    context: bpy.types.Context | None = None,
+) -> dict[str, object]:
+    """Render a fast Workbench H.264 preview MP4 of the active scene."""
+    from .express_tools import render_preview_mp4 as _render_preview_mp4  # noqa: PLC0415
+
+    ctx = _resolve_context(context)
+    settings = ctx.scene.nedo_settings
+    try:
+        res = _render_preview_mp4(
+            ctx,
+            settings,
+            filepath,
+            framing=framing,
+            resolution_y=int(resolution_y),
+            frame_start=frame_start,
+            frame_end=frame_end,
+        )
+        return _store_last_report(settings, {"op": "api.render_preview_mp4", **_json_safe(res)})
+    except Exception as exc:
+        _store_last_report(settings, {"op": "api.render_preview_mp4", "ok": False, "error": str(exc)})
+        raise
+
+
+def inspect_cloth_suitability(
+    cloth_name: str,
+    *,
+    max_pairs: int = 100,
+    context: bpy.types.Context | None = None,
+) -> dict[str, object]:
+    """Evaluate a cloth mesh's simulation suitability (triangles, loose islands, self-intersections)."""
+    from .express_tools import inspect_cloth_candidate  # noqa: PLC0415
+
+    ctx = _resolve_context(context)
+    settings = ctx.scene.nedo_settings
+    try:
+        c_obj = bpy.data.objects.get(str(cloth_name))
+        if c_obj is None or c_obj.type != "MESH":
+            raise ValueError(f"Cloth mesh '{cloth_name}' not found.")
+        res = inspect_cloth_candidate(ctx, c_obj, max_pairs=int(max_pairs))
+        return _store_last_report(settings, {"op": "api.inspect_cloth_suitability", "ok": True, **_json_safe(res)})
+    except Exception as exc:
+        _store_last_report(settings, {"op": "api.inspect_cloth_suitability", "ok": False, "error": str(exc)})
+        raise
+
+
+def split_cloth_parts(
+    cloth_name: str,
+    *,
+    max_parts: int = 8,
+    min_faces: int = 24,
+    context: bpy.types.Context | None = None,
+) -> dict[str, object]:
+    """Non-destructively split disconnected garment islands into clean candidate copies."""
+    from .express_tools import split_cloth_loose_islands  # noqa: PLC0415
+
+    ctx = _resolve_context(context)
+    settings = ctx.scene.nedo_settings
+    try:
+        c_obj = bpy.data.objects.get(str(cloth_name))
+        if c_obj is None or c_obj.type != "MESH":
+            raise ValueError(f"Cloth mesh '{cloth_name}' not found.")
+        res = split_cloth_loose_islands(ctx, c_obj, max_parts=int(max_parts), min_faces=int(min_faces))
+        return _store_last_report(settings, {"op": "api.split_cloth_parts", **_json_safe(res)})
+    except Exception as exc:
+        _store_last_report(settings, {"op": "api.split_cloth_parts", "ok": False, "error": str(exc)})
         raise
 
 

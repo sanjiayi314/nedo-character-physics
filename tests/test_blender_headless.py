@@ -317,7 +317,8 @@ def main() -> None:
         assert "api_token" in NedoAddonPreferences.bl_rna.properties
         assert "api_token" not in NedoSceneSettings.bl_rna.properties
         assert "gpudock_gpu_order" in NedoAddonPreferences.bl_rna.properties
-        assert settings.execution_mode == "GPUDOCK_DIRECT"
+        assert settings.execution_mode == "LOCAL_SOLVE"
+        assert settings.ui_mode == "EXPRESS"
         assert settings.recess_mode == "MONOTONIC_REMESH"
         assert settings.auto_cage_region == "BUST_AUTO"
         assert settings.auto_cage_preset == "FIRM_13KPA"

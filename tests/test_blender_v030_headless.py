@@ -429,10 +429,10 @@ def _test_showcase_character_local_solve_e2e(
     assert all(not h.hide_viewport for h in helpers)
     res_hide = bpy.ops.nedo.toggle_helpers()
     assert "FINISHED" in res_hide
-    assert all(h.hide_viewport and h.hide_render for h in helpers)
+    assert all((not h.hide_viewport) and h.hide_get() and h.hide_render for h in helpers)
     res_show = bpy.ops.nedo.toggle_helpers()
     assert "FINISHED" in res_show
-    assert all((not h.hide_viewport) and h.hide_render and h.display_type == "WIRE" for h in helpers)
+    assert all((not h.hide_viewport) and (not h.hide_get()) and h.hide_render and h.display_type == "WIRE" for h in helpers)
     print(f"[PASS] 6. nedo.toggle_helpers verified ({len(helpers)} helper meshes hide <-> wireframe show)")
 
     # 4. Cloth rest penetration before -> Clear Rest Penetration -> 0 penetration

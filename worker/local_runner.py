@@ -480,11 +480,16 @@ def run_local_job(
             frame: int = 0,
             total_frames: int = 0,
             error: str | None = None,
+            stage: str | None = None,
+            **_extra: object,
         ) -> None:
             if _ABORT_EVENT.is_set():
                 _write_cancel_flag(cancel_flag)
-            stage_name = str(raw_state or "running")
-            pub_state = stage_name if stage_name in ("done", "failed", "cancelled") else "running"
+            raw_clean = str(raw_state or "running")
+            stage_name = str(stage or raw_clean)
+            pub_state = raw_clean if raw_clean in ("done", "failed", "cancelled") else (
+                stage_name if stage_name in ("done", "failed", "cancelled") else "running"
+            )
             clean_msg = str(message or stage_name)
             if not clean_msg.startswith(f"[{device_tag}]"):
                 clean_msg = f"[{device_tag}] {clean_msg}"

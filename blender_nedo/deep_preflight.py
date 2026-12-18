@@ -799,6 +799,7 @@ def find_triangle_intersections(
     eps: float = 1.0e-9,
     sewn_pairs: np.ndarray | None = None,
     chunk: int = 200_000,
+    max_pairs: int = 0,
 ) -> np.ndarray:
     """Exact intersecting triangle pairs ``(K, 2)`` -> ``(face index in faces_a, face index in faces_b)``.
 
@@ -861,13 +862,21 @@ def find_triangle_intersections(
     share = (ra[:, :, None] == rb[:, None, :]).any(axis=(1, 2))
     pa, pb = pa[~share], pb[~share]
     hits: list[np.ndarray] = []
+    cap = max(0, int(max_pairs))
+    total_hits = 0
     for s in range(0, len(pa), chunk):
         sel = triangle_pairs_intersect(ta[pa[s : s + chunk]], tb[pb[s : s + chunk]], eps)
         if sel.any():
-            hits.append(np.stack([pa[s : s + chunk][sel], pb[s : s + chunk][sel]], axis=1))
+            found = np.stack([pa[s : s + chunk][sel], pb[s : s + chunk][sel]], axis=1)
+            hits.append(found)
+            total_hits += len(found)
+            if cap > 0 and total_hits >= cap:
+                break
     if not hits:
         return np.zeros((0, 2), dtype=np.int64)
     out = np.concatenate(hits)
+    if cap > 0 and len(out) > cap:
+        out = out[:cap]
     if same:
         out = np.sort(out, axis=1)
     return out[np.lexsort((out[:, 1], out[:, 0]))]
@@ -1340,6 +1349,18 @@ def run_deep_preflight_scene(
         for s in softs:
             if s.target_body_obj == body and s.target_vgroup:
                 w = np.maximum(w, _extract_vgroup_weights(body, s.target_vgroup))
+        recess_vg = str(getattr(settings, "recess_vgroup", "") or "")
+        if recess_vg and recess_vg in body.vertex_groups:
+            w = np.maximum(w, _extract_vgroup_weights(body, recess_vg))
+        raw_recess_regions = proxy.get("nedo_recess_regions_json")
+        if isinstance(raw_recess_regions, str) and raw_recess_regions.strip():
+            try:
+                for reg in json.loads(raw_recess_regions):
+                    rvg = str(reg.get("vgroup", "") or "") if isinstance(reg, dict) else ""
+                    if rvg and rvg in body.vertex_groups:
+                        w = np.maximum(w, _extract_vgroup_weights(body, rvg))
+            except Exception:
+                pass
         body_a = np.stack(body_f)
         if body_a.shape[1] == w.shape[0]:
             scope = str(proxy.get("nedo_collider_scope", "FULL_BODY") or "FULL_BODY").upper()

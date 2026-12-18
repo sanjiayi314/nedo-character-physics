@@ -5,7 +5,7 @@ Keep the ordinary CPU/CUDA/GPUDock workers and the opt-in native OpenCL entry po
 
     python -B scripts/build_release.py --output-dir dist
     python -B scripts/build_release.py --refresh-opencl-source-manifest
-    python -B scripts/build_release.py --verify-archive dist/blender_nedo-0.6.1.zip
+    python -B scripts/build_release.py --verify-archive dist/blender_nedo-0.6.2.zip
     python -B scripts/build_release.py --output-dir dist --blender /path/to/blender
 """
 
@@ -31,7 +31,7 @@ import zipfile
 # assets, vendor runtime directories, dynamic Git inventory, or local config.
 _ADDON = """
 __init__.py amd_opencl_client.py api.py bake_exporter.py blender_manifest.toml
-cloth_controls.py deep_preflight.py exporter.py garment_transfer.py
+cloth_controls.py deep_preflight.py exporter.py express_tools.py garment_transfer.py
 gpudock_client.py i18n.py importer.py operators.py properties.py proxy_collider.py
 proxy_motion.py soft_cage_builder.py sparse_transport.py ui.py
 """.split()

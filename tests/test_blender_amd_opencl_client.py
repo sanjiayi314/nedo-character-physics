@@ -113,7 +113,7 @@ def test_old_enum_ids_and_defaults_remain_local_explicit(modules):
     selected = (
         ("NedoAddonPreferences", "local_device", 0),
         ("NedoAddonPreferences", "amd_opencl_enabled", False),
-        ("NedoSceneSettings", "execution_mode", 0),
+        ("NedoSceneSettings", "execution_mode", 2),
     )
     for owner, key, expected in selected:
         field = next(x for x in classes[owner].body if isinstance(x, ast.AnnAssign) and x.target.id == key)

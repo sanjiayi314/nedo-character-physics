@@ -377,6 +377,22 @@ def _items_normalization_mode(self, context):
     return get_enum_items("normalization_mode", context)
 
 
+def _items_ui_mode(self, context):
+    return get_enum_items("ui_mode", context)
+
+
+def _items_express_garment_type(self, context):
+    return get_enum_items("express_garment_type", context)
+
+
+def _items_express_test_motion(self, context):
+    return get_enum_items("express_test_motion", context)
+
+
+def _items_express_camera_framing(self, context):
+    return get_enum_items("express_camera_framing", context)
+
+
 def get_addon_preferences(context: bpy.types.Context | None = None) -> "NedoAddonPreferences | None":
     """Return NedoAddonPreferences safely for both extension and standalone imports."""
     ctx = context if context is not None else bpy.context
@@ -532,6 +548,8 @@ class NedoAddonPreferences(bpy.types.AddonPreferences):
         box_amd.label(text=tr(context, "pref_amd_box"), icon="INFO")
         box_amd.prop(self, "amd_opencl_enabled", text=tr(context, "pref_amd_enable"))
         if self.amd_opencl_enabled:
+            if self.local_device != "AMD_OPENCL":
+                box_amd.label(text=tr(context, "pref_amd_select_hint"), icon="ERROR")
             box_amd.prop(self, "amd_opencl_python_path", text=tr(context, "pref_amd_python"))
             box_amd.prop(self, "amd_opencl_config_path", text=tr(context, "pref_amd_config"))
             box_amd.label(text=tr(context, "pref_amd_trusted"), icon="INFO")
@@ -636,6 +654,21 @@ class NedoClothItem(bpy.types.PropertyGroup):
     seam_group_a: StringProperty(name="Seam A group", default="")
     seam_group_b: StringProperty(name="Seam B group", default="")
     seam_open_frame: IntProperty(name="Open seam (-1 keeps closed)", default=-1, min=-1)
+
+    express_garment_type: EnumProperty(
+        name="Garment Type",
+        description="Garment category used by one-click Auto-Pin",
+        items=_items_express_garment_type,
+        default=0,  # TOP_STRAPS
+    )
+
+    express_pin_expand: IntProperty(
+        name="Pin Band Width",
+        description="Number of edge rings expanded from the auto-detected pin boundary (0-6)",
+        default=1,
+        min=0,
+        max=6,
+    )
 
 
 class NedoSoftItem(bpy.types.PropertyGroup):
@@ -752,6 +785,28 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
         update=_on_language_update,
     )
 
+    ui_mode: EnumProperty(
+        name="Panel Mode",
+        description="Switch between simplified Easy mode and full Pro mode",
+        items=_items_ui_mode,
+        default=0,  # EXPRESS
+        update=_on_language_update,
+    )
+
+    express_test_motion: EnumProperty(
+        name="Test Motion",
+        description="Built-in object-level test animation preset for static characters",
+        items=_items_express_test_motion,
+        default=0,  # BOUNCE
+    )
+
+    express_camera_framing: EnumProperty(
+        name="Camera Framing",
+        description="Quick studio camera preset for preview and MP4 export",
+        items=_items_express_camera_framing,
+        default=0,  # FULL
+    )
+
     show_advanced_setup: BoolProperty(
         name="Advanced Proxy & Cage Settings",
         description="Show low-level proxy voxel, recess, and manual cage binding parameters",
@@ -766,9 +821,9 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
 
     execution_mode: EnumProperty(
         name="Mode",
-        description="How NeDO jobs are dispatched to a solver",
+        description="How NeDO jobs are dispatched to a solver (defaults to Local GPU)",
         items=_items_execution_mode,
-        default=0,  # GPUDOCK_DIRECT
+        default=2,  # LOCAL_SOLVE (preserves saved .blend enum indices 0/1/2)
     )
 
     gpudock_status_text: StringProperty(
@@ -781,6 +836,13 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
         name="Local Environment Status",
         description="Last local Python / PyTorch / CUDA environment check result",
         default="",
+    )
+
+    local_env_ready: BoolProperty(
+        name="Local Environment Ready",
+        description="Structured readiness flag updated by local environment probe",
+        default=False,
+        options={"SKIP_SAVE"},
     )
 
     sync_dir: StringProperty(
@@ -834,6 +896,20 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
         name="Pre-Flight Summary",
         description="Summary of the last pre-flight validation check",
         default="",
+    )
+
+    last_preflight_issues_json: StringProperty(
+        name="Pre-Flight Issues JSON",
+        description="Structured pre-flight issues with optional one-click fix codes",
+        default="",
+        options={"SKIP_SAVE"},
+    )
+
+    last_cloth_triage_json: StringProperty(
+        name="Cloth Suitability Triage JSON",
+        description="Latest garment suitability inspection summary for Express Mode badges",
+        default="",
+        options={"SKIP_SAVE"},
     )
 
     # Body and watertight proxy collider
@@ -1215,6 +1291,28 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
         min=0.0002,
         max=0.02,
         precision=4,
+    )
+
+    # Persistent datablock pointers for Test Motion Action ownership & rename/duplicate-proof restore
+    test_motion_target_obj: PointerProperty(
+        name="Test Motion Target",
+        type=bpy.types.Object,
+        options={"HIDDEN"},
+    )
+    test_motion_orig_action: PointerProperty(
+        name="Test Motion Original Action",
+        type=bpy.types.Action,
+        options={"HIDDEN"},
+    )
+    test_motion_owned_action: PointerProperty(
+        name="Test Motion Owned Action",
+        type=bpy.types.Action,
+        options={"HIDDEN"},
+    )
+    preview_camera_obj: PointerProperty(
+        name="Preview Camera Object",
+        type=bpy.types.Object,
+        options={"HIDDEN"},
     )
 
 

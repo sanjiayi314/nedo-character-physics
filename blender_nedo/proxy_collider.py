@@ -399,17 +399,40 @@ def check_voxel_budget(
 
 def disable_export_modifiers(
     objects: list[bpy.types.Object],
-) -> tuple[list[tuple[bpy.types.Modifier, bool, bool]], list[tuple[object, bool]]]:
+) -> tuple[
+    list[tuple[bpy.types.Modifier, bool, bool]],
+    list[tuple[object, bool]],
+    list[tuple[bpy.types.Object, bool]],
+]:
     """Disable NeDO_*_Cache and post-ARMATURE topology modifiers; return restore tokens.
 
-    Also mutes any animation drivers targeting those modifiers' `show_viewport` /
-    `show_render` properties so `scene.frame_set()` cannot silently re-enable them.
-    Shared by proxy_collider.py (during capture & bind) and exporter.py (during frame
-    evaluation) so target polygon topology is identical across bind and export.
+    Also temporarily clears ``hide_viewport`` on target meshes (and their parent/armature rigs)
+    so Depsgraph always evaluates live constraints/skinning even if an object was disabled in
+    viewport via the Outliner monitor icon, and mutes drivers targeting disabled modifiers.
     """
     saved_mods: list[tuple[bpy.types.Modifier, bool, bool]] = []
     saved_drivers: list[tuple[object, bool]] = []
+    saved_hide_vp: list[tuple[bpy.types.Object, bool]] = []
     seen_ptrs: set[int] = set()
+    seen_vis_ptrs: set[int] = set()
+
+    def _ensure_depsgraph_enabled(target_obj: bpy.types.Object | None) -> None:
+        if target_obj is None:
+            return
+        try:
+            vptr = target_obj.as_pointer()
+        except Exception:
+            vptr = id(target_obj)
+        if vptr in seen_vis_ptrs:
+            return
+        seen_vis_ptrs.add(vptr)
+        if getattr(target_obj, "hide_viewport", False):
+            try:
+                target_obj.hide_viewport = False
+                saved_hide_vp.append((target_obj, True))
+            except (AttributeError, RuntimeError):
+                pass
+
     for obj in objects:
         if obj is None or obj.type != "MESH":
             continue
@@ -418,10 +441,17 @@ def disable_export_modifiers(
             continue
         seen_ptrs.add(ptr)
 
+        _ensure_depsgraph_enabled(obj)
+        cur_parent = getattr(obj, "parent", None)
+        while cur_parent is not None:
+            _ensure_depsgraph_enabled(cur_parent)
+            cur_parent = getattr(cur_parent, "parent", None)
+
         last_armature_idx = -1
         for idx, mod in enumerate(obj.modifiers):
             if mod.type == "ARMATURE":
                 last_armature_idx = idx
+                _ensure_depsgraph_enabled(getattr(mod, "object", None))
 
         disabled_names: set[str] = set()
         for idx, mod in enumerate(obj.modifiers):
@@ -450,16 +480,33 @@ def disable_export_modifiers(
                         saved_drivers.append((fcurve, bool(fcurve.mute)))
                         fcurve.mute = True
                         break
-    return saved_mods, saved_drivers
+
+    if saved_hide_vp:
+        try:
+            vl = getattr(bpy.context, "view_layer", None)
+            if vl is not None:
+                vl.update()
+        except Exception:
+            pass
+    return saved_mods, saved_drivers, saved_hide_vp
 
 
 def restore_modifiers(
-    saved: tuple[list[tuple[bpy.types.Modifier, bool, bool]], list[tuple[object, bool]]]
+    saved: tuple[
+        list[tuple[bpy.types.Modifier, bool, bool]],
+        list[tuple[object, bool]],
+        list[tuple[bpy.types.Object, bool]],
+    ]
+    | tuple[list[tuple[bpy.types.Modifier, bool, bool]], list[tuple[object, bool]]]
     | list[tuple[bpy.types.Modifier, bool, bool]],
 ) -> None:
-    """Restore modifier viewport/render flags and driver mute flags saved by disable_export_modifiers."""
+    """Restore modifier flags, driver mute flags, and hide_viewport saved by disable_export_modifiers."""
+    saved_hide_vp: list[tuple[bpy.types.Object, bool]] = []
     if isinstance(saved, tuple):
-        saved_mods, saved_drivers = saved
+        if len(saved) >= 3:
+            saved_mods, saved_drivers, saved_hide_vp = saved[0], saved[1], saved[2]
+        else:
+            saved_mods, saved_drivers = saved[0], saved[1]
     else:
         saved_mods, saved_drivers = saved, []
     for fcurve, prev_mute in saved_drivers:
@@ -467,6 +514,11 @@ def restore_modifiers(
     for mod, sv, sr in saved_mods:
         mod.show_viewport = sv
         mod.show_render = sr
+    for obj, prev_hv in saved_hide_vp:
+        try:
+            obj.hide_viewport = prev_hv
+        except (AttributeError, ReferenceError, RuntimeError):
+            pass
 
 
 def inspect_mesh_manifold(mesh: bpy.types.Mesh) -> tuple[int, int, int]:

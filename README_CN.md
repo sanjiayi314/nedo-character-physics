@@ -1,4 +1,4 @@
-# NeDO Character Physics (`nedo-character-physics` v0.6.1)
+# NeDO Character Physics (`nedo-character-physics` v0.6.2)
 
 **AMD 本地解算预览：** 仅针对 [安装指南](docs/amd_opencl_setup.md)列出的 Windows 10 + RX 6650 XT 配置，默认关闭。GPU 执行耦合迭代，CPU 仍负责准备和缓存。其他显卡、系统和驱动未验证，现有 CUDA 和 Colab 路线不变。
 
@@ -14,9 +14,9 @@
 
 一个 Blender 插件：让带骨架角色的柔软部位（胸、臀）能晃动、被挤压、再弹回来；紧身或飘逸的衣服会压进去、滑过去。底层物理求解器来自上游 [`zhojyu/nedo`](https://github.com/zhojyu/nedo)（Apache-2.0）。
 
-- **一键准备**：根据绑定好的角色自动生成软体笼和碰撞体。
+- **简易模式（`[简易 | 专业]`）**：一键自动识别角色与服装可用性分诊（自动标记 `需注意` / `不建议模拟` 服装）、一键准备（建笼/代理/清穿模/避笼自动固定/深度体检）、一键切仅模拟软体、无损拆分服装部件、内置测试动作与体检问题一键修复。
 - **简单好调**：`kPa` 软硬滑块、软体阻尼滑块（稳态防乱颤）、左右对称同步，以及回放幅度滑块。
-- **不需要好显卡**：可在 Blender 里一键用免费或 Pro 版 Google Colab GPU 解算，也能在本机跑。
+- **默认本地 GPU + 云端随时切换**：默认本地 GPU 解算（`LOCAL_SOLVE`，支持 NVIDIA CUDA 或实验性 Windows AMD OpenCL 预览），无强力本机显卡时可一键切换 Google Colab 免费/Pro GPU。
 - 支持 Rigify、UE、MMD、VRoid、Mixamo、KKBP、FBX 骨架，Blender 4.2 LTS – 5.x。
 
 ---
@@ -44,30 +44,38 @@
 
 无需克隆仓库，支持 Windows / macOS / Linux 上的 **Blender 4.2 LTS – 5.x**。
 
-1. 前往 [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases) 下载最新版 `blender_nedo-0.6.1.zip`。
-2. 在 Blender 中打开 **`编辑 > 偏好设置 > 获取扩展（Edit > Preferences > Get Extensions）`**，点击右上角下拉菜单选择 **`从磁盘安装...（Install from Disk...）`**，选中 `blender_nedo-0.6.1.zip`。
+1. 前往 [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases) 下载最新版 `blender_nedo-0.6.2.zip`。
+2. 在 Blender 中打开 **`编辑 > 偏好设置 > 获取扩展（Edit > Preferences > Get Extensions）`**，点击右上角下拉菜单选择 **`从磁盘安装...（Install from Disk...）`**，选中 `blender_nedo-0.6.2.zip`。
 3. 或使用命令行一键安装并启用：
 
    - **Windows (PowerShell)**：
      ```powershell
-     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.6.1.zip
+     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.6.2.zip
      ```
    - **macOS**：
      ```bash
-     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.6.1.zip
+     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.6.2.zip
      ```
    - **Linux**：
      ```bash
-     blender --command extension install-file -r user_default --enable blender_nedo-0.6.1.zip
+     blender --command extension install-file -r user_default --enable blender_nedo-0.6.2.zip
      ```
 
 ---
 
-## 快速上手 · 四步 Blender 工作流
+## 快速上手 · 简易模式与四步专业工作流
 
 第一次用？请看带图的 [新手教程](docs/GETTING_STARTED_CN.md)，一步步跑通第一次解算。
 
-在 3D 视口按 **`N`** 打开侧边栏，切换到 **`NeDO Physics`** 面板：
+在 3D 视口按 **`N`** 打开侧边栏，切换到 **`NeDO Physics`** 面板；顶部可随时切换 **`[ 简易 | 专业 ]`** 与 **`[ 中文 | English ]`**：
+
+### 简易模式 *（新手默认）*
+1. **卡片 1 · 角色与测试动作**：点击 **`自动识别场景`** 自动选中身体并对候选衣服做可用性体检，可一键添加 **`跳跃`** / **`转身`** / **`慢跑`** 测试动作（完整保护原有 Action/Slot）。
+2. **卡片 2 · 软硬、服装与一键准备**：选择软硬预设或拖动 **`弹性 (kPa)`**，通过避笼 **`自动固定（Auto-Pin）`**（`+更多`/`-更少`/橙灰预览）配置服装固定点，再点击 **`一键准备`** 自动完成建笼、生成代理、清穿模、大纲眼睛安全隐藏辅助体并执行深度体检；被标出需注意或不建议模拟的衣服会直接展示 **`拆分衣服部件`** 与 **`仅模拟软体`** 快捷入口。
+3. **卡片 3 · 体检与开始解算**：设置帧范围、选择本地 GPU（默认，带一键打开 GPU 设置入口）或 Colab 直连，对体检列出的问题点右侧一键修复按钮，再点击 **`开始解算`**。
+4. **卡片 4 · 回放预览与一键导片**：时间轴 60 fps 拖动预览，无损调节 **`软体回放幅度`**，一键布置预览机位（全身/半身/特写）并导出 Workbench H.264 `.mp4` 或 Alembic / USD 烘焙缓存。
+
+### 专业模式 *（完整四步精细控制）*
 
 1. **Step 1 · 身体、碰撞范围与软体区域**：
    - 选择角色身体网格，按需选择水密代理碰撞范围（全身 / 躯干与手臂 / 包含或排除顶点组 / 身高区间）与毫米级表面偏置（`-5..+10 mm`），选定弹性预设或拖动 **`弹性 (kPa)`** 滑块（`1.0–100.0 kPa`），点击 **`一键自动生成软体笼`**（或直接从编辑模式选区建笼）。
@@ -133,7 +141,18 @@ pip install -e ".[solver,meshing]"
 
 ---
 
-## `v0.6.0` 核心亮点
+## `v0.6.2` 核心亮点
+
+- **简易模式（`[简易 | 专业]`，默认简易）与服装体检分诊（`blender_nedo/express_tools.py`、`ui.py`、`operators.py`、`api.py`）**：
+  - 新增 4 卡片新手引导工作流：双通道 BVH + 多语种关键词自动识别、带上限的快速服装可用性分诊（在面板中自动标记 `需注意` / `不建议模拟` 服装）、**`一键准备`**、**`仅模拟软体`** 快速降级、父级变换安全的无损 **`拆分衣服部件`**、避开软体笼的 **`自动固定（Auto-Pin）`**（支持 `+更多`/`-更少`、不覆盖用户已有颜色属性的橙灰预览、动态防刺穿修剪与无权重服装自动稀疏绑骨）、带所有权保护的 **`跳跃`/`转身`/`慢跑`** 测试动作、预览机位 + 隔离合成器/临时相机的 Workbench H.264 `.mp4` 导出，以及按目标精准作用并强制深度复检的体检一键修复。
+- **P0 根治 `hide_viewport` 导致代理体冻结与残余布-笼相交修复（`blender_nedo/proxy_collider.py`、`express_tools.py`）**：
+  - 将隐藏辅助体由 `hide_viewport = True`（显示器图标，会禁用 Blender 依赖图导致带动画角色的代理碰撞体锁死在首帧）改为大纲眼睛图标隐藏（`hide_set(True)`），并在 `disable_export_modifiers` / `restore_modifiers` 中防御性临时恢复并还原目标网格、父级与骨骼修改器的 `hide_viewport`。
+  - 新增布料与软体笼残余三角形相交局部 1-ring 外推修复，自带共享网格单用户分离、手动 Pin 保护与自相交回滚保护。
+- **默认本地 GPU 解算与 AMD OpenCL 体验优化（`blender_nedo/properties.py`、`exporter.py`、`amd_opencl_client.py`、`worker/local_runner.py`）**：
+  - 新场景默认使用 `LOCAL_SOLVE` 并保留旧 `.blend` 枚举序号 `0/1/2`（已显式保存的值保持不变；从未显式保存该字段的旧场景升级后沿用新默认 `LOCAL_SOLVE`），AMD 多笼场景自动切 `PER_CAGE` 并提供体检一键修复，AMD OpenCL 探测缓存有效期延长至 15 分钟，新增简易模式 GPU 设置直达入口，并修复 `worker/local_runner.py` 的 `stage=` 参数转发报错。
+- **单包 `.zip` 独立安装**：直接下载 `blender_nedo-0.6.2.zip` 安装至 Blender 4.2 LTS – 5.x（内置 `_bundled_runtime/`，无需克隆代码仓库）。
+
+### 往期亮点（`v0.6.0` – `v0.6.1`）
 
 - **局部足迹凹陷（`FOOTPRINT_REMESH`）与多笼刚体核同步（`blender_nedo/proxy_collider.py`、`soft_cage_builder.py`）**：
   - 新增 `FOOTPRINT_REMESH` 代理凹陷模式（追加在旧枚举末尾，完整兼容旧 `.blend` 文件），通过平滑支撑距离包络将凹陷严格约束在软体足迹内（Blender 5.4 实测非软体胸骨/锁骨/大腿边缘外溢由 `26.00 mm` 降至 `0.33 mm`）；为 `RADIAL_NORMAL` 强制落盘 `4.0 mm` 后壁底线与出笼前钉点外推修复；新增 `sync_rigid_cores_to_body_and_proxy` 统一同步身体、代理体与多软体笼刚体核权重。
@@ -145,7 +164,7 @@ pip install -e ".[solver,meshing]"
   - 新增纯 NumPy/SciPy k-NN IDW 薄层服装 PC2 跟随（`sync_thin_garment`，保留外层模拟织带 `NeDO_*` 缓存实现真实勒痕凹槽）与 C2 双三次升采样；新增五门本地深度预检（重力下垂解析预警、裁剪代理体感知的非软体偏离、防刚体旋转误报的分笼基底拉伸、布料钉点轨迹净空及精确三角形静息相交检测），提交求解与 `api.setup_character` 均严格生效。
 - **Colab 断线续连、暖机复用与快速草稿预览（`worker/gpudock_bridge.py`、`nedo_hybrid/runner.py`）**：
   - 远端解算升级为 `flock` 幂等分离执行 + 字节偏移日志续读与 WebSocket 瞬断自动重连（`--max-reconnects`），同时严格维持异常/取消时的 GPU 无条件释放不变式；新增可选 `--keep-runtime` / `--reuse-runtime`（与 Blender 退出监听器打通保温逻辑）以及不修改原 `inbox/job.npz` 的 `--draft` 快速预览模式（`substeps <= 3`、`iterations <= 24`）。
-- **单包 `.zip` 独立安装**：直接下载 `blender_nedo-0.6.1.zip` 安装至 Blender 4.2 LTS – 5.x（内置 `_bundled_runtime/`，无需克隆代码仓库）。
+- **实验性 Windows AMD OpenCL 预览（`v0.6.1`）**：面向 Windows 10 + RX 6650 XT 的显式可选本地 OpenCL 解算后端，带硬件校验与逐任务 GPU 回执（绝不静默回退 CPU/CUDA）。
 
 ### 往期亮点（`v0.5.0`）
 
@@ -264,7 +283,7 @@ python scripts/build_release.py --output-dir dist
 python scripts/build_release.py --output-dir dist --blender /path/to/blender
 ```
 
-随后通过偏好设置或 `--command extension install-file` 安装 `dist/blender_nedo-0.6.1.zip`。
+随后通过偏好设置或 `--command extension install-file` 安装 `dist/blender_nedo-0.6.2.zip`。
 
 ---
 
@@ -273,10 +292,11 @@ python scripts/build_release.py --output-dir dist --blender /path/to/blender
 ```text
 nedo-character-physics/
 ├── blender_nedo/                  # 零外部依赖 Blender 4.2–5.x 扩展插件（内部扩展 ID: blender_nedo）
-│   ├── blender_manifest.toml      # 扩展清单（v0.6.0, blender_version_min = "4.2.0"）
-│   ├── properties.py              # 场景与软体属性（kPa 滑块、L/R 镜像、幅度滑块、多后端模式）
-│   ├── ui.py / i18n.py            # 四步中英双语 N-Panel 界面
-│   ├── operators.py               # 自动建笼、选区工具、一键显隐、求解与 Alembic/USD 导出
+│   ├── blender_manifest.toml      # 扩展清单（v0.6.2, blender_version_min = "4.2.0"）
+│   ├── properties.py              # 场景与软体属性（简易/专业模式、kPa 滑块、L/R 镜像、幅度滑块）
+│   ├── ui.py / i18n.py            # 简易模式与四步专业中英双语 N-Panel 界面
+│   ├── express_tools.py           # 自动识别分诊、避笼 Auto-Pin、拆部件、测试动作与快速 MP4 导出
+│   ├── operators.py               # 一键准备、自动建笼、一键修复、辅助体显隐、求解与导出
 │   ├── soft_cage_builder.py       # 胸/臀/腹/大腿/上臂/选区自动建笼 + 独立骨骼锚定 + 清穿模
 │   ├── proxy_collider.py          # 5 种范围水密代理碰撞体（重网格前偏置、自动封口与累加凹陷）
 │   ├── bake_exporter.py           # Step 4 一键 Alembic (.abc) / USD (.usd) 烘焙缓存导出
@@ -345,9 +365,11 @@ pytest -v -W error
 # 2. 文件夹同步 Watcher 离线端到端冒烟测试
 python -m worker.folder_watcher --sync-dir ./tmp_sync --mock-solve --once
 
-# 3. Blender v0.4.1 与经典无头集成测试（Windows / macOS / Linux）
+# 3. Blender 无头集成测试（Windows / macOS / Linux）
+blender --background --factory-startup --python-exit-code 1 --python tests/test_blender_express_and_fixes.py
 blender --background --factory-startup --python-exit-code 1 --python tests/test_blender_v030_headless.py
 blender --background --factory-startup --python-exit-code 1 --python tests/test_blender_headless.py
+blender --background --factory-startup --python-exit-code 1 --python tests/test_blender_extended_regions_and_export.py
 ```
 
 ---

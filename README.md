@@ -1,4 +1,4 @@
-# NeDO Character Physics (`nedo-character-physics` v0.6.1)
+# NeDO Character Physics (`nedo-character-physics` v0.6.2)
 
 **English** | [简体中文](README_CN.md)
 
@@ -12,9 +12,9 @@
 
 A Blender add-on that makes the soft parts of a rigged character (bust, glutes) jiggle, squash and bounce back, while tight or flowing clothes press into them and slide over them. It is built on the upstream [`zhojyu/nedo`](https://github.com/zhojyu/nedo) physics solver (Apache-2.0).
 
-- **One click setup**: builds the soft-body cages and the collision body for you from the rigged mesh.
+- **Express Easy Mode (`[Easy | Pro]`)**: one-click scene auto-detect with cloth suitability triage (`Caution` / `Unsuitable` alerts), one-click Prepare (cages, proxy, clearance, cage-aware Auto-Pin & deep Pre-Flight), Soft-Body Only fallback, non-destructive Split Cloth Parts, built-in test motions, and 1-click Pre-Flight auto-fixes.
 - **Plain controls**: a softness slider in `kPa`, a soft-tissue damping slider (zero jitter), left/right mirror, and a playback strength slider.
-- **No strong GPU needed**: solve on a free or Pro Google Colab GPU straight from Blender, or run locally.
+- **Local GPU default + Cloud GPU ready**: defaults to local GPU solving (`LOCAL_SOLVE`, NVIDIA CUDA or experimental Windows AMD OpenCL preview), or switch to free/Pro Google Colab GPU (`GPUDOCK_DIRECT` / `FOLDER_SYNC`) straight from Blender.
 - Works with Rigify, UE, MMD, VRoid, Mixamo, KKBP and FBX rigs on Blender 4.2 LTS – 5.x.
 
 ---
@@ -42,30 +42,38 @@ Press **`N`** in the 3D Viewport and open the **`NeDO Physics`** tab. The panel 
 
 No Git checkout is needed. Works on **Blender 4.2 LTS – 5.x** across Windows, macOS, and Linux.
 
-1. Download `blender_nedo-0.6.1.zip` from [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases).
-2. In Blender, open **`Edit > Preferences > Get Extensions`**, click the top-right dropdown menu, select **`Install from Disk...`**, and choose `blender_nedo-0.6.1.zip`.
+1. Download `blender_nedo-0.6.2.zip` from [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases).
+2. In Blender, open **`Edit > Preferences > Get Extensions`**, click the top-right dropdown menu, select **`Install from Disk...`**, and choose `blender_nedo-0.6.2.zip`.
 3. Alternatively, install from the command line:
 
    - **Linux**:
      ```bash
-     blender --command extension install-file -r user_default --enable blender_nedo-0.6.1.zip
+     blender --command extension install-file -r user_default --enable blender_nedo-0.6.2.zip
      ```
    - **macOS**:
      ```bash
-     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.6.1.zip
+     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.6.2.zip
      ```
    - **Windows (PowerShell)**:
      ```powershell
-     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.6.1.zip
+     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.6.2.zip
      ```
 
 ---
 
-## Quick Start · 4-Step Blender Workflow
+## Quick Start · Express Mode & 4-Step Pro Workflow
 
 New here? Follow the illustrated [Beginner Guide](docs/GETTING_STARTED.md) for a full first run.
 
-Open the 3D Viewport sidebar (**`N`**) and select the **`NeDO Physics`** tab:
+Open the 3D Viewport sidebar (**`N`**) and select the **`NeDO Physics`** tab. Use the top bar to switch **`[ Easy | Pro ]`** and **`[ English | 中文 ]`**:
+
+### Express Mode *(Default for Beginners)*
+1. **Card 1 · Character & Test Motion**: Click **`Auto-Detect Scene`** to pick the character body and run cloth suitability checks on candidate outfits, and optionally apply a **`Bounce`** / **`Twist`** / **`Jog`** test motion (Action/Slot protected).
+2. **Card 2 · Softness, Clothes & One-Click Prepare**: Pick a softness preset or drag **`Softness (kPa)`**, tune garments with cage-aware **`Auto-Pin`** (`+More` / `-Less` / orange-gray preview), and click **`One-Click Prepare`** to build cages + proxy, clear rest penetration, hide helpers safely (Outliner Eye icon), and run deep Pre-Flight. Flagged `Caution` / `Unsuitable` garments surface 1-click **`Split Cloth Parts`** and **`Soft-Body Only`** actions.
+3. **Card 3 · Check & Solve**: Set frame range, choose Local GPU (default, with 1-click GPU Setup) or Colab Direct, resolve any Pre-Flight diagnostics via their 1-click repair buttons, and click **`Solve`**.
+4. **Card 4 · Playback & Fast MP4 Preview**: Scrub at 60 fps, adjust **`Soft-Body Amplitude`**, set up a studio preview camera (`Full` / `Upper` / `Close-up`), or export a fast Workbench H.264 `.mp4` / Alembic / USD cache.
+
+### Pro Mode *(Full 4-Step Controls)*
 
 1. **Step 1 · Body, Collider Scope & Soft Regions**:
    - Pick your character body mesh, choose a watertight collider scope (`Full Body`, `Torso & Arms`, `Include/Exclude VG`, `Height Range`) and optional `Surface Offset` (`-5..+10 mm`), pick a stiffness preset or drag **`Softness (kPa)`** (`1.0–100.0 kPa`), and click **`Auto-Build Soft Cages`** (or build directly from Edit-Mode selection).
@@ -137,7 +145,18 @@ Everything below is for readers who want the measured numbers, the internals, or
 
 ---
 
-## Highlights in `v0.6.0`
+## Highlights in `v0.6.2`
+
+- **Express Easy Mode (`[Easy | Pro]`, default `Easy`) & Cloth Suitability Triage (`blender_nedo/express_tools.py`, `ui.py`, `operators.py`, `api.py`)**:
+  - Adds a guided 4-card beginner workflow with two-pass BVH + multilingual token auto-detection, capped fast cloth suitability grading (flagging `Caution` and `Unsuitable` outfits in the panel), 1-click **`One-Click Prepare`**, 1-click **`Soft-Body Only`** fallback, non-destructive parent-safe **`Split Cloth Parts`**, cage-aware **`Auto-Pin`** (`+More`/`-Less` + non-destructive orange/gray preview + dynamic pin-stab pruning + sparse weight binding), Action-protected **`Bounce`/`Twist`/`Jog`** test motions, Studio Preview Camera + compositor-isolated Workbench H.264 `.mp4` export, and target-scoped 1-click Pre-Flight auto-fixes with forced deep re-check.
+- **P0 `hide_viewport` Depsgraph Freeze Fix & Residual Cloth-Cage Repair (`blender_nedo/proxy_collider.py`, `express_tools.py`)**:
+  - Switches helper hiding from `hide_viewport = True` (Monitor icon, which disabled Blender Depsgraph updates and froze animated proxy colliders at frame 1) to Outliner Eye-icon hiding (`hide_set(True)`), and defensively clears/restores `hide_viewport` on targets, parents, and `ARMATURE` rigs during export and deep Pre-Flight.
+  - Adds local 1-ring residual cloth-vs-soft-cage triangle-intersection repair with single-user mesh detachment, manual-pin protection, and self-intersection rollback guards.
+- **Local GPU Default & AMD OpenCL Quality-of-Life (`blender_nedo/properties.py`, `exporter.py`, `amd_opencl_client.py`, `worker/local_runner.py`)**:
+  - Defaults new scenes to `LOCAL_SOLVE` while preserving legacy enum indices (`0/1/2`) for explicitly saved `.blend` scenes (scenes without a saved `execution_mode` inherit `LOCAL_SOLVE`), auto-switches AMD multi-cage solves to `PER_CAGE` with explicit Pre-Flight fix, extends AMD OpenCL probe cache TTL to 15 min, adds an Express GPU Setup shortcut, and fixes `stage=` forwarding in `worker/local_runner.py`.
+- **Single-Zip Standalone Install**: Download `blender_nedo-0.6.2.zip` from GitHub Releases and install directly into Blender 4.2+ / 5.x—`_bundled_runtime/` is embedded, requiring zero repository clone.
+
+### Previous Highlights (`v0.6.0` – `v0.6.1`)
 
 - **Strict Footprint Proxy Recess (`FOOTPRINT_REMESH`) & Rigid-Core Sync (`blender_nedo/proxy_collider.py`, `soft_cage_builder.py`)**:
   - Confines proxy recess strictly to soft-region footprints with a smooth support-distance skirt envelope (reducing non-soft sternum/collarbone/thigh-rim spillover from `26.00 mm` to `0.33 mm` in Blender 5.4 validation), enforces the `4.0 mm` rear-wall floor with post-build pinned-vertex clearance repair on `RADIAL_NORMAL`, and adds pose-consistent multi-cage `sync_rigid_cores_to_body_and_proxy` to lock body & proxy weights together.
@@ -149,7 +168,7 @@ Everything below is for readers who want the measured numbers, the internals, or
   - Adds pure NumPy/SciPy k-NN IDW thin-layer PC2 transfer (`sync_thin_garment`, with active simulated-ribbon silk-compression groove) and C2 bicubic grid upsampling, plus 5-gate local pre-flight (gravity sag, cropped-proxy-aware divergence, per-cage pinned-base stretch, cloth-pin trajectory clearance, and exact rest triangle-triangle intersections).
 - **Colab Bridge Detach/Reconnect, Warm Runtime Reuse & Draft Preview (`worker/gpudock_bridge.py`, `nedo_hybrid/runner.py`)**:
   - Runs Colab solves detached behind `flock` with byte-offset log tailing and automatic WebSocket reconnect (`--max-reconnects`), adds opt-in `--keep-runtime` / `--reuse-runtime` (honored end-to-end by Blender's post-exit watcher) while preserving unconditional teardown on failure/cancel, and adds non-mutating `--draft` staged previews (`substeps <= 3`, `iterations <= 24`).
-- **Single-Zip Standalone Install**: Download `blender_nedo-0.6.1.zip` from GitHub Releases and install directly into Blender 4.2+ / 5.x—`_bundled_runtime/` is embedded, requiring zero repository clone.
+- **Experimental Windows AMD OpenCL Preview (`v0.6.1`)**: Opt-in local RX 6650 XT OpenCL solver backend with hardware verification and per-job GPU execution receipt (zero silent CPU/CUDA fallback).
 
 ### Previous Highlights (`v0.5.0`)
 
@@ -270,7 +289,7 @@ python scripts/build_release.py --output-dir dist
 python scripts/build_release.py --output-dir dist --blender /path/to/blender
 ```
 
-Then install `dist/blender_nedo-0.6.1.zip` via Preferences or `--command extension install-file`.
+Then install `dist/blender_nedo-0.6.2.zip` via Preferences or `--command extension install-file`.
 
 ---
 
@@ -279,10 +298,11 @@ Then install `dist/blender_nedo-0.6.1.zip` via Preferences or `--command extensi
 ```text
 nedo-character-physics/
 ├── blender_nedo/                  # Zero-dependency Blender 4.2–5.x extension (internal id: blender_nedo)
-│   ├── blender_manifest.toml      # Extension metadata (v0.6.0, blender_version_min = "4.2.0")
-│   ├── properties.py              # Scene/item properties (kPa sliders, L/R mirror, amplitude, modes)
-│   ├── ui.py / i18n.py            # 4-step bilingual (EN / ZH) N-Panel
-│   ├── operators.py               # Auto-build, selection tools, helper toggle, solve, Alembic/USD export
+│   ├── blender_manifest.toml      # Extension metadata (v0.6.2, blender_version_min = "4.2.0")
+│   ├── properties.py              # Scene/item properties (Easy/Pro mode, kPa sliders, L/R mirror, amplitude)
+│   ├── ui.py / i18n.py            # Express Easy Mode & 4-step Pro bilingual (EN / ZH) N-Panel
+│   ├── express_tools.py           # Auto-detect triage, cage-aware Auto-Pin, split islands, test motions, MP4
+│   ├── operators.py               # Express prepare, auto-build, 1-click fixes, helper toggle, solve & export
 │   ├── soft_cage_builder.py       # Auto bust/glute/abdomen/thigh/arm/selection cages + clearance
 │   ├── proxy_collider.py          # Watertight proxy collider (5 scopes, pre-remesh offset, cumulative recess)
 │   ├── bake_exporter.py           # One-click Alembic (.abc) & USD (.usd) export for baked caches
@@ -351,9 +371,11 @@ pytest -v -W error
 # 2. Offline folder-watcher mock-solve smoke test
 python -m worker.folder_watcher --sync-dir ./tmp_sync --mock-solve --once
 
-# 3. Headless Blender v0.4.1 & legacy integration tests (Linux / macOS / Windows)
+# 3. Headless Blender integration tests (Linux / macOS / Windows)
+blender --background --factory-startup --python-exit-code 1 --python tests/test_blender_express_and_fixes.py
 blender --background --factory-startup --python-exit-code 1 --python tests/test_blender_v030_headless.py
 blender --background --factory-startup --python-exit-code 1 --python tests/test_blender_headless.py
+blender --background --factory-startup --python-exit-code 1 --python tests/test_blender_extended_regions_and_export.py
 ```
 
 ---

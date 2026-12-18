@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import json
+
 import bpy
 
 from .amd_opencl_client import DEVICE as AMD_OPENCL_DEVICE, opencl_status, selected_local_device
@@ -15,6 +17,326 @@ def _preset_display_label(enum_key: str, value: str, context: bpy.types.Context)
         if ident == value:
             return label
     return value
+
+
+def _parse_preflight_issues(settings) -> list[dict[str, object]]:
+    raw = str(getattr(settings, "last_preflight_issues_json", "") or "").strip()
+    if not raw:
+        return []
+    try:
+        items = json.loads(raw)
+    except Exception:
+        return []
+    if not isinstance(items, list):
+        return []
+    return [it for it in items if isinstance(it, dict)]
+
+
+def _parse_cloth_triage(settings) -> list[dict[str, object]]:
+    raw = str(getattr(settings, "last_cloth_triage_json", "") or "").strip()
+    if not raw:
+        return []
+    try:
+        items = json.loads(raw)
+    except Exception:
+        return []
+    if not isinstance(items, list):
+        return []
+    return [it for it in items if isinstance(it, dict)]
+
+
+def _draw_cloth_triage(
+    layout: bpy.types.UILayout,
+    context: bpy.types.Context,
+    settings,
+) -> None:
+    items = _parse_cloth_triage(settings)
+    if not items:
+        return
+    flagged = [it for it in items if it.get("suitability") in {"UNSUITABLE", "CAUTION"}]
+    if not flagged:
+        return
+    box = layout.box()
+    box.label(text=tr(context, "exp_triage_title"), icon="ERROR" if any(it.get("suitability") == "UNSUITABLE" for it in flagged) else "INFO")
+    for it in flagged[:4]:
+        suit = str(it.get("suitability", "CAUTION"))
+        name = str(it.get("name", ""))
+        tris = int(it.get("tris", 0))
+        inter = int(it.get("self_intersections", 0))
+        capped = bool(it.get("self_intersections_capped", False))
+        inter_s = f">={inter}" if capped else str(inter)
+        icon = "ERROR" if suit == "UNSUITABLE" else "INFO"
+        item_row = box.row(align=True)
+        if suit == "UNSUITABLE":
+            item_row.label(text=f"{name}: {tris:,} tris, {inter_s} self-X", icon=icon)
+        else:
+            isl = int(it.get("loose_islands", 1))
+            item_row.label(text=f"{name}: {tris:,} tris, {isl} parts", icon=icon)
+        if name:
+            sp_btn = item_row.operator("nedo.split_cloth_islands", text="", icon="MOD_EXPLODE")
+            sp_btn.target = name
+    act_row = box.row(align=True)
+    act_row.operator("nedo.express_soft_only", text=tr(context, "btn_exp_soft_only"), icon="MOD_SOFT")
+    split_op = act_row.operator("nedo.split_cloth_islands", text=tr(context, "btn_exp_split_cloth"), icon="MOD_EXPLODE")
+    split_op.target = str(flagged[0].get("name", ""))
+
+
+def _draw_preflight_issues(
+    layout: bpy.types.UILayout,
+    context: bpy.types.Context,
+    settings,
+) -> None:
+    items = _parse_preflight_issues(settings)
+    if not items:
+        return
+
+    # Sort errors before warnings and deduplicate identical (code, target) entries
+    ordered = sorted(items, key=lambda it: 0 if it.get("severity") == "error" else 1)
+    deduped: list[dict[str, object]] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+    for it in ordered:
+        code_k = str(it.get("code", ""))
+        target_k = str(it.get("target", ""))
+        msg_k = str(it.get("message", "")) if code_k in {"SOLVER_SETTING_INVALID", "SOLVER_SETTING_WARNING", "DEEP_PREFLIGHT_ERROR", "DEEP_PREFLIGHT_WARNING"} else ""
+        key = (code_k, target_k, msg_k)
+        if key[0] and key in seen_keys:
+            continue
+        seen_keys.add(key)
+        deduped.append(it)
+    if not deduped:
+        return
+
+    has_fixable = any(
+        bool(it.get("can_auto_fix", False)) and str(it.get("code", "")) for it in deduped
+    )
+    has_errors = any(it.get("severity") == "error" for it in deduped)
+    if has_fixable:
+        header_key = "exp_issues_title"
+    elif has_errors:
+        header_key = "exp_issues_manual_title"
+    else:
+        header_key = "exp_warnings_title"
+
+    box = layout.box()
+    box.label(
+        text=tr(context, header_key),
+        icon="ERROR" if has_errors else "INFO",
+    )
+    for issue in deduped[:6]:
+        sev = str(issue.get("severity", "warning"))
+        msg = str(issue.get("message", "") or "")
+        code = str(issue.get("code", "") or "")
+        target = str(issue.get("target", "") or "")
+        can_fix = bool(issue.get("can_auto_fix", False))
+        label_key = str(issue.get("fix_label_key", "") or "")
+        code_key = f"issue_{code}" if code else ""
+        short_title = tr(context, code_key) if code_key else ""
+        if short_title == code_key or not short_title:
+            short_title = msg[:72]
+        display_text = f"{short_title} ({target})" if target else short_title
+
+        if can_fix and code:
+            col_i = box.column(align=True)
+            row_t = col_i.row(align=True)
+            row_t.label(text=display_text, icon="ERROR" if sev == "error" else "INFO")
+            fix_lbl = tr(context, label_key) if label_key else tr(context, "btn_fix")
+            op = row_t.operator("nedo.fix_preflight_issue", text=fix_lbl, icon="TOOL_SETTINGS")
+            op.code = code
+            op.target = target
+        else:
+            box.label(text=display_text, icon="ERROR" if sev == "error" else "INFO")
+    if len(deduped) > 6:
+        box.label(text=f"+{len(deduped) - 6} ...", icon="INFO")
+
+
+def _draw_express_panel(
+    layout: bpy.types.UILayout,
+    context: bpy.types.Context,
+    settings,
+    prefs,
+) -> None:
+    """Clean 4-card Express Mode panel designed for human beginners."""
+    # Card 1: Character & Test Motion
+    card1 = layout.box()
+    card1.label(text=tr(context, "exp_sec_1"), icon="OUTLINER_OB_ARMATURE")
+    card1.prop(settings, "body_object", text=tr(context, "body_object"))
+    det_row = card1.row()
+    det_row.scale_y = 1.15
+    op_det = det_row.operator(
+        "nedo.smart_detect_scene",
+        text=tr(context, "btn_exp_detect"),
+        icon="VIEWZOOM",
+    )
+    op_det.assign_clothes = True
+
+    mot_row = card1.row(align=True)
+    mot_row.prop(settings, "express_test_motion", text="")
+    mot_row.operator("nedo.apply_test_motion", text=tr(context, "btn_exp_motion"), icon="ACTION")
+    mot_row.operator("nedo.clear_test_motion", text="", icon="X")
+
+    # Card 2: Softness & Clothes
+    card2 = layout.box()
+    card2.label(text=tr(context, "exp_sec_2"), icon="MOD_CLOTH")
+    card2.prop(settings, "auto_cage_region", text=tr(context, "auto_region"))
+    if len(settings.soft_items) > 0 and 0 <= settings.soft_active_index < len(settings.soft_items):
+        s_item = settings.soft_items[settings.soft_active_index]
+        card2.prop(s_item, "preset", text=tr(context, "soft_preset"))
+        card2.prop(s_item, "young_modulus_kpa", text=tr(context, "soft_kpa_slider"), slider=True)
+    else:
+        card2.prop(settings, "auto_cage_preset", text=tr(context, "soft_stiffness"))
+        card2.prop(settings, "auto_cage_young_kpa", text=tr(context, "soft_kpa_slider"), slider=True)
+    card2.prop(settings, "global_soft_damping", text=tr(context, "soft_damping"), slider=True)
+
+    card2.separator(factor=0.3)
+    row_c = card2.row()
+    row_c.template_list(
+        "NEDO_UL_cloth_list",
+        "",
+        settings,
+        "cloth_items",
+        settings,
+        "cloth_active_index",
+        rows=2,
+    )
+    col_c = row_c.column(align=True)
+    col_c.operator("nedo.cloth_add", icon="ADD", text="")
+    col_c.operator("nedo.cloth_remove", icon="REMOVE", text="")
+
+    if 0 <= settings.cloth_active_index < len(settings.cloth_items):
+        c_item = settings.cloth_items[settings.cloth_active_index]
+        sub_c = card2.column(align=True)
+        sub_c.prop(c_item, "preset", text=tr(context, "cloth_preset"))
+        sub_c.prop(c_item, "express_garment_type", text=tr(context, "exp_garment_type"))
+        pin_row = sub_c.row(align=True)
+        op_pin = pin_row.operator("nedo.auto_pin_cloth", text=tr(context, "btn_exp_autopin"), icon="PINNED")
+        op_pin.expand_delta = 0
+        sub_more = pin_row.row(align=True)
+        sub_more.enabled = int(c_item.express_pin_expand) < 6
+        op_more = sub_more.operator("nedo.auto_pin_cloth", text=tr(context, "btn_exp_pin_more"), icon="ADD")
+        op_more.expand_delta = 1
+        sub_less = pin_row.row(align=True)
+        sub_less.enabled = int(c_item.express_pin_expand) > 0
+        op_less = sub_less.operator("nedo.auto_pin_cloth", text=tr(context, "btn_exp_pin_less"), icon="REMOVE")
+        op_less.expand_delta = -1
+        sub_c.label(text=tr(context, "exp_pin_hint"), icon="INFO")
+        sub_c.operator("nedo.clear_pin_preview", text=tr(context, "btn_exp_clear_pin_vis"), icon="HIDE_ON")
+
+    _draw_cloth_triage(card2, context, settings)
+
+    prep_row = card2.row(align=True)
+    prep_row.scale_y = 1.25
+    prep_row.operator("nedo.express_prepare", text=tr(context, "btn_exp_prepare"), icon="MOD_SOFT")
+    vis_row = card2.row()
+    vis_row.enabled = (settings.proxy_collider is not None) or (len(settings.soft_items) > 0)
+    vis_row.operator("nedo.toggle_helpers", text=tr(context, "btn_toggle_helpers"), icon="HIDE_OFF")
+
+    # Card 3: Check & Solve
+    card3 = layout.box()
+    card3.label(text=tr(context, "exp_sec_3"), icon="PLAY")
+    row_fr = card3.row(align=True)
+    row_fr.prop(settings, "frame_start", text=tr(context, "frame_start"))
+    row_fr.prop(settings, "frame_end", text=tr(context, "frame_end"))
+    row_fr.operator("nedo.sync_scene_frames", text="", icon="TIME")
+
+    card3.prop(settings, "execution_mode", text=tr(context, "exec_mode"))
+    amd_check = None
+    if settings.execution_mode == "LOCAL_SOLVE":
+        local_dev = selected_local_device(prefs)
+        is_amd = local_dev == AMD_OPENCL_DEVICE
+        dev_lbl = _preset_display_label("local_device", local_dev, context)
+        dev_row = card3.row(align=True)
+        dev_row.label(text=f"{tr(context, 'local_device_lbl')}: {dev_lbl}", icon="PREFERENCES")
+        op_prefs = dev_row.operator("preferences.addon_show", text=tr(context, "btn_open_gpu_prefs"), icon="PREFERENCES")
+        op_prefs.module = __package__
+        row_loc = card3.row(align=True)
+        if is_amd:
+            amd_check = opencl_status(prefs)
+            row_loc.enabled = not settings.is_running and amd_check.state not in {"disabled", "checking"}
+        row_loc.operator(
+            "nedo.check_local_env",
+            text=tr(context, "btn_check_amd") if is_amd else tr(context, "btn_check_local"),
+            icon="CHECKMARK",
+        )
+        if amd_check is not None:
+            icon = "CHECKMARK" if amd_check.ready else (
+                "ERROR" if amd_check.state in {"disabled", "unavailable"} else "INFO"
+            )
+            card3.label(text=amd_check.message, icon=icon)
+            if amd_check.state == "unchecked":
+                card3.label(text=tr(context, "amd_expired_hint"), icon="INFO")
+        elif settings.local_status_text:
+            is_ready = bool(settings.local_env_ready) or settings.local_status_text.startswith("CUDA NeDO Ready")
+            card3.label(
+                text=settings.local_status_text,
+                icon="CHECKMARK" if is_ready else "ERROR",
+            )
+    elif settings.execution_mode == "GPUDOCK_DIRECT":
+        row_gd = card3.row(align=True)
+        row_gd.operator("nedo.check_gpudock", text=tr(context, "btn_check_gd"), icon="CHECKMARK")
+        row_gd.operator("nedo.release_gpudock", text=tr(context, "btn_release_gd"), icon="CANCEL")
+    else:
+        card3.prop(settings, "sync_dir", text=tr(context, "sync_dir"))
+
+    card3.prop(settings, "draft_mode", text=tr(context, "draft_mode"))
+    card3.operator("nedo.preflight_check", text=tr(context, "btn_preflight"), icon="CHECKMARK")
+
+    if settings.last_preflight_summary:
+        parsed_issues = _parse_preflight_issues(settings)
+        if settings.last_preflight_ok and not parsed_issues:
+            card3.label(text=tr(context, "exp_all_clear"), icon="CHECKMARK")
+        else:
+            pf_text = localize_runtime_text(context, settings.last_preflight_summary)
+            card3.label(
+                text=f"{tr(context, 'preflight_lbl')}: {pf_text}",
+                icon="INFO" if settings.last_preflight_ok else "ERROR",
+            )
+    _draw_preflight_issues(card3, context, settings)
+
+    row_go = card3.row(align=True)
+    row_go.scale_y = 1.4
+    sub_solve = row_go.row(align=True)
+    sub_solve.enabled = not settings.is_running
+    if settings.execution_mode == "GPUDOCK_DIRECT":
+        solve_text = tr(context, "btn_solve_colab")
+        solve_icon = "EXPORT"
+    elif settings.execution_mode == "LOCAL_SOLVE":
+        if amd_check is not None:
+            sub_solve.enabled = not settings.is_running and amd_check.ready
+        solve_text = tr(context, "btn_solve_amd") if amd_check is not None else tr(context, "btn_solve_local")
+        solve_icon = "PLAY"
+    else:
+        solve_text = tr(context, "btn_solve_sync")
+        solve_icon = "EXPORT"
+    sub_solve.operator("nedo.submit_solve", text=solve_text, icon=solve_icon)
+    if settings.is_running:
+        row_go.operator("nedo.cancel_job", text=tr(context, "btn_cancel"), icon="CANCEL")
+
+    status_disp = localize_runtime_text(context, settings.status_text)
+    card3.label(text=f"{tr(context, 'status_lbl')}: {status_disp}")
+    if settings.is_running or settings.progress > 0.0:
+        card3.prop(settings, "progress", text=tr(context, "progress_lbl"), slider=True)
+
+    # Card 4: Preview & Export Video
+    card4 = layout.box()
+    card4.label(text=tr(context, "exp_sec_4"), icon="RENDER_ANIMATION")
+    if len(settings.soft_items) > 0:
+        card4.prop(settings, "soft_cache_influence", text=tr(context, "soft_amplitude"), slider=True)
+
+    cam_row = card4.row(align=True)
+    for ident in ("FULL", "UPPER", "CLOSEUP"):
+        lbl = _preset_display_label("express_camera_framing", ident, context)
+        op_cam = cam_row.operator("nedo.setup_preview_camera", text=lbl, icon="CAMERA_DATA")
+        op_cam.framing = ident
+
+    mp4_row = card4.row()
+    mp4_row.scale_y = 1.3
+    mp4_row.operator("nedo.export_preview_mp4", text=tr(context, "btn_exp_mp4"), icon="RENDER_ANIMATION")
+
+    util_row = card4.row(align=True)
+    util_row.operator("nedo.export_alembic", text="Alembic", icon="EXPORT")
+    util_row.operator("nedo.export_usd", text="USD", icon="EXPORT")
+    util_row.operator("nedo.import_result", text=tr(context, "btn_import"), icon="IMPORT")
+    util_row.operator("nedo.clear_caches", text="", icon="TRASH")
 
 
 class NEDO_UL_cloth_list(bpy.types.UIList):
@@ -111,12 +433,17 @@ class NEDO_PT_main(bpy.types.Panel):
         settings = context.scene.nedo_settings
         prefs = get_addon_preferences(context)
 
-        # Top language toggle bar: [ 中文 | English ]
-        lang_row = layout.row(align=True)
-        lang_row.label(text=tr(context, "panel_title"))
-        lang_sub = lang_row.row(align=True)
+        # Top bar: [ 简易 | 专业 ] mode switcher + [ 中文 | English ] language toggle
+        top_row = layout.row(align=True)
+        mode_sub = top_row.row(align=True)
+        mode_sub.prop(settings, "ui_mode", expand=True)
+        lang_sub = top_row.row(align=True)
         lang_sub.scale_x = 0.85
         lang_sub.prop(settings, "ui_language", expand=True)
+
+        if settings.ui_mode == "EXPRESS":
+            _draw_express_panel(layout, context, settings, prefs)
+            return
 
         # ------------------------------------------------------------------
         # Step 1: Character Body, Collider Range & Soft-Body Auto-Builder
@@ -411,6 +738,14 @@ class NEDO_PT_main(bpy.types.Panel):
                 )
             else:
                 sub_c.prop(c_item, "pin_vgroup", text=tr(context, "cloth_pin"))
+            sub_c.prop(c_item, "express_garment_type", text=tr(context, "exp_garment_type"))
+            pin_row = sub_c.row(align=True)
+            op_pin = pin_row.operator("nedo.auto_pin_cloth", text=tr(context, "btn_exp_autopin"), icon="PINNED")
+            op_pin.expand_delta = 0
+            op_more = pin_row.operator("nedo.auto_pin_cloth", text=tr(context, "btn_exp_pin_more"), icon="ADD")
+            op_more.expand_delta = 1
+            op_less = pin_row.operator("nedo.auto_pin_cloth", text=tr(context, "btn_exp_pin_less"), icon="REMOVE")
+            op_less.expand_delta = -1
             sub_c.prop(c_item, "pin_release_frame", text=tr(context, "cloth_pin_release"))
             sub_c.prop(c_item, "pin_stiffness", text=tr(context, "cloth_pin_stiffness"))
             if c_item.pin_stiffness > 0.0:
@@ -501,7 +836,7 @@ class NEDO_PT_main(bpy.types.Panel):
                 box3.label(text=amd_check.message, icon=icon)
                 box3.label(text=tr(context, "amd_opencl_hint"), icon="INFO")
             elif settings.local_status_text:
-                is_ready = settings.local_status_text.startswith("CUDA NeDO Ready")
+                is_ready = bool(settings.local_env_ready) or settings.local_status_text.startswith("CUDA NeDO Ready")
                 box3.label(
                     text=settings.local_status_text,
                     icon="CHECKMARK" if is_ready else "ERROR",
@@ -648,6 +983,7 @@ class NEDO_PT_main(bpy.types.Panel):
         row_exp = box4.row(align=True)
         row_exp.operator("nedo.export_alembic", text=tr(context, "btn_export_abc"), icon="EXPORT")
         row_exp.operator("nedo.export_usd", text=tr(context, "btn_export_usd"), icon="EXPORT")
+        box4.operator("nedo.export_preview_mp4", text=tr(context, "btn_exp_mp4"), icon="RENDER_ANIMATION")
 
         if len(settings.soft_items) > 0:
             box4.prop(
@@ -664,6 +1000,7 @@ class NEDO_PT_main(bpy.types.Panel):
                 text=f"{tr(context, 'preflight_lbl')}: {pf_text}",
                 icon=pf_icon,
             )
+        _draw_preflight_issues(box4, context, settings)
         if settings.active_job_id:
             box4.label(text=f"{tr(context, 'job_lbl')}: {settings.active_job_id[:16]}")
         status_disp = localize_runtime_text(context, settings.status_text)

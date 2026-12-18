@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hashlib
 import hmac
 import json
@@ -496,78 +497,184 @@ def _inspect_cloth_mesh(mesh: bpy.types.Mesh) -> tuple[int, int, int]:
 # ---------------------------------------------------------------------------
 
 
-def run_preflight_checks(
+@dataclass(frozen=True)
+class PreflightIssue:
+    """Structured pre-flight diagnostic enabling localized display and one-click fixes."""
+
+    code: str
+    severity: str  # "error" | "warning"
+    message: str
+    target: str = ""
+    fix_op: str = ""
+    fix_label_key: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "code": self.code,
+            "severity": self.severity,
+            "message": self.message,
+            "target": self.target,
+            "fix_op": self.fix_op,
+            "fix_label_key": self.fix_label_key,
+            "can_auto_fix": bool(self.fix_op),
+        }
+
+
+def run_preflight_structured(
     context: bpy.types.Context,
     settings,
     *,
     deep: bool = False,
-) -> tuple[bool, list[str], list[str]]:
-    """Validate scene configuration before exporting to NeDO.
-
-    Returns (ok, errors, warnings). `ok` is True iff `errors` is empty. The analytic gravity-sag
-    estimate and the v0.6.0 field validation always run. ``deep=True`` also
-    evaluates sampled keyframes and runs the five-gate auditor from ``deep_preflight``.
-    """
-    errors: list[str] = []
-    warnings: list[str] = []
+) -> list[PreflightIssue]:
+    """Validate scene configuration and return structured ``PreflightIssue`` items."""
+    issues: list[PreflightIssue] = []
     scene = context.scene
+
+    def _err(
+        code: str,
+        message: str,
+        *,
+        target: str = "",
+        fix_op: str = "",
+        fix_label_key: str = "",
+    ) -> None:
+        issues.append(
+            PreflightIssue(
+                code=code,
+                severity="error",
+                message=message,
+                target=target,
+                fix_op=fix_op,
+                fix_label_key=fix_label_key,
+            )
+        )
+
+    def _warn(
+        code: str,
+        message: str,
+        *,
+        target: str = "",
+        fix_op: str = "",
+        fix_label_key: str = "",
+    ) -> None:
+        issues.append(
+            PreflightIssue(
+                code=code,
+                severity="warning",
+                message=message,
+                target=target,
+                fix_op=fix_op,
+                fix_label_key=fix_label_key,
+            )
+        )
 
     # 1. Frame range & solver sanity
     frame_start = int(settings.frame_start)
     frame_end = int(settings.frame_end)
     if frame_end < frame_start:
-        errors.append(f"Invalid frame range: frame_end ({frame_end}) < frame_start ({frame_start}).")
+        _err(
+            "FRAME_RANGE_INVALID",
+            f"Invalid frame range: frame_end ({frame_end}) < frame_start ({frame_start}).",
+            fix_op="nedo.fix_preflight_issue",
+            fix_label_key="fix_sync_frames",
+        )
 
     if float(settings.body_contact_radius) <= 0.0:
-        errors.append("body_contact_radius must be > 0.")
+        _err(
+            "CONTACT_RADIUS_INVALID",
+            "body_contact_radius must be > 0.",
+            fix_op="nedo.fix_preflight_issue",
+            fix_label_key="fix_reset_contact",
+        )
     if float(settings.cloth_contact_radius) <= 0.0:
-        errors.append("cloth_contact_radius must be > 0.")
+        _err(
+            "CONTACT_RADIUS_INVALID",
+            "cloth_contact_radius must be > 0.",
+            fix_op="nedo.fix_preflight_issue",
+            fix_label_key="fix_reset_contact",
+        )
     if int(settings.iterations) < 30:
-        errors.append(
-            f"Solver iterations={settings.iterations} is below P0-2 minimum (30 required with DAT=True)."
+        _err(
+            "SOLVER_ITERATIONS_LOW",
+            f"Solver iterations={settings.iterations} is below P0-2 minimum (30 required with DAT=True).",
+            fix_op="nedo.fix_preflight_issue",
+            fix_label_key="fix_iterations",
         )
 
     if len(settings.cloth_items) == 0 and len(settings.soft_items) == 0:
-        errors.append("Add at least one cloth object or soft-body cage before solving.")
+        _err(
+            "NO_SIM_ITEMS",
+            "Add at least one cloth object or soft-body cage before solving.",
+        )
 
     # 2. Proxy collider & height check (catches mmd_tools 1.0 vs 0.08 scale error)
     proxy_obj = settings.proxy_collider
     body_obj = settings.body_object
+    body_has_armature = bool(
+        body_obj is not None
+        and body_obj.type == "MESH"
+        and any(m.type == "ARMATURE" and m.object is not None for m in body_obj.modifiers)
+    )
     if proxy_obj is None or proxy_obj.type != "MESH":
-        errors.append("Proxy Collider is missing. Generate or assign a watertight proxy mesh.")
+        _err(
+            "PROXY_MISSING",
+            "Proxy Collider is missing. Generate or assign a watertight proxy mesh.",
+            fix_op="nedo.fix_preflight_issue" if body_obj is not None else "",
+            fix_label_key="fix_build_proxy",
+        )
     else:
         b_edges, nm_edges, f_cnt = inspect_mesh_manifold(proxy_obj.data)
         if f_cnt == 0 or b_edges > 0 or nm_edges > 0:
-            errors.append(
+            _err(
+                "PROXY_NOT_WATERTIGHT",
                 f"Proxy Collider '{proxy_obj.name}' is not watertight "
-                f"(faces={f_cnt}, boundary_edges={b_edges}, non_manifold_edges={nm_edges})."
+                f"(faces={f_cnt}, boundary_edges={b_edges}, non_manifold_edges={nm_edges}).",
+                target=proxy_obj.name,
+                fix_op="nedo.fix_preflight_issue" if body_obj is not None else "",
+                fix_label_key="fix_build_proxy",
             )
         for mod in proxy_obj.modifiers:
             if mod.type == "SURFACE_DEFORM":
                 if mod.target is None:
-                    errors.append(
+                    _err(
+                        "PROXY_UNBOUND",
                         f"Proxy Collider '{proxy_obj.name}' SURFACE_DEFORM modifier '{mod.name}' "
-                        "has no target object assigned."
+                        "has no target object assigned.",
+                        target=proxy_obj.name,
+                        fix_op="nedo.fix_preflight_issue" if body_obj is not None else "",
+                        fix_label_key="fix_build_proxy",
                     )
                 elif not mod.is_bound:
-                    errors.append(
+                    _err(
+                        "PROXY_UNBOUND",
                         f"Proxy Collider '{proxy_obj.name}' SURFACE_DEFORM modifier '{mod.name}' "
-                        "is unbound; re-generate or re-bind proxy collider."
+                        "is unbound; re-generate or re-bind proxy collider.",
+                        target=proxy_obj.name,
+                        fix_op="nedo.fix_preflight_issue" if body_obj is not None else "",
+                        fix_label_key="fix_build_proxy",
                     )
                 elif body_obj is None or mod.target != body_obj:
                     body_name = body_obj.name if body_obj is not None else "<None>"
-                    errors.append(
+                    _err(
+                        "PROXY_TARGET_MISMATCH",
                         f"Proxy Collider '{proxy_obj.name}' SURFACE_DEFORM target "
                         f"'{mod.target.name}' != Body Object '{body_name}'; "
-                        "re-generate proxy for the current body."
+                        "re-generate proxy for the current body.",
+                        target=proxy_obj.name,
+                        fix_op="nedo.fix_preflight_issue" if body_obj is not None else "",
+                        fix_label_key="fix_build_proxy",
                     )
 
     if body_obj is not None and body_obj.type == "MESH":
         pre_topo_body = _find_pre_armature_topology_modifiers(body_obj)
         if pre_topo_body:
-            errors.append(
+            _err(
+                "PRE_ARMATURE_TOPO_MOD",
                 f"Body '{body_obj.name}' has topology-changing modifier(s) {pre_topo_body} "
-                "placed BEFORE ARMATURE; move them after ARMATURE or apply them."
+                "placed BEFORE ARMATURE; move them after ARMATURE or apply them.",
+                target=body_obj.name,
+                fix_op="nedo.fix_preflight_issue",
+                fix_label_key="fix_move_mod",
             )
 
     height_obj = body_obj if (body_obj is not None and body_obj.type == "MESH") else proxy_obj
@@ -583,7 +690,7 @@ def run_preflight_checks(
             try:
                 nv = len(eval_mesh.vertices)
                 if nv == 0:
-                    errors.append(f"Character mesh '{height_obj.name}' has 0 vertices.")
+                    _err("BODY_EMPTY", f"Character mesh '{height_obj.name}' has 0 vertices.", target=height_obj.name)
                 else:
                     local_flat = np.empty(nv * 3, dtype=np.float32)
                     eval_mesh.vertices.foreach_get("co", local_flat)
@@ -595,15 +702,21 @@ def run_preflight_checks(
                         hint = ""
                         if z_height > 5.0 or z_height < _HEIGHT_ERR_MIN_M:
                             hint = " (Check mmd_tools/FBX import scale: 0.08 m vs 1.0 causes 12.5x error!)"
-                        errors.append(
+                        _err(
+                            "BODY_SCALE_INVALID",
                             f"Character Z height on '{height_obj.name}' is {z_height:.3f} m, "
-                            f"outside valid [{_HEIGHT_ERR_MIN_M:.2f}, {_HEIGHT_ERR_MAX_M:.1f}] m{hint}"
+                            f"outside valid [{_HEIGHT_ERR_MIN_M:.2f}, {_HEIGHT_ERR_MAX_M:.1f}] m{hint}",
+                            target=height_obj.name,
+                            fix_op="nedo.fix_preflight_issue" if body_obj is not None else "",
+                            fix_label_key="fix_scale" if body_obj is not None else "",
                         )
                     elif z_height < _HEIGHT_MIN_M or z_height > _HEIGHT_MAX_M:
-                        warnings.append(
+                        _warn(
+                            "BODY_SCALE_NONSTANDARD",
                             f"Character Z height on '{height_obj.name}' is {z_height:.3f} m, "
                             f"outside standard full-body [{_HEIGHT_MIN_M:.1f}, {_HEIGHT_MAX_M:.1f}] m "
-                            "(normal for cropped torsos/busts, seated poses, or tall/chibi characters)."
+                            "(normal for cropped torsos/busts, seated poses, or tall/chibi characters).",
+                            target=height_obj.name,
                         )
             finally:
                 eval_obj.to_mesh_clear()
@@ -627,57 +740,92 @@ def run_preflight_checks(
                 True,
             )
             if not autoexec:
-                warnings.append(
+                _warn(
+                    "MMD_AUTOEXEC_DISABLED",
                     "MMD/driver-driven body detected while 'Auto Run Python Scripts' is disabled; "
-                    "enable it so SDEF/MMD drivers evaluate accurately."
+                    "enable it so SDEF/MMD drivers evaluate accurately.",
+                    target=body_obj.name,
                 )
 
         shape_keys = getattr(body_obj.data, "shape_keys", None)
         if shape_keys is not None and len(shape_keys.key_blocks) > 1 and len(settings.soft_items) > 0:
-            warnings.append(
+            _warn(
+                "BODY_SHAPE_KEYS_OVERRIDE",
                 f"Body '{body_obj.name}' has shape keys: shape keys inside the soft-body vertex group "
-                "will be overridden by NeDO_SoftBody_Cache (vertices outside the group stay intact)."
+                "will be overridden by NeDO_SoftBody_Cache (vertices outside the group stay intact).",
+                target=body_obj.name,
             )
 
     # 4. Cloth checks
     for idx, item in enumerate(settings.cloth_items):
         c_obj = item.obj
         if c_obj is None or c_obj.type != "MESH":
-            errors.append(f"Cloth item #{idx + 1} has no valid MESH object assigned.")
+            _err("CLOTH_MISSING", f"Cloth item #{idx + 1} has no valid MESH object assigned.")
             continue
         pre_topo_cloth = _find_pre_armature_topology_modifiers(c_obj)
         if pre_topo_cloth:
-            errors.append(
+            _err(
+                "PRE_ARMATURE_TOPO_MOD",
                 f"Cloth '{c_obj.name}' has topology-changing modifier(s) {pre_topo_cloth} "
-                "placed BEFORE ARMATURE; move them after ARMATURE or apply them."
+                "placed BEFORE ARMATURE; move them after ARMATURE or apply them.",
+                target=c_obj.name,
+                fix_op="nedo.fix_preflight_issue",
+                fix_label_key="fix_move_mod",
             )
         nm_edges, zero_faces, total_faces = _inspect_cloth_mesh(c_obj.data)
         if total_faces == 0:
-            errors.append(f"Cloth '{c_obj.name}' has 0 faces.")
+            _err("CLOTH_EMPTY", f"Cloth '{c_obj.name}' has 0 faces.", target=c_obj.name)
         if nm_edges > 0:
-            errors.append(
+            _err(
+                "CLOTH_NON_MANIFOLD",
                 f"Cloth '{c_obj.name}' has {nm_edges} non-manifold edge(s) (len(link_faces) > 2). "
-                "Click 'Repair Non-Manifold Seams' in Cloth Garments before solving."
+                "Click 'Repair Non-Manifold Seams' in Cloth Garments before solving.",
+                target=c_obj.name,
+                fix_op="nedo.fix_preflight_issue",
+                fix_label_key="fix_repair_cloth",
             )
         if zero_faces > 0:
             if zero_faces == total_faces:
-                errors.append(f"Cloth '{c_obj.name}' has only zero-area degenerate faces ({zero_faces}).")
+                _err(
+                    "CLOTH_ALL_DEGENERATE",
+                    f"Cloth '{c_obj.name}' has only zero-area degenerate faces ({zero_faces}).",
+                    target=c_obj.name,
+                )
             else:
-                warnings.append(
-                    f"Cloth '{c_obj.name}' has {zero_faces} zero-area face(s); sanitizer will drop them via sim_to_orig."
+                _warn(
+                    "CLOTH_DEGENERATE_FACES",
+                    f"Cloth '{c_obj.name}' has {zero_faces} zero-area face(s); sanitizer will drop them via sim_to_orig.",
+                    target=c_obj.name,
                 )
 
         if item.pin_vgroup:
             if item.pin_vgroup not in c_obj.vertex_groups:
-                errors.append(
-                    f"Cloth '{c_obj.name}' pin vertex group '{item.pin_vgroup}' does not exist."
+                _err(
+                    "CLOTH_PIN_MISSING",
+                    f"Cloth '{c_obj.name}' pin vertex group '{item.pin_vgroup}' does not exist.",
+                    target=c_obj.name,
                 )
             else:
                 w = _extract_vgroup_weights(c_obj, item.pin_vgroup)
                 if not np.any(w > 0.0):
-                    errors.append(
-                        f"Cloth '{c_obj.name}' pin vertex group '{item.pin_vgroup}' has 0 weighted vertices."
+                    _err(
+                        "CLOTH_PIN_EMPTY",
+                        f"Cloth '{c_obj.name}' pin vertex group '{item.pin_vgroup}' has 0 weighted vertices.",
+                        target=c_obj.name,
                     )
+                elif body_has_armature:
+                    cloth_has_arm = any(
+                        m.type == "ARMATURE" and m.object is not None for m in c_obj.modifiers
+                    )
+                    if not cloth_has_arm and c_obj.parent is None:
+                        _warn(
+                            "CLOTH_UNRIGGED_PIN",
+                            f"Cloth '{c_obj.name}' has pins ('{item.pin_vgroup}') but no ARMATURE modifier; "
+                            "pinned vertices may stay frozen in world space instead of following the character.",
+                            target=c_obj.name,
+                            fix_op="nedo.fix_preflight_issue",
+                            fix_label_key="fix_bind_cloth",
+                        )
 
         has_auto_disabled = any(
             (m.type == "MESH_CACHE" and m.name.startswith("NeDO_"))
@@ -685,9 +833,11 @@ def run_preflight_checks(
             for m in c_obj.modifiers
         )
         if has_auto_disabled:
-            warnings.append(
+            _warn(
+                "CLOTH_MODIFIERS_TEMP_DISABLED",
                 f"Cloth '{c_obj.name}' has existing NeDO cache or topology-changing modifiers; "
-                "they will be temporarily disabled during export and restored afterward."
+                "they will be temporarily disabled during export and restored afterward.",
+                target=c_obj.name,
             )
 
     # 5. Soft-body cage checks
@@ -695,58 +845,97 @@ def run_preflight_checks(
         cage = item.cage_obj
         target = item.target_body_obj
         if cage is None or cage.type != "MESH":
-            errors.append(f"Soft item #{idx + 1} has no valid Soft Cage MESH assigned.")
+            _err("SOFT_CAGE_MISSING", f"Soft item #{idx + 1} has no valid Soft Cage MESH assigned.")
         else:
             b_edges, nm_edges, f_cnt = inspect_mesh_manifold(cage.data)
             if f_cnt == 0 or b_edges > 0 or nm_edges > 0:
-                errors.append(
+                _err(
+                    "SOFT_CAGE_NOT_WATERTIGHT",
                     f"Soft cage '{cage.name}' must be a closed manifold mesh "
-                    f"(faces={f_cnt}, boundary_edges={b_edges}, non_manifold_edges={nm_edges})."
+                    f"(faces={f_cnt}, boundary_edges={b_edges}, non_manifold_edges={nm_edges}).",
+                    target=cage.name,
                 )
             if not item.pin_vgroup or item.pin_vgroup not in cage.vertex_groups:
-                errors.append(
-                    f"Soft cage '{cage.name}' requires a valid pin_vgroup (got {item.pin_vgroup!r})."
+                _err(
+                    "SOFT_PIN_MISSING",
+                    f"Soft cage '{cage.name}' requires a valid pin_vgroup (got {item.pin_vgroup!r}).",
+                    target=cage.name,
                 )
             else:
                 pin_w = _extract_vgroup_weights(cage, item.pin_vgroup)
                 if not np.any(pin_w > 0.0):
-                    errors.append(
-                        f"Soft cage '{cage.name}' pin_vgroup '{item.pin_vgroup}' is empty (0 weighted vertices)."
+                    _err(
+                        "SOFT_PIN_EMPTY",
+                        f"Soft cage '{cage.name}' pin_vgroup '{item.pin_vgroup}' is empty (0 weighted vertices).",
+                        target=cage.name,
                     )
 
         if target is None or target.type != "MESH":
-            errors.append(f"Soft item #{idx + 1} has no valid Target Body MESH assigned.")
+            _err("SOFT_TARGET_MISSING", f"Soft item #{idx + 1} has no valid Target Body MESH assigned.")
         else:
             if target != body_obj:
                 pre_topo_tgt = _find_pre_armature_topology_modifiers(target)
                 if pre_topo_tgt:
-                    errors.append(
+                    _err(
+                        "PRE_ARMATURE_TOPO_MOD",
                         f"Soft target body '{target.name}' has topology-changing modifier(s) "
-                        f"{pre_topo_tgt} placed BEFORE ARMATURE; move them after ARMATURE or apply them."
+                        f"{pre_topo_tgt} placed BEFORE ARMATURE; move them after ARMATURE or apply them.",
+                        target=target.name,
+                        fix_op="nedo.fix_preflight_issue",
+                        fix_label_key="fix_move_mod",
                     )
             if not item.target_vgroup or item.target_vgroup not in target.vertex_groups:
-                errors.append(
+                _err(
+                    "SOFT_TARGET_VG_MISSING",
                     f"Soft target body '{target.name}' requires a valid target_vgroup "
-                    f"(got {item.target_vgroup!r})."
+                    f"(got {item.target_vgroup!r}).",
+                    target=target.name,
                 )
             else:
                 tgt_w = _extract_vgroup_weights(target, item.target_vgroup)
                 if not np.any(tgt_w > 0.0):
-                    errors.append(
+                    _err(
+                        "SOFT_TARGET_VG_EMPTY",
                         f"Soft target body '{target.name}' target_vgroup '{item.target_vgroup}' "
-                        "is empty (0 weighted vertices)."
+                        "is empty (0 weighted vertices).",
+                        target=target.name,
                     )
 
-    # 6. v0.6.0 checks and gravity-sag estimate
-    _check_v060_settings(settings, errors, warnings)
-    _check_gravity_sag(context, settings.soft_items, frame_start, warnings)
+    # 6. v0.6.0 checks, AMD OpenCL multi-cage compatibility, and gravity-sag estimate
+    v060_errors: list[str] = []
+    v060_warnings: list[str] = []
+    _check_v060_settings(settings, v060_errors, v060_warnings)
+    _check_gravity_sag(context, settings.soft_items, frame_start, v060_warnings)
+    for msg in v060_errors:
+        _err("SOLVER_SETTING_INVALID", msg)
+    for msg in v060_warnings:
+        _warn("SOLVER_SETTING_WARNING", msg)
 
+    if str(getattr(settings, "execution_mode", "")) == "LOCAL_SOLVE" and len(settings.soft_items) > 1:
+        try:
+            from .amd_opencl_client import DEVICE as _AMD_DEV, selected_local_device as _sel_dev
+            from .properties import get_addon_preferences as _get_prefs
+
+            if _sel_dev(_get_prefs(context)) == _AMD_DEV and str(getattr(settings, "normalization_mode", "DUAL_DOMAIN")).upper() != "PER_CAGE":
+                _err(
+                    "AMD_REQUIRES_PER_CAGE",
+                    "AMD OpenCL Preview with >1 soft cage requires Optimizer Mode = Per-Cage (PER_CAGE).",
+                    fix_op="nedo.fix_preflight_issue",
+                    fix_label_key="fix_amd_per_cage",
+                )
+        except Exception as exc:
+            import logging as _logging
+
+            _logging.getLogger(__name__).warning("AMD multi-cage preflight check skipped: %s", exc)
+
+    has_errors = any(it.severity == "error" for it in issues)
     if deep:
-        if errors:
-            warnings.append("Deep pre-flight skipped: fix the errors above first.")
+        if has_errors:
+            _warn("DEEP_SKIPPED", "Deep pre-flight skipped: fix the errors above first.")
         else:
             orig_frame = int(scene.frame_current)
             orig_subframe = float(scene.frame_subframe)
+            existing_warn_msgs = [it.message for it in issues if it.severity == "warning"]
             try:
                 from .deep_preflight import run_deep_preflight_scene
 
@@ -755,21 +944,118 @@ def run_preflight_checks(
                         context, settings, include_gravity_warnings=False
                     )
                 except TypeError as exc:
-                    # Older adapters have no warning toggle. Suppress duplicate Gate 1 messages below.
                     if exc.__traceback__.tb_next is not None or (
                         "unexpected keyword argument 'include_gravity_warnings'" not in str(exc)
                     ):
                         raise
                     d_errors, d_warnings, _metrics = run_deep_preflight_scene(context, settings)
-                    d_warnings = [m for m in d_warnings if m not in warnings]
-                errors.extend(f"[deep] {m}" for m in d_errors)
-                warnings.extend(f"[deep] {m}" for m in d_warnings)
+                    d_warnings = [m for m in d_warnings if m not in existing_warn_msgs]
+                import re as _re
+
+                active_cloths = [
+                    it.obj
+                    for it in getattr(settings, "cloth_items", ())
+                    if it.obj is not None and it.obj.type == "MESH" and it.obj.data is not None
+                ]
+                cloth_tri_spans: list[tuple[int, int, str]] = []
+                tri_cursor = 0
+                for c_ob in active_cloths:
+                    c_ob.data.calc_loop_triangles()
+                    nt = len(c_ob.data.loop_triangles)
+                    cloth_tri_spans.append((tri_cursor, tri_cursor + nt, c_ob.name))
+                    tri_cursor += nt
+
+                def _cloth_target_by_idx(msg_str: str) -> str:
+                    m_idx = _re.search(r"[Cc]loth\s+(\d+)", msg_str)
+                    if m_idx:
+                        ci = int(m_idx.group(1))
+                        if 0 <= ci < len(active_cloths):
+                            return active_cloths[ci].name
+                    return active_cloths[0].name if len(active_cloths) == 1 else ""
+
+                def _cloth_target_by_face(msg_str: str) -> str:
+                    m_face = _re.search(r"first cloth face\s+(\d+)", msg_str)
+                    if m_face:
+                        fi = int(m_face.group(1))
+                        for lo_t, hi_t, cname in cloth_tri_spans:
+                            if lo_t <= fi < hi_t:
+                                return cname
+                    return active_cloths[0].name if len(active_cloths) == 1 else ""
+
+                for m in d_errors:
+                    if "Proxy vs non-soft body divergence" in m:
+                        _err(
+                            "PROXY_DIVERGENCE",
+                            f"[deep] {m}",
+                            fix_op="nedo.fix_preflight_issue",
+                            fix_label_key="fix_proxy_visibility",
+                        )
+                    elif "pins stab into soft cage" in m:
+                        _err(
+                            "CLOTH_PIN_STAB",
+                            f"[deep] {m}",
+                            target=_cloth_target_by_idx(m),
+                            fix_op="nedo.fix_preflight_issue",
+                            fix_label_key="fix_repin",
+                        )
+                    elif "cloth triangle pair(s) intersect each other" in m:
+                        _err(
+                            "CLOTH_SELF_INTERSECT",
+                            f"[deep] {m}",
+                            fix_op="nedo.fix_preflight_issue",
+                            fix_label_key="fix_soft_only",
+                        )
+                    elif "intersect soft cage" in m:
+                        _err(
+                            "CLOTH_CAGE_INTERSECT",
+                            f"[deep] {m}",
+                            target=_cloth_target_by_face(m),
+                            fix_op="nedo.fix_preflight_issue",
+                            fix_label_key="fix_push_cloth",
+                        )
+                    elif "start inside soft cage" in m:
+                        _err(
+                            "CLOTH_CAGE_INTERSECT",
+                            f"[deep] {m}",
+                            target=_cloth_target_by_idx(m),
+                            fix_op="nedo.fix_preflight_issue",
+                            fix_label_key="fix_push_cloth",
+                        )
+                    else:
+                        _err("DEEP_PREFLIGHT_ERROR", f"[deep] {m}")
+                for m in d_warnings:
+                    _warn("DEEP_PREFLIGHT_WARNING", f"[deep] {m}")
             except Exception as exc:
-                errors.append(f"Deep pre-flight could not run: {type(exc).__name__}: {exc}")
+                _err("DEEP_PREFLIGHT_FAILED", f"Deep pre-flight could not run: {type(exc).__name__}: {exc}")
             finally:
                 if (scene.frame_current, scene.frame_subframe) != (orig_frame, orig_subframe):
                     scene.frame_set(orig_frame, subframe=orig_subframe)
 
+    if hasattr(settings, "last_preflight_issues_json"):
+        try:
+            settings.last_preflight_issues_json = json.dumps(
+                [it.to_dict() for it in issues], ensure_ascii=False, separators=(",", ":")
+            )
+        except Exception:
+            pass
+
+    return issues
+
+
+def run_preflight_checks(
+    context: bpy.types.Context,
+    settings,
+    *,
+    deep: bool = False,
+) -> tuple[bool, list[str], list[str]]:
+    """Validate scene configuration before exporting to NeDO.
+
+    Returns (ok, errors, warnings). `ok` is True iff `errors` is empty. Delegates to
+    ``run_preflight_structured`` so both legacy callers and Express one-click fixes stay in sync.
+    """
+    issues = run_preflight_structured(context, settings, deep=deep)
+    errors = [it.message for it in issues if it.severity == "error"]
+    warnings = [it.message for it in issues if it.severity == "warning"]
     return len(errors) == 0, errors, warnings
 
 
