@@ -307,6 +307,7 @@ class StudioApp {
       loadingPercent: document.getElementById('loading-percent'),
       errorOverlay: document.getElementById('error-overlay'),
       errorMessage: document.getElementById('error-message'),
+      liveStatus: document.getElementById('studio-live-status'),
     };
 
     this.state = {
@@ -379,6 +380,9 @@ class StudioApp {
     this.lastTetCount = -1;
     this.lastSoftImpulseKey = '';
     this.softImpulseFlashTimer = null;
+    this.liveStatusRaf = null;
+    this.lastLoadingStatusKey = '';
+    this.loadingCompletedAnnounced = false;
 
     this.initRendererAndScene();
     this.bindUI();
@@ -511,11 +515,13 @@ class StudioApp {
     const syncStiffnessUI = (kpa, fromPresetId = null) => {
       const clamped = Math.min(30.0, Math.max(1.0, Number(kpa) || 13.5));
       this.state.stiffnessKpa = clamped;
+      const formattedKpa = `${clamped.toFixed(1)} kPa`;
       if (this.dom.stiffnessSlider) {
         this.dom.stiffnessSlider.value = clamped.toFixed(1);
+        this.dom.stiffnessSlider.setAttribute('aria-valuetext', formattedKpa);
       }
       if (this.dom.stiffnessValue) {
-        this.dom.stiffnessValue.textContent = `${clamped.toFixed(1)} kPa`;
+        this.dom.stiffnessValue.textContent = formattedKpa;
       }
       let matchedPreset = fromPresetId;
       if (!matchedPreset) {
@@ -629,12 +635,37 @@ class StudioApp {
     this.dom.btnToggleDrawer.setAttribute('aria-label', this.i18n.t(toggleKey));
   }
 
+  announceStatus(message) {
+    const node = this.dom.liveStatus;
+    const text = typeof message === 'string' ? message.trim() : '';
+    if (!node || !text) return;
+    if (this.liveStatusRaf !== null) {
+      cancelAnimationFrame(this.liveStatusRaf);
+      this.liveStatusRaf = null;
+    }
+    node.textContent = '';
+    this.liveStatusRaf = window.requestAnimationFrame(() => {
+      this.liveStatusRaf = null;
+      node.textContent = text;
+    });
+  }
+
   setLoadingProgress(percent, statusKey) {
     const clamped = Math.max(0, Math.min(100, Math.round(percent)));
     this.dom.loadingProgress.value = clamped;
     this.dom.loadingPercent.textContent = `${clamped}%`;
     if (statusKey) {
       this.dom.loadingStatus.textContent = this.i18n.t(statusKey);
+    }
+    if (clamped >= 100) {
+      if (!this.loadingCompletedAnnounced) {
+        this.loadingCompletedAnnounced = true;
+        this.lastLoadingStatusKey = 'loadingReady';
+        this.announceStatus(this.i18n.t('loadingReady'));
+      }
+    } else if (statusKey && statusKey !== this.lastLoadingStatusKey) {
+      this.lastLoadingStatusKey = statusKey;
+      this.announceStatus(this.i18n.t(statusKey));
     }
   }
 
@@ -704,6 +735,8 @@ class StudioApp {
 
   async loadAssets() {
     this.disposeCurrentModel();
+    this.lastLoadingStatusKey = '';
+    this.loadingCompletedAnnounced = false;
     this.dom.errorOverlay.hidden = true;
     this.dom.loadingOverlay.hidden = false;
     this.setLoadingProgress(5, 'loadingMeta');
@@ -785,7 +818,7 @@ class StudioApp {
 
       // Re-index character & dress meshes AFTER physicsSim creates Dress_ClothSim
       this.collectCharacterAndDressMeshes();
-      this.applyOutfitPreset(this.state.outfit);
+      this.applyOutfitPreset(this.state.outfit, { announce: false });
       this.buildHandleSprites();
 
       this.posePlayer.play(this.state.mode);
@@ -893,10 +926,13 @@ class StudioApp {
     });
   }
 
-  applyOutfitPreset(presetId) {
+  applyOutfitPreset(presetId, { announce = true } = {}) {
     const cfg = OUTFIT_STYLES[presetId] || OUTFIT_STYLES.dark;
     const isBodyOnly = !cfg.visible;
     this.dom.outfitNote.hidden = !isBodyOnly;
+    if (isBodyOnly && announce) {
+      this.announceStatus(this.i18n.t('outfitBodyOnlyNote'));
+    }
 
     if (!isBodyOnly && Array.isArray(this.dressMaterialSnapshots)) {
       for (const snap of this.dressMaterialSnapshots) {
@@ -1431,10 +1467,14 @@ class StudioApp {
     }
 
     const pattern = this.physicsSim.triggerCycledSoftImpulse();
-    if (pattern?.labelKey && this.dom.softImpulseTag) {
+    if (pattern?.labelKey) {
       this.lastSoftImpulseKey = pattern.labelKey;
-      this.dom.softImpulseTag.textContent = this.i18n.t(pattern.labelKey);
-      this.dom.softImpulseTag.hidden = false;
+      const patternLabel = this.i18n.t(pattern.labelKey);
+      if (this.dom.softImpulseTag) {
+        this.dom.softImpulseTag.textContent = patternLabel;
+        this.dom.softImpulseTag.hidden = false;
+      }
+      this.announceStatus(`${this.i18n.t('softImpulse')}: ${patternLabel}`);
     }
 
     if (this.dom.btnSoftImpulse) {
@@ -1486,6 +1526,7 @@ class StudioApp {
     this.cameraResetStartPos.copy(this.camera.position);
     this.cameraResetStartTarget.copy(this.controls.target);
     this.cameraResetAlpha = 0;
+    this.announceStatus(this.i18n.t('resetPoseDone'));
   }
 
   updateCameraReset(dt) {
