@@ -113,8 +113,7 @@
                 type="button"
                 class="impulse-action-btn"
                 data-pulsing="false"
-                aria-label="施加软体物理推力（快捷键 I 或空格）"
-                data-i18n-aria="softImpulseAria"
+                aria-keyshortcuts="Alt+Shift+I"
               >
                 <svg class="impulse-icon" aria-hidden="true" viewBox="0 0 20 20" width="16" height="16" fill="none">
                   <path
@@ -127,10 +126,15 @@
                 </svg>
                 <span class="impulse-label" data-i18n="softImpulse">软体推力</span>
                 <span id="soft-impulse-tag" class="impulse-mode-tag" hidden></span>
-                <kbd class="key-hint key-hint-accent" data-i18n="softImpulseShortcut">I</kbd>
+                <kbd class="key-hint key-hint-accent" aria-hidden="true" data-i18n="softImpulseShortcut">Alt+Shift+I</kbd>
               </button>
 
-              <button id="btn-reset-pose" type="button" class="primary-reset-btn">
+              <button
+                id="btn-reset-pose"
+                type="button"
+                class="primary-reset-btn"
+                aria-keyshortcuts="Alt+Shift+R"
+              >
                 <svg aria-hidden="true" viewBox="0 0 20 20" width="16" height="16" fill="none">
                   <path
                     d="M4.5 9.5a5.5 5.5 0 1 1 1.4 3.7M4.5 5.5v4h4"
@@ -141,7 +145,7 @@
                   />
                 </svg>
                 <span data-i18n="resetPose">复位姿态与视角</span>
-                <kbd class="key-hint" data-i18n="resetShortcut">R</kbd>
+                <kbd class="key-hint" aria-hidden="true" data-i18n="resetShortcut">Alt+Shift+R</kbd>
               </button>
             </div>
           </section>
@@ -323,7 +327,7 @@
       <!-- Bottom-center Quick Hint Pill -->
       <div id="hint-pill" class="hint-pill">
         <p class="hint-text" data-i18n="hintText">
-          左键拖拽交互 · 空白处旋转视角 · 滚轮缩放 · Shift 调深度 · I / Space 软体推力 · R 复位
+          左键拖拽交互 · 空白处旋转视角 · 滚轮缩放 · Shift 调深度 · Alt+Shift+I / Space 软体推力 · Alt+Shift+R 复位
         </p>
         <button
           id="btn-dismiss-hint"

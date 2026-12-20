@@ -447,9 +447,10 @@
 
   .impulse-action-btn {
     display: inline-flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: flex-start;
-    gap: 0.5rem;
+    gap: 0.25rem 0.5rem;
     inline-size: 100%;
     min-block-size: max(var(--target-min), 40px);
     padding-block: 0.5rem;
@@ -569,6 +570,7 @@
 
   .key-hint {
     margin-inline-start: auto;
+    flex-shrink: 0;
     padding-block: 0.0625rem;
     padding-inline: 0.4375rem;
     border-radius: 5px;
@@ -578,6 +580,7 @@
     font-weight: 500;
     color: var(--text-secondary);
     line-height: 1.3;
+    white-space: nowrap;
   }
 
   /* Connected segmented radio controls */

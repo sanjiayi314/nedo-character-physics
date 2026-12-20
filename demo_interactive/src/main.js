@@ -1386,34 +1386,45 @@ class StudioApp {
       }
     });
 
-    // Keyboard shortcuts: I / Space for soft impulse, R to reset, Escape to cancel drag
+    // Keyboard shortcuts: Alt+Shift+I / Space for soft impulse, Alt+Shift+R to reset, Escape to cancel drag
     window.addEventListener('keydown', (e) => {
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      const activeEl = document.activeElement;
-      const tag = activeEl?.tagName;
-      if (tag === 'TEXTAREA' || (tag === 'INPUT' && activeEl.type === 'text')) {
-        return;
-      }
-
-      if (e.key === 'i' || e.key === 'I') {
-        e.preventDefault();
-        this.triggerSoftImpulse();
-      } else if (e.code === 'Space' || e.key === ' ') {
-        if (tag === 'INPUT' || tag === 'BUTTON' || tag === 'SELECT' || tag === 'A') {
-          return;
-        }
-        e.preventDefault();
-        this.triggerSoftImpulse();
-      } else if (e.key === 'r' || e.key === 'R') {
-        e.preventDefault();
-        this.resetAll();
-      } else if (e.key === 'Escape' && this.activePointerId !== null) {
+      if (e.key === 'Escape' && this.activePointerId !== null) {
         this.ikRig?.endDrag();
         this.activePointerId = null;
         this.dragHandleId = null;
         this.controls.enabled = true;
         canvas.dataset.cursor = '';
         this.hideHoverPill();
+        return;
+      }
+
+      const activeEl = document.activeElement;
+      const tag = activeEl?.tagName;
+      const isInteractiveOrEditable =
+        Boolean(activeEl?.isContentEditable) ||
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        tag === 'BUTTON' ||
+        tag === 'A';
+      if (isInteractiveOrEditable) {
+        return;
+      }
+
+      if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey) {
+        if (e.code === 'KeyI') {
+          e.preventDefault();
+          this.triggerSoftImpulse();
+        } else if (e.code === 'KeyR') {
+          e.preventDefault();
+          this.resetAll();
+        }
+        return;
+      }
+
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.code === 'Space' || e.key === ' ')) {
+        e.preventDefault();
+        this.triggerSoftImpulse();
       }
     });
   }
