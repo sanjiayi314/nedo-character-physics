@@ -81,6 +81,172 @@ def test_blocked_aabb_matches_dense_reference_across_blocks():
         assert torch.equal(j.long(), ib)
 
 
+def test_pairs_empty_and_zero_overlap_inputs():
+    from nedo_hybrid.cpu_reference import _pairs
+
+    empty_boxes = torch.empty((0, 3), dtype=torch.float32)
+    boxes = torch.tensor([[0., 0., 0.], [1., 1., 1.]], dtype=torch.float32)
+    far_boxes = boxes + 10.0
+    empty_ids = torch.empty(0, dtype=torch.long)
+    ids = torch.arange(len(boxes))
+    empty_keys = torch.empty(0, dtype=torch.long)
+
+    for triangular in (False, True):
+        for a_lo, a_hi, b_lo, b_hi, q_ids in (
+            (boxes, boxes, boxes, boxes, empty_ids),
+            (boxes, boxes, empty_boxes, empty_boxes, ids),
+            (empty_boxes, empty_boxes, empty_boxes, empty_boxes, empty_ids),
+            (boxes, boxes, far_boxes, far_boxes, ids),
+        ):
+            i, j = _pairs(a_lo, a_hi, b_lo, b_hi, q_ids, empty_keys, 0.02, triangular=triangular)
+            assert i.dtype == j.dtype == torch.int32
+            assert len(i) == len(j) == 0
+
+
+def test_pairs_degenerate_coplanar_boxes_match_dense_reference():
+    from nedo_hybrid.cpu_reference import _pairs
+
+    generator = torch.Generator().manual_seed(404)
+    n = 128
+    base_lo = torch.rand((n, 3), generator=generator)
+    base_hi = base_lo + 0.06 * torch.rand((n, 3), generator=generator)
+    ids = torch.arange(n)
+    keys = torch.arange(0, n * n, 17)
+    radius = 0.02
+
+    # 1-axis zero span (planar), 2-axis zero span (collinear), 3-axis zero span (point)
+    for zero_axes in ((2,), (0, 2), (0, 1, 2)):
+        lo = base_lo.clone()
+        hi = base_hi.clone()
+        for ax in zero_axes:
+            lo[:, ax] = 0.25
+            hi[:, ax] = 0.25
+        dense = ((lo[:, None] - radius <= hi) & (hi[:, None] + radius >= lo)).all(-1)
+        dense.view(-1)[keys] = False
+        for triangular in (False, True):
+            selected = ids if triangular else ids[::3]
+            mask = dense.triu(diagonal=1) if triangular else dense[selected]
+            ia, ib = mask.nonzero(as_tuple=True)
+            i, j = _pairs(lo, hi, lo, hi, selected, keys, radius, triangular=triangular)
+            assert i.dtype == j.dtype == torch.int32
+            assert torch.equal(i.long(), selected[ia])
+            assert torch.equal(j.long(), ib)
+
+
+def test_pairs_unsorted_ids_match_dense_reference_order():
+    from nedo_hybrid.cpu_reference import _pairs
+
+    generator = torch.Generator().manual_seed(777)
+    n = 150
+    lo = torch.rand((n, 3), generator=generator)
+    hi = lo + 0.07 * torch.rand((n, 3), generator=generator)
+    keys = torch.arange(0, n * n, 11)
+    radius = 0.02
+    dense = ((lo[:, None] - radius <= hi) & (hi[:, None] + radius >= lo)).all(-1)
+    dense.view(-1)[keys] = False
+
+    # Unsorted with duplicates (non-triangular) and unsorted permutation (triangular)
+    unsorted_dup = torch.tensor([120, 5, 88, 5, 0, 149, 42, 17], dtype=torch.long)
+    mask = dense[unsorted_dup]
+    ia, ib = mask.nonzero(as_tuple=True)
+    i, j = _pairs(lo, hi, lo, hi, unsorted_dup, keys, radius, triangular=False)
+    assert i.dtype == j.dtype == torch.int32
+    assert torch.equal(i.long(), unsorted_dup[ia])
+    assert torch.equal(j.long(), ib)
+
+    perm = torch.randperm(n, generator=generator)[:40]
+    tri_mask = dense[perm] & (perm[:, None] < torch.arange(n)[None, :])
+    ia, ib = tri_mask.nonzero(as_tuple=True)
+    i, j = _pairs(lo, hi, lo, hi, perm, keys, radius, triangular=True)
+    assert i.dtype == j.dtype == torch.int32
+    assert torch.equal(i.long(), perm[ia])
+    assert torch.equal(j.long(), ib)
+
+
+def test_pairs_single_query_exceeding_batch_cap():
+    from nedo_hybrid.cpu_reference import _PAIR_BATCH_CAP, _pairs
+
+    n = _PAIR_BATCH_CAP + 4096
+    # Spread along x (ax0) so sweep axis is x, while y (ax1) separates most boxes.
+    other_lo = torch.zeros((n, 3), dtype=torch.float32)
+    other_lo[:, 0] = torch.linspace(0.0, 10.0, n)
+    other_lo[:, 1] = 50.0
+    # Place a few targets near y=0 across both the first and second sub-batches.
+    hits = torch.tensor([10, 500, _PAIR_BATCH_CAP - 1, _PAIR_BATCH_CAP, _PAIR_BATCH_CAP + 123, n - 1])
+    other_lo[hits, 1] = 0.0
+    other_hi = other_lo + 0.01
+
+    # Query covers all x in [0, 10] via large margin so active interval length == n > _PAIR_BATCH_CAP.
+    q_lo = torch.full((101, 3), 50.0, dtype=torch.float32)
+    q_lo[[0, 100]] = torch.tensor([5.0, 0.0, 0.0], dtype=torch.float32)
+    q_hi = q_lo + 0.01
+    ids = torch.tensor([0, 100], dtype=torch.long)
+    # Exclude (0, 500) and (100, _PAIR_BATCH_CAP) using int64 keys (n * 100 > 5e7).
+    keys = torch.tensor([0 * n + 500, 100 * n + _PAIR_BATCH_CAP], dtype=torch.long)
+    radius = 6.0
+
+    # Because radius=6.0 also covers y in [-6, 6] (not 50.0), only `hits` match on y.
+    i, j = _pairs(q_lo, q_hi, other_lo, other_hi, ids, keys, radius, triangular=False)
+    assert i.dtype == j.dtype == torch.int32
+    expected_0 = hits[hits != 500]
+    expected_100 = hits[hits != _PAIR_BATCH_CAP]
+    expected_i = torch.cat([torch.zeros_like(expected_0), torch.full_like(expected_100, 100)])
+    expected_j = torch.cat([expected_0, expected_100])
+    assert torch.equal(i.long(), expected_i)
+    assert torch.equal(j.long(), expected_j)
+
+    # Also check triangular=True with row_id=100 filtering out hits <= 100.
+    i_tri, j_tri = _pairs(q_lo, q_hi, other_lo, other_hi, ids, keys, radius, triangular=True)
+    assert i_tri.dtype == j_tri.dtype == torch.int32
+    exp_tri_0 = expected_0[expected_0 > 0]
+    exp_tri_100 = expected_100[expected_100 > 100]
+    assert torch.equal(i_tri.long(), torch.cat([torch.zeros_like(exp_tri_0), torch.full_like(exp_tri_100, 100)]))
+    assert torch.equal(j_tri.long(), torch.cat([exp_tri_0, exp_tri_100]))
+
+
+def test_pairs_sparse_cloth_grid_matches_dense_reference():
+    from nedo_hybrid.cpu_reference import _pairs
+
+    side = 20
+    xs = torch.linspace(0.0, 1.0, side)
+    ys = torch.linspace(0.0, 1.0, side)
+    gx, gy = torch.meshgrid(xs, ys, indexing="ij")
+    gz = 0.005 * torch.sin(6.0 * gx) * torch.cos(6.0 * gy)
+    verts = torch.stack([gx.reshape(-1), gy.reshape(-1), gz.reshape(-1)], dim=-1)
+    faces = []
+    edges_set = set()
+    for r in range(side - 1):
+        for c in range(side - 1):
+            v00 = r * side + c
+            v10 = (r + 1) * side + c
+            v01 = r * side + (c + 1)
+            v11 = (r + 1) * side + (c + 1)
+            faces.append([v00, v10, v11])
+            faces.append([v00, v11, v01])
+            for a, b in ((v00, v10), (v10, v11), (v11, v00), (v11, v01), (v01, v00)):
+                edges_set.add((min(a, b), max(a, b)))
+    faces_t = torch.tensor(faces, dtype=torch.long)
+    edges_t = torch.tensor(sorted(edges_set), dtype=torch.long)
+    face_lo, face_hi = verts[faces_t].amin(1), verts[faces_t].amax(1)
+    edge_lo, edge_hi = verts[edges_t].amin(1), verts[edges_t].amax(1)
+    radius = 0.02
+    empty_keys = torch.empty(0, dtype=torch.long)
+
+    vt_dense = ((verts[:, None] - radius <= face_hi) & (verts[:, None] + radius >= face_lo)).all(-1)
+    vt_ia, vt_ib = vt_dense.nonzero(as_tuple=True)
+    vt_i, vt_j = _pairs(verts, verts, face_lo, face_hi, torch.arange(len(verts)), empty_keys, radius)
+    assert torch.equal(vt_i.long(), vt_ia)
+    assert torch.equal(vt_j.long(), vt_ib)
+
+    ee_dense = ((edge_lo[:, None] - radius <= edge_hi) & (edge_hi[:, None] + radius >= edge_lo)).all(-1)
+    ee_ia, ee_ib = ee_dense.triu(diagonal=1).nonzero(as_tuple=True)
+    ee_i, ee_j = _pairs(
+        edge_lo, edge_hi, edge_lo, edge_hi, torch.arange(len(edges_t)), empty_keys, radius, triangular=True,
+    )
+    assert torch.equal(ee_i.long(), ee_ia)
+    assert torch.equal(ee_j.long(), ee_ib)
+
+
 def test_detector_only_uses_tet_boundary_and_keeps_full_global_indices():
     verts = torch.tensor([[0., 0., 0.], [.04, 0., 0.], [0., .04, 0.], [0., 0., .04], [.01, .01, .01]])
     cells = torch.tensor([[4, 1, 2, 3], [0, 4, 2, 3], [0, 1, 4, 3], [0, 1, 2, 4]])

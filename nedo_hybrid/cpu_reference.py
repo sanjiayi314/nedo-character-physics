@@ -7,7 +7,7 @@ Only the plain network, physical energy, collider and DAT kernels are needed.
 
 Run tests/test_cpu_reference.py with the trusted checkout and checkpoint paths
 specified in its module docstring. This is a developer validation path only.
-The broad phase is quadratic in primitive count, with bounded temporary blocks.
+The broad phase uses a memory-bounded 1D sort-and-sweep AABB cull.
 Do not expose this as a production device until the CUDA comparisons pass.
 """
 
@@ -39,39 +39,127 @@ class CpuPairs:
     edge_b: torch.Tensor
 
 
+_PAIR_BATCH_CAP = 524288
+
+
 def _pairs(lo, hi, other_lo, other_hi, ids, exclusion_keys, radius, *, triangular=False):
-    """Blocked AABB broad phase. Keep extra pairs for DAT's swept motion test."""
+    """Memory-bounded 1D sort-and-sweep AABB broad phase. Keep extra pairs for DAT's swept motion test."""
     n = len(other_lo)
-    first, second = [], []
-    # Structure of arrays lets NumPy SIMD compare a full row per axis instead
+    if n == 0 or len(ids) == 0:
+        return torch.empty(0, dtype=torch.int32), torch.empty(0, dtype=torch.int32)
+    # Structure of arrays lets NumPy compare contiguous axis slices instead
     # of creating millions of short [x, y, z] vectors and reducing each one.
     lo, hi, other_lo, other_hi = (np.ascontiguousarray(t.numpy().T)
                                   for t in (lo, hi, other_lo, other_hi))
-    ids, keys = ids.numpy(), exclusion_keys.numpy()
-    block = max(1, 524288 // max(n, 1))
-    columns = np.arange(n)
-    for start in range(0, len(ids), block):
-        rows = ids[start:start + block]
-        begin = int(rows[0]) + 1 if triangular else 0
-        overlap = (lo[0, rows, None] - radius <= other_hi[0, begin:])
-        overlap &= hi[0, rows, None] + radius >= other_lo[0, begin:]
-        for ax in (1, 2):
-            overlap &= lo[ax, rows, None] - radius <= other_hi[ax, begin:]
-            overlap &= hi[ax, rows, None] + radius >= other_lo[ax, begin:]
-        if triangular:
-            overlap &= rows[:, None] < columns[begin:]
-        i, j = overlap.nonzero()
-        first.append(rows[i])
-        second.append(j + begin)
-    if not first:
+    ids = np.asarray(ids.numpy(), dtype=np.int32)
+    keys = exclusion_keys.numpy()
+    q_lo = lo[:, ids] - radius
+    q_hi = hi[:, ids] + radius
+
+    span = other_hi.max(axis=1) - other_lo.min(axis=1)
+    ax0, ax1, ax2 = (int(a) for a in np.argsort(span)[::-1])
+
+    order = np.argsort(other_lo[ax0]).astype(np.int32)
+    sorted_lo0, sorted_hi0 = other_lo[ax0, order], other_hi[ax0, order]
+    sorted_lo1, sorted_hi1 = other_lo[ax1, order], other_hi[ax1, order]
+    sorted_lo2, sorted_hi2 = other_lo[ax2, order], other_hi[ax2, order]
+    prefix_hi = np.maximum.accumulate(sorted_hi0)
+
+    left = np.searchsorted(prefix_hi, q_lo[ax0], side="left").astype(np.int32)
+    right = np.searchsorted(sorted_lo0, q_hi[ax0], side="right").astype(np.int32)
+    active = np.flatnonzero(right > left).astype(np.int32)
+    if len(active) == 0:
         return torch.empty(0, dtype=torch.int32), torch.empty(0, dtype=torch.int32)
-    i, j = np.concatenate(first), np.concatenate(second)
-    if len(keys) and len(i):
-        key = i * n + j
-        offsets = np.searchsorted(keys, key).clip(max=len(keys) - 1)
-        keep = keys[offsets] != key
-        i, j = i[keep], j[keep]
-    return torch.from_numpy(i.astype(np.int32)), torch.from_numpy(j.astype(np.int32))
+
+    q_order = np.argsort(left[active])
+    s_rows = active[q_order]
+    s_left = left[s_rows]
+    s_right = right[s_rows]
+
+    q_lo0, q_lo1, q_lo2 = q_lo[ax0], q_lo[ax1], q_lo[ax2]
+    q_hi0, q_hi1, q_hi2 = q_hi[ax0], q_hi[ax1], q_hi[ax2]
+
+    has_keys = len(keys) > 0
+    row_parts, j_parts = [], []
+    pos = 0
+    num_s = len(s_rows)
+    while pos < num_s:
+        min_l = int(s_left[pos])
+        max_r = int(s_right[pos])
+        w0 = max_r - min_l
+        if w0 > _PAIR_BATCH_CAP:
+            r = int(s_rows[pos])
+            row_id = int(ids[r])
+            for k_start in range(min_l, max_r, _PAIR_BATCH_CAP):
+                k_end = min(k_start + _PAIR_BATCH_CAP, max_r)
+                mask = (q_lo1[r] <= sorted_hi1[k_start:k_end]) & (q_hi1[r] >= sorted_lo1[k_start:k_end])
+                hit = np.flatnonzero(mask)
+                if len(hit) == 0:
+                    continue
+                hit_k = hit + k_start
+                mask2 = (q_lo0[r] <= sorted_hi0[hit_k]) & (
+                    q_lo2[r] <= sorted_hi2[hit_k]
+                ) & (q_hi2[r] >= sorted_lo2[hit_k])
+                if not mask2.any():
+                    continue
+                kept_j = order[hit_k[mask2]]
+                if triangular:
+                    kept_j = kept_j[row_id < kept_j]
+                if has_keys and len(kept_j):
+                    key = np.int64(row_id) * n + kept_j.astype(np.int64)
+                    idx = np.searchsorted(keys, key).clip(max=len(keys) - 1)
+                    kept_j = kept_j[keys[idx] != key]
+                if len(kept_j):
+                    row_parts.append(np.full(len(kept_j), r, dtype=np.int32))
+                    j_parts.append(kept_j)
+            pos += 1
+            continue
+
+        width_limit = max(w0 + (w0 >> 1), 64)
+        end = pos + 1
+        while end < num_s:
+            nr = int(s_right[end])
+            new_max_r = max_r if nr <= max_r else nr
+            w = new_max_r - min_l
+            if w > width_limit or (end - pos + 1) * w > _PAIR_BATCH_CAP:
+                break
+            max_r = new_max_r
+            end += 1
+
+        b_rows = s_rows[pos:end]
+        sl = slice(min_l, max_r)
+        ov = (q_lo1[b_rows, None] <= sorted_hi1[sl]) & (q_hi1[b_rows, None] >= sorted_lo1[sl])
+        ri, cj = ov.nonzero()
+        if len(ri):
+            kept_r = b_rows[ri]
+            hit_k = min_l + cj
+            mask2 = (q_lo0[kept_r] <= sorted_hi0[hit_k]) & (q_hi0[kept_r] >= sorted_lo0[hit_k])
+            mask2 &= (q_lo2[kept_r] <= sorted_hi2[hit_k]) & (q_hi2[kept_r] >= sorted_lo2[hit_k])
+            if triangular:
+                kept_j_all = order[hit_k]
+                mask2 &= ids[kept_r] < kept_j_all
+                kept_r = kept_r[mask2]
+                kept_j = kept_j_all[mask2]
+            else:
+                kept_r = kept_r[mask2]
+                kept_j = order[hit_k[mask2]]
+            if has_keys and len(kept_j):
+                kept_i = ids[kept_r]
+                key = kept_i.astype(np.int64) * n + kept_j.astype(np.int64)
+                idx = np.searchsorted(keys, key).clip(max=len(keys) - 1)
+                keep = keys[idx] != key
+                kept_r, kept_j = kept_r[keep], kept_j[keep]
+            if len(kept_j):
+                row_parts.append(kept_r)
+                j_parts.append(kept_j)
+        pos = end
+
+    if not row_parts:
+        return torch.empty(0, dtype=torch.int32), torch.empty(0, dtype=torch.int32)
+    all_r = np.concatenate(row_parts)
+    all_j = np.concatenate(j_parts)
+    perm = np.argsort(all_r.astype(np.int64) * n + all_j.astype(np.int64))
+    return torch.from_numpy(ids[all_r[perm]]), torch.from_numpy(all_j[perm])
 
 
 class CpuDetector:
