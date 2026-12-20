@@ -14,6 +14,22 @@ if (!('switch' in HTMLInputElement.prototype)) {
 
 const DEFAULT_CAM_POS = new THREE.Vector3(0.26, 1.02, 3.12);
 const DEFAULT_CAM_TARGET = new THREE.Vector3(0, 0.86, 0);
+const HANDLE_IDS = [
+  'hips',
+  'chest',
+  'head',
+  'hand_l',
+  'hand_r',
+  'foot_l',
+  'foot_r',
+  'bust_l',
+  'bust_r',
+];
+const CAMERA_ORBIT_STEP_RAD = Math.PI / 14;
+const CAMERA_ZOOM_IN_FACTOR = 0.88;
+const CAMERA_ZOOM_OUT_FACTOR = 1 / CAMERA_ZOOM_IN_FACTOR;
+const HANDLE_NUDGE_STEP_M = 0.06;
+const SOFT_HANDLE_NUDGE_STEP_M = 0.025;
 
 const OUTFIT_STYLES = {
   dark: {
@@ -269,10 +285,18 @@ class StudioApp {
     this.dom = {
       canvas: document.getElementById('studio-canvas'),
       rail: document.getElementById('studio-rail'),
+      btnTogglePause: document.getElementById('btn-toggle-pause'),
+      iconPause: document.getElementById('icon-pause'),
+      iconPlay: document.getElementById('icon-play'),
+      pauseBtnLabel: document.getElementById('pause-btn-label'),
       btnToggleDrawer: document.getElementById('btn-toggle-drawer'),
       btnSoftImpulse: document.getElementById('btn-soft-impulse'),
       softImpulseTag: document.getElementById('soft-impulse-tag'),
       btnResetPose: document.getElementById('btn-reset-pose'),
+      btnReleaseHandle: document.getElementById('btn-release-handle'),
+      cameraActionButtons: Array.from(document.querySelectorAll('[data-camera-action]')),
+      handleSelectButtons: Array.from(document.querySelectorAll('[data-handle-id]')),
+      nudgeActionButtons: Array.from(document.querySelectorAll('[data-nudge-axis]')),
       btnDismissHint: document.getElementById('btn-dismiss-hint'),
       btnRetryLoad: document.getElementById('btn-retry-load'),
       hintPill: document.getElementById('hint-pill'),
@@ -309,8 +333,15 @@ class StudioApp {
       errorMessage: document.getElementById('error-message'),
     };
 
+    this.reducedMotionQuery =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-reduced-motion: reduce)')
+        : null;
+    this.prefersReducedMotion = Boolean(this.reducedMotionQuery?.matches);
+
     this.state = {
       mode: 'idle',
+      paused: this.prefersReducedMotion,
       holdPose: false,
       stiffness: 'MEDIUM_8KPA',
       stiffnessKpa: 8.0,
@@ -342,15 +373,18 @@ class StudioApp {
     };
     this.handleSprites = new Map();
 
-    // Pointer drag & hover state
+    // Pointer drag, keyboard/button nudge & hover state
     this.activePointerId = null;
     this.dragHandleId = null;
+    this.selectedHandleId = null;
+    this.nudgedHandleId = null;
     this.hoveredHandleId = null;
     this.lastPointerX = 0;
     this.lastPointerY = 0;
     this.dragPlane = new THREE.Plane();
     this.dragHandleOffset = new THREE.Vector3();
     this.dragLastTarget = new THREE.Vector3();
+    this.nudgeTarget = new THREE.Vector3();
 
     // Smooth camera reset lerp
     this.cameraResetAlpha = 1;
@@ -366,6 +400,9 @@ class StudioApp {
     this.tmpVecB = new THREE.Vector3();
     this.tmpVecC = new THREE.Vector3();
     this.tmpCamForward = new THREE.Vector3();
+    this.tmpCamRight = new THREE.Vector3();
+    this.tmpCamUp = new THREE.Vector3();
+    this.tmpSpherical = new THREE.Spherical();
 
     // FPS & throttled telemetry tracking
     this.lastFrameTime = performance.now();
@@ -382,8 +419,10 @@ class StudioApp {
 
     this.initRendererAndScene();
     this.bindUI();
+    this.bindReducedMotionPreference();
     this.bindPointerAndKeyboard();
     this.syncLanguageUI();
+    this.setPaused(this.state.paused);
     this.setDrawerCollapsed(this.state.drawerCollapsed);
     this.loadAssets();
     this.startLoop();
@@ -463,10 +502,57 @@ class StudioApp {
       });
     }
 
+    // Global pause / resume simulation
+    if (this.dom.btnTogglePause) {
+      this.dom.btnTogglePause.addEventListener('click', () => {
+        this.setPaused(!this.state.paused);
+      });
+    }
+
     // Drawer collapse / expand
     this.dom.btnToggleDrawer.addEventListener('click', () => {
       this.setDrawerCollapsed(!this.state.drawerCollapsed);
     });
+
+    // Stage camera single-pointer buttons
+    for (const btn of this.dom.cameraActionButtons) {
+      btn.addEventListener('click', () => {
+        const action = btn.dataset.cameraAction;
+        if (action === 'orbit-left') this.orbitCameraBy(-CAMERA_ORBIT_STEP_RAD, 0);
+        else if (action === 'orbit-right') this.orbitCameraBy(CAMERA_ORBIT_STEP_RAD, 0);
+        else if (action === 'orbit-up') this.orbitCameraBy(0, -CAMERA_ORBIT_STEP_RAD);
+        else if (action === 'orbit-down') this.orbitCameraBy(0, CAMERA_ORBIT_STEP_RAD);
+        else if (action === 'zoom-in') this.zoomCameraBy(CAMERA_ZOOM_IN_FACTOR);
+        else if (action === 'zoom-out') this.zoomCameraBy(CAMERA_ZOOM_OUT_FACTOR);
+      });
+    }
+
+    // Handle selector single-pointer buttons
+    for (const btn of this.dom.handleSelectButtons) {
+      btn.addEventListener('click', () => {
+        const handleId = btn.dataset.handleId;
+        if (handleId) {
+          this.selectHandle(handleId);
+        }
+      });
+    }
+
+    // Handle directional nudge single-pointer buttons
+    for (const btn of this.dom.nudgeActionButtons) {
+      btn.addEventListener('click', () => {
+        const axis = btn.dataset.nudgeAxis;
+        if (axis) {
+          this.nudgeSelectedHandle(axis);
+        }
+      });
+    }
+
+    // Release active handle button
+    if (this.dom.btnReleaseHandle) {
+      this.dom.btnReleaseHandle.addEventListener('click', () => {
+        this.releaseActiveHandle();
+      });
+    }
 
     // Demo playback modes
     const modeRadios = document.querySelectorAll('input[name="demo-mode"]');
@@ -598,6 +684,44 @@ class StudioApp {
     });
   }
 
+  bindReducedMotionPreference() {
+    if (!this.reducedMotionQuery) return;
+    const handleChange = (event) => {
+      this.prefersReducedMotion = Boolean(event.matches);
+      if (this.prefersReducedMotion) {
+        this.setPaused(true);
+        if (this.cameraResetAlpha < 1) {
+          this.snapCameraToDefault();
+        }
+      }
+    };
+
+    if (typeof this.reducedMotionQuery.addEventListener === 'function') {
+      this.reducedMotionQuery.addEventListener('change', handleChange);
+    } else if (typeof this.reducedMotionQuery.addListener === 'function') {
+      this.reducedMotionQuery.addListener(handleChange);
+    }
+  }
+
+  setPaused(paused) {
+    this.state.paused = Boolean(paused);
+    if (!this.dom.btnTogglePause) return;
+    this.dom.btnTogglePause.setAttribute('aria-pressed', String(this.state.paused));
+    if (this.dom.iconPause) {
+      this.dom.iconPause.hidden = this.state.paused;
+    }
+    if (this.dom.iconPlay) {
+      this.dom.iconPlay.hidden = !this.state.paused;
+    }
+    if (this.dom.pauseBtnLabel) {
+      this.dom.pauseBtnLabel.textContent = this.i18n.t(this.state.paused ? 'resumeSim' : 'pauseSim');
+    }
+    this.dom.btnTogglePause.setAttribute(
+      'aria-label',
+      this.i18n.t(this.state.paused ? 'resumeSimAria' : 'pauseSimAria')
+    );
+  }
+
   syncLanguageUI() {
     this.i18n.applyToDocument();
     this.syncDynamicTranslations();
@@ -606,6 +730,7 @@ class StudioApp {
   syncDynamicTranslations() {
     const toggleKey = this.state.drawerCollapsed ? 'expandPanel' : 'collapsePanel';
     this.dom.btnToggleDrawer.setAttribute('aria-label', this.i18n.t(toggleKey));
+    this.setPaused(this.state.paused);
     this.lastContactKey = '';
     this.lastMutualKey = '';
     this.lastCouplingKey = '';
@@ -619,6 +744,7 @@ class StudioApp {
     if (this.lastSoftImpulseKey && this.dom.softImpulseTag) {
       this.dom.softImpulseTag.textContent = this.i18n.t(this.lastSoftImpulseKey);
     }
+    this.syncActivePartTelemetry();
   }
 
   setDrawerCollapsed(collapsed) {
@@ -1073,22 +1199,23 @@ class StudioApp {
 
       sprite.position.copy(h.worldPos);
       const dist = Math.max(0.45, camPos.distanceTo(h.worldPos));
-      const isDragged = this.dragHandleId === h.id;
+      const isDragged = this.dragHandleId === h.id || this.nudgedHandleId === h.id;
+      const isSelected = this.selectedHandleId === h.id;
       const isHovered = this.hoveredHandleId === h.id;
       const isSoft = h.kind === 'soft';
 
       const baseScale = isSoft ? 0.032 : 0.036;
-      const scaleMult = isDragged ? 1.42 : isHovered ? 1.28 : 1.0;
+      const scaleMult = isDragged ? 1.42 : isHovered || isSelected ? 1.28 : 1.0;
       const s = dist * baseScale * scaleMult;
       sprite.scale.set(s, s, 1);
 
       const mat = sprite.material;
-      if (isDragged || isHovered) {
+      if (isDragged || isHovered || isSelected) {
         mat.color.copy(HANDLE_COLORS.active);
         mat.opacity = 0.98;
       } else {
         mat.color.copy(isSoft ? HANDLE_COLORS.idleSoft : HANDLE_COLORS.idleDefault);
-        mat.opacity = this.dragHandleId ? 0.25 : 0.6;
+        mat.opacity = this.dragHandleId || this.nudgedHandleId ? 0.25 : 0.6;
       }
     }
   }
@@ -1237,6 +1364,166 @@ class StudioApp {
     this.state.mode = mode;
   }
 
+  orbitCameraBy(deltaAzimuth, deltaPolar) {
+    if (!this.camera || !this.controls) return;
+    this.cameraResetAlpha = 1;
+    const offset = this.tmpVecA.copy(this.camera.position).sub(this.controls.target);
+    this.tmpSpherical.setFromVector3(offset);
+    this.tmpSpherical.theta += deltaAzimuth;
+    this.tmpSpherical.phi = THREE.MathUtils.clamp(
+      this.tmpSpherical.phi + deltaPolar,
+      this.controls.minPolarAngle,
+      this.controls.maxPolarAngle
+    );
+    this.tmpSpherical.makeSafe();
+    offset.setFromSpherical(this.tmpSpherical);
+    this.camera.position.copy(this.controls.target).add(offset);
+    this.camera.lookAt(this.controls.target);
+    this.controls.update();
+  }
+
+  zoomCameraBy(scaleFactor) {
+    if (!this.camera || !this.controls) return;
+    this.cameraResetAlpha = 1;
+    const offset = this.tmpVecA.copy(this.camera.position).sub(this.controls.target);
+    const currentDist = offset.length();
+    if (currentDist < 1e-6) return;
+    const nextDist = THREE.MathUtils.clamp(
+      currentDist * scaleFactor,
+      this.controls.minDistance,
+      this.controls.maxDistance
+    );
+    offset.setLength(nextDist);
+    this.camera.position.copy(this.controls.target).add(offset);
+    this.controls.update();
+  }
+
+  syncHandleSelectorUI() {
+    for (const btn of this.dom.handleSelectButtons) {
+      const isSelected = Boolean(this.selectedHandleId && btn.dataset.handleId === this.selectedHandleId);
+      btn.setAttribute('aria-pressed', String(isSelected));
+    }
+  }
+
+  selectHandle(handleId) {
+    if (!HANDLE_IDS.includes(handleId)) return;
+    if (this.nudgedHandleId && this.nudgedHandleId !== handleId) {
+      this.ikRig?.endDrag();
+      this.nudgedHandleId = null;
+    }
+    this.selectedHandleId = handleId;
+    this.syncHandleSelectorUI();
+    this.syncActivePartTelemetry();
+    this.updateHandleSprites();
+  }
+
+  cycleHandle(step) {
+    if (HANDLE_IDS.length === 0) return;
+    const currentIdx = this.selectedHandleId ? HANDLE_IDS.indexOf(this.selectedHandleId) : -1;
+    let nextIdx;
+    if (currentIdx === -1) {
+      nextIdx = step >= 0 ? 0 : HANDLE_IDS.length - 1;
+    } else {
+      nextIdx = (currentIdx + step + HANDLE_IDS.length) % HANDLE_IDS.length;
+    }
+    this.selectHandle(HANDLE_IDS[nextIdx]);
+  }
+
+  stepManualPoseWhenPaused() {
+    if (!this.state.paused) return;
+    let rigState = null;
+    let simState = null;
+    const stepDt = 1 / 60;
+    for (let i = 0; i < 4; i++) {
+      if (this.ikRig) {
+        rigState = this.ikRig.update(stepDt);
+      }
+      if (this.physicsSim) {
+        simState = this.physicsSim.update(stepDt, rigState);
+      }
+    }
+    if (this.ikRig) {
+      this.updateHandleSprites();
+    }
+    if (rigState || simState) {
+      this.updateTelemetry(stepDt, rigState, simState);
+    }
+  }
+
+  nudgeSelectedHandle(direction) {
+    if (!this.selectedHandleId) {
+      this.selectHandle(HANDLE_IDS[0]);
+    }
+    const handleId = this.selectedHandleId;
+    if (!handleId || !this.ikRig) return;
+
+    if (this.posePlayer) {
+      this.posePlayer.stop();
+      this.clearPresetRadios();
+    }
+
+    if (this.nudgedHandleId !== handleId) {
+      if (this.nudgedHandleId) {
+        this.ikRig.endDrag();
+      }
+      const handles = this.ikRig.getHandles();
+      const handleObj = handles.find((h) => h.id === handleId);
+      if (!handleObj) return;
+      this.nudgeTarget.copy(handleObj.worldPos);
+      this.ikRig.beginDrag(handleId, this.nudgeTarget);
+      this.nudgedHandleId = handleId;
+    }
+
+    this.camera.updateMatrixWorld(false);
+    this.tmpCamRight.setFromMatrixColumn(this.camera.matrixWorld, 0).normalize();
+    this.tmpCamUp.setFromMatrixColumn(this.camera.matrixWorld, 1).normalize();
+    this.camera.getWorldDirection(this.tmpCamForward).normalize();
+
+    const isSoft = handleId === 'bust_l' || handleId === 'bust_r';
+    const step = isSoft ? SOFT_HANDLE_NUDGE_STEP_M : HANDLE_NUDGE_STEP_M;
+
+    if (direction === 'left') this.nudgeTarget.addScaledVector(this.tmpCamRight, -step);
+    else if (direction === 'right') this.nudgeTarget.addScaledVector(this.tmpCamRight, step);
+    else if (direction === 'up') this.nudgeTarget.addScaledVector(this.tmpCamUp, step);
+    else if (direction === 'down') this.nudgeTarget.addScaledVector(this.tmpCamUp, -step);
+    else if (direction === 'forward') this.nudgeTarget.addScaledVector(this.tmpCamForward, step);
+    else if (direction === 'back') this.nudgeTarget.addScaledVector(this.tmpCamForward, -step);
+
+    this.ikRig.updateDrag(this.nudgeTarget);
+    this.syncActivePartTelemetry();
+    this.updateHandleSprites();
+    this.stepManualPoseWhenPaused();
+  }
+
+  releaseActiveHandle() {
+    const hadPointerDrag = this.activePointerId !== null;
+    const hadNudgeDrag = this.nudgedHandleId !== null;
+
+    if (hadPointerDrag && this.dom.canvas.hasPointerCapture?.(this.activePointerId)) {
+      try {
+        this.dom.canvas.releasePointerCapture(this.activePointerId);
+      } catch {
+        // Ignore release errors.
+      }
+    }
+
+    if (hadPointerDrag || hadNudgeDrag) {
+      this.ikRig?.endDrag();
+    }
+
+    this.activePointerId = null;
+    this.dragHandleId = null;
+    this.nudgedHandleId = null;
+    this.controls.enabled = true;
+    this.dom.canvas.dataset.cursor = '';
+    this.hideHoverPill();
+    this.syncActivePartTelemetry();
+    this.updateHandleSprites();
+    if (hadPointerDrag || hadNudgeDrag) {
+      this.stepManualPoseWhenPaused();
+    }
+  }
+
   bindPointerAndKeyboard() {
     const canvas = this.dom.canvas;
 
@@ -1253,6 +1540,11 @@ class StudioApp {
         e.preventDefault();
         e.stopImmediatePropagation();
 
+        if (this.nudgedHandleId) {
+          this.ikRig?.endDrag();
+          this.nudgedHandleId = null;
+        }
+
         if (this.posePlayer) {
           this.posePlayer.stop();
           this.clearPresetRadios();
@@ -1261,7 +1553,9 @@ class StudioApp {
         this.controls.enabled = false;
         this.activePointerId = e.pointerId;
         this.dragHandleId = hit.handleId;
+        this.selectedHandleId = hit.handleId;
         this.hoveredHandleId = hit.handleId;
+        this.syncHandleSelectorUI();
         this.lastPointerX = e.clientX;
         this.lastPointerY = e.clientY;
 
@@ -1386,16 +1680,92 @@ class StudioApp {
       }
     });
 
-    // Keyboard shortcuts: I / Space for soft impulse, R to reset, Escape to cancel drag
+    // Canvas keyboard navigation: Arrow orbit, +/- zoom, [/] cycle handles, Shift+Arrow & PageUp/PageDown nudge, Escape release
+    canvas.addEventListener('keydown', (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      if (e.shiftKey) {
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          this.nudgeSelectedHandle('left');
+          return;
+        }
+        if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          this.nudgeSelectedHandle('right');
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          this.nudgeSelectedHandle('up');
+          return;
+        }
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          this.nudgeSelectedHandle('down');
+          return;
+        }
+      }
+
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        this.orbitCameraBy(-CAMERA_ORBIT_STEP_RAD, 0);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        this.orbitCameraBy(CAMERA_ORBIT_STEP_RAD, 0);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        this.orbitCameraBy(0, -CAMERA_ORBIT_STEP_RAD);
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        this.orbitCameraBy(0, CAMERA_ORBIT_STEP_RAD);
+      } else if (e.key === '+' || e.key === '=' || e.code === 'NumpadAdd') {
+        e.preventDefault();
+        this.zoomCameraBy(CAMERA_ZOOM_IN_FACTOR);
+      } else if (e.key === '-' || e.key === '_' || e.code === 'NumpadSubtract') {
+        e.preventDefault();
+        this.zoomCameraBy(CAMERA_ZOOM_OUT_FACTOR);
+      } else if (e.key === '[') {
+        e.preventDefault();
+        this.cycleHandle(-1);
+      } else if (e.key === ']') {
+        e.preventDefault();
+        this.cycleHandle(1);
+      } else if (e.key === 'PageUp') {
+        e.preventDefault();
+        this.nudgeSelectedHandle('forward');
+      } else if (e.key === 'PageDown') {
+        e.preventDefault();
+        this.nudgeSelectedHandle('back');
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        this.releaseActiveHandle();
+      }
+    });
+
+    // Global keyboard shortcuts: P pause/resume, I / Space soft impulse, R reset, Escape release handle
+    const NON_TEXT_INPUT_TYPES = new Set(['checkbox', 'radio', 'range', 'button', 'submit', 'reset']);
     window.addEventListener('keydown', (e) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const activeEl = document.activeElement;
       const tag = activeEl?.tagName;
-      if (tag === 'TEXTAREA' || (tag === 'INPUT' && activeEl.type === 'text')) {
+      const isTextInput =
+        tag === 'TEXTAREA' ||
+        activeEl?.isContentEditable ||
+        (tag === 'INPUT' && !NON_TEXT_INPUT_TYPES.has((activeEl.type || '').toLowerCase()));
+      if (isTextInput) {
         return;
       }
 
-      if (e.key === 'i' || e.key === 'I') {
+      const isNativeButton =
+        tag === 'BUTTON' || (tag === 'INPUT' && ['button', 'submit', 'reset'].includes((activeEl.type || '').toLowerCase()));
+
+      if (e.key === 'p' || e.key === 'P') {
+        if (isNativeButton) return;
+        e.preventDefault();
+        this.setPaused(!this.state.paused);
+      } else if (e.key === 'i' || e.key === 'I') {
+        if (isNativeButton) return;
         e.preventDefault();
         this.triggerSoftImpulse();
       } else if (e.code === 'Space' || e.key === ' ') {
@@ -1405,15 +1775,12 @@ class StudioApp {
         e.preventDefault();
         this.triggerSoftImpulse();
       } else if (e.key === 'r' || e.key === 'R') {
+        if (isNativeButton) return;
         e.preventDefault();
         this.resetAll();
-      } else if (e.key === 'Escape' && this.activePointerId !== null) {
-        this.ikRig?.endDrag();
-        this.activePointerId = null;
-        this.dragHandleId = null;
-        this.controls.enabled = true;
-        canvas.dataset.cursor = '';
-        this.hideHoverPill();
+      } else if (e.key === 'Escape' && (this.activePointerId !== null || this.nudgedHandleId !== null)) {
+        e.preventDefault();
+        this.releaseActiveHandle();
       }
     });
   }
@@ -1449,18 +1816,30 @@ class StudioApp {
     }
   }
 
+  snapCameraToDefault() {
+    this.camera.position.copy(this.defaultCamPos);
+    this.controls.target.copy(this.defaultCamTarget);
+    this.cameraResetAlpha = 1;
+    this.controls.update();
+  }
+
   resetAll() {
-    if (this.activePointerId !== null) {
+    if (this.activePointerId !== null || this.nudgedHandleId !== null) {
       this.ikRig?.endDrag();
       this.activePointerId = null;
       this.dragHandleId = null;
+      this.nudgedHandleId = null;
       this.controls.enabled = true;
       this.dom.canvas.dataset.cursor = '';
       this.hideHoverPill();
     }
+    this.selectedHandleId = null;
+    this.syncHandleSelectorUI();
+    this.syncActivePartTelemetry();
 
     if (this.ikRig) {
       this.ikRig.resetPose();
+      this.updateHandleSprites();
     }
     if (this.physicsSim) {
       this.physicsSim.reset();
@@ -1483,17 +1862,41 @@ class StudioApp {
       this.dom.btnSoftImpulse.dataset.pulsing = 'false';
     }
 
-    this.cameraResetStartPos.copy(this.camera.position);
-    this.cameraResetStartTarget.copy(this.controls.target);
-    this.cameraResetAlpha = 0;
+    if (this.prefersReducedMotion) {
+      this.snapCameraToDefault();
+    } else {
+      this.cameraResetStartPos.copy(this.camera.position);
+      this.cameraResetStartTarget.copy(this.controls.target);
+      this.cameraResetAlpha = 0;
+    }
   }
 
   updateCameraReset(dt) {
     if (this.cameraResetAlpha >= 1) return;
+    if (this.prefersReducedMotion) {
+      this.snapCameraToDefault();
+      return;
+    }
     this.cameraResetAlpha = Math.min(1, this.cameraResetAlpha + dt * 3.4);
     const t = 1 - Math.pow(1 - this.cameraResetAlpha, 3);
     this.camera.position.lerpVectors(this.cameraResetStartPos, this.defaultCamPos, t);
     this.controls.target.lerpVectors(this.cameraResetStartTarget, this.defaultCamTarget, t);
+  }
+
+  syncActivePartTelemetry(rigState = null) {
+    const activePart =
+      this.dragHandleId ||
+      this.nudgedHandleId ||
+      rigState?.activeHandle ||
+      this.hoveredHandleId ||
+      this.selectedHandleId ||
+      '';
+    if (activePart !== this.lastPartKey) {
+      this.lastPartKey = activePart;
+      this.dom.telemetryPart.textContent = activePart
+        ? this.i18n.partName(activePart)
+        : this.i18n.t('telemetryPartNone');
+    }
   }
 
   updateTelemetry(dt, rigState, simState) {
@@ -1559,13 +1962,7 @@ class StudioApp {
     }
 
     // Active part readout
-    const activePart = this.dragHandleId || rigState?.activeHandle || this.hoveredHandleId || '';
-    if (activePart !== this.lastPartKey) {
-      this.lastPartKey = activePart;
-      this.dom.telemetryPart.textContent = activePart
-        ? this.i18n.partName(activePart)
-        : this.i18n.t('telemetryPartNone');
-    }
+    this.syncActivePartTelemetry(rigState);
 
     // Throttle high-frequency numeric telemetry to ~18 Hz
     this.telemetryAccumSec += dt;
@@ -1607,21 +2004,29 @@ class StudioApp {
       this.updateCameraReset(dt);
       this.controls.update();
 
-      let rigState = null;
-      let simState = null;
+      if (!this.state.paused) {
+        let rigState = null;
+        let simState = null;
 
-      if (this.posePlayer) {
-        this.posePlayer.update(dt);
-      }
-      if (this.ikRig) {
-        rigState = this.ikRig.update(dt);
-        this.updateHandleSprites();
-      }
-      if (this.physicsSim) {
-        simState = this.physicsSim.update(dt, rigState);
+        if (this.posePlayer) {
+          this.posePlayer.update(dt);
+        }
+        if (this.ikRig) {
+          rigState = this.ikRig.update(dt);
+          this.updateHandleSprites();
+        }
+        if (this.physicsSim) {
+          simState = this.physicsSim.update(dt, rigState);
+        }
+
+        this.updateTelemetry(dt, rigState, simState);
+      } else {
+        if (this.ikRig) {
+          this.updateHandleSprites();
+        }
+        this.syncActivePartTelemetry();
       }
 
-      this.updateTelemetry(dt, rigState, simState);
       this.renderer.render(this.scene, this.camera);
     };
 

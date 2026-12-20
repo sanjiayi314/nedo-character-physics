@@ -14,19 +14,6 @@
   </head>
   <body>
     <main class="stage-root">
-      <canvas
-        id="studio-canvas"
-        class="studio-canvas"
-        aria-label="NeDO 实时三维角色交互画布"
-        data-i18n-aria="canvasLabel"
-      ></canvas>
-
-      <!-- Cursor hover / drag floating part pill -->
-      <div id="hover-pill" class="hover-pill" hidden aria-hidden="true">
-        <span id="hover-pill-title" class="hover-pill-title"></span>
-        <span id="hover-pill-sub" class="hover-pill-sub" hidden></span>
-      </div>
-
       <!-- Compact top bar (always accessible even when side rail is collapsed) -->
       <header class="studio-topbar">
         <div class="brand-cluster">
@@ -39,6 +26,42 @@
         </div>
 
         <div class="topbar-actions">
+          <button
+            id="btn-toggle-pause"
+            type="button"
+            class="pause-action-btn"
+            aria-pressed="false"
+            aria-label="暂停仿真动画（快捷键 P）"
+            data-i18n-aria="pauseSimAria"
+          >
+            <svg
+              id="icon-pause"
+              class="pause-icon"
+              aria-hidden="true"
+              viewBox="0 0 20 20"
+              width="16"
+              height="16"
+              fill="none"
+            >
+              <rect x="4.5" y="3.5" width="3.75" height="13" rx="1.2" fill="currentColor" />
+              <rect x="11.75" y="3.5" width="3.75" height="13" rx="1.2" fill="currentColor" />
+            </svg>
+            <svg
+              id="icon-play"
+              class="pause-icon"
+              aria-hidden="true"
+              viewBox="0 0 20 20"
+              width="16"
+              height="16"
+              fill="none"
+              hidden
+            >
+              <path d="M5.5 3.8L16 10L5.5 16.2V3.8Z" fill="currentColor" />
+            </svg>
+            <span id="pause-btn-label" class="pause-btn-label" data-i18n="pauseSim">暂停</span>
+            <kbd class="key-hint pause-key-hint" data-i18n="pauseShortcut">P</kbd>
+          </button>
+
           <fieldset class="lang-switch" aria-label="界面语言" data-i18n-aria="languageGroup">
             <label class="lang-option">
               <input type="radio" name="studio-lang" value="zh" checked />
@@ -71,6 +94,27 @@
           </button>
         </div>
       </header>
+
+      <canvas
+        id="studio-canvas"
+        class="studio-canvas"
+        tabindex="0"
+        role="application"
+        aria-label="NeDO 实时三维角色交互画布"
+        data-i18n-aria="canvasLabel"
+        aria-roledescription="三维交互舞台"
+        data-i18n-roledescription="canvasRoleDescription"
+        aria-describedby="canvas-keyboard-instructions"
+      ></canvas>
+      <p id="canvas-keyboard-instructions" class="sr-only" data-i18n="canvasKeyboardInstructions">
+        方向键环绕旋转视角，加号与减号缩放，方括号键 [ 和 ] 切换 9 个角色手柄，Shift 加方向键或 PageUp 与 PageDown 微调当前手柄，Escape 释放手柄，P 暂停或恢复仿真，I 或空格施加软体推力，R 复位姿态与视角。
+      </p>
+
+      <!-- Cursor hover / drag floating part pill -->
+      <div id="hover-pill" class="hover-pill" hidden aria-hidden="true">
+        <span id="hover-pill-title" class="hover-pill-title"></span>
+        <span id="hover-pill-sub" class="hover-pill-sub" hidden></span>
+      </div>
 
       <!-- Floating Obsidian Glass Studio Rail -->
       <aside
@@ -142,6 +186,151 @@
                 </svg>
                 <span data-i18n="resetPose">复位姿态与视角</span>
                 <kbd class="key-hint" data-i18n="resetShortcut">R</kbd>
+              </button>
+            </div>
+          </section>
+
+          <!-- Section 1.5: Stage Camera & Handle Controls (Single-Pointer & Keyboard Accessible) -->
+          <section class="rail-section stage-controls-section" aria-labelledby="stage-controls-heading">
+            <h2 id="stage-controls-heading" class="section-title" data-i18n="sectionStageControls">舞台与手柄控制</h2>
+
+            <div class="stage-subgroup" role="group" aria-label="相机视角控制" data-i18n-aria="stageCameraGroup">
+              <h3 class="stage-subhead" data-i18n="stageCameraGroup">相机视角控制</h3>
+              <div class="stage-btn-grid cols-3">
+                <button
+                  type="button"
+                  class="stage-action-btn"
+                  data-camera-action="orbit-left"
+                  aria-label="向左环绕视角"
+                  data-i18n-aria="camOrbitLeftAria"
+                >
+                  <span data-i18n="camOrbitLeft">左旋</span>
+                </button>
+                <button
+                  type="button"
+                  class="stage-action-btn"
+                  data-camera-action="orbit-up"
+                  aria-label="向上环绕视角"
+                  data-i18n-aria="camOrbitUpAria"
+                >
+                  <span data-i18n="camOrbitUp">上仰</span>
+                </button>
+                <button
+                  type="button"
+                  class="stage-action-btn"
+                  data-camera-action="orbit-right"
+                  aria-label="向右环绕视角"
+                  data-i18n-aria="camOrbitRightAria"
+                >
+                  <span data-i18n="camOrbitRight">右旋</span>
+                </button>
+                <button
+                  type="button"
+                  class="stage-action-btn"
+                  data-camera-action="zoom-in"
+                  aria-label="放大视角"
+                  data-i18n-aria="camZoomInAria"
+                >
+                  <span data-i18n="camZoomIn">放大</span>
+                </button>
+                <button
+                  type="button"
+                  class="stage-action-btn"
+                  data-camera-action="orbit-down"
+                  aria-label="向下环绕视角"
+                  data-i18n-aria="camOrbitDownAria"
+                >
+                  <span data-i18n="camOrbitDown">下俯</span>
+                </button>
+                <button
+                  type="button"
+                  class="stage-action-btn"
+                  data-camera-action="zoom-out"
+                  aria-label="缩小视角"
+                  data-i18n-aria="camZoomOutAria"
+                >
+                  <span data-i18n="camZoomOut">缩小</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="stage-subgroup" role="group" aria-label="选择角色手柄" data-i18n-aria="stageHandleGroup">
+              <h3 class="stage-subhead" data-i18n="stageHandleGroup">选择角色手柄</h3>
+              <div class="handle-selector-grid">
+                <button type="button" class="handle-select-btn" data-handle-id="hips" aria-pressed="false" data-i18n="handleHips">腰胯</button>
+                <button type="button" class="handle-select-btn" data-handle-id="chest" aria-pressed="false" data-i18n="handleChest">胸腔</button>
+                <button type="button" class="handle-select-btn" data-handle-id="head" aria-pressed="false" data-i18n="handleHead">头部</button>
+                <button type="button" class="handle-select-btn" data-handle-id="hand_l" aria-pressed="false" data-i18n="handleHandL">左手臂</button>
+                <button type="button" class="handle-select-btn" data-handle-id="hand_r" aria-pressed="false" data-i18n="handleHandR">右手臂</button>
+                <button type="button" class="handle-select-btn" data-handle-id="foot_l" aria-pressed="false" data-i18n="handleFootL">左脚踝</button>
+                <button type="button" class="handle-select-btn" data-handle-id="foot_r" aria-pressed="false" data-i18n="handleFootR">右脚踝</button>
+                <button type="button" class="handle-select-btn" data-handle-id="bust_l" aria-pressed="false" data-i18n="handleBustL">左侧软体</button>
+                <button type="button" class="handle-select-btn" data-handle-id="bust_r" aria-pressed="false" data-i18n="handleBustR">右侧软体</button>
+              </div>
+            </div>
+
+            <div class="stage-subgroup" role="group" aria-label="微调当前手柄" data-i18n-aria="stageNudgeGroup">
+              <h3 class="stage-subhead" data-i18n="stageNudgeGroup">微调当前手柄</h3>
+              <div class="stage-btn-grid cols-3">
+                <button
+                  type="button"
+                  class="stage-action-btn"
+                  data-nudge-axis="left"
+                  aria-label="向左微调当前手柄"
+                  data-i18n-aria="nudgeLeftAria"
+                >
+                  <span data-i18n="nudgeLeft">左移</span>
+                </button>
+                <button
+                  type="button"
+                  class="stage-action-btn"
+                  data-nudge-axis="up"
+                  aria-label="向上微调当前手柄"
+                  data-i18n-aria="nudgeUpAria"
+                >
+                  <span data-i18n="nudgeUp">上移</span>
+                </button>
+                <button
+                  type="button"
+                  class="stage-action-btn"
+                  data-nudge-axis="right"
+                  aria-label="向右微调当前手柄"
+                  data-i18n-aria="nudgeRightAria"
+                >
+                  <span data-i18n="nudgeRight">右移</span>
+                </button>
+                <button
+                  type="button"
+                  class="stage-action-btn"
+                  data-nudge-axis="forward"
+                  aria-label="向前微调当前手柄"
+                  data-i18n-aria="nudgeForwardAria"
+                >
+                  <span data-i18n="nudgeForward">前推</span>
+                </button>
+                <button
+                  type="button"
+                  class="stage-action-btn"
+                  data-nudge-axis="down"
+                  aria-label="向下微调当前手柄"
+                  data-i18n-aria="nudgeDownAria"
+                >
+                  <span data-i18n="nudgeDown">下移</span>
+                </button>
+                <button
+                  type="button"
+                  class="stage-action-btn"
+                  data-nudge-axis="back"
+                  aria-label="向后微调当前手柄"
+                  data-i18n-aria="nudgeBackAria"
+                >
+                  <span data-i18n="nudgeBack">后拉</span>
+                </button>
+              </div>
+
+              <button id="btn-release-handle" type="button" class="stage-release-btn">
+                <span data-i18n="releaseHandle">释放当前手柄</span>
+                <kbd class="key-hint" data-i18n="releaseShortcut">Esc</kbd>
               </button>
             </div>
           </section>
@@ -323,7 +512,7 @@
       <!-- Bottom-center Quick Hint Pill -->
       <div id="hint-pill" class="hint-pill">
         <p class="hint-text" data-i18n="hintText">
-          左键拖拽交互 · 空白处旋转视角 · 滚轮缩放 · Shift 调深度 · I / Space 软体推力 · R 复位
+          拖拽或方向键环绕 · +/- 缩放 · [ / ] 切手柄 · Shift+方向键 / PgUp / PgDn 微调 · P 暂停 · I / Space 推力 · R 复位
         </p>
         <button
           id="btn-dismiss-hint"
