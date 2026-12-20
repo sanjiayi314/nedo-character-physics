@@ -88,7 +88,7 @@
     color: inherit;
   }
 
-  :where(h1, h2, p, div, aside, header, main, section, label, button, span) {
+  :where(h1, h2, p, div, aside, header, main, section, label, button, span, dialog) {
     box-sizing: border-box;
   }
 }
@@ -116,7 +116,7 @@
     text-wrap: pretty;
   }
 
-  :where(button, input):focus-visible {
+  :where(button, input, .overlay-panel):focus-visible {
     outline: 2px solid var(--accent-bright);
     outline-offset: 2px;
   }
@@ -324,12 +324,14 @@
     backdrop-filter: blur(14px) saturate(135%);
     box-shadow: var(--shadow-panel);
     container: rail / inline-size;
+    visibility: visible;
     transition: opacity 180ms var(--ease-out);
 
     @media (prefers-reduced-motion: no-preference) {
       transition:
         transform 220ms var(--ease-out),
-        opacity 180ms var(--ease-out);
+        opacity 180ms var(--ease-out),
+        visibility 0s linear 0s;
     }
   }
 
@@ -337,6 +339,14 @@
     transform: translateX(calc(100% + 1.5rem));
     opacity: 0;
     pointer-events: none;
+    visibility: hidden;
+
+    @media (prefers-reduced-motion: no-preference) {
+      transition:
+        transform 220ms var(--ease-out),
+        opacity 180ms var(--ease-out),
+        visibility 0s linear 220ms;
+    }
   }
 
   .rail-scroll {
@@ -1050,20 +1060,34 @@
     white-space: nowrap;
   }
 
-  /* Loading & error overlays */
+  /* Loading & error overlays (native top-layer modal <dialog>) */
   .studio-overlay {
     position: fixed;
     inset: 0;
-    z-index: 40;
-    display: grid;
-    place-items: center;
+    inline-size: 100%;
+    block-size: 100%;
+    max-inline-size: none;
+    max-block-size: none;
+    margin: 0;
     padding: 1.5rem;
-    background-color: rgba(8, 10, 15, 0.84);
-    backdrop-filter: blur(12px);
+    border: 0;
+    background: transparent;
+    color: inherit;
+    overflow: auto;
   }
 
-  .studio-overlay[hidden] {
+  .studio-overlay[open] {
+    display: grid;
+    place-items: center;
+  }
+
+  .studio-overlay:not([open]) {
     display: none;
+  }
+
+  .studio-overlay::backdrop {
+    background-color: rgba(8, 10, 15, 0.84);
+    backdrop-filter: blur(12px);
   }
 
   .overlay-panel {
@@ -1236,5 +1260,16 @@
   .swatch,
   .disp-meter-fill {
     forced-color-adjust: none;
+  }
+
+  .studio-overlay {
+    background: transparent;
+    border: 0;
+  }
+
+  .studio-overlay::backdrop {
+    background-color: Canvas;
+    opacity: 0.85;
+    backdrop-filter: none;
   }
 }
