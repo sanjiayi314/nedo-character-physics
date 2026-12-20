@@ -117,10 +117,10 @@ class NativeDAT:
         self.choice=arena.reserve(tag+"initial_choice",12*n)
     def qi(self,v):return self.S(C.c_int32,int(v))
     def qf(self,v):return self.S(C.c_float,float(v))
-    def begin(self):
-        self.a.write(self.fault,bytes(4))
-        self.a.write(self.refresh,bytes(8))
-        if self.ground is not None:self.ground.begin()
+    def begin(self,*,clear_fault=True):
+        if clear_fault:
+            self.a.write(self.fault,bytes(4))
+            if self.ground is not None:self.ground.begin()
     def prepare_initial_target(self,target):
         g=self.ground
         return target if g is None else g.clip(target,g.initial_target)
@@ -158,6 +158,10 @@ class NativeDAT:
           after,self.qf(self.radius*(1.-1e-6)),self.qi(track),self.refresh,self.budget)
         if g is not None:g.inspect_accepted(after)
         return self.refresh
+    def check_status(self,fault_word,ground_fault_word=0):
+        if int(fault_word):raise FloatingPointError("Invalid resident DAT fraction/candidate")
+        if self.ground is not None:self.ground.check_status(ground_fault_word)
     def check(self):
-        if int.from_bytes(self.a.read(self.fault),"little"):raise FloatingPointError("Invalid resident DAT fraction/candidate")
+        fault_word=int.from_bytes(self.a.read(self.fault),"little")
+        if fault_word:raise FloatingPointError("Invalid resident DAT fraction/candidate")
         if self.ground is not None:self.ground.check()

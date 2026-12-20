@@ -357,7 +357,10 @@ class CpuReferenceSolver:
         x = _vectors(state.positions, n, "positions")
         v = _vectors(state.velocity, n, "velocity")
         history = state.history
-        if history is None or history.log_scale.shape != (1, len(self.domain_order), 3):
+        log_scale_shape = getattr(history, "_resident_log_scale_shape", None)
+        if log_scale_shape is None and history is not None:
+            log_scale_shape = tuple(history.log_scale.shape)
+        if history is None or log_scale_shape != (1, len(self.domain_order), 3):
             raise ValueError(f"Mismatched {self.normalization_mode} CPU history for {self.domain_order}")
         body = None
         if self.body_query is not None:

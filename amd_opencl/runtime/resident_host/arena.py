@@ -27,6 +27,29 @@ class Scalar:
     ctype: type
     value: int|float
 
+class PendingRead:
+    __slots__=("_arena","_buf","_stage","_gen")
+    def __init__(self,arena,buf,stage,gen):
+        self._arena=arena
+        self._buf=buf
+        self._stage=stage
+        self._gen=gen
+    def _ready(self):
+        a=self._arena
+        a._owner()
+        if self._buf.name in a._read_inflight:
+            raise RuntimeError(f"Async read for {self._buf.name} has not been synchronized")
+        if a._read_gen.get(self._buf.name)!=self._gen:
+            raise RuntimeError(f"Staging buffer for {self._buf.name} was overwritten by a later read")
+    def raw(self):
+        self._ready()
+        return self._stage.raw
+    def as_array(self,dtype,shape=None):
+        import numpy as np
+        self._ready()
+        arr=np.frombuffer(self._stage,dtype=dtype).copy()
+        return arr if shape is None else arr.reshape(shape)
+
 class Arena:
     TARGET={"board":"AMD Radeon RX 6650 XT","name":"gfx1032","vendor_id":"0x1002",
             "driver":"3652.0 (PAL,LC)"}
@@ -48,6 +71,11 @@ class Arena:
         self.kernels={}
         self.program_ids=[]
         self.resources=[]
+        self._write_stage={}
+        self._read_stage={}
+        self._write_inflight=set()
+        self._read_inflight=set()
+        self._read_gen={}
         self.inside=False
         self.closed=False
         self.total=Counter()
@@ -106,30 +134,72 @@ class Arena:
     def _owned_buffer(self,b):
         if not isinstance(b,Buffer) or self.buffers.get(b.name) is not b:
             raise ValueError("Unknown or cross-arena device buffer")
+    def _sync_inflight(self):
+        t=time.monotonic()
+        cl.ok(FINISH(self.queue),"finish")
+        self._write_inflight.clear()
+        self._read_inflight.clear()
+        self.total["wait"]+=1
+        self.total["blocking_sync"]+=1
+        self.wall["wait_s"]+=time.monotonic()-t
+    def _stage_write(self,b):
+        stage=self._write_stage.get(b.name)
+        if stage is None:
+            stage=C.create_string_buffer(b.size)
+            self._write_stage[b.name]=stage
+        return stage
+    def _stage_read(self,b):
+        stage=self._read_stage.get(b.name)
+        if stage is None:
+            stage=C.create_string_buffer(b.size)
+            self._read_stage[b.name]=stage
+        return stage
     def write(self,b,data):
         self._boundary("write")
         self._owned_buffer(b)
-        if len(data)!=b.size: raise ValueError((len(data),b.size))
-        payload=C.create_string_buffer(data)
+        view=memoryview(data).cast("B")
+        if len(view)!=b.size: raise ValueError((len(view),b.size))
+        if b.name in self._write_inflight:
+            self._sync_inflight()
+        stage=self._stage_write(b)
+        memoryview(stage).cast("B")[:]=view
         t=time.monotonic()
-        cl.ok(WRITE(self.queue,b.handle,1,0,b.size,payload,0,None,None),"write")
+        cl.ok(WRITE(self.queue,b.handle,0,0,b.size,stage,0,None,None),"write")
+        self._write_inflight.add(b.name)
         self.total["write"]+=1
-        self.wall["blocking_transfer_s"]+=time.monotonic()-t
+        self.wall["async_transfer_s"]+=time.monotonic()-t
+    def read_async(self,b):
+        self._boundary("read")
+        self._owned_buffer(b)
+        if b.name in self._read_inflight:
+            self._sync_inflight()
+        out=self._stage_read(b)
+        gen=self._read_gen.get(b.name,0)+1
+        self._read_gen[b.name]=gen
+        t=time.monotonic()
+        cl.ok(cl.read(self.queue,b.handle,0,0,b.size,out,0,None,None),"read_async")
+        self._read_inflight.add(b.name)
+        self.total["read_async"]+=1
+        self.wall["async_transfer_s"]+=time.monotonic()-t
+        return PendingRead(self,b,out,gen)
     def read(self,b):
         self._boundary("read")
         self._owned_buffer(b)
-        out=C.create_string_buffer(b.size)
+        if b.name in self._read_inflight:
+            raise RuntimeError(f"Async read already pending for {b.name}")
+        out=self._stage_read(b)
+        self._read_gen[b.name]=self._read_gen.get(b.name,0)+1
         t=time.monotonic()
         cl.ok(cl.read(self.queue,b.handle,1,0,b.size,out,0,None,None),"read")
+        self._write_inflight.clear()
+        self._read_inflight.clear()
         self.total["read"]+=1
+        self.total["blocking_sync"]+=1
         self.wall["blocking_transfer_s"]+=time.monotonic()-t
         return out.raw
     def wait(self):
         self._boundary("wait")
-        t=time.monotonic()
-        cl.ok(FINISH(self.queue),"finish")
-        self.total["wait"]+=1
-        self.wall["wait_s"]+=time.monotonic()-t
+        self._sync_inflight()
     def dispatch(self,name,count,*args):
         self._owner()
         if not self.inside: raise RuntimeError("Declare a resident span before enqueuing")
@@ -169,8 +239,14 @@ class Arena:
                 "recorded_command_buffers":False,"cpu_fallback":False}
     def close(self):
         self._boundary("close")
+        if (self._write_inflight or self._read_inflight) and hasattr(self,"queue"):
+            cl.ok(FINISH(self.queue),"finish")
+            self._write_inflight.clear()
+            self._read_inflight.clear()
         for label,ptr in reversed(self.resources):
             cl.ok(cl.releases[label](ptr),"release "+label)
+        self._write_stage.clear()
+        self._read_stage.clear()
         self.closed=True
     def __enter__(self): return self
     def __exit__(self,t,e,tb): self.close()

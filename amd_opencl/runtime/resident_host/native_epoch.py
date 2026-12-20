@@ -1,8 +1,10 @@
 """Private NativeOpenCL closed substep orchestration, one GPU queue, no fallback."""
 from dataclasses import dataclass
+import ctypes as C
 import hashlib
 import math
 from pathlib import Path
+import struct
 import sys
 import time
 import numpy as np
@@ -14,6 +16,46 @@ from native_dat import NativeDAT
 from native_force import ForceSpec,NativeForce,expected
 from native_ground import GroundSpec,GroundStage
 from native_optimizer import NativeOptimizer,OptSpec,F,checked
+
+STATUS_IO_CL=b"""
+// SPDX-License-Identifier: Apache-2.0
+#pragma OPENCL FP_CONTRACT OFF
+__kernel void clear_substep_faults(
+    __global uint* dat_fault,
+    __global uint* force_sticky,
+    __global uint* opt_err,
+    __global uint* ground_fault,
+    int has_ground) {
+    if (get_global_id(0) == 0) {
+        dat_fault[0] = 0u;
+        force_sticky[0] = 0u;
+        opt_err[0] = 0u;
+        if (has_ground) ground_fault[0] = 0u;
+    }
+}
+__kernel void pack_substep_status(
+    __global const uint* dat_fault,
+    __global const uint* force_sticky,
+    __global const int* broad_fault,
+    __global const uint* opt_err,
+    __global const int* broad_counts,
+    __global const uint* ground_fault,
+    int has_ground,
+    __global uint* out) {
+    if (get_global_id(0) == 0) {
+        out[0] = dat_fault[0];
+        out[1] = force_sticky[0];
+        out[2] = as_uint(broad_fault[0]);
+        out[3] = as_uint(broad_fault[1]);
+        out[4] = as_uint(broad_fault[2]);
+        out[5] = opt_err[0];
+        out[6] = as_uint(broad_counts[0]);
+        out[7] = as_uint(broad_counts[1]);
+        out[8] = has_ground ? ground_fault[0] : 0u;
+    }
+}
+"""
+_STATUS_FMT="<IIiiiIiiI"
 
 @dataclass(frozen=True)
 class EpochSpec:
@@ -51,9 +93,9 @@ class EpochSpec:
 @dataclass(frozen=True)
 class BoundaryResult:
     position: np.ndarray
-    last_gradient: np.ndarray
-    last_update: np.ndarray
-    log_scale: np.ndarray
+    last_gradient: np.ndarray|None
+    last_update: np.ndarray|None
+    log_scale: np.ndarray|None
     fraction: np.ndarray
     reference: np.ndarray|None
     counts: tuple
@@ -80,6 +122,15 @@ class Epoch:
             self.opt=NativeOptimizer(a,s.optimizer,tables=s.lut,sqrt_bytes=s.sqrt,tag=tag+"opt/")
             self.x,self.inertia,self.target,self.ps0,self.ps1=[a.reserve(tag+k,12*n) for k in
                     ("initial_state","inertia","target","ping","pong")]
+            self._packed_io=(hasattr(a,"read_async") and hasattr(self.force,"sticky")
+                             and hasattr(self.force,"begin_inputs") and hasattr(self.opt,"err")
+                             and hasattr(self.opt,"finish_status")
+                             and hasattr(self.broad,"check_boundary_status")
+                             and getattr(self.broad.fault,"size",None)==12)
+            self._status_pack=None
+            if self._packed_io:
+                a.compile(STATUS_IO_CL,("clear_substep_faults","pack_substep_status"))
+                self._status_pack=a.reserve(tag+"status_pack",struct.calcsize(_STATUS_FMT))
             self.clean=True
             self.receipts=[]
         except BaseException:
@@ -89,8 +140,12 @@ class Epoch:
         cat=self.broad
         self.dat.step(current,proposed,after,cat.reference,self.force.faces,self.force.edges,
                        cat.counts,cat.vt_pairs,cat.ee_pairs,cat.fault,track=-1,initial=initial)
+    def read_history(self):
+        if not self.clean:raise RuntimeError("Discard poisoned epoch before continuing")
+        return self.opt.read_history()
     def substep(self,x,inertia,target,hgrad,hupdate,hscale,planes,*,dm=None,body_stiffness=None,
-                cloth_stiffness=None,want_reference=False,iterations=None,pin_boundary=None,attachment_targets=None):
+                cloth_stiffness=None,want_reference=False,iterations=None,pin_boundary=None,
+                attachment_targets=None,read_history=True):
         if not self.clean:raise RuntimeError("Discard poisoned epoch before continuing")
         self.clean=False
         s=self.s;a=self.a;n=s.force.n
@@ -106,9 +161,14 @@ class Epoch:
         amendments={}
         if pin_boundary is not None:amendments["pin_boundary"]=pin_boundary
         if attachment_targets is not None:amendments["attachment_targets"]=attachment_targets
-        self.force.begin(planes,changed_metric=dm,**amendments)
-        self.dat.begin()
-        self.opt.begin(hgrad,hupdate,hscale)
+        if self._packed_io:
+            self.force.begin_inputs(planes,changed_metric=dm,**amendments)
+            self.dat.begin(clear_fault=False)
+            self.opt.begin(hgrad,hupdate,hscale,clear_err=False)
+        else:
+            self.force.begin(planes,changed_metric=dm,**amendments)
+            self.dat.begin()
+            self.opt.begin(hgrad,hupdate,hscale)
         limit=8 if s.force.gravity and s.initial_strategy!="inertial" else 1
         pose=float(np.abs(x).max())+float(np.abs(target).max())+1.0
         delta=target.astype("f8")-x.astype("f8")
@@ -124,6 +184,10 @@ class Epoch:
         if float(dist)+1e-5*pose < s.dat_radius*.5:limit=1
         cur,after=self.x,self.ps0
         with a.resident():
+            if self._packed_io:
+                g_fault=g.fault if g is not None else self.dat.fault
+                has_g=Scalar(C.c_int32,int(g is not None))
+                a.dispatch("clear_substep_faults",1,self.dat.fault,self.force.sticky,self.opt.err,g_fault,has_g)
             if self.receipts:
                 self.broad.reseed(cur)
             else:
@@ -142,18 +206,49 @@ class Epoch:
                 self.opt.accept(after,cur)
                 self.broad.enqueue(after,self.dat.refresh)
                 cur,after=after,cur
-        self.dat.check();self.force.check()
-        self.broad.check_boundary()
-        last_g,last_u,scale=self.opt.finish()
-        out=np.frombuffer(a.read(cur),dtype="<f4").copy().reshape(n,3)
-        if not np.isfinite(out).all():raise FloatingPointError("Finite positions required")
-        fraction=np.frombuffer(a.read(self.dat.fraction),dtype="<f4").copy()
-        if not (np.isfinite(fraction).all() and np.all((0<=fraction)&(fraction<=1))):
-            raise FloatingPointError("Unsupported truncation state")
-        counts=tuple(int(k) for k in np.frombuffer(a.read(self.broad.counts),dtype="<i4"))
-        reference=None
-        if want_reference:
-            reference=np.frombuffer(a.read(self.broad.reference),dtype="<f4").copy().reshape(n,3)
+            if self._packed_io:
+                a.dispatch("pack_substep_status",1,self.dat.fault,self.force.sticky,self.broad.fault,
+                           self.opt.err,self.broad.counts,g_fault,has_g,self._status_pack)
+        if self._packed_io:
+            out_req=a.read_async(cur)
+            frac_req=a.read_async(self.dat.fraction)
+            ref_req=a.read_async(self.broad.reference) if want_reference else None
+            hist_reqs=(a.read_async(self.opt.hgrad),a.read_async(self.opt.hupdate),
+                       a.read_async(self.opt.hscale)) if read_history else None
+            dat_f,force_f,bf_flags,bf_vt,bf_ee,opt_err,count_vt,count_ee,ground_f=struct.unpack(
+                _STATUS_FMT,a.read(self._status_pack))
+            self.dat.check_status(dat_f,ground_f)
+            self.force.check_status(force_f)
+            self.broad.check_boundary_status(bf_flags,bf_vt,bf_ee)
+            self.opt.finish_status(opt_err,read_history=False)
+            if hist_reqs is not None:
+                last_g=hist_reqs[0].as_array(F,(n,3))
+                last_u=hist_reqs[1].as_array(F,(n,3))
+                scale=hist_reqs[2].as_array(F,(self.opt.d,3))
+                for arr in (last_g,last_u,scale):
+                    if not np.isfinite(arr).all():raise FloatingPointError("OpenCL history no longer finite")
+            else:
+                last_g=last_u=scale=None
+            out=out_req.as_array("<f4",(n,3))
+            if not np.isfinite(out).all():raise FloatingPointError("Finite positions required")
+            fraction=frac_req.as_array("<f4")
+            if not (np.isfinite(fraction).all() and np.all((0<=fraction)&(fraction<=1))):
+                raise FloatingPointError("Unsupported truncation state")
+            counts=(int(count_vt),int(count_ee))
+            reference=ref_req.as_array("<f4",(n,3)) if ref_req is not None else None
+        else:
+            self.dat.check();self.force.check()
+            self.broad.check_boundary()
+            last_g,last_u,scale=self.opt.finish() if read_history else self.opt.finish(read_history=False)
+            out=np.frombuffer(a.read(cur),dtype="<f4").copy().reshape(n,3)
+            if not np.isfinite(out).all():raise FloatingPointError("Finite positions required")
+            fraction=np.frombuffer(a.read(self.dat.fraction),dtype="<f4").copy()
+            if not (np.isfinite(fraction).all() and np.all((0<=fraction)&(fraction<=1))):
+                raise FloatingPointError("Unsupported truncation state")
+            counts=tuple(int(k) for k in np.frombuffer(a.read(self.broad.counts),dtype="<i4"))
+            reference=None
+            if want_reference:
+                reference=np.frombuffer(a.read(self.broad.reference),dtype="<f4").copy().reshape(n,3)
         self.receipts.append({"iterations":it,"initial_limit":limit,"counts":counts,
              "seconds":time.perf_counter()-tick})
         self.clean=True
