@@ -22,7 +22,7 @@ from typing import Any
 
 import numpy as np
 
-from .sanitizer import _query_closest_mesh_numpy, _solid_angle_winding
+from .sanitizer import _get_ckdtree, _query_closest_mesh_numpy, _solid_angle_winding
 
 
 @dataclass
@@ -1454,65 +1454,188 @@ def compute_barycentric_skinning(
         raise ValueError("Tetrahedral mesh contains degenerate zero-volume tets")
     inv_dm = np.linalg.inv(dm)
 
-    # Precompute boundary faces and owning tet index for near-boundary tolerance snap.
-    all_faces = tet_i[:, [[0, 2, 1], [0, 3, 2], [0, 1, 3], [1, 2, 3]]].reshape(-1, 3)
-    sorted_faces = np.sort(all_faces, axis=1)
-    _, inverse, counts = np.unique(
-        sorted_faces, axis=0, return_inverse=True, return_counts=True
-    )
-    boundary_mask = counts[inverse] == 1
-    boundary_faces = all_faces[boundary_mask]
-    boundary_tet_ids = np.repeat(np.arange(len(tet_i), dtype=np.int64), 4)[boundary_mask]
-
     skin_tets = np.empty((n_skin, 4), dtype=np.int64)
     skin_weights = np.empty((n_skin, 4), dtype=np.float32)
     outside_records: list[tuple[int, float]] = []
 
     bary_eps = 1e-7
-    for idx in range(n_skin):
-        p = pts[idx]
-        # Candidate tets whose AABB contains p (with tiny numerical pad).
-        in_box = np.all((p >= tet_min - 1e-9) & (p <= tet_max + 1e-9), axis=1)
-        cand = np.flatnonzero(in_box)
+    aabb_pad = 1e-9
 
-        best_tet = -1
-        best_w: np.ndarray | None = None
-        if len(cand) > 0:
-            rhs = p[None, :] - v0[cand]
-            w123 = np.einsum("tij,tj->ti", inv_dm[cand], rhs)
-            w0 = 1.0 - w123.sum(axis=1, keepdims=True)
-            w_all = np.concatenate((w0, w123), axis=1)
-            min_w = w_all.min(axis=1)
-            best_local = int(np.argmax(min_w))
-            if min_w[best_local] >= -bary_eps:
-                best_tet = int(cand[best_local])
-                w_clamped = np.maximum(w_all[best_local], 0.0)
-                best_w = w_clamped / w_clamped.sum()
+    ckdtree_cls = _get_ckdtree()
+    if ckdtree_cls is not None:
+        best_tet_arr = np.full(n_skin, -1, dtype=np.int64)
+        best_min_w = np.full(n_skin, -np.inf, dtype=np.float64)
+        best_w_arr = np.empty((n_skin, 4), dtype=np.float64)
 
-        if best_tet < 0:
-            # Check exact Euclidean distance to tet boundary surface.
-            q_pts, tri_ids, _, dists = _query_closest_mesh_numpy(
-                p[None, :], tet_v, boundary_faces
+        def _eval_and_reduce_pairs(
+            pi: np.ndarray, ti: np.ndarray, pair_chunk: int = 262_144
+        ) -> None:
+            for c_start in range(0, len(pi), pair_chunk):
+                pc = pi[c_start : c_start + pair_chunk]
+                tc = ti[c_start : c_start + pair_chunk]
+                p_pair = pts[pc]
+                in_box = np.all(
+                    (p_pair >= tet_min[tc] - aabb_pad)
+                    & (p_pair <= tet_max[tc] + aabb_pad),
+                    axis=1,
+                )
+                if not np.any(in_box):
+                    continue
+                pc = pc[in_box]
+                tc = tc[in_box]
+
+                rhs = pts[pc] - v0[tc]
+                w123 = np.einsum("tij,tj->ti", inv_dm[tc], rhs)
+                w0 = 1.0 - w123.sum(axis=1, keepdims=True)
+                w_all = np.concatenate((w0, w123), axis=1)
+                min_w = w_all.min(axis=1)
+                valid = min_w >= -bary_eps
+                if not np.any(valid):
+                    continue
+
+                pc = pc[valid]
+                tc = tc[valid]
+                min_w = min_w[valid]
+                w_all = w_all[valid]
+
+                # Deterministic tie-break: highest min_w, then lowest tet index.
+                order = np.lexsort((tc, -min_w, pc))
+                pc_s = pc[order]
+                _, first_idx = np.unique(pc_s, return_index=True)
+                sel = order[first_idx]
+                g = pc[sel]
+                cand_min_w = min_w[sel]
+                cand_tet = tc[sel]
+                better = (cand_min_w > best_min_w[g]) | (
+                    (cand_min_w == best_min_w[g])
+                    & ((best_tet_arr[g] < 0) | (cand_tet < best_tet_arr[g]))
+                )
+                if np.any(better):
+                    gb = g[better]
+                    sel_b = sel[better]
+                    best_min_w[gb] = cand_min_w[better]
+                    best_tet_arr[gb] = cand_tet[better]
+                    best_w_arr[gb] = w_all[sel_b]
+
+        tet_center = 0.5 * (tet_min + tet_max)
+        tet_max_half = 0.5 * (tet_max - tet_min).max(axis=1)
+        h_cut = max(4.0 * float(np.median(tet_max_half)), 1e-12)
+        small_tets = np.flatnonzero(tet_max_half <= h_cut)
+        large_tets = np.flatnonzero(tet_max_half > h_cut)
+        small_max_half = (
+            float(tet_max_half[small_tets].max()) if len(small_tets) > 0 else 0.0
+        )
+        tet_tree = (
+            ckdtree_cls(tet_center[small_tets]) if len(small_tets) > 0 else None
+        )
+        search_r = small_max_half + aabb_pad + 1e-12 * max(1.0, small_max_half)
+        q_block = max(1, min(1024, 2_000_000 // max(len(small_tets), 1)))
+
+        if tet_tree is not None:
+            for start in range(0, n_skin, q_block):
+                stop = min(n_skin, start + q_block)
+                lists = tet_tree.query_ball_point(
+                    pts[start:stop], r=search_r, p=np.inf
+                )
+                lens = np.fromiter(
+                    (len(x) for x in lists), dtype=np.int64, count=len(lists)
+                )
+                total = int(lens.sum())
+                if total == 0:
+                    continue
+                flat = np.fromiter(
+                    (item for x in lists for item in x), dtype=np.int64, count=total
+                )
+                pi = np.repeat(np.arange(start, stop, dtype=np.int64), lens)
+                ti = small_tets[flat]
+                _eval_and_reduce_pairs(pi, ti)
+
+        if len(large_tets) > 0:
+            step = max(1, min(n_skin, 262_144 // len(large_tets)))
+            for start in range(0, n_skin, step):
+                stop = min(n_skin, start + step)
+                idx_chunk = np.arange(start, stop, dtype=np.int64)
+                pi = np.repeat(idx_chunk, len(large_tets))
+                ti = np.tile(large_tets, len(idx_chunk))
+                _eval_and_reduce_pairs(pi, ti)
+
+        matched = best_tet_arr >= 0
+        if np.any(matched):
+            w_clamped = np.maximum(best_w_arr[matched], 0.0)
+            w_clamped /= w_clamped.sum(axis=1, keepdims=True)
+            skin_tets[matched] = tet_i[best_tet_arr[matched]]
+            skin_weights[matched] = w_clamped.astype(np.float32)
+
+        unmatched_arr = np.flatnonzero(~matched)
+    else:
+        unmatched_indices: list[int] = []
+        for idx in range(n_skin):
+            p = pts[idx]
+            # Candidate tets whose AABB contains p (with tiny numerical pad).
+            in_box = np.all(
+                (p >= tet_min - aabb_pad) & (p <= tet_max + aabb_pad), axis=1
             )
-            dist = float(dists[0])
+            cand = np.flatnonzero(in_box)
+            best_tet = -1
+            best_w: np.ndarray | None = None
+            if len(cand) > 0:
+                rhs = p[None, :] - v0[cand]
+                w123 = np.einsum("tij,tj->ti", inv_dm[cand], rhs)
+                w0 = 1.0 - w123.sum(axis=1, keepdims=True)
+                w_all = np.concatenate((w0, w123), axis=1)
+                min_w = w_all.min(axis=1)
+                best_local = int(np.argmax(min_w))
+                if min_w[best_local] >= -bary_eps:
+                    best_tet = int(cand[best_local])
+                    w_clamped = np.maximum(w_all[best_local], 0.0)
+                    best_w = w_clamped / w_clamped.sum()
+
+            if best_tet >= 0 and best_w is not None:
+                skin_tets[idx] = tet_i[best_tet]
+                skin_weights[idx] = best_w.astype(np.float32)
+            else:
+                unmatched_indices.append(idx)
+        unmatched_arr = np.asarray(unmatched_indices, dtype=np.int64)
+
+    if len(unmatched_arr) > 0:
+        # Extract boundary faces and owning tet index only when near-boundary snap is needed.
+        all_faces = tet_i[:, [[0, 2, 1], [0, 3, 2], [0, 1, 3], [1, 2, 3]]].reshape(-1, 3)
+        sorted_faces = np.sort(all_faces, axis=1)
+        _, inverse, counts = np.unique(
+            sorted_faces, axis=0, return_inverse=True, return_counts=True
+        )
+        boundary_mask = counts[inverse] == 1
+        boundary_faces = all_faces[boundary_mask]
+        boundary_tet_ids = np.repeat(np.arange(len(tet_i), dtype=np.int64), 4)[
+            boundary_mask
+        ]
+
+        q_pts, tri_ids, _, dists = _query_closest_mesh_numpy(
+            pts[unmatched_arr], tet_v, boundary_faces
+        )
+        for local_i, idx in enumerate(unmatched_arr.tolist()):
+            dist = float(dists[local_i])
             if dist > float(tol):
                 outside_records.append((int(masked_indices[idx]), dist))
                 continue
 
             # Point is within tolerance of boundary: bind using closest boundary point q
             # so barycentric weights stay strictly in [0, 1] with zero extrapolation!
-            q = q_pts[0]
-            owner_tet = int(boundary_tet_ids[int(tri_ids[0])])
+            q = q_pts[local_i]
+            owner_tet = int(boundary_tet_ids[int(tri_ids[local_i])])
             w123 = inv_dm[owner_tet] @ (q - v0[owner_tet])
-            w_raw = np.array([1.0 - w123.sum(), w123[0], w123[1], w123[2]], dtype=np.float64)
+            w_raw = np.array(
+                [1.0 - w123.sum(), w123[0], w123[1], w123[2]], dtype=np.float64
+            )
             w_clamped = np.maximum(w_raw, 0.0)
             w_sum = float(w_clamped.sum())
-            best_tet = owner_tet
-            best_w = w_clamped / w_sum if w_sum > 0.0 else np.array([0.25, 0.25, 0.25, 0.25])
-
-        assert best_w is not None
-        skin_tets[idx] = tet_i[best_tet]
-        skin_weights[idx] = best_w.astype(np.float32)
+            best_w = (
+                w_clamped / w_sum
+                if w_sum > 0.0
+                else np.array([0.25, 0.25, 0.25, 0.25])
+            )
+            skin_tets[idx] = tet_i[owner_tet]
+            skin_weights[idx] = best_w.astype(np.float32)
 
     if outside_records:
         max_vidx, max_dist = max(outside_records, key=lambda item: item[1])

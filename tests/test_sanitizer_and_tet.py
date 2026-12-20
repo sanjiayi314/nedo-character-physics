@@ -9,6 +9,10 @@ import numpy as np
 import pytest
 
 from nedo_hybrid.sanitizer import (
+    _get_ckdtree,
+    _query_closest_mesh_numpy,
+    _query_closest_mesh_numpy_bruteforce,
+    _TriangleSpatialIndex,
     check_character_height,
     check_cloth_body_clearance,
     restore_orig_cloth_frames,
@@ -955,3 +959,247 @@ def test_build_soft_body_tets_recovers_from_wildmeshing_sliver_flake(
     assert res.quality_stats["passed"] is True
     assert res.quality_stats["sliver_count"] == 0
     assert res.quality_stats["backend"] in {"scipy", "numpy"}
+
+
+def test_query_closest_mesh_indexed_matches_bruteforce_mixed_scales_and_edge_cases():
+    """Indexed _query_closest_mesh_numpy matches brute-force within 1e-12 on mixed-scale meshes and edge cases."""
+    # Build a mesh with many small triangles (sphere) plus two oversized floor triangles (>> 4x median radius).
+    s_verts, s_faces = _make_uv_sphere(radius=0.12, center=(0.0, 0.0, 0.25), n_lat=8, n_lon=12)
+    big_verts = np.array(
+        [
+            [-3.0, -3.0, 0.0],
+            [3.0, -3.0, 0.0],
+            [3.0, 3.0, 0.0],
+            [-3.0, 3.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    offset = len(s_verts)
+    big_faces = np.array(
+        [[offset + 0, offset + 1, offset + 2], [offset + 0, offset + 2, offset + 3]],
+        dtype=np.int64,
+    )
+    verts = np.vstack((s_verts, big_verts))
+    faces = np.vstack((s_faces, big_faces))
+
+    # Confirm both small and large buckets are populated when SciPy is present.
+    index = _TriangleSpatialIndex(verts, faces)
+    if _get_ckdtree() is not None:
+        assert len(index.small_idx) > 0
+        assert len(index.large_idx) == 2
+
+    rng = np.random.default_rng(123)
+    # Mix of points near small sphere, right above oversized floor, and far away.
+    q_pts = np.vstack(
+        (
+            rng.uniform([-0.2, -0.2, 0.1], [0.2, 0.2, 0.4], size=(80, 3)),
+            rng.uniform([-2.5, -2.5, -0.05], [2.5, 2.5, 0.05], size=(80, 3)),
+            np.array([[10.0, -8.0, 5.0], [0.0, 0.0, 0.0], [1.5, 1.5, 0.01]], dtype=np.float64),
+        )
+    )
+
+    c_pts, tri_ids, bary, dists = _query_closest_mesh_numpy(q_pts, verts, faces)
+    ref_pts, _ref_ids, _ref_bary, ref_dists = _query_closest_mesh_numpy_bruteforce(
+        q_pts, verts, faces
+    )
+
+    np.testing.assert_allclose(dists, ref_dists, atol=1e-12, rtol=0.0)
+    np.testing.assert_allclose(c_pts, ref_pts, atol=1e-12, rtol=0.0)
+    assert np.all(bary >= -1e-12)
+    np.testing.assert_allclose(bary.sum(axis=1), 1.0, atol=1e-12)
+    reconstructed = (
+        bary[:, 0:1] * verts[faces[tri_ids, 0]]
+        + bary[:, 1:2] * verts[faces[tri_ids, 1]]
+        + bary[:, 2:3] * verts[faces[tri_ids, 2]]
+    )
+    np.testing.assert_allclose(reconstructed, c_pts, atol=1e-12)
+
+    # Edge case 1: empty query array.
+    empty_q = np.empty((0, 3), dtype=np.float64)
+    e_pts, e_ids, e_bary, e_dists = _query_closest_mesh_numpy(empty_q, verts, faces)
+    assert e_pts.shape == (0, 3) and e_pts.dtype == np.float64
+    assert e_ids.shape == (0,) and e_ids.dtype == np.int64
+    assert e_bary.shape == (0, 3) and e_bary.dtype == np.float64
+    assert e_dists.shape == (0,) and e_dists.dtype == np.float64
+
+    # Edge case 2: single-triangle mesh.
+    tri_v = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+    tri_f = np.array([[0, 1, 2]], dtype=np.int64)
+    single_q = np.array([[0.25, 0.25, 0.5], [-1.0, -1.0, 0.0]], dtype=np.float64)
+    s_pts, s_ids, s_bary, s_dists = _query_closest_mesh_numpy(single_q, tri_v, tri_f)
+    sr_pts, sr_ids, sr_bary, sr_dists = _query_closest_mesh_numpy_bruteforce(
+        single_q, tri_v, tri_f
+    )
+    np.testing.assert_allclose(s_dists, sr_dists, atol=1e-12)
+    np.testing.assert_allclose(s_pts, sr_pts, atol=1e-12)
+    np.testing.assert_array_equal(s_ids, sr_ids)
+    np.testing.assert_allclose(s_bary, sr_bary, atol=1e-12)
+
+    # Edge case 3: degenerate (collinear and zero-radius) triangles mixed with a valid triangle.
+    deg_v = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],  # collinear with 0, 1
+            [0.5, 0.5, 0.0],
+            [5.0, 5.0, 5.0],  # collapsed single-point triangle
+        ],
+        dtype=np.float64,
+    )
+    deg_f = np.array([[0, 1, 2], [4, 4, 4], [0, 1, 3]], dtype=np.int64)
+    deg_q = np.array([[0.5, 0.2, 0.3], [5.0, 5.0, 5.2], [1.8, 0.0, 0.1]], dtype=np.float64)
+    d_pts, _d_ids, _d_bary, d_dists = _query_closest_mesh_numpy(deg_q, deg_v, deg_f)
+    dr_pts, _dr_ids, _dr_bary, dr_dists = _query_closest_mesh_numpy_bruteforce(
+        deg_q, deg_v, deg_f
+    )
+    np.testing.assert_allclose(d_dists, dr_dists, atol=1e-12)
+    np.testing.assert_allclose(d_pts, dr_pts, atol=1e-12)
+
+
+def test_compute_barycentric_skinning_indexed_matches_fallback_and_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Indexed skinning matches pure-NumPy fallback on interior, near-boundary, and outside vertices."""
+    cube_v, cube_f = _make_unit_cube_surface(origin=(0.0, 0.0, 0.0), size=0.2)
+    tet_v, tets = tetrahedralize_cage(cube_v, cube_f, edge_length_r=0.25)
+
+    # Append one oversized tet (radius >> 4x median) to exercise the large_tets bucket too.
+    big_v = np.array(
+        [
+            [2.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [2.0, 2.0, 0.0],
+            [2.0, 0.0, 2.0],
+        ],
+        dtype=np.float64,
+    )
+    off = len(tet_v)
+    tet_v_mix = np.vstack((tet_v.astype(np.float64), big_v))
+    tets_mix = np.vstack((tets, np.array([[off, off + 1, off + 2, off + 3]], dtype=np.int64)))
+
+    rng = np.random.default_rng(7)
+    interior_small = rng.uniform([0.01, 0.01, 0.01], [0.19, 0.19, 0.19], size=(20, 3))
+    interior_large = np.array([[2.2, 0.2, 0.2], [2.5, 0.3, 0.3]], dtype=np.float64)
+    near_boundary = np.array(
+        [
+            [0.20005, 0.10, 0.10],
+            [-0.00004, 0.05, 0.15],
+            [0.10, 0.20006, 0.10],
+        ],
+        dtype=np.float64,
+    )
+    targets = np.vstack((interior_small, interior_large, near_boundary))
+    mask = np.ones(len(targets), dtype=bool)
+
+    st_idx, sw_idx = compute_barycentric_skinning(targets, tet_v_mix, tets_mix, mask, tol=1e-4)
+
+    # Run with SciPy masked to force the pure-NumPy fallback path.
+    monkeypatch.setitem(sys.modules, "scipy", None)
+    monkeypatch.setitem(sys.modules, "scipy.spatial", None)
+    st_np, sw_np = compute_barycentric_skinning(targets, tet_v_mix, tets_mix, mask, tol=1e-4)
+
+    np.testing.assert_array_equal(st_idx, st_np)
+    np.testing.assert_allclose(sw_idx, sw_np, atol=1e-6)
+
+    # Verify identical ValueError diagnostic for outside vertices beyond tolerance.
+    outside_targets = np.vstack((targets, np.array([[0.25, 0.10, 0.10], [-0.02, 0.10, 0.10]])))
+    outside_mask = np.ones(len(outside_targets), dtype=bool)
+    with pytest.raises(ValueError) as exc_np:
+        compute_barycentric_skinning(outside_targets, tet_v_mix, tets_mix, outside_mask, tol=1e-4)
+
+    monkeypatch.undo()
+    with pytest.raises(ValueError) as exc_idx:
+        compute_barycentric_skinning(outside_targets, tet_v_mix, tets_mix, outside_mask, tol=1e-4)
+
+    assert str(exc_idx.value) == str(exc_np.value)
+    assert "outside the tetrahedral cage" in str(exc_idx.value)
+
+
+def test_compute_barycentric_skinning_batches_boundary_queries(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """compute_barycentric_skinning calls _query_closest_mesh_numpy at most once per call."""
+    import nedo_hybrid.tet_builder as tb
+
+    cube_v, cube_f = _make_unit_cube_surface(origin=(0.0, 0.0, 0.0), size=0.2)
+    tet_v, tets = tetrahedralize_cage(cube_v, cube_f, edge_length_r=0.35)
+
+    calls: list[int] = []
+    orig_query = tb._query_closest_mesh_numpy
+
+    def _counting_query(q_pts, mv, mf):
+        calls.append(len(q_pts))
+        return orig_query(q_pts, mv, mf)
+
+    monkeypatch.setattr(tb, "_query_closest_mesh_numpy", _counting_query)
+
+    # 1. All interior vertices -> 0 boundary queries.
+    interior = np.array([[0.05, 0.05, 0.05], [0.10, 0.10, 0.10], [0.15, 0.15, 0.15]])
+    compute_barycentric_skinning(interior, tet_v, tets, np.ones(len(interior), dtype=bool))
+    assert calls == []
+
+    # 2. Many near-boundary vertices -> exactly 1 batched boundary query.
+    n_near = 25
+    near = np.column_stack(
+        [
+            np.full(n_near, 0.20005),
+            np.linspace(0.02, 0.18, n_near),
+            np.linspace(0.02, 0.18, n_near),
+        ]
+    )
+    mixed = np.vstack((interior, near))
+    st, sw = compute_barycentric_skinning(
+        mixed, tet_v, tets, np.ones(len(mixed), dtype=bool), tol=1e-4
+    )
+    assert calls == [n_near]
+    assert st.shape == (len(mixed), 4)
+    assert np.all(sw >= 0.0)
+
+    # 3. Many far-outside vertices -> still exactly 1 batched boundary query before ValueError.
+    calls.clear()
+    n_out = 15
+    far = np.column_stack(
+        [
+            np.full(n_out, 0.30),
+            np.linspace(0.02, 0.18, n_out),
+            np.linspace(0.02, 0.18, n_out),
+        ]
+    )
+    with pytest.raises(ValueError, match="outside the tetrahedral cage"):
+        compute_barycentric_skinning(
+            far, tet_v, tets, np.ones(len(far), dtype=bool), tol=1e-4
+        )
+    assert calls == [n_out]
+
+
+def test_spatial_index_and_skinning_fallback_without_scipy(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Masking scipy cleanly falls back to pure NumPy without ImportError."""
+    cube_v, cube_f = _make_unit_cube_surface(origin=(0.0, 0.0, 0.0), size=0.2)
+    tet_v, tets = tetrahedralize_cage(cube_v, cube_f, edge_length_r=0.35)
+    q_pts = np.array(
+        [[0.13, 0.08, 0.04], [0.20005, 0.10, 0.10], [0.50, 0.50, 0.50]],
+        dtype=np.float64,
+    )
+    skin_pts = np.array([[0.10, 0.10, 0.10], [0.20005, 0.10, 0.10]], dtype=np.float64)
+    skin_mask = np.array([True, True], dtype=bool)
+
+    ref_c, _ref_t, _ref_b, ref_d = _query_closest_mesh_numpy(q_pts, cube_v, cube_f)
+    ref_st, ref_sw = compute_barycentric_skinning(
+        skin_pts, tet_v, tets, skin_mask, tol=1e-4
+    )
+
+    monkeypatch.setitem(sys.modules, "scipy", None)
+    monkeypatch.setitem(sys.modules, "scipy.spatial", None)
+    assert _get_ckdtree() is None
+
+    fb_c, _fb_t, _fb_b, fb_d = _query_closest_mesh_numpy(q_pts, cube_v, cube_f)
+    fb_st, fb_sw = compute_barycentric_skinning(
+        skin_pts, tet_v, tets, skin_mask, tol=1e-4
+    )
+
+    np.testing.assert_allclose(fb_d, ref_d, atol=1e-12)
+    np.testing.assert_allclose(fb_c, ref_c, atol=1e-12)
+    np.testing.assert_array_equal(fb_st, ref_st)
+    np.testing.assert_allclose(fb_sw, ref_sw, atol=1e-6)
