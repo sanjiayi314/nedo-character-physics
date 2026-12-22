@@ -1,116 +1,118 @@
-# Beginner Guide: Your First Solve, Step by Step
+# Beginner Guide: Your First Solve, Step by Step (`v0.8.0`)
 
 **English** | [简体中文](GETTING_STARTED_CN.md)
 
-This guide takes you from installing the add-on to watching your character's body and clothes move in Blender. No coding and no strong GPU needed. It takes about 30 minutes, most of it waiting for Colab to set up the first time.
+This guide walks you from installing `blender_nedo-0.8.0.zip` to watching your character's soft tissue and clothes move naturally in Blender. It uses **Express Mode** and **Local GPU (`Local Solve`)** by default; **Google Colab / Cloud GPU** is included below as an optional route if your PC does not have a supported local NVIDIA GPU.
+
+---
 
 ## What You Need
 
 | Item | Notes |
 | --- | --- |
-| Blender 4.2 – 5.x | Download from [blender.org](https://www.blender.org/download/) |
-| The add-on zip | Download `blender_nedo-*.zip` from [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases) |
-| A Google account | For the free Google Colab GPU |
-| Google Drive for desktop | Keeps a folder on your PC in sync with Colab. [Download](https://www.google.com/drive/download/) |
-| A character | A rigged body mesh plus a separate garment mesh. No character? Step 2 makes a demo one |
+| **Blender 4.2 – 5.x** | Download from [blender.org](https://www.blender.org/download/) |
+| **Add-on `.zip`** | Download `blender_nedo-0.8.0.zip` from [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases) |
+| **Compute GPU (Default: Local NVIDIA CUDA)** | Local NVIDIA CUDA GPU with the local Python solver env (`pip install -e ".[solver,meshing]"` + upstream `nedo` & `.pt` weights). **No local NVIDIA GPU?** Use the optional **Google Colab** cloud GPU route in Step 5 |
+| **Live Preview GPU *(Optional, Recommended)*** | Works on **any modern GPU** (NVIDIA, AMD, Apple Silicon) via WebGPU: create a tiny venv and run `pip install wgpu numpy scipy` |
+| **A character** | A rigged body mesh (plus optional separate garment mesh). No character yet? Step 2 generates a built-in demo figure |
 
-> This guide uses the **Folder / Drive Sync** backend. It only needs a browser and Drive for desktop, so it is the easiest start. The other two backends (Colab Direct, Local GPU / CPU) need an extra Python setup; see the [README](../README.md#compute-backends-setup).
+> **Preferences tip**: All Python paths in Add-on Preferences default to blank. Only fill in the backend you actually use—**NVIDIA CUDA** users keep Compute Device on `Auto / CUDA` and leave AMD OpenCL unchecked and blank.
 
 ---
 
 ## Step 1: Install the Add-on
 
 1. Open Blender and go to **`Edit > Preferences > Get Extensions`**.
-2. Click the dropdown arrow at the top right and choose **`Install from Disk...`**.
-3. Pick the `blender_nedo-*.zip` you downloaded.
-4. Close Preferences and press **`N`** in the 3D Viewport to open the sidebar.
-5. If you see a **`NeDO Physics`** tab on the right, it worked.
-
-You can switch the panel between **English / 中文** at the top.
+2. Click the top-right dropdown menu and choose **`Install from Disk...`**.
+3. Select `blender_nedo-0.8.0.zip`.
+4. Close Preferences and press **`N`** in the 3D Viewport to open the right sidebar.
+5. Click the **`NeDO Physics`** tab. At the top you can switch **`[ Easy | Pro ]`** and **`[ English | 中文 ]`** any time.
 
 ---
 
 ## Step 2: Get a Character Ready
 
-**Using your own character**: open it in Blender. It should have:
+**Using your own character**: open your `.blend` in Blender. Make sure:
+- The character body is a mesh driven by an **Armature** (Rigify, UE, MMD, VRoid, Mixamo, KKBP, or FBX).
+- Any garment you want simulated is a **separate mesh object** worn over the body (or run Soft-Body Only without clothes).
+- The character is roughly real human height (~1.5–1.9 m; apply scale with `Ctrl + A` if needed).
 
-- A body mesh driven by an Armature.
-- Clothes as a separate mesh object, worn over the body.
-- Roughly real human size (the add-on warns you if the size looks wrong).
-
-**No character?** Make the built-in demo one. Run this from the downloaded source folder (replace `blender` with the full path to your `blender.exe`), then open the new `showcase_character.blend` in Blender:
+**No character yet?** Generate the zero-copyright built-in demo figure from the cloned repository (replace `blender` with your `blender.exe` path), then open `showcase_character.blend`:
 
 ```bash
 blender --background --factory-startup --python scripts/generate_demo_character.py -- --output ./showcase_character.blend --run-nedo-setup
 ```
 
-> The demo file already has Steps 3 and 4 done, so you can jump to Step 5.
+> The demo file already has soft cages and dress clearance prepared, so you can jump straight to Live Preview (Step 4) or Local Solve (Step 5).
 
 ---
 
-## Step 3: Build the Soft Cages (Panel Step 1)
+## Step 3: Auto-Detect Character & Optional Test Motion (Card 1)
 
-![Panel step 1](images/guide_step1_en.png)
+![Express Card 1 — Character & Motion](images/guide_step1_en.png)
 
-1. **Body Mesh**: use the eyedropper to pick the character's body.
-2. **Collider Scope**: keep **Full Body (Default)**.
-3. **Soft Region**: choose **Bust**, **Glutes**, or both.
-4. **Softness**: start with the default **Realistic (13.5 kPa)**. Lower numbers are softer.
-5. Click **`Auto-Build Soft Cages & Proxy`** and wait a few seconds.
-6. When a left and a right entry show up under **Active Soft Regions**, it worked.
-
-Click **`Show/Hide Cages & Proxy`** to clean up the viewport.
+1. Click **`Auto-Detect Character & Clothes`**. The add-on picks your body mesh and grades candidate garments (`Recommended` / `Caution` / `Unsuitable`).
+2. Need quick motion to test jiggle? Pick **`Gentle Hop`**, **`Twist`**, or **`Jog`** and click **`Add Test Motion`** (your existing Actions are backed up and restored when you click `×`).
 
 ---
 
-## Step 4: Add the Clothes (Panel Step 2)
+## Step 4: Tune Softness, Prepare & Try Live Preview (Card 2)
 
-![Panel step 2](images/guide_step2_en.png)
+![Express Card 2 — Softness, Tissue, Prepare & Live Preview](images/guide_step2_en.png)
 
-1. Click **`+`** next to the list to add a garment.
-2. **Garment Mesh**: pick the clothing mesh.
-3. **Fabric Preset**: choose a fabric, such as **Silk (Light Flowing)**.
-4. **Pin Group (Opt.)**: put the parts that should stay attached (like straps) in a vertex group and pick it here. Leave it blank for cloth that falls freely.
-5. Click **`Clear Cloth Rest Penetration`** so the cloth starts with a small gap from the body.
-
-If the add-on reports non-manifold seams, click **`Repair Non-Manifold Seams`** first, then repeat step 5.
-
----
-
-## Step 5: Set Up the Colab Solve (Panel Step 3)
-
-![Panel step 3](images/guide_step3_en.png)
-
-**First, start the solver machine in Colab:**
-
-1. Open Google Drive for desktop and make sure your Drive shows up as a folder on your PC (for example `G:\My Drive`).
-2. Create a folder named exactly `nedo_sync` at the top level of your Drive.
-3. Open the notebook: [nedo_colab_worker.ipynb](https://colab.research.google.com/github/sanjiayi314/nedo-character-physics/blob/main/notebooks/nedo_colab_worker.ipynb).
-4. In Colab, choose **`Runtime > Change runtime type`** and pick a GPU (free accounts usually get **T4**).
-5. Run **Cell 1**, **Cell 2**, and **Cell 4** in order. Cell 3 is a self-check you can skip.
-6. Cell 1 asks for access to your Google Drive; allow it. The first run installs the environment and takes a few minutes. Later starts take about 20 seconds.
-7. Cell 4 keeps running and waits for jobs. **Leave this tab open.**
-
-**Then, back in Blender:**
-
-1. **Start / End**: set your animation range. Keep it short the first time, for example 1 to 60.
-2. **Mode**: choose **Sync Folder (Drive / Local)**.
-3. **Sync Folder**: pick the `nedo_sync` folder (for example `G:\My Drive\nedo_sync`).
+1. **Choose Soft Region & Softness**:
+   - Keep **Bust** (or switch to **Auto All: Bust + Glutes**).
+   - Pick a stiffness preset or drag **`Stiffness (kPa)`** (`2–4 kPa` very soft jiggle, `6–8 kPa` natural bounce, `13.5 kPa` firmer).
+   - Set **`Tissue Distribution`** to **`Anatomical Layered`** (or **`Natural Soft`**) for realistic surface-soft / core-firm tissue behavior instead of uniform jelly; expand **`Advanced Tissue`** if you want finer control.
+   - Keep **`Soft Damping`** near `6.0` for calm, jitter-free settling.
+2. **Garments (Optional)**:
+   - Select each garment in the list, pick its **Fabric** preset (e.g. `Silk`), and use **`Auto-Pin`** (`+More` / `-Less`) if straps or waistbands should stay attached to the body.
+   - If a complex outfit is flagged `Caution` or `Unsuitable`, click **`Split Cloth Parts`** to separate loose accessories, or click **`Soft-Body Only`** to simulate soft tissue cleanly without that garment.
+3. **Click `One-Click Prepare All`**:
+   - Automatically builds mirror-symmetric **Purple** zero-crease soft cages + a **Cyan** watertight proxy collider, clears rest cloth penetration, hides helpers cleanly (Eye icon), and runs deep Pre-Flight.
+   - Toggle **`Soft Cages (Purple)`** and **`Body Proxy (Cyan)`** independently any time.
+   - Want to expand or trim a soft area? Click **`Refine: Bust`** (or **`Refine: Glutes`**) to enter Edit Mode with the built-in **`Add Brush (+)` / `Eraser (-)` / `Mirror L/R`** toolbar, then click **`Apply & Update`**.
+4. **Click `▶ Live Preview` *(Optional, Recommended)***:
+   - Point **Preferences > Live Preview Python** once to a venv with `pip install wgpu numpy scipy`.
+   - Play your animation or pause and drag bones while tweaking **`Stiffness (kPa)`**, **`Soft Damping`**, and **`Tissue Distribution`** in real time before running a full offline bake. *(First-release Live Preview covers soft bodies + skeleton pins + body capsule colliders; full two-way cloth coupling runs in Step 5.)*
 
 ---
 
-## Step 6: Solve and Play Back (Panel Step 4)
+## Step 5: Check & Solve on Local GPU — or Optional Cloud GPU (Card 3)
 
-![Panel step 4](images/guide_step4_en.png)
+![Express Card 3 — Check & Solve (Local GPU Default)](images/guide_step3_en.png)
 
-1. Click **`Pre-Flight`**. When it says **OK**, go on. If it shows errors, fix them as it says.
-2. Click the **solve button**. The add-on drops the job into the sync folder and Colab picks it up.
-3. Wait. The status line shows progress. A short scene of a few dozen frames usually takes a few minutes.
-4. When it finishes, the add-on attaches the result to the body and clothes for you.
-5. Press **Space** to play. The clothes and soft body now move together.
-6. Too much or too little jiggle? Drag **`Soft-Body Amplitude`** (`0.0–1.0`). No re-solve needed.
+### Default Route: Local NVIDIA CUDA GPU (`Local Solve`)
 
-When you are done, go back to Colab and choose **`Runtime > Disconnect and delete runtime`** to free the GPU.
+1. Set **`Start`** and **`End`** frames (try a short range like `1–60` on your first run).
+2. Keep **`Mode`** on **`Local Solve`** (default).
+3. Click **`GPU Setup`** once if you haven't set your **Local Python** path yet (see [README · Compute Backends](../README.md#compute-backends--live-preview-setup)), then click **`Check Local Env`**.
+4. Click **`Pre-Flight`**. If any issue appears, click its 1-click fix button right beside the warning and re-check until it says **`All checks passed — ready to solve`**.
+5. *(Optional)* Tick **`Draft Preview (fast)`** for a quicker rough check before your final bake.
+6. Click **`Solve Locally (NVIDIA CUDA)`**. When finished, the add-on verifies and mounts the `.pc2` caches automatically.
+
+> **Experimental Windows AMD OpenCL (RX 6650 XT only)**: Off by default and separate from CUDA. Enable it in Add-on Preferences only if you match the exact Windows 10 x64 RX 6650 XT setup in [`docs/amd_opencl_setup.md`](amd_opencl_setup.md). On Blender 5.4 Alpha, switching Blender's viewport backend to OpenGL avoids Vulkan TDR driver resets during long heavy OpenCL bakes.
+
+### Optional Route: No Local NVIDIA GPU? Use Cloud GPU (Google Colab)
+
+If your PC does not have a dedicated NVIDIA CUDA GPU, switch **`Mode`** to a cloud backend instead:
+
+- **Option A · Colab Direct (`GPUDOCK_DIRECT`)**: Install and authenticate `gpudock-core` in a small local Python venv, click **`Check GPUDock`**, and click **`Solve on Colab`**. Blender queues a Colab GPU (`L4 / A100 / T4`), downloads results automatically, and releases the GPU on exit.
+- **Option B · Folder / Drive Sync (`FOLDER_SYNC`, browser-only Colab)**:
+  1. Install Google Drive for desktop and create a top-level `nedo_sync` folder (e.g. `G:\My Drive\nedo_sync`).
+  2. Open [`nedo_colab_worker.ipynb`](https://colab.research.google.com/github/sanjiayi314/nedo-character-physics/blob/main/notebooks/nedo_colab_worker.ipynb) in Google Colab, choose **`Runtime > Change runtime type > GPU`**, and run **Cell 1**, **Cell 2**, and **Cell 4** (keep the tab open).
+  3. In Blender Card 3, switch **`Mode`** to **`Folder / Drive Sync`**, pick your `nedo_sync` folder, run **`Pre-Flight`**, and click **`Solve`**.
+  4. When finished, disconnect the Colab runtime (**`Runtime > Disconnect and delete runtime`**) to stop using GPU quota.
+
+---
+
+## Step 6: Play Back, Tune Amplitude & Export (Card 4)
+
+![Express Card 4 — Preview & Export](images/guide_step4_en.png)
+
+1. Press **Space** to play back at 60 fps—your character's soft tissue and clothes now move together.
+2. Want slightly stronger or subtler jiggle without re-solving? Drag **`Soft-Body Amplitude`** (`0.0–1.0`) live.
+3. Click **`Full` / `Upper` / `Close-up`** to frame a studio preview camera, then click **`Export MP4`** for a fast Workbench H.264 video—or click **`Alembic`** / **`USD`** to send baked caches to Unreal Engine, Unity, Maya, or Houdini.
 
 ---
 
@@ -118,12 +120,12 @@ When you are done, go back to Colab and choose **`Runtime > Disconnect and delet
 
 | What you see | What to do |
 | --- | --- |
-| No `NeDO Physics` tab | Check the add-on is enabled in **Preferences > Get Extensions** |
-| Pre-Flight says the proxy collider is missing | Go back to Step 3 and click **`Auto-Build Soft Cages & Proxy`** again |
-| Pre-Flight says the character size is wrong | Apply scale with `Ctrl + A`, or scale the character to real human size |
-| Nothing happens after clicking solve | Check Colab's Cell 4 is still running and the sync folder is correct |
-| Cloth pokes into the body | Click **`Clear Cloth Rest Penetration`** before solving |
-| Motion is too strong | Raise **Elasticity** (firmer) or lower **Soft-Body Amplitude** |
-| Local solve shows `Preview/Mock Elastic Fallback` | Your PC lacks the full NeDO setup and weights, so it only previews. Use the Colab route in this guide |
+| No `NeDO Physics` tab | Enable the extension under **`Edit > Preferences > Get Extensions`** |
+| `Live Preview` says `No module named 'wgpu'` | Create a small external venv, run `pip install wgpu numpy scipy`, and set **Live Preview Python** in Add-on Preferences |
+| `Check Local Env` says CUDA or `.pt` weights are missing | Either install the local CUDA solver + upstream `nedo` weights, or switch **Mode** in Card 3 to **Colab Direct** / **Folder Sync** |
+| Pre-Flight reports scale, proxy, or cloth warnings | Click the **1-click fix button** next to the warning, or run `Ctrl + A > Apply Scale` on your character |
+| Garment marked `Caution` / `Unsuitable` | Click **`Split Cloth Parts`** to drop problematic accessories, or click **`Soft-Body Only`** to simulate soft tissue cleanly |
+| Soft area misses part of the bust or needs tweaking | Click **`Refine: Bust`** (or **`Refine: Glutes`**) and paint/erase with **`Add Brush (+)` / `Eraser (-)` / `Mirror L/R`** |
+| Motion is too strong or too subtle | Lower **`Stiffness (kPa)`** (`2–4 kPa`) for softer motion, raise it for firmer motion, or dial **`Soft-Body Amplitude`** in Card 4 |
 
-Still stuck? Ask in [Issues](https://github.com/sanjiayi314/nedo-character-physics/issues).
+Still stuck? Open a discussion or issue on [GitHub Issues](https://github.com/sanjiayi314/nedo-character-physics/issues).
