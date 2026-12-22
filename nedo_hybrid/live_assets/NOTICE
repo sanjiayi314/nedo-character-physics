@@ -1,0 +1,48 @@
+NeDO Character Physics — Vendored Live Preview Assets (Apache-2.0)
+==================================================================
+
+This directory contains minimal tetrahedral soft-body live-preview runtime
+assets (WGSL compute shaders and FP32 neural optimizer weights) licensed
+under the Apache License, Version 2.0.
+
+1. tinyNeDO (wrong-nebula/tinyNeDO)
+   Copyright 2026 wrong-nebula
+   License: Apache License, Version 2.0
+   Source: https://github.com/wrong-nebula/tinyNeDO
+   Pinned Commit: 4add69b0a58375a8cace0a77036ca5d99e071dfa
+
+   Vendored unmodified files:
+   - tiny_nedo_v2_w32.f32.bin (45,088 bytes)
+     SHA-256: 2553ca0e93ca0bd74ee08b7f1185424c581b4afd8fac3e0b070708eeccc993e0
+   - tiny_nedo_v2_w32.manifest.json (2,933 bytes)
+     SHA-256: 9e3f9ae04dbcb0fa20b0bb41791eb30e8b0934b7316159d5af4657b19e405065
+   - physics_grad.wgsl (44,000 bytes)
+     SHA-256: dcd87b24d8086b2e7d6a99f27cd5a215e40d3e405306580e6028e337c3468a2c
+   - planar_dat.wgsl (14,730 bytes)
+     SHA-256: 4c613e3bf5de710eb3bba45f02b7a86e5f847221c009d8975a2a2efc0dd948dc
+   - tiny_nedo_v2.wgsl (17,255 bytes)
+     SHA-256: 77754e7b3cf57f0640595fe7b5705cf4d3545cc290a73225d90e30f6e87db0a9
+
+   Vendored with minor local adaptation (Apache-2.0):
+   - tet_grad.wgsl (4,094 bytes; simplified `scale_j = lam * (J - 1.0) - mu`
+     to eliminate small-lambda `mu / max(lam, 1e-6)` division singularity)
+     SHA-256: ed51c74ff3839890da28e9a4d91a7e0191f4f2971d76594809c8c6a9c904cdf6
+
+2. Neural Deformable Optimizer (zhojyu/nedo)
+   Based on Neural Deformable Optimizer (NeDO) by Jingyu Zhou et al.
+   License: Apache License, Version 2.0
+   Source: https://github.com/zhojyu/nedo
+   Project: https://zhoujingyu.com/nedo/
+
+3. Newton (newton-physics/newton)
+   Copyright (c) 2025-2026 The Newton Developers
+   License: Apache License, Version 2.0
+   Source: https://github.com/newton-physics/newton
+   WebGPU collision handling in planar_dat.wgsl adapts NeDO's collision/dat.py
+   and collision/separators.py derived from Newton.
+
+4. NeDO Character Physics Extensions (Apache-2.0)
+   - volume_guard.wgsl: Per-tet unilateral volume projection for live preview.
+   - relative_damping.wgsl: Moving-frame initial guess, multi-cage relative damping and
+     per-cage gravity_scale compensation matching nedo_hybrid/relative_damping.py
+     and nedo_hybrid/soft_gravity.py.

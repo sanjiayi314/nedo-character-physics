@@ -171,6 +171,9 @@ def main() -> None:
     unnamed_proximal = _create_open_garment("Mesh_001", z_min=0.55, z_max=0.95, radius=0.205)
     far_laptop = _create_open_garment("My_Laptop_Prop", z_min=0.70, z_max=1.00, radius=0.15, offset_x=2.5)
     hair_obj = _create_open_garment("Character_Hair", z_min=1.40, z_max=1.72, radius=0.16)
+    tears_obj = _create_open_garment("Tears  xiaoyu", z_min=1.42, z_max=1.55, radius=0.17)
+    blush_obj = _create_open_garment("Face_Blush_FX", z_min=1.42, z_max=1.52, radius=0.17)
+    cjk_tears_obj = _create_open_garment("角色眼泪", z_min=1.42, z_max=1.55, radius=0.17)
 
     info = api.inspect_scene(ctx)
     body_names = [b["name"] for b in info["candidate_bodies"]]
@@ -180,6 +183,9 @@ def main() -> None:
     assert unnamed_proximal.name in cloth_names, f"BVH-proximal unnamed cloth missed: {cloth_names}"
     assert far_laptop.name not in cloth_names, f"Laptop false-positive as cloth: {cloth_names}"
     assert hair_obj.name not in cloth_names, f"Hair false-positive as cloth: {cloth_names}"
+    assert tears_obj.name not in cloth_names, f"Tears FX false-positive as cloth: {cloth_names}"
+    assert blush_obj.name not in cloth_names, f"Blush FX false-positive as cloth: {cloth_names}"
+    assert cjk_tears_obj.name not in cloth_names, f"CJK tears FX false-positive as cloth: {cloth_names}"
     print(f"[PASS] 2. inspect_scene classification: bodies={body_names}, clothes={cloth_names}")
 
     # 3. Verify deduplication in add_cloth & smart_detect_scene, plus setup_character atomicity
@@ -959,13 +965,17 @@ def main() -> None:
         # Case 5: AMD + 1 cage + DUAL_DOMAIN -> MUST NOT trigger
         amd_mod.selected_local_device = lambda _prefs: amd_mod.DEVICE
         saved_cage_1 = settings.soft_items[1].cage_obj
+        saved_body_1 = settings.soft_items[1].target_body_obj
         saved_vg_1 = settings.soft_items[1].target_vgroup
+        saved_pin_1 = settings.soft_items[1].pin_vgroup
         settings.soft_items.remove(1)
         iss_1cage = exporter.run_preflight_structured(ctx, settings, deep=False)
         assert not any(it.code == "AMD_REQUIRES_PER_CAGE" for it in iss_1cage)
         restored_s = settings.soft_items.add()
         restored_s.cage_obj = saved_cage_1
+        restored_s.target_body_obj = saved_body_1
         restored_s.target_vgroup = saved_vg_1
+        restored_s.pin_vgroup = saved_pin_1
     finally:
         amd_mod.selected_local_device = orig_sel_dev
         settings.execution_mode = "LOCAL_SOLVE"
@@ -1042,6 +1052,487 @@ def main() -> None:
         assert cam_marker.camera == other_cam_obj, "Timeline camera marker binding was not restored!"
         assert not any(ob.name.startswith("_NeDO_TempPreviewCam") for ob in bpy.data.objects), "Temp camera leaked!"
         print(f"[PASS] 8. Studio camera & Workbench MP4 export ({mp4_path.stat().st_size:,} bytes) + compositor/step/markers/cam restored")
+
+    # 9. v0.7.0 M1 Anatomical Tissue: defaults, L<->R mirror sync, auto_cage transfer, UI, export & E2E runner
+    from types import SimpleNamespace
+    from unittest import mock
+
+    i18n_mod = importlib.import_module("blender_nedo.i18n")
+    ui_mod = importlib.import_module("blender_nedo.ui")
+    runner_mod = importlib.import_module("nedo_hybrid.runner")
+
+    # 9a. Defaults & legacy enum order preservation
+    assert settings.auto_cage_tissue_preset == "UNIFORM"
+    assert settings.show_advanced_tissue is False
+    assert [it[0] for it in i18n_mod.get_enum_items("tissue_preset", ctx)] == [
+        "UNIFORM",
+        "NATURAL_SOFT",
+        "ANATOMICAL_LAYERED",
+        "ATHLETIC_FIRM",
+    ]
+    assert [it[0] for it in i18n_mod.get_enum_items("execution_mode", ctx)] == [
+        "GPUDOCK_DIRECT",
+        "FOLDER_SYNC",
+        "LOCAL_SOLVE",
+    ]
+    assert [it[0] for it in i18n_mod.get_enum_items("recess_mode", ctx)] == [
+        "MONOTONIC_REMESH",
+        "RADIAL_NORMAL",
+        "FOOTPRINT_REMESH",
+    ]
+    assert [it[0] for it in i18n_mod.get_enum_items("ui_mode", ctx)] == ["EXPRESS", "EXPERT"]
+
+    assert len(settings.soft_items) >= 2
+    s0, s1 = settings.soft_items[0], settings.soft_items[1]
+    assert s0.tissue_preset == "UNIFORM" and s1.tissue_preset == "UNIFORM"
+    assert abs(float(s0.tissue_surface_softness) - 0.60) < 1e-6
+    assert abs(float(s0.tissue_core_firmness) - 0.55) < 1e-6
+    assert abs(float(s0.tissue_upper_support) - 0.35) < 1e-6
+
+    # 9b. L<->R mirror sync of tissue_preset & 3 sliders (without clobbering sliders on preset switch)
+    settings.soft_mirror_sync = True
+    s0.tissue_preset = "ANATOMICAL_LAYERED"
+    assert s1.tissue_preset == "ANATOMICAL_LAYERED", f"tissue_preset did not mirror: {s1.tissue_preset}"
+    s0.tissue_surface_softness = 0.82
+    s0.tissue_core_firmness = 0.71
+    s0.tissue_upper_support = 0.48
+    assert abs(float(s1.tissue_surface_softness) - 0.82) < 1e-5
+    assert abs(float(s1.tissue_core_firmness) - 0.71) < 1e-5
+    assert abs(float(s1.tissue_upper_support) - 0.48) < 1e-5
+    s0.tissue_preset = "ATHLETIC_FIRM"
+    assert s1.tissue_preset == "ATHLETIC_FIRM"
+    assert abs(float(s0.tissue_surface_softness) - 0.82) < 1e-5, "Switching tissue_preset clobbered user sliders!"
+    settings.soft_mirror_sync = False
+    s1.tissue_preset = "NATURAL_SOFT"
+    s1.tissue_surface_softness = 0.25
+    assert s0.tissue_preset == "ATHLETIC_FIRM" and abs(float(s0.tissue_surface_softness) - 0.82) < 1e-5
+    settings.soft_mirror_sync = True
+
+    # 9c. API configure_soft_item, inspect_scene, get_status, and atomic validation
+    cfg_res = api.configure_soft_item(
+        0,
+        tissue_preset="ANATOMICAL_LAYERED",
+        tissue_surface_softness=0.68,
+        tissue_core_firmness=0.62,
+        tissue_upper_support=0.44,
+        context=ctx,
+    )
+    assert cfg_res["ok"] is True and cfg_res["tissue_preset"] == "ANATOMICAL_LAYERED"
+    assert s0.tissue_preset == "ANATOMICAL_LAYERED" and s1.tissue_preset == "ANATOMICAL_LAYERED"
+    assert abs(float(s1.tissue_surface_softness) - 0.68) < 1e-5
+    insp_t = api.inspect_scene(ctx)
+    assert insp_t["soft_items"][0]["tissue_preset"] == "ANATOMICAL_LAYERED"
+    assert abs(float(insp_t["soft_items"][0]["tissue_core_firmness"]) - 0.62) < 1e-3
+    stat_t = api.get_status(ctx)
+    assert stat_t["soft_items"][0]["tissue_preset"] == "ANATOMICAL_LAYERED"
+    assert abs(float(stat_t["soft_items"][0]["tissue_upper_support"]) - 0.44) < 1e-3
+    for bad_kw in ({"tissue_preset": "JELLO"}, {"tissue_surface_softness": 1.5}):
+        try:
+            api.configure_soft_item(0, context=ctx, **bad_kw)
+            raise AssertionError(f"Expected ValueError for {bad_kw}")
+        except ValueError:
+            pass
+    assert s0.tissue_preset == "ANATOMICAL_LAYERED" and abs(float(s0.tissue_surface_softness) - 0.68) < 1e-5
+
+    # 9d. UI draw smoke across EXPRESS & EXPERT, ZH & EN, UNIFORM vs ANATOMICAL_LAYERED (+ collapsible sliders)
+    class _LayoutRecorder:
+        def __init__(
+            self,
+            props_seen: list[str],
+            prop_enabled: dict[str, list[bool]] | None = None,
+            labels_seen: list[str] | None = None,
+            parent_enabled: bool = True,
+        ):
+            self._props_seen = props_seen
+            self._prop_enabled = prop_enabled if prop_enabled is not None else {}
+            self._labels_seen = labels_seen if labels_seen is not None else []
+            self._parent_enabled = parent_enabled
+            self.scale_x = 1.0
+            self.scale_y = 1.0
+            self.enabled = True
+            self.alignment = "EXPAND"
+
+        def _eff_enabled(self) -> bool:
+            return bool(self._parent_enabled and self.enabled)
+
+        def row(self, **_kw):
+            return _LayoutRecorder(self._props_seen, self._prop_enabled, self._labels_seen, self._eff_enabled())
+
+        def column(self, **_kw):
+            return _LayoutRecorder(self._props_seen, self._prop_enabled, self._labels_seen, self._eff_enabled())
+
+        def box(self):
+            return _LayoutRecorder(self._props_seen, self._prop_enabled, self._labels_seen, self._eff_enabled())
+
+        def split(self, **_kw):
+            return _LayoutRecorder(self._props_seen, self._prop_enabled, self._labels_seen, self._eff_enabled())
+
+        def prop(self, _data, prop_name: str, **_kw):
+            name = str(prop_name)
+            self._props_seen.append(name)
+            self._prop_enabled.setdefault(name, []).append(self._eff_enabled())
+
+        def prop_search(self, _data, prop_name: str, *_args, **_kw):
+            name = str(prop_name)
+            self._props_seen.append(name)
+            self._prop_enabled.setdefault(name, []).append(self._eff_enabled())
+
+        def label(self, **kw):
+            txt = kw.get("text")
+            if txt is not None:
+                self._labels_seen.append(str(txt))
+
+        def operator(self, *_args, **_kw):
+            return mock.MagicMock()
+
+        def separator(self, **_kw):
+            pass
+
+        def template_list(self, *_args, **_kw):
+            pass
+
+    settings.soft_active_index = 0
+    for ui_mode in ("EXPRESS", "EXPERT"):
+        settings.ui_mode = ui_mode
+        for lang in ("ZH", "EN"):
+            settings.ui_language = lang
+            # Case A: UNIFORM -> no Advanced Tissue clutter
+            s0.tissue_preset = "UNIFORM"
+            settings.show_advanced_tissue = True
+            seen_u: list[str] = []
+            used_keys_u: list[str] = []
+            with mock.patch.object(ui_mod, "tr", side_effect=lambda c, k: (used_keys_u.append(k), i18n_mod.tr(c, k))[1]):
+                ui_mod.NEDO_PT_main.draw(SimpleNamespace(layout=_LayoutRecorder(seen_u)), ctx)
+            assert "tissue_preset" in seen_u
+            assert "show_advanced_tissue" not in seen_u
+            assert "tissue_surface_softness" not in seen_u
+            assert not (set(used_keys_u) - set(i18n_mod._STRINGS.keys()))
+
+            # Case B: ANATOMICAL_LAYERED + show_advanced_tissue=False -> toggle visible, sliders collapsed
+            s0.tissue_preset = "ANATOMICAL_LAYERED"
+            settings.show_advanced_tissue = False
+            seen_c: list[str] = []
+            ui_mod.NEDO_PT_main.draw(SimpleNamespace(layout=_LayoutRecorder(seen_c)), ctx)
+            assert "tissue_preset" in seen_c and "show_advanced_tissue" in seen_c
+            assert "tissue_surface_softness" not in seen_c
+
+            # Case C: ANATOMICAL_LAYERED + show_advanced_tissue=True -> all 3 sliders drawn
+            settings.show_advanced_tissue = True
+            seen_e: list[str] = []
+            en_map_idle: dict[str, list[bool]] = {}
+            labels_e: list[str] = []
+            used_keys_e: list[str] = []
+            with mock.patch.object(ui_mod, "tr", side_effect=lambda c, k: (used_keys_e.append(k), i18n_mod.tr(c, k))[1]):
+                ui_mod.NEDO_PT_main.draw(SimpleNamespace(layout=_LayoutRecorder(seen_e, en_map_idle, labels_e)), ctx)
+            for p_name in (
+                "tissue_preset",
+                "show_advanced_tissue",
+                "tissue_surface_softness",
+                "tissue_core_firmness",
+                "tissue_upper_support",
+            ):
+                assert p_name in seen_e, f"Missing {p_name} in {ui_mode}/{lang}: {seen_e}"
+            assert all(en_map_idle["tissue_preset"])
+            assert all(en_map_idle["tissue_surface_softness"])
+            if ui_mode == "EXPRESS":
+                assert any(s0.cage_obj.name in lbl for lbl in labels_e), f"Active cage name missing in Express Card 2: {labels_e}"
+            assert not (set(used_keys_e) - set(i18n_mod._STRINGS.keys()))
+
+            # Case D: is_running=True disables tissue controls; out-of-range soft_active_index clamps cleanly in Express
+            settings.is_running = True
+            settings.soft_active_index = 99
+            seen_run: list[str] = []
+            en_map_run: dict[str, list[bool]] = {}
+            labels_run: list[str] = []
+            try:
+                ui_mod.NEDO_PT_main.draw(SimpleNamespace(layout=_LayoutRecorder(seen_run, en_map_run, labels_run)), ctx)
+            finally:
+                settings.is_running = False
+                settings.soft_active_index = 0
+            if ui_mode == "EXPRESS":
+                assert "tissue_preset" in seen_run and "auto_cage_tissue_preset" not in seen_run
+                assert any(s1.cage_obj.name in lbl for lbl in labels_run), f"Clamped cage name missing: {labels_run}"
+                assert en_map_run["tissue_preset"] == [False]
+                assert en_map_run["tissue_surface_softness"] == [False]
+                assert en_map_run["tissue_core_firmness"] == [False]
+                assert en_map_run["tissue_upper_support"] == [False]
+    settings.ui_mode = "EXPRESS"
+    settings.ui_language = "EN"
+    settings.show_advanced_tissue = False
+
+    # 9e. auto_cage_tissue_preset transfer on auto_build_soft_cages, express_prepare, and api.setup_character
+    settings.soft_items.clear()
+    settings.auto_cage_tissue_preset = "NATURAL_SOFT"
+    seen_empty: list[str] = []
+    ui_mod.NEDO_PT_main.draw(SimpleNamespace(layout=_LayoutRecorder(seen_empty)), ctx)
+    assert "auto_cage_tissue_preset" in seen_empty
+    assert bpy.ops.nedo.auto_build_soft_cages() == {"FINISHED"}
+    assert len(settings.soft_items) >= 2
+    assert all(it.tissue_preset == "NATURAL_SOFT" for it in settings.soft_items)
+
+    settings.soft_items.clear()
+    settings.auto_cage_tissue_preset = "ANATOMICAL_LAYERED"
+    assert bpy.ops.nedo.express_prepare() == {"FINISHED"}
+    assert len(settings.soft_items) >= 2
+    assert all(it.tissue_preset == "ANATOMICAL_LAYERED" for it in settings.soft_items)
+
+    # Audit Major #2 regression: rebuilding existing cages MUST preserve manual UNIFORM even when auto_cage_tissue_preset == ANATOMICAL_LAYERED
+    settings.soft_items[0].tissue_preset = "UNIFORM"
+    assert all(it.tissue_preset == "UNIFORM" for it in settings.soft_items)
+    assert settings.auto_cage_tissue_preset == "ANATOMICAL_LAYERED"
+    assert bpy.ops.nedo.auto_build_soft_cages() == {"FINISHED"}
+    assert all(it.tissue_preset == "UNIFORM" for it in settings.soft_items), (
+        f"auto_build_soft_cages clobbered manual UNIFORM preset: {[it.tissue_preset for it in settings.soft_items]}"
+    )
+    assert bpy.ops.nedo.express_prepare() == {"FINISHED"}
+    assert all(it.tissue_preset == "UNIFORM" for it in settings.soft_items), (
+        f"express_prepare clobbered manual UNIFORM preset: {[it.tissue_preset for it in settings.soft_items]}"
+    )
+    api.build_soft_region(mode="BUST_AUTO", context=ctx)
+    assert all(it.tissue_preset == "UNIFORM" for it in settings.soft_items), (
+        f"api.build_soft_region() without explicit tissue_preset clobbered manual UNIFORM: {[it.tissue_preset for it in settings.soft_items]}"
+    )
+
+    # Audit Major #1 regression: multi-character identical-vgroup mirror isolation & ambiguous duplicate skip
+    char_a = bpy.data.objects.new("CharA_Body", bpy.data.meshes.new("CharA_Mesh"))
+    char_b = bpy.data.objects.new("CharB_Body", bpy.data.meshes.new("CharB_Mesh"))
+    cage_a_l = bpy.data.objects.new("CharA_Bust_L", bpy.data.meshes.new("CharA_Bust_L_M"))
+    cage_a_r = bpy.data.objects.new("CharA_Bust_R", bpy.data.meshes.new("CharA_Bust_R_M"))
+    cage_b_l = bpy.data.objects.new("CharB_Bust_L", bpy.data.meshes.new("CharB_Bust_L_M"))
+    cage_b_r = bpy.data.objects.new("CharB_Bust_R", bpy.data.meshes.new("CharB_Bust_R_M"))
+    cage_b_r_dup = bpy.data.objects.new("CharB_Other_X", bpy.data.meshes.new("CharB_Other_X_M"))
+    mc_objs = (char_a, char_b, cage_a_l, cage_a_r, cage_b_l, cage_b_r, cage_b_r_dup)
+    for ob in mc_objs:
+        ctx.scene.collection.objects.link(ob)
+    base_count = len(settings.soft_items)
+    settings.soft_mirror_sync = True
+    try:
+        for _ in range(4):
+            settings.soft_items.add()
+        ia_l = settings.soft_items[base_count + 0]
+        ia_r = settings.soft_items[base_count + 1]
+        ib_l = settings.soft_items[base_count + 2]
+        ib_r = settings.soft_items[base_count + 3]
+        ia_l.cage_obj, ia_l.target_body_obj, ia_l.target_vgroup = cage_a_l, char_a, "Bust.L"
+        ia_r.cage_obj, ia_r.target_body_obj, ia_r.target_vgroup = cage_a_r, char_a, "Bust.R"
+        ib_l.cage_obj, ib_l.target_body_obj, ib_l.target_vgroup = cage_b_l, char_b, "Bust.L"
+        ib_r.cage_obj, ib_r.target_body_obj, ib_r.target_vgroup = cage_b_r, char_b, "Bust.R"
+        ia_l.tissue_preset = "ATHLETIC_FIRM"
+        ia_l.tissue_surface_softness = 0.22
+        assert ia_r.tissue_preset == "ATHLETIC_FIRM" and abs(float(ia_r.tissue_surface_softness) - 0.22) < 1e-5
+        assert ib_l.tissue_preset == "UNIFORM" and ib_r.tissue_preset == "UNIFORM", (
+            f"Multi-character mirror leaked across bodies! B_L={ib_l.tissue_preset}, B_R={ib_r.tissue_preset}"
+        )
+        assert abs(float(ib_r.tissue_surface_softness) - 0.60) < 1e-5
+        # Ambiguous duplicate vgroup match on same body (no cage-name opposite match) -> skipped cleanly
+        settings.soft_items.add()
+        ib_l = settings.soft_items[base_count + 2]
+        ib_r = settings.soft_items[base_count + 3]
+        ib_r_dup = settings.soft_items[base_count + 4]
+        ib_l.cage_obj = None
+        ib_r_dup.cage_obj, ib_r_dup.target_body_obj, ib_r_dup.target_vgroup = cage_b_r_dup, char_b, "Bust.R"
+        ib_l.tissue_preset = "NATURAL_SOFT"
+        assert ib_r.tissue_preset == "UNIFORM" and ib_r_dup.tissue_preset == "UNIFORM", (
+            "Ambiguous duplicate opposite-side vgroup should be skipped!"
+        )
+    finally:
+        while len(settings.soft_items) > base_count:
+            settings.soft_items.remove(len(settings.soft_items) - 1)
+        for ob in mc_objs:
+            bpy.data.objects.remove(ob, do_unlink=True)
+
+    # setup_character atomic validation & tissue kwargs passthrough
+    prev_soft_n = len(settings.soft_items)
+    try:
+        api.setup_character(body_name=body_obj.name, cloth_names=[], soft_mode="BUST_AUTO", tissue_preset="INVALID", context=ctx)
+        raise AssertionError("Expected ValueError on invalid setup_character tissue_preset")
+    except ValueError:
+        pass
+    assert len(settings.soft_items) == prev_soft_n
+
+    setup_t = api.setup_character(
+        body_name=body_obj.name,
+        cloth_names=[],
+        soft_mode="BUST_AUTO",
+        young_kpa=12.0,
+        tissue_preset="ANATOMICAL_LAYERED",
+        tissue_surface_softness=0.68,
+        tissue_core_firmness=0.62,
+        tissue_upper_support=0.44,
+        context=ctx,
+    )
+    assert setup_t["ok"] is True
+    assert all(it.tissue_preset == "ANATOMICAL_LAYERED" for it in settings.soft_items)
+    assert all(abs(float(it.tissue_surface_softness) - 0.68) < 1e-5 for it in settings.soft_items)
+
+    # 9f. export_v070_soft_fields: defaults, clamping, boneless fallback, and right-handed tilted spine bl_to_nedo
+    bare_t = exporter.export_v070_soft_fields(SimpleNamespace(), body_obj=None)
+    assert bare_t == {
+        "tissue_preset": "UNIFORM",
+        "tissue_surface_softness": 0.60,
+        "tissue_core_firmness": 0.55,
+        "tissue_upper_support": 0.35,
+        "tissue_up_axis": [0.0, 1.0, 0.0],
+    }
+    clamped_t = exporter.export_v070_soft_fields(
+        SimpleNamespace(tissue_preset="natural_soft", tissue_surface_softness=-0.2, tissue_core_firmness=1.8, tissue_upper_support=None)
+    )
+    assert clamped_t["tissue_preset"] == "NATURAL_SOFT"
+    assert clamped_t["tissue_surface_softness"] == 0.0 and clamped_t["tissue_core_firmness"] == 1.0
+    assert clamped_t["tissue_upper_support"] == 0.35
+
+    tilt_arm_data = bpy.data.armatures.new("Tilt_RigData")
+    tilt_arm = bpy.data.objects.new("Tilt_Rig", tilt_arm_data)
+    ctx.scene.collection.objects.link(tilt_arm)
+    ctx.view_layer.objects.active = tilt_arm
+    bpy.ops.object.mode_set(mode="EDIT")
+    eb = tilt_arm_data.edit_bones.new("spine_03")
+    eb.head = (0.0, 0.0, 0.0)
+    eb.tail = (0.0, -0.5, float(np.sqrt(3.0) / 2.0))  # 30 deg forward lean in Blender Z-up
+    bpy.ops.object.mode_set(mode="OBJECT")
+    tilt_mesh = bpy.data.meshes.new("Tilt_BodyMesh")
+    tilt_body = bpy.data.objects.new("Tilt_Body", tilt_mesh)
+    ctx.scene.collection.objects.link(tilt_body)
+    tilt_mod = tilt_body.modifiers.new("Armature", "ARMATURE")
+    tilt_mod.object = tilt_arm
+    ctx.view_layer.update()
+    tilt_fields = exporter.export_v070_soft_fields(SimpleNamespace(tissue_preset="ANATOMICAL_LAYERED"), body_obj=tilt_body)
+    # Right-handed bl_to_nedo(0, -0.5, sqrt(3)/2) = (0, sqrt(3)/2, +0.5)
+    expected_up = np.array([0.0, np.sqrt(3.0) / 2.0, 0.5], dtype=np.float64)
+    actual_up = np.array(tilt_fields["tissue_up_axis"], dtype=np.float64)
+    assert abs(float(np.linalg.norm(actual_up)) - 1.0) < 1e-6
+    assert float(np.max(np.abs(actual_up - expected_up))) < 1e-5, f"Wrong right-handed up_axis: {actual_up} vs {expected_up}"
+
+    # Audit Minor #5 regression: posed start-frame spine direction via evaluated depsgraph overrides rest pose!
+    posed_arm_data = bpy.data.armatures.new("Posed_RigData")
+    posed_arm = bpy.data.objects.new("Posed_Rig", posed_arm_data)
+    ctx.scene.collection.objects.link(posed_arm)
+    ctx.view_layer.objects.active = posed_arm
+    bpy.ops.object.mode_set(mode="EDIT")
+    eb_p = posed_arm_data.edit_bones.new("spine_03")
+    eb_p.head = (0.0, 0.0, 0.0)
+    eb_p.tail = (0.0, 0.0, 1.0)  # Vertical rest pose (+Z in Blender -> +Y in NeDO)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    posed_mesh = bpy.data.meshes.new("Posed_BodyMesh")
+    posed_body = bpy.data.objects.new("Posed_Body", posed_mesh)
+    ctx.scene.collection.objects.link(posed_body)
+    posed_mod = posed_body.modifiers.new("Armature", "ARMATURE")
+    posed_mod.object = posed_arm
+    pbone = posed_arm.pose.bones["spine_03"]
+    pbone.rotation_mode = "XYZ"
+    # Keyframe frame 1 upright, frame 2 tilted 45 deg forward (local X +45 deg tilts +Z toward -Y in Blender)
+    ctx.scene.frame_set(1)
+    pbone.rotation_euler = (0.0, 0.0, 0.0)
+    pbone.keyframe_insert("rotation_euler", frame=1)
+    ctx.scene.frame_set(2)
+    pbone.rotation_euler = (float(np.deg2rad(45.0)), 0.0, 0.0)
+    pbone.keyframe_insert("rotation_euler", frame=2)
+    ctx.scene.frame_set(2)
+    ctx.view_layer.update()
+    dg_f2 = ctx.evaluated_depsgraph_get()
+    posed_fields = exporter.export_v070_soft_fields(
+        SimpleNamespace(tissue_preset="ANATOMICAL_LAYERED"), body_obj=posed_body, depsgraph=dg_f2
+    )
+    ev_pbone = posed_arm.evaluated_get(dg_f2).pose.bones["spine_03"]
+    ev_mw = posed_arm.evaluated_get(dg_f2).matrix_world
+    ev_bl = np.array(ev_mw @ ev_pbone.tail - ev_mw @ ev_pbone.head, dtype=np.float32)
+    exp_posed_up = exporter.bl_to_nedo(ev_bl).astype(np.float64)
+    exp_posed_up /= float(np.linalg.norm(exp_posed_up))
+    act_posed_up = np.array(posed_fields["tissue_up_axis"], dtype=np.float64)
+    assert abs(float(act_posed_up[2])) > 0.5, f"Posed spine tilt was ignored (still upright rest): {act_posed_up}"
+    assert float(np.max(np.abs(act_posed_up - exp_posed_up))) < 1e-5, f"Posed up_axis mismatch: {act_posed_up} vs {exp_posed_up}"
+    ctx.scene.frame_set(1)
+    bpy.data.objects.remove(posed_body, do_unlink=True)
+    bpy.data.objects.remove(posed_arm, do_unlink=True)
+    bpy.data.objects.remove(tilt_body, do_unlink=True)
+    bpy.data.objects.remove(tilt_arm, do_unlink=True)
+
+    # M15 (M1-Major-2 residual): initializing a newly built opposite-side cage (Bust.R) with auto_cage_tissue_preset
+    # MUST NOT mirror-overwrite an existing opposite cage's (Bust.L) manual UNIFORM preset!
+    ops_mod = importlib.import_module("blender_nedo.operators")
+    assert len(settings.soft_items) >= 2
+    orig_mirror_flag = bool(settings.soft_mirror_sync)
+    orig_auto_tissue = str(settings.auto_cage_tissue_preset)
+    try:
+        settings.soft_mirror_sync = True
+        settings.auto_cage_tissue_preset = "ANATOMICAL_LAYERED"
+        # Manually set both to UNIFORM first, then simulate Bust.R being genuinely newly created while Bust.L existed
+        settings.soft_items[0].tissue_preset = "UNIFORM"
+        assert settings.soft_items[1].tissue_preset == "UNIFORM", "Deliberate user edit should still mirror!"
+        cage_l_name = settings.soft_items[0].cage_obj.name
+        cage_r_name = settings.soft_items[1].cage_obj.name
+        ops_mod._apply_auto_cage_tissue_preset(
+            settings,
+            cages=[{"name": cage_r_name}],
+            prev_cages={cage_l_name},
+        )
+        assert settings.soft_items[1].tissue_preset == "ANATOMICAL_LAYERED", "New Bust.R did not receive auto preset!"
+        assert settings.soft_items[0].tissue_preset == "UNIFORM", (
+            f"M15 regression: initializing Bust.R overwrote existing Bust.L preset to {settings.soft_items[0].tissue_preset!r}!"
+        )
+        # Also verify api.build_soft_region path (rebuilding missing Bust_R while Bust_L exists in prev_cages
+        # MUST NOT mirror-overwrite Bust_L's manual UNIFORM preset, and mirror MUST still work on later user edits!)
+        settings.soft_items.remove(1)
+        assert len(settings.soft_items) == 1 and settings.soft_items[0].tissue_preset == "UNIFORM"
+        prev_rebuild_proxy = bool(settings.auto_cage_rebuild_proxy)
+        try:
+            settings.auto_cage_rebuild_proxy = False
+            r_res = api.build_soft_region(
+                mode="BUST_AUTO",
+                context=ctx,
+            )
+        finally:
+            settings.auto_cage_rebuild_proxy = prev_rebuild_proxy
+        assert r_res["ok"] is True and len(settings.soft_items) == 2
+        l_item = next(it for it in settings.soft_items if it.cage_obj is not None and it.cage_obj.name.endswith("_L"))
+        r_item = next(it for it in settings.soft_items if it.cage_obj is not None and it.cage_obj.name.endswith("_R"))
+        assert r_item.tissue_preset == "ANATOMICAL_LAYERED"
+        assert l_item.tissue_preset == "UNIFORM", (
+            f"M15 api regression: build_soft_region for Bust.R overwrote Bust.L to {l_item.tissue_preset!r}!"
+        )
+        # Confirm deliberate user edit STILL mirrors normally after programmatic init finishes!
+        r_item.tissue_preset = "ATHLETIC_FIRM"
+        assert l_item.tissue_preset == "ATHLETIC_FIRM", "Normal user L/R mirror broke after suspend!"
+    finally:
+        settings.soft_mirror_sync = orig_mirror_flag
+        settings.auto_cage_tissue_preset = orig_auto_tissue
+        for it in settings.soft_items:
+            it.tissue_preset = "ANATOMICAL_LAYERED"
+            it.tissue_surface_softness = 0.68
+            it.tissue_core_firmness = 0.62
+            it.tissue_upper_support = 0.44
+
+    # 9g. Full export_job_bundle() -> nedo_hybrid.runner.run_job_dir(..., mock_solve=True) E2E with ANATOMICAL_LAYERED
+    settings.frame_start = 1
+    settings.frame_end = 3
+    with tempfile.TemporaryDirectory(prefix="nedo_m1_tissue_e2e_") as tissue_tmp:
+        sync_root = Path(tissue_tmp)
+        job_id, inbox_job_dir = exporter.export_job_bundle(ctx, settings, sync_root)
+        with np.load(inbox_job_dir / "job.npz", allow_pickle=False) as npz:
+            cfg_exported = json.loads(bytes(npz["config_json"].tolist()).decode("utf-8"))
+        assert len(cfg_exported["softs"]) >= 2
+        for s_cfg in cfg_exported["softs"]:
+            assert s_cfg["tissue_preset"] == "ANATOMICAL_LAYERED"
+            assert abs(float(s_cfg["tissue_surface_softness"]) - 0.68) < 1e-5
+            assert abs(float(s_cfg["tissue_core_firmness"]) - 0.62) < 1e-5
+            assert abs(float(s_cfg["tissue_upper_support"]) - 0.44) < 1e-5
+            up_v = np.array(s_cfg["tissue_up_axis"], dtype=np.float64)
+            assert up_v.shape == (3,) and abs(float(np.linalg.norm(up_v)) - 1.0) < 1e-6
+            assert up_v[1] > 0.8, f"Expected upright NeDO +Y spine axis, got {up_v}"
+
+        outbox_job_dir = sync_root / "outbox" / job_id
+        runner_mod.run_job_dir(inbox_job_dir, outbox_job_dir, mock_solve=True)
+        assert (outbox_job_dir / "done.flag").is_file()
+        metrics = json.loads((outbox_job_dir / "metrics.json").read_text(encoding="utf-8"))
+        tf_metrics = metrics.get("tissue_fields") or {}
+        assert len(tf_metrics) == len(cfg_exported["softs"]), f"Missing tissue_fields in metrics: {metrics}"
+        for idx_s, summary in tf_metrics.items():
+            assert summary["preset"] == "ANATOMICAL_LAYERED", f"Bad preset for soft {idx_s}: {summary}"
+            assert abs(float(summary["vol_mean_scale"]) - 1.0) < 1e-3, f"Volume mean not normalized: {summary}"
+            assert float(summary["max_adj_ratio"]) <= 1.8001, f"Adjacent jump exceeded cap: {summary}"
+            assert float(summary["min_scale"]) < float(summary["max_scale"]), f"Field not heterogeneous: {summary}"
+            assert 920.0 <= float(summary["min_density"]) <= float(summary["max_density"]) <= 1060.0
+    print("[PASS] 9. M1 Anatomical Tissue: defaults, L/R mirror, API, UI draw (ZH/EN), spine up_axis, export & runner E2E")
 
     print("ALL_EXPRESS_AND_FIXES_PASSED")
 

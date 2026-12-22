@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import unicodedata
 
 import bpy
 
@@ -11,6 +12,45 @@ from .amd_opencl_client import DEVICE as AMD_OPENCL_DEVICE, opencl_status, selec
 from .amd_rebind import scene_claim
 from .i18n import get_enum_items, localize_runtime_text, tr
 from .properties import get_addon_preferences
+
+
+def _draw_wrapped_label(layout, text: str, width: int = 38, icon: str = "NONE", *, context=None) -> None:
+    """Wrap CJK, English and long unbroken diagnostic tokens in the narrow sidebar."""
+    lines = []
+    for paragraph in text.splitlines():
+        rest = paragraph.strip()
+        while rest:
+            cells = 0
+            split = 0
+            soft_split = 0
+            for i, char in enumerate(rest):
+                wide = unicodedata.east_asian_width(char) in ("F", "W")
+                cells += 2 if wide else 1
+                if cells > width:
+                    break
+                if char in "（「《【":
+                    if i > 0:
+                        soft_split = i
+                elif char.isspace() or char in "/,，。；、）":
+                    soft_split = i + 1
+                    split = i + 1
+                elif wide:
+                    split = i + 1
+            else:
+                lines.append(rest)
+                break
+            chosen = soft_split if soft_split >= i // 2 else split
+            cut = chosen if chosen >= i // 2 and chosen else max(1, i)
+            lines.append(rest[:cut].rstrip())
+            rest = rest[cut:].lstrip()
+    col = layout.column(align=True)
+    settings = context.scene.nedo_settings if context is not None and len(lines) > 4 else None
+    expanded = settings is None or settings.show_status_details
+    for i, line in enumerate(lines if expanded else lines[:4]):
+        col.label(text=line, icon=icon if i == 0 else "NONE")
+    if settings is not None:
+        col.prop(settings, "show_status_details", text=tr(context, "status_details"),
+                 icon="TRIA_DOWN" if expanded else "TRIA_RIGHT", emboss=False)
 
 
 def _preset_display_label(enum_key: str, value: str, context: bpy.types.Context) -> str:
@@ -119,8 +159,10 @@ def _draw_preflight_issues(
         header_key = "exp_warnings_title"
 
     box = layout.box()
-    box.label(
-        text=tr(context, header_key),
+    _draw_wrapped_label(
+        box,
+        tr(context, header_key),
+        width=34,
         icon="ERROR" if has_errors else "INFO",
     )
     for issue in deduped[:6]:
@@ -133,21 +175,460 @@ def _draw_preflight_issues(
         code_key = f"issue_{code}" if code else ""
         short_title = tr(context, code_key) if code_key else ""
         if short_title == code_key or not short_title:
-            short_title = msg[:72]
+            short_title = msg
         display_text = f"{short_title} ({target})" if target else short_title
+        issue_icon = "ERROR" if sev == "error" else "INFO"
 
         if can_fix and code:
             col_i = box.column(align=True)
-            row_t = col_i.row(align=True)
-            row_t.label(text=display_text, icon="ERROR" if sev == "error" else "INFO")
+            _draw_wrapped_label(col_i, display_text, width=34, icon=issue_icon)
             fix_lbl = tr(context, label_key) if label_key else tr(context, "btn_fix")
-            op = row_t.operator("nedo.fix_preflight_issue", text=fix_lbl, icon="TOOL_SETTINGS")
+            row_btn = col_i.row(align=True)
+            op = row_btn.operator("nedo.fix_preflight_issue", text=fix_lbl, icon="TOOL_SETTINGS")
             op.code = code
             op.target = target
         else:
-            box.label(text=display_text, icon="ERROR" if sev == "error" else "INFO")
+            _draw_wrapped_label(box, display_text, width=34, icon=issue_icon)
     if len(deduped) > 6:
         box.label(text=f"+{len(deduped) - 6} ...", icon="INFO")
+
+
+def _draw_advanced_tissue_controls(
+    layout: bpy.types.UILayout,
+    context: bpy.types.Context,
+    settings,
+    s_item,
+) -> None:
+    """Compact collapsible Advanced Tissue sliders (shown only for non-UNIFORM presets)."""
+    if str(getattr(s_item, "tissue_preset", "UNIFORM")) == "UNIFORM":
+        return
+    adv_row = layout.row()
+    adv_row.prop(
+        settings,
+        "show_advanced_tissue",
+        text=tr(context, "adv_tissue"),
+        icon="TRIA_DOWN" if settings.show_advanced_tissue else "TRIA_RIGHT",
+        emboss=False,
+    )
+    if settings.show_advanced_tissue:
+        adv_box = layout.box()
+        col = adv_box.column(align=True)
+        col.enabled = not settings.is_running
+        col.prop(s_item, "tissue_surface_softness", text=tr(context, "tissue_surface_softness"), slider=True)
+        col.prop(s_item, "tissue_core_firmness", text=tr(context, "tissue_core_firmness"), slider=True)
+        col.prop(s_item, "tissue_upper_support", text=tr(context, "tissue_upper_support"), slider=True)
+
+
+def _draw_live_preview_controls(
+    layout: bpy.types.UILayout,
+    context: bpy.types.Context,
+    settings,
+) -> None:
+    """Compact bilingual M2 Live Viewport Preview controls for Express Card 2 and Pro Step 3."""
+    lp_box = layout.box()
+    lp_active = bool(getattr(settings, "live_preview_active", False))
+    if not lp_active:
+        row = lp_box.row(align=True)
+        row.scale_y = 1.15
+        sub_start = row.row(align=True)
+        sub_start.enabled = (not settings.is_running) and (len(settings.soft_items) > 0)
+        sub_start.operator("nedo.start_live_preview", text=tr(context, "btn_live_start"), icon="PLAY")
+        sub_chk = row.row(align=True)
+        sub_chk.enabled = not settings.is_running
+        sub_chk.operator("nedo.check_live_preview_env", text="", icon="CHECKMARK")
+        if len(settings.soft_items) == 0:
+            lp_box.label(text=tr(context, "live_preview_no_soft_hint"), icon="INFO")
+        env_msg = str(getattr(settings, "live_preview_env_status", "") or "")
+        if env_msg:
+            env_ready = bool(getattr(settings, "live_preview_env_ready", False))
+            env_row = lp_box.row(align=True)
+            env_row.label(
+                text=localize_runtime_text(context, env_msg),
+                icon="CHECKMARK" if env_ready else "ERROR",
+            )
+            if not env_ready:
+                op_lp_prefs = env_row.operator(
+                    "preferences.addon_show",
+                    text=tr(context, "btn_open_gpu_prefs"),
+                    icon="PREFERENCES",
+                )
+                op_lp_prefs.module = __package__
+    else:
+        row = lp_box.row(align=True)
+        row.scale_y = 1.15
+        row.operator("nedo.stop_live_preview", text=tr(context, "btn_live_stop"), icon="PAUSE")
+        row.operator("nedo.reset_live_preview", text=tr(context, "btn_live_reset"), icon="LOOP_BACK")
+        status_msg = str(getattr(settings, "live_preview_status", "") or "")
+        fps_v = float(getattr(settings, "live_preview_fps", 0.0))
+        ms_v = float(getattr(settings, "live_preview_worker_ms", 0.0))
+        min_j_v = float(getattr(settings, "live_preview_min_j", 1.0))
+        param_rev_v = int(getattr(settings, "live_preview_param_rev", 0))
+        if "|" in status_msg:
+            backend_tag = status_msg.split("|", 1)[0].strip()
+            line1 = f"{backend_tag} | {fps_v:.0f} FPS | {ms_v:.1f} ms"
+        elif status_msg:
+            line1 = status_msg
+        else:
+            line1 = f"{fps_v:.0f} FPS | {ms_v:.1f} ms"
+        lp_box.label(text=line1, icon="INFO")
+        line2 = f"minJ {min_j_v:.2f} | {tr(context, 'live_sync_lbl')} #{param_rev_v}"
+        if "[recovered]" in status_msg:
+            line2 += " [rec]"
+        j_icon = "CHECKMARK" if min_j_v > 0.05 else ("ERROR" if min_j_v <= 0.0 else "INFO")
+        lp_box.label(text=line2, icon=j_icon)
+
+
+def _count_selected_body_verts(body_obj: bpy.types.Object | None) -> int:
+    """Fast read-only count of selected vertices on body_obj for manual selection UI feedback."""
+    if body_obj is None or body_obj.type != "MESH" or body_obj.data is None:
+        return 0
+    mesh = body_obj.data
+    try:
+        if body_obj.mode == "EDIT" and bool(getattr(mesh, "is_editmode", False)):
+            import bmesh  # noqa: PLC0415
+
+            bm = bmesh.from_edit_mesh(mesh)
+            return sum(1 for v in bm.verts if v.select)
+        verts = getattr(mesh, "vertices", None)
+        if verts is None:
+            return 0
+        return sum(1 for v in verts if v.select)
+    except Exception:
+        return 0
+
+
+def _count_selected_body_faces(body_obj: bpy.types.Object | None) -> tuple[int, int]:
+    """Fast read-only count of ``(selected_faces, total_faces)`` on ``body_obj``."""
+    if body_obj is None or body_obj.type != "MESH" or body_obj.data is None:
+        return (0, 0)
+    mesh = body_obj.data
+    try:
+        if bool(getattr(mesh, "is_editmode", False)):
+            import bmesh  # noqa: PLC0415
+
+            bm = bmesh.from_edit_mesh(mesh)
+            total = len(bm.faces)
+            if total <= 0:
+                return (0, 0)
+            return (sum(1 for f in bm.faces if f.select), total)
+        polys = getattr(mesh, "polygons", None)
+        if polys is None:
+            return (0, 0)
+        total = len(polys)
+        if total <= 0:
+            return (0, 0)
+        return (sum(1 for p in polys if p.select), total)
+    except Exception:
+        return (0, 0)
+
+
+def _get_circle_brush_props(context: bpy.types.Context):
+    """Return active Edit-Mode ``view3d.select_circle`` operator properties when Circle Select is active."""
+    ws = getattr(context, "workspace", None)
+    if ws is None:
+        return None
+    try:
+        tool = ws.tools.from_space_view3d_mode("EDIT_MESH")
+        if tool is not None and str(getattr(tool, "idname", "")) == "builtin.select_circle":
+            return tool.operator_properties("view3d.select_circle")
+    except Exception:
+        pass
+    return None
+
+
+_FAMILY_I18N_KEYS: dict[str, str] = {
+    "bust": "region_fam_bust",
+    "glutes": "region_fam_glutes",
+    "thigh": "region_fam_thigh",
+    "upperarm": "region_fam_upperarm",
+    "abdomen": "region_fam_abdomen",
+}
+
+
+def _collect_soft_families(settings) -> list[str]:
+    """Return ordered unique anatomical family keys from body-eligible ``settings.soft_items``."""
+    from .operators import _iter_eligible_soft_items_for_body, _soft_region_family_key  # noqa: PLC0415
+
+    body = getattr(settings, "body_object", None)
+    families: list[str] = []
+    seen: set[str] = set()
+    for _idx, s_item in _iter_eligible_soft_items_for_body(settings, body):
+        tvg = str(getattr(s_item, "target_vgroup", "") or "").strip()
+        fam = _soft_region_family_key(tvg)
+        low = fam.lower()
+        if low not in seen:
+            seen.add(low)
+            families.append(fam)
+    return families
+
+
+def _localized_family_label(context: bpy.types.Context | None, family: str) -> str:
+    """Return localized display name for an anatomical soft-region family, falling back to raw name."""
+    raw = str(family or "").strip()
+    key = _FAMILY_I18N_KEYS.get(raw.lower())
+    if key is not None:
+        return tr(context, key)
+    return raw or "Custom"
+
+
+def _draw_refine_soft_buttons(
+    layout: bpy.types.UILayout,
+    context: bpy.types.Context,
+    settings,
+) -> None:
+    """Draw explicit per-family Refine buttons so multi-region scenes never load the wrong region."""
+    body_obj = getattr(settings, "body_object", None)
+    enabled = (body_obj is not None) and (not settings.is_running)
+    families = _collect_soft_families(settings)
+    if not families:
+        return
+    if len(families) == 1:
+        fam = families[0]
+        lbl = _localized_family_label(context, fam)
+        ref_row = layout.row(align=True)
+        ref_row.enabled = enabled
+        op = ref_row.operator(
+            "nedo.load_soft_selection",
+            text=tr(context, "btn_refine_soft_one").format(region=lbl),
+            icon="BRUSH_DATA",
+        )
+        if op is not None:
+            op.region_family = fam
+        return
+    for start in range(0, len(families), 2):
+        ref_row = layout.row(align=True)
+        ref_row.enabled = enabled
+        for fam in families[start : start + 2]:
+            lbl = _localized_family_label(context, fam)
+            op = ref_row.operator(
+                "nedo.load_soft_selection",
+                text=tr(context, "btn_refine_soft_multi").format(region=lbl),
+                icon="BRUSH_DATA",
+            )
+            if op is not None:
+                op.region_family = fam
+
+
+def _draw_body_selection_toolbar(
+    layout: bpy.types.UILayout,
+    context: bpy.types.Context,
+    settings,
+) -> None:
+    """Global Edit-Mode selection toolbar rendered whenever body_object is in Edit Mode."""
+    body_obj = getattr(settings, "body_object", None)
+    if body_obj is None or body_obj.mode != "EDIT":
+        return
+
+    tb_box = layout.box()
+    purpose = str(getattr(settings, "body_edit_purpose", "NONE") or "NONE").upper()
+    auto_reg = str(getattr(settings, "auto_cage_region", "") or "").upper()
+    region_lbl = str(getattr(settings, "selection_region_name", "") or "Custom").strip() or "Custom"
+    if purpose == "SOFT_REFINE":
+        title_text = tr(context, "sel_toolbar_refine").format(
+            region=_localized_family_label(context, region_lbl)
+        )
+    elif purpose == "SOFT_NEW":
+        title_text = tr(context, "sel_toolbar_soft_new")
+    elif purpose == "COLLIDER":
+        title_text = tr(context, "sel_toolbar_collider")
+    else:
+        title_text = tr(context, "sel_toolbar_manual")
+    tb_box.label(text=title_text, icon="BRUSH_DATA")
+    if purpose == "SOFT_REFINE":
+        _draw_wrapped_label(tb_box, tr(context, "sel_refine_orange_hint"), icon="INFO")
+
+    sel_faces, total_faces = _count_selected_body_faces(body_obj)
+    n_sel_verts = _count_selected_body_verts(body_obj)
+    min_ready = 4 if purpose == "COLLIDER" else 12
+    if total_faces > 0:
+        is_ready = (n_sel_verts >= min_ready) if n_sel_verts > 0 else (sel_faces > 0)
+        face_key = "sel_faces_ready" if (sel_faces > 0 and is_ready) else "sel_faces_need"
+        tb_box.label(
+            text=tr(context, face_key).format(n=sel_faces),
+            icon="CHECKMARK" if (sel_faces > 0 and is_ready) else "INFO",
+        )
+    else:
+        count_key = "sel_count_ready" if n_sel_verts >= min_ready else "sel_count_need"
+        tb_box.label(
+            text=tr(context, count_key).format(n=n_sel_verts),
+            icon="CHECKMARK" if n_sel_verts >= min_ready else "INFO",
+        )
+
+    if total_faces > 0 and sel_faces >= max(1, int(0.95 * total_faces)):
+        warn_box = tb_box.box()
+        warn_box.alert = True
+        _draw_wrapped_label(warn_box, tr(context, "sel_all_selected_warn"), icon="ERROR")
+
+    circle_props = _get_circle_brush_props(context)
+    cur_mode = str(getattr(circle_props, "mode", "") or "") if circle_props is not None else ""
+    brush_row = tb_box.row(align=True)
+    brush_row.enabled = not settings.is_running
+    op_add = brush_row.operator(
+        "nedo.set_selection_brush",
+        text=tr(context, "btn_brush_add"),
+        icon="ADD",
+        depress=(circle_props is not None and cur_mode == "ADD"),
+    )
+    if op_add is not None:
+        op_add.mode = "ADD"
+    op_sub = brush_row.operator(
+        "nedo.set_selection_brush",
+        text=tr(context, "btn_brush_sub"),
+        icon="REMOVE",
+        depress=(circle_props is not None and cur_mode == "SUB"),
+    )
+    if op_sub is not None:
+        op_sub.mode = "SUB"
+
+    rad_row = tb_box.row(align=True)
+    rad_row.enabled = not settings.is_running
+    rad_row.prop(settings, "selection_brush_radius", text=tr(context, "sel_brush_radius"), slider=True)
+
+    util_row = tb_box.row(align=True)
+    util_row.enabled = not settings.is_running
+    util_row.operator("nedo.clear_body_selection", text=tr(context, "btn_clear_selection"), icon="X")
+    util_row.operator("nedo.mirror_body_selection", text=tr(context, "btn_mirror_sel"), icon="MOD_MIRROR")
+
+    tb_box.label(text=tr(context, "sel_brush_shortcut_hint"), icon="INFO")
+
+    is_soft_edit = purpose in {"SOFT_REFINE", "SOFT_NEW"} or (purpose != "COLLIDER" and auto_reg == "FROM_SELECTION")
+    if is_soft_edit:
+        tb_box.prop(settings, "selection_region_name", text=tr(context, "sel_region_name"))
+        tb_box.prop(settings, "selection_split_lr", text=tr(context, "sel_split_lr"))
+
+    act_row = tb_box.row(align=True)
+    act_row.scale_y = 1.2
+    act_row.enabled = not settings.is_running
+    if purpose == "COLLIDER":
+        act_row.operator(
+            "nedo.cancel_body_edit",
+            text=tr(context, "btn_cancel_edit"),
+            icon="CANCEL",
+        )
+    elif is_soft_edit:
+        sub_apply = act_row.row(align=True)
+        sub_apply.enabled = n_sel_verts >= 12
+        sub_apply.operator(
+            "nedo.build_soft_from_selection",
+            text=tr(context, "btn_apply_soft_sel"),
+            icon="MOD_SOFT",
+        )
+        act_row.operator(
+            "nedo.cancel_body_edit",
+            text=tr(context, "btn_cancel_edit"),
+            icon="CANCEL",
+        )
+    else:
+        sub_apply = act_row.row(align=True)
+        sub_apply.enabled = n_sel_verts >= 12
+        sub_apply.operator(
+            "nedo.build_soft_from_selection",
+            text=tr(context, "btn_apply_soft_sel"),
+            icon="MOD_SOFT",
+        )
+        act_row.operator(
+            "nedo.cancel_body_edit",
+            text=tr(context, "btn_exit_edit_plain"),
+            icon="CANCEL",
+        )
+
+
+def _draw_manual_selection_guide(
+    layout: bpy.types.UILayout,
+    context: bpy.types.Context,
+    settings,
+    *,
+    show_build_button: bool = True,
+) -> None:
+    """Clear step-by-step paint-selection guide shown whenever auto_cage_region == 'FROM_SELECTION'."""
+    body_obj = getattr(settings, "body_object", None)
+    in_body_edit = bool(body_obj is not None and body_obj.mode == "EDIT")
+    if in_body_edit:
+        _draw_body_selection_toolbar(layout, context, settings)
+        return
+
+    sel_box = layout.box()
+    sel_box.label(text=tr(context, "sel_guide_1"), icon="BRUSH_DATA")
+    sel_box.label(text=tr(context, "sel_guide_2"), icon="MOD_SOFT")
+
+    n_sel = _count_selected_body_verts(body_obj)
+    if body_obj is not None and body_obj.mode == "OBJECT" and n_sel > 0.4 * len(body_obj.data.vertices):
+        _draw_wrapped_label(sel_box, tr(context, "sel_stale").format(n=n_sel), icon="INFO")
+    else:
+        count_key = "sel_count_ready" if n_sel >= 12 else "sel_count_need"
+        sel_box.label(
+            text=tr(context, count_key).format(n=n_sel),
+            icon="CHECKMARK" if n_sel >= 12 else "INFO",
+        )
+
+    row_btn = sel_box.row(align=True)
+    row_btn.enabled = body_obj is not None and not settings.is_running
+    op = row_btn.operator(
+        "nedo.toggle_body_edit_mode",
+        text=tr(context, "btn_paint_select"),
+        icon="BRUSH_DATA",
+    )
+    if op is not None:
+        op.clear_selection = True
+        op.purpose = "SOFT_NEW"
+    if n_sel > 0:
+        row_btn.operator("nedo.clear_body_selection", text=tr(context, "btn_clear_selection"), icon="X")
+
+    if body_obj is not None and len(getattr(settings, "soft_items", ())) > 0:
+        _draw_refine_soft_buttons(sel_box, context, settings)
+
+    if show_build_button:
+        sub_go = sel_box.row(align=True)
+        sub_go.enabled = (n_sel >= 12) and not settings.is_running
+        sub_go.operator(
+            "nedo.build_soft_from_selection",
+            text=tr(context, "btn_build_sel_soft"),
+            icon="MOD_SOFT",
+        )
+    sel_box.prop(settings, "selection_region_name", text=tr(context, "sel_region_name"))
+    sel_box.prop(settings, "selection_split_lr", text=tr(context, "sel_split_lr"))
+
+
+def _draw_helper_visibility_row(
+    layout: bpy.types.UILayout,
+    context: bpy.types.Context,
+    settings,
+) -> None:
+    """Split purple soft-cage vs cyan proxy-collider visibility toggles so users never confuse them."""
+    from .express_tools import is_helper_visible  # noqa: PLC0415
+
+    has_soft = any(
+        getattr(it, "cage_obj", None) is not None for it in getattr(settings, "soft_items", ())
+    )
+    proxy = getattr(settings, "proxy_collider", None)
+    has_proxy = proxy is not None
+    soft_vis = any(
+        is_helper_visible(context, getattr(it, "cage_obj", None))
+        for it in getattr(settings, "soft_items", ())
+    )
+    proxy_vis = is_helper_visible(context, proxy)
+
+    vis_row = layout.row(align=True)
+    sub_s = vis_row.row(align=True)
+    sub_s.enabled = has_soft
+    op_s = sub_s.operator(
+        "nedo.toggle_helpers",
+        text=tr(context, "btn_toggle_soft_cages"),
+        icon="HIDE_OFF" if soft_vis else "HIDE_ON",
+    )
+    op_s.target = "SOFT"
+
+    sub_p = vis_row.row(align=True)
+    sub_p.enabled = has_proxy
+    op_p = sub_p.operator(
+        "nedo.toggle_helpers",
+        text=tr(context, "btn_toggle_proxy"),
+        icon="HIDE_OFF" if proxy_vis else "HIDE_ON",
+    )
+    op_p.target = "PROXY"
+
+    if soft_vis or proxy_vis:
+        layout.label(text=tr(context, "helper_vis_legend"), icon="INFO")
 
 
 def _draw_express_panel(
@@ -178,15 +659,43 @@ def _draw_express_panel(
     # Card 2: Softness & Clothes
     card2 = layout.box()
     card2.label(text=tr(context, "exp_sec_2"), icon="MOD_CLOTH")
-    card2.prop(settings, "auto_cage_region", text=tr(context, "auto_region"))
-    if len(settings.soft_items) > 0 and 0 <= settings.soft_active_index < len(settings.soft_items):
-        s_item = settings.soft_items[settings.soft_active_index]
-        card2.prop(s_item, "preset", text=tr(context, "soft_preset"))
-        card2.prop(s_item, "young_modulus_kpa", text=tr(context, "soft_kpa_slider"), slider=True)
+    body_obj = getattr(settings, "body_object", None)
+    in_body_edit = bool(body_obj is not None and body_obj.mode == "EDIT")
+    soft_col = card2.column(align=True)
+    soft_col.enabled = not settings.is_running
+    soft_col.prop(settings, "auto_cage_region", text=tr(context, "auto_region"))
+    if in_body_edit:
+        _draw_body_selection_toolbar(soft_col, context, settings)
+    elif settings.auto_cage_region == "FROM_SELECTION":
+        _draw_manual_selection_guide(soft_col, context, settings, show_build_button=True)
+    if len(settings.soft_items) > 0:
+        if len(settings.soft_items) > 1:
+            soft_col.template_list(
+                "NEDO_UL_soft_list",
+                "",
+                settings,
+                "soft_items",
+                settings,
+                "soft_active_index",
+                rows=2,
+            )
+        s_idx = max(0, min(int(settings.soft_active_index), len(settings.soft_items) - 1))
+        s_item = settings.soft_items[s_idx]
+        cage_lbl = s_item.cage_obj.name if s_item.cage_obj is not None else tr(context, "no_cage")
+        if len(settings.soft_items) > 1:
+            cage_lbl = f"{cage_lbl} ({s_idx + 1}/{len(settings.soft_items)})"
+        soft_col.label(text=cage_lbl, icon="MOD_SOFT")
+        soft_col.prop(s_item, "preset", text=tr(context, "soft_preset"))
+        soft_col.prop(s_item, "young_modulus_kpa", text=tr(context, "soft_kpa_slider"), slider=True)
+        soft_col.label(text=tr(context, "soft_kpa_hint"), icon="INFO")
+        soft_col.prop(s_item, "tissue_preset", text=tr(context, "tissue_preset"))
+        _draw_advanced_tissue_controls(soft_col, context, settings, s_item)
     else:
-        card2.prop(settings, "auto_cage_preset", text=tr(context, "soft_stiffness"))
-        card2.prop(settings, "auto_cage_young_kpa", text=tr(context, "soft_kpa_slider"), slider=True)
-    card2.prop(settings, "global_soft_damping", text=tr(context, "soft_damping"), slider=True)
+        soft_col.prop(settings, "auto_cage_preset", text=tr(context, "soft_stiffness"))
+        soft_col.prop(settings, "auto_cage_young_kpa", text=tr(context, "soft_kpa_slider"), slider=True)
+        soft_col.label(text=tr(context, "soft_kpa_hint"), icon="INFO")
+        soft_col.prop(settings, "auto_cage_tissue_preset", text=tr(context, "tissue_preset"))
+    soft_col.prop(settings, "global_soft_damping", text=tr(context, "soft_damping"), slider=True)
 
     card2.separator(factor=0.3)
     row_c = card2.row()
@@ -227,9 +736,10 @@ def _draw_express_panel(
     prep_row = card2.row(align=True)
     prep_row.scale_y = 1.25
     prep_row.operator("nedo.express_prepare", text=tr(context, "btn_exp_prepare"), icon="MOD_SOFT")
-    vis_row = card2.row()
-    vis_row.enabled = (settings.proxy_collider is not None) or (len(settings.soft_items) > 0)
-    vis_row.operator("nedo.toggle_helpers", text=tr(context, "btn_toggle_helpers"), icon="HIDE_OFF")
+    if len(settings.soft_items) > 0 and not in_body_edit:
+        _draw_refine_soft_buttons(card2, context, settings)
+    _draw_helper_visibility_row(card2, context, settings)
+    _draw_live_preview_controls(card2, context, settings)
 
     # Card 3: Check & Solve
     card3 = layout.box()
@@ -262,7 +772,7 @@ def _draw_express_panel(
             icon = "CHECKMARK" if amd_check.ready else (
                 "ERROR" if amd_check.state in {"disabled", "unavailable"} else "INFO"
             )
-            card3.label(text=amd_check.message, icon=icon)
+            _draw_wrapped_label(card3, localize_runtime_text(context, amd_check.message), icon=icon, context=context)
             if amd_check.state == "unchecked":
                 card3.label(text=tr(context, "amd_expired_hint"), icon="INFO")
         elif settings.local_status_text:
@@ -313,7 +823,7 @@ def _draw_express_panel(
         row_go.operator("nedo.cancel_job", text=tr(context, "btn_cancel"), icon="CANCEL")
 
     status_disp = localize_runtime_text(context, settings.status_text)
-    card3.label(text=f"{tr(context, 'status_lbl')}: {status_disp}")
+    _draw_wrapped_label(card3, f"{tr(context, 'status_lbl')}: {status_disp}", context=context)
     if settings.is_running or settings.progress > 0.0:
         card3.prop(settings, "progress", text=tr(context, "progress_lbl"), slider=True)
 
@@ -471,72 +981,15 @@ class NEDO_PT_main(bpy.types.Panel):
         else:
             box1.label(text=tr(context, "proxy_missing"), icon="INFO")
 
-        # Collider Range (Auto & 1-Click Manual Selection)
-        col_scope_box = box1.box()
-        col_scope_box.label(text=tr(context, "collider_scope_box"), icon="MESH_ICOSPHERE")
-        col_scope_box.prop(settings, "proxy_collider_scope", text=tr(context, "collider_scope"))
-        if settings.proxy_collider_scope in {"INCLUDE_VGROUP", "EXCLUDE_VGROUP"}:
-            if settings.body_object is not None and settings.body_object.type == "MESH":
-                col_scope_box.prop_search(
-                    settings,
-                    "proxy_collider_vgroup",
-                    settings.body_object,
-                    "vertex_groups",
-                    text=tr(context, "collider_vg"),
-                )
-            else:
-                col_scope_box.prop(settings, "proxy_collider_vgroup", text=tr(context, "collider_vg"))
-        elif settings.proxy_collider_scope == "HEIGHT_RANGE":
-            z_row = col_scope_box.row(align=True)
-            z_row.prop(settings, "proxy_z_min", text=tr(context, "collider_z_min"), slider=True)
-            z_row.prop(settings, "proxy_z_max", text=tr(context, "collider_z_max"), slider=True)
-
-        col_scope_box.prop(
-            settings,
-            "proxy_surface_offset_mm",
-            text=tr(context, "collider_offset_mm"),
-            slider=True,
-        )
-
-        sel_row1 = col_scope_box.row(align=True)
-        in_body_edit = bool(settings.body_object is not None and settings.body_object.mode == "EDIT")
-        sel_row1.operator(
-            "nedo.toggle_body_edit_mode",
-            text=tr(context, "btn_exit_edit" if in_body_edit else "btn_edit_body"),
-            icon="CHECKMARK" if in_body_edit else "EDITMODE_HLT",
-        )
-        op_inc = sel_row1.operator(
-            "nedo.set_collider_from_selection",
-            text=tr(context, "btn_sel_include"),
-            icon="SELECT_SET",
-        )
-        op_inc.action = "INCLUDE"
-        op_exc = sel_row1.operator(
-            "nedo.set_collider_from_selection",
-            text=tr(context, "btn_sel_exclude"),
-            icon="SELECT_SUBTRACT",
-        )
-        op_exc.action = "EXCLUDE"
-
-        sel_row2 = col_scope_box.row(align=True)
-        op_rec = sel_row2.operator(
-            "nedo.set_collider_from_selection",
-            text=tr(context, "btn_sel_recess"),
-            icon="MOD_SHRINKWRAP",
-        )
-        op_rec.action = "RECESS"
-        op_clr = sel_row2.operator(
-            "nedo.set_collider_from_selection",
-            text=tr(context, "btn_sel_clear"),
-            icon="LOOP_BACK",
-        )
-        op_clr.action = "CLEAR"
+        body_obj = getattr(settings, "body_object", None)
+        in_body_edit = bool(body_obj is not None and body_obj.mode == "EDIT")
 
         col_auto = box1.column(align=True)
         col_auto.prop(settings, "auto_cage_region", text=tr(context, "auto_region"))
-        if settings.auto_cage_region == "FROM_SELECTION":
-            col_auto.prop(settings, "selection_region_name", text=tr(context, "sel_region_name"))
-            col_auto.prop(settings, "selection_split_lr", text=tr(context, "sel_split_lr"))
+        if in_body_edit:
+            _draw_body_selection_toolbar(box1, context, settings)
+        elif settings.auto_cage_region == "FROM_SELECTION":
+            _draw_manual_selection_guide(col_auto, context, settings, show_build_button=False)
         elif settings.auto_cage_region == "CUSTOM":
             if settings.body_object is not None and settings.body_object.type == "MESH":
                 col_auto.prop_search(
@@ -557,36 +1010,39 @@ class NEDO_PT_main(bpy.types.Panel):
                 col_auto.prop(settings, "auto_cage_vgroup_l", text=tr(context, "vg_l"))
                 col_auto.prop(settings, "auto_cage_vgroup_r", text=tr(context, "vg_r"))
         if len(settings.soft_items) == 0:
-            col_auto.prop(settings, "auto_cage_preset", text=tr(context, "soft_stiffness"))
-            col_auto.prop(
+            col_preset = box1.column(align=True)
+            col_preset.prop(settings, "auto_cage_preset", text=tr(context, "soft_stiffness"))
+            col_preset.prop(
                 settings,
                 "auto_cage_young_kpa",
                 text=tr(context, "soft_kpa_slider"),
                 slider=True,
             )
+            col_preset.label(text=tr(context, "soft_kpa_hint"), icon="INFO")
+            tissue_auto_row = col_preset.row(align=True)
+            tissue_auto_row.enabled = not settings.is_running
+            tissue_auto_row.prop(settings, "auto_cage_tissue_preset", text=tr(context, "tissue_preset"))
 
-        btn_auto = box1.row()
-        btn_auto.scale_y = 1.2
-        if settings.auto_cage_region == "FROM_SELECTION":
-            btn_auto.operator(
-                "nedo.build_soft_from_selection",
-                text=tr(context, "btn_build_sel_soft"),
-                icon="MOD_SOFT",
-            )
-        else:
-            btn_auto.operator(
-                "nedo.auto_build_soft_cages",
-                text=tr(context, "btn_auto_build"),
-                icon="MOD_SOFT",
-            )
+        if not in_body_edit:
+            btn_auto = box1.row()
+            btn_auto.scale_y = 1.2
+            if settings.auto_cage_region == "FROM_SELECTION":
+                btn_auto.operator(
+                    "nedo.build_soft_from_selection",
+                    text=tr(context, "btn_build_sel_soft"),
+                    icon="MOD_SOFT",
+                )
+            else:
+                btn_auto.operator(
+                    "nedo.auto_build_soft_cages",
+                    text=tr(context, "btn_auto_build"),
+                    icon="MOD_SOFT",
+                )
 
-        row_vis = box1.row()
-        row_vis.enabled = (settings.proxy_collider is not None) or (len(settings.soft_items) > 0)
-        row_vis.operator(
-            "nedo.toggle_helpers",
-            text=tr(context, "btn_toggle_helpers"),
-            icon="HIDE_OFF",
-        )
+        if len(settings.soft_items) > 0 and not in_body_edit:
+            _draw_refine_soft_buttons(box1, context, settings)
+
+        _draw_helper_visibility_row(box1, context, settings)
 
         # Active soft-body regions list (compact, human-readable)
         if len(settings.soft_items) > 0 or settings.show_advanced_setup:
@@ -615,6 +1071,11 @@ class NEDO_PT_main(bpy.types.Panel):
                     text=tr(context, "soft_kpa_slider"),
                     slider=True,
                 )
+                sub_s.label(text=tr(context, "soft_kpa_hint"), icon="INFO")
+                tissue_s_row = sub_s.row(align=True)
+                tissue_s_row.enabled = not settings.is_running
+                tissue_s_row.prop(s_item, "tissue_preset", text=tr(context, "tissue_preset"))
+                _draw_advanced_tissue_controls(sub_s, context, settings, s_item)
                 sub_s.prop(
                     settings,
                     "global_soft_damping",
@@ -660,6 +1121,104 @@ class NEDO_PT_main(bpy.types.Panel):
                         sub_s.prop(s_item, "target_vgroup", text=tr(context, "soft_target_vg"))
         else:
             box1.label(text=tr(context, "no_soft_hint"))
+
+        # Collapsible Advanced: Custom Collider Range (collapsed by default; auto-expands for COLLIDER edit)
+        edit_purpose = str(getattr(settings, "body_edit_purpose", "NONE") or "NONE").upper()
+        collider_expanded = bool(getattr(settings, "show_collider_scope_advanced", False)) or (
+            edit_purpose == "COLLIDER"
+        )
+        collider_hdr_text = tr(context, "collider_adv_title")
+        if str(getattr(settings, "proxy_collider_scope", "FULL_BODY") or "FULL_BODY") != "FULL_BODY":
+            collider_hdr_text = f"{collider_hdr_text} ({tr(context, 'collider_adv_custom_tag')})"
+        col_adv_row = box1.row()
+        col_adv_row.prop(
+            settings,
+            "show_collider_scope_advanced",
+            text=collider_hdr_text,
+            icon="TRIA_DOWN" if collider_expanded else "TRIA_RIGHT",
+            emboss=False,
+        )
+        if collider_expanded:
+            col_scope_box = box1.box()
+            col_scope_box.prop(settings, "proxy_collider_scope", text=tr(context, "collider_scope"))
+            if settings.proxy_collider_scope in {"INCLUDE_VGROUP", "EXCLUDE_VGROUP"}:
+                if settings.body_object is not None and settings.body_object.type == "MESH":
+                    col_scope_box.prop_search(
+                        settings,
+                        "proxy_collider_vgroup",
+                        settings.body_object,
+                        "vertex_groups",
+                        text=tr(context, "collider_vg"),
+                    )
+                else:
+                    col_scope_box.prop(settings, "proxy_collider_vgroup", text=tr(context, "collider_vg"))
+            elif settings.proxy_collider_scope == "HEIGHT_RANGE":
+                z_row = col_scope_box.row(align=True)
+                z_row.prop(settings, "proxy_z_min", text=tr(context, "collider_z_min"), slider=True)
+                z_row.prop(settings, "proxy_z_max", text=tr(context, "collider_z_max"), slider=True)
+
+            col_scope_box.prop(
+                settings,
+                "proxy_surface_offset_mm",
+                text=tr(context, "collider_offset_mm"),
+                slider=True,
+            )
+
+            if not (in_body_edit and edit_purpose == "COLLIDER"):
+                paint_row = col_scope_box.row(align=True)
+                paint_row.enabled = (body_obj is not None) and (not settings.is_running)
+                op_paint = paint_row.operator(
+                    "nedo.toggle_body_edit_mode",
+                    text=tr(context, "btn_collider_paint"),
+                    icon="BRUSH_DATA",
+                )
+                if op_paint is not None:
+                    op_paint.clear_selection = True
+                    op_paint.purpose = "COLLIDER"
+
+            n_sel_verts = _count_selected_body_verts(body_obj)
+            has_collider_sel = (body_obj is not None) and (n_sel_verts >= 4) and (not settings.is_running)
+
+            row_inc = col_scope_box.row(align=True)
+            row_inc.enabled = has_collider_sel
+            op_inc = row_inc.operator(
+                "nedo.set_collider_from_selection",
+                text=tr(context, "btn_sel_include"),
+                icon="SELECT_SET",
+            )
+            if op_inc is not None:
+                op_inc.action = "INCLUDE"
+
+            row_exc = col_scope_box.row(align=True)
+            row_exc.enabled = has_collider_sel
+            op_exc = row_exc.operator(
+                "nedo.set_collider_from_selection",
+                text=tr(context, "btn_sel_exclude"),
+                icon="SELECT_SUBTRACT",
+            )
+            if op_exc is not None:
+                op_exc.action = "EXCLUDE"
+
+            row_rec = col_scope_box.row(align=True)
+            row_rec.enabled = has_collider_sel
+            op_rec = row_rec.operator(
+                "nedo.set_collider_from_selection",
+                text=tr(context, "btn_sel_recess"),
+                icon="MOD_SHRINKWRAP",
+            )
+            if op_rec is not None:
+                op_rec.action = "RECESS"
+
+            col_scope_box.separator(factor=0.3)
+            row_clr = col_scope_box.row(align=True)
+            row_clr.enabled = (body_obj is not None) and (not settings.is_running)
+            op_clr = row_clr.operator(
+                "nedo.set_collider_from_selection",
+                text=tr(context, "btn_sel_clear"),
+                icon="LOOP_BACK",
+            )
+            if op_clr is not None:
+                op_clr.action = "CLEAR"
 
         # Collapsible Advanced Proxy & Cage Details (closed by default!)
         adv1_row = box1.row()
@@ -835,7 +1394,7 @@ class NEDO_PT_main(bpy.types.Panel):
                 icon = "CHECKMARK" if amd_check.ready else (
                     "ERROR" if amd_check.state in {"disabled", "unavailable"} else "INFO"
                 )
-                box3.label(text=amd_check.message, icon=icon)
+                _draw_wrapped_label(box3, localize_runtime_text(context, amd_check.message), icon=icon, context=context)
                 box3.label(text=tr(context, "amd_opencl_hint"), icon="INFO")
             elif settings.local_status_text:
                 is_ready = bool(settings.local_env_ready) or settings.local_status_text.startswith("CUDA NeDO Ready")
@@ -849,6 +1408,7 @@ class NEDO_PT_main(bpy.types.Panel):
             box3.prop(settings, "sync_dir", text=tr(context, "sync_dir"))
 
         box3.prop(settings, "draft_mode", text=tr(context, "draft_mode"))
+        _draw_live_preview_controls(box3, context, settings)
 
         # Collapsible Advanced Solver & Cache Details (closed by default!)
         adv2_row = box3.row()
@@ -1007,7 +1567,7 @@ class NEDO_PT_main(bpy.types.Panel):
         if settings.active_job_id:
             box4.label(text=f"{tr(context, 'job_lbl')}: {settings.active_job_id[:16]}")
         status_disp = localize_runtime_text(context, settings.status_text)
-        box4.label(text=f"{tr(context, 'status_lbl')}: {status_disp}")
+        _draw_wrapped_label(box4, f"{tr(context, 'status_lbl')}: {status_disp}", context=context)
         if settings.is_running or settings.progress > 0.0:
             box4.prop(settings, "progress", text=tr(context, "progress_lbl"), slider=True)
 

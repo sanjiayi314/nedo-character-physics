@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import heapq
 import inspect
 import json
 import math
@@ -1620,6 +1621,85 @@ def _resolve_proxy_recess_wall(
     return None, None, recess_up
 
 
+def _pin_clearance_local(min_proxy_clearance_m, body_contact_radius, world_scale, proxy_mode):
+    """Reserve the P0-3 offset and 0.3 mm of bind/evaluation tolerance."""
+    required = max(float(min_proxy_clearance_m), float(body_contact_radius) + 0.0015 + 0.0003)
+    if proxy_mode == RECESS_MODE_RADIAL:
+        required = max(required, RADIAL_BACK_WALL_MIN_CLEARANCE_M)
+    return required / world_scale
+
+
+def _detect_symmetric_lr_pair(
+    sk_coords: np.ndarray,
+    regions: list[SoftRegionSpec],
+    world_scale: float,
+    up_local: Vector,
+    shared_outward: Vector,
+    per_region_outward: list[Vector],
+) -> tuple[Vector, float] | None:
+    """Return ``(mirror_axis, mirror_mid)`` when ``regions`` is a geometrically symmetric L/R pair."""
+    if len(regions) != 2:
+        return None
+    sides = {str(r.side).upper() for r in regions}
+    if sides != {"L", "R"}:
+        return None
+
+    fdir = shared_outward.normalized()
+    mirror_axis = up_local.cross(fdir)
+    if mirror_axis.length <= 1.0e-6:
+        cand = Vector((1.0, 0.0, 0.0)) - up_local * up_local.x
+        if cand.length <= 1.0e-4:
+            cand = Vector((0.0, 1.0, 0.0)) - up_local * up_local.y
+        mirror_axis = cand
+    mirror_axis.normalize()
+
+    axis_np = np.array([mirror_axis.x, mirror_axis.y, mirror_axis.z], dtype=np.float64)
+    body_proj = sk_coords.astype(np.float64) @ axis_np
+    body_med = float(np.median(body_proj)) if len(body_proj) > 0 else 0.0
+    mirror_mid = body_med if abs(body_med) > (0.05 / world_scale) else 0.0
+
+    # Ensure per-region outward directions are themselves mirror-symmetric across mirror_axis.
+    if len(per_region_outward) == 2:
+        o0 = per_region_outward[0].normalized()
+        o1 = per_region_outward[1].normalized()
+        o0_mir = (o0 - mirror_axis * (2.0 * float(o0.dot(mirror_axis)))).normalized()
+        if float(o0_mir.dot(o1)) < 0.96:
+            return None
+
+    p0 = sk_coords[np.asarray(regions[0].seed_weights, dtype=np.float32) >= 0.15].astype(np.float64)
+    p1 = sk_coords[np.asarray(regions[1].seed_weights, dtype=np.float32) >= 0.15].astype(np.float64)
+    if len(p0) < 12 or len(p1) < 12:
+        return None
+    if abs(len(p0) - len(p1)) > max(6, int(0.08 * max(len(p0), len(p1)))):
+        return None
+
+    # Reflect p1 across mirror_axis = mirror_mid and verify exact point-cloud symmetry in world meters
+    # (chunked pure-NumPy avoids both vertex-index subsampling bias and Blender-only KDTree imports).
+    p1_proj = (p1 @ axis_np) - mirror_mid
+    p1_mir = p1 - (2.0 * p1_proj[:, None]) * axis_np[None, :]
+    chunk = 256
+    d01 = np.empty(len(p0), dtype=np.float64)
+    for s0 in range(0, len(p0), chunk):
+        pts = p0[s0 : s0 + chunk]
+        diff = pts[:, None, :] - p1_mir[None, :, :]
+        d01[s0 : s0 + chunk] = (
+            np.sqrt(np.min(np.sum(diff * diff, axis=2), axis=1)) * float(world_scale)
+        )
+    d10 = np.empty(len(p1_mir), dtype=np.float64)
+    for s0 in range(0, len(p1_mir), chunk):
+        pts = p1_mir[s0 : s0 + chunk]
+        diff = pts[:, None, :] - p0[None, :, :]
+        d10[s0 : s0 + chunk] = (
+            np.sqrt(np.min(np.sum(diff * diff, axis=2), axis=1)) * float(world_scale)
+        )
+
+    mean_m = 0.5 * (float(d01.mean()) + float(d10.mean()))
+    p95_m = max(float(np.percentile(d01, 95.0)), float(np.percentile(d10, 95.0)))
+    if mean_m > 0.0025 or p95_m > 0.0050:
+        return None
+    return mirror_axis, mirror_mid
+
+
 def build_soft_cage_from_weights(
     context: bpy.types.Context,
     body_obj: bpy.types.Object,
@@ -1631,20 +1711,25 @@ def build_soft_cage_from_weights(
     rig_obj: bpy.types.Object | None = None,
     anchor_bone: str = "",
     patch_thresh: float = 0.12,
-    voxel_size: float = 0.0065,
+    voxel_size: float = 0.010,
     front_inflate_m: float = 0.0028,
     rim_inflate_m: float = 0.0032,
     min_proxy_clearance_m: float = 0.0045,
-    midline_gap_m: float = 0.004,
+    midline_gap_m: float = 0.0018,
     rest_frame: int | None = None,
+    defer_commit: bool = False,
+    deferred_target_out: dict[str, object] | None = None,
+    mirror_source_cage: bpy.types.Object | None = None,
+    mirror_plane_axis: Vector | None = None,
+    mirror_plane_mid: float = 0.0,
 ) -> tuple[bpy.types.Object, dict[str, object]]:
     """Build a blunt-rim watertight soft-body cage + zero-cliff `NeDO_Soft_*` target vertex group."""
     scene = context.scene
     fdir = outward_dir.normalized()
     w_raw = np.asarray(region.seed_weights, dtype=np.float32)
 
+    nedo_settings = getattr(scene, "nedo_settings", None)
     if rest_frame is None:
-        nedo_settings = getattr(scene, "nedo_settings", None)
         target_frame = (
             int(nedo_settings.frame_start) if nedo_settings is not None else int(scene.frame_start)
         )
@@ -1669,12 +1754,11 @@ def build_soft_cage_from_weights(
         voxel_local = float(voxel_size) / world_scale
         front_inflate_local = float(front_inflate_m) / world_scale
         rim_inflate_local = float(rim_inflate_m) / world_scale
-        min_proxy_clearance_local = float(min_proxy_clearance_m) / world_scale
         proxy_mode = _proxy_recess_mode(proxy_obj)
-        if proxy_mode == RECESS_MODE_RADIAL:
-            min_proxy_clearance_local = max(
-                min_proxy_clearance_local, RADIAL_BACK_WALL_MIN_CLEARANCE_M / world_scale
-            )
+        contact_radius = float(getattr(nedo_settings, "body_contact_radius", 0.002))
+        min_proxy_clearance_local = _pin_clearance_local(
+            min_proxy_clearance_m, contact_radius, world_scale, proxy_mode
+        )
         midline_gap_local = float(midline_gap_m) / world_scale
 
         sk_coords, bm_src = eval_bind_mesh_with_shapekeys(context, body_obj)
@@ -1736,56 +1820,6 @@ def build_soft_cage_from_weights(
             body_neighbors[u].append(v)
             body_neighbors[v].append(u)
 
-        # 1. Extract largest connected surface patch & cap deeply behind wall plane
-        keep_faces = [
-            f for f in bm_src.faces if sum(1 for v in f.verts if v.index in active_vids) >= 2
-        ]
-        keep_set = set(keep_faces)
-        drop_faces = [f for f in bm_src.faces if f not in keep_set]
-        bmesh.ops.delete(bm_src, geom=drop_faces, context="FACES")
-        orphans = [v for v in bm_src.verts if not v.link_faces]
-        if orphans:
-            bmesh.ops.delete(bm_src, geom=orphans, context="VERTS")
-
-        bm_src.verts.ensure_lookup_table()
-        visited: set[int] = set()
-        comps: list[list[bmesh.types.BMVert]] = []
-        for v in bm_src.verts:
-            if v.index in visited:
-                continue
-            comp: list[bmesh.types.BMVert] = []
-            stack = [v]
-            visited.add(v.index)
-            while stack:
-                cur = stack.pop()
-                comp.append(cur)
-                for e in cur.link_edges:
-                    nb = e.other_vert(cur)
-                    if nb.index not in visited:
-                        visited.add(nb.index)
-                        stack.append(nb)
-            comps.append(comp)
-        comps.sort(key=len, reverse=True)
-        if len(comps) > 1:
-            bmesh.ops.delete(bm_src, geom=[v for c in comps[1:] for v in c], context="VERTS")
-
-        bm_src.verts.ensure_lookup_table()
-        bm_src.edges.ensure_lookup_table()
-        boundary_edges = [e for e in bm_src.edges if len(e.link_faces) == 1]
-        if boundary_edges:
-            b_verts = list({v for e in boundary_edges for v in e.verts})
-            b_fprojs = [v.co.dot(fdir) for v in b_verts]
-            back_fp = float(np.percentile(b_fprojs, 10.0)) - (0.035 / world_scale)
-            mean_co = sum((v.co for v in b_verts), Vector((0.0, 0.0, 0.0))) / len(b_verts)
-            center_back = mean_co + fdir * (back_fp - mean_co.dot(fdir))
-            v_center = bm_src.verts.new(center_back)
-            for e in boundary_edges:
-                try:
-                    bm_src.faces.new((e.verts[0], e.verts[1], v_center))
-                except ValueError:
-                    pass
-        ensure_outward_normals(bm_src)
-
         tmp_name = f"{region.cage_name}__tmp"
         stale_tmp = bpy.data.objects.get(tmp_name)
         if stale_tmp is not None:
@@ -1793,16 +1827,7 @@ def build_soft_cage_from_weights(
             bpy.data.objects.remove(stale_tmp, do_unlink=True)
             _safe_remove_mesh(stale_data)
 
-        raw_mesh = bpy.data.meshes.new(f"{tmp_name}_Raw")
-        temp_meshes.append(raw_mesh)
-        bm_src.to_mesh(raw_mesh)
-        bm_src.free()
-        bm_src = None
-
-        cage_obj = bpy.data.objects.new(tmp_name, raw_mesh)
-        cage_obj.matrix_world = body_obj.matrix_world.copy()
         target_col = body_obj.users_collection[0] if body_obj.users_collection else scene.collection
-        target_col.objects.link(cage_obj)
 
         def _run_voxel_smooth(
             obj: bpy.types.Object, vox: float, sm_factor: float, sm_iters: int
@@ -1837,329 +1862,6 @@ def build_soft_cage_from_weights(
             ensure_outward_normals(bm_out)
             return bm_out
 
-        # 2. Pre-remesh + smooth outward inflation into tight skin-hugging pre-solid
-        pre_vox_local = max(0.004 / world_scale, voxel_local * 0.85)
-        bm_pre = _run_voxel_smooth(cage_obj, vox=pre_vox_local, sm_factor=0.45, sm_iters=2)
-        bm_pre.verts.ensure_lookup_table()
-        fprojs = np.array([v.co.dot(fdir) for v in bm_pre.verts], dtype=np.float64)
-        fp_min, fp_max = float(fprojs.min()), float(fprojs.max())
-        fp_span = max(fp_max - fp_min, 1.0e-4 / world_scale)
-        # Compensate extra voxel-smooth dome shrinkage ONLY when coarse voxels (> 6.5 mm) are requested
-        vox_shrink_comp = max(0.0, float(voxel_size) - 0.0065) * 0.70 / world_scale
-        for v in bm_pre.verts:
-            front_t = float(np.clip((v.co.dot(fdir) - fp_min) / fp_span, 0.0, 1.0))
-            inflate = (
-                rim_inflate_local
-                + (front_inflate_local - rim_inflate_local) * front_t
-                + vox_shrink_comp * (0.4 + 0.6 * front_t)
-            )
-            v.co += v.normal * inflate
-        ensure_outward_normals(bm_pre)
-
-        # 3. Clean solid planar bisections BEFORE final remesh (prevents knife-edge slivers!)
-        wall_lo_hi, z_lo_hi, recess_up = _resolve_proxy_recess_wall(proxy_obj, fdir, up_local)
-        pad_fwd_local = min_proxy_clearance_local + (0.0022 / world_scale)
-
-        if (
-            wall_lo_hi is not None
-            and z_lo_hi is not None
-            and len(wall_lo_hi) == 2
-            and len(z_lo_hi) == 2
-        ):
-            rf_lo, rf_hi = float(wall_lo_hi[0]), float(wall_lo_hi[1])
-            bz_lo, bz_hi = float(z_lo_hi[0]), float(z_lo_hi[1])
-            slope = (rf_hi - rf_lo) / max(bz_hi - bz_lo, 1.0e-4 / world_scale)
-            plane_no_raw = fdir - recess_up * slope
-            plane_no = plane_no_raw.normalized()
-            d_plane = (rf_lo + pad_fwd_local) - slope * bz_lo
-            plane_co = plane_no_raw * (d_plane / max(plane_no_raw.length_squared, 1.0e-12))
-            # Only bisect if enough solid remains in front of the plane
-            max_pre_front = max(float((v.co - plane_co).dot(plane_no)) for v in bm_pre.verts)
-            if max_pre_front > max(voxel_local * 1.5, 0.015 / world_scale):
-                geom_all = list(bm_pre.verts) + list(bm_pre.edges) + list(bm_pre.faces)
-                bmesh.ops.bisect_plane(
-                    bm_pre,
-                    geom=geom_all,
-                    plane_co=plane_co,
-                    plane_no=plane_no,
-                    clear_inner=True,
-                    clear_outer=False,
-                )
-                bm_pre.edges.ensure_lookup_table()
-                b_edges_cut = [e for e in bm_pre.edges if len(e.link_faces) == 1]
-                if b_edges_cut:
-                    bmesh.ops.holes_fill(bm_pre, edges=b_edges_cut, sides=0)
-                ensure_outward_normals(bm_pre)
-        else:
-            # Fallback back-plane bisection for RADIAL_NORMAL, recess_depth=0.0, or custom proxies:
-            # ray-cast behind region skin seeds into proxy_bvh_bind so the deep Step-1 (-35 mm) cap
-            # is trimmed cleanly before conformal back carving.
-            seed_mask_fb = w_raw >= 0.30
-            if side_sign != 0.0:
-                seed_mask_fb &= ((body_side_projs - mid_side) * side_sign) > (-0.002 / world_scale)
-            seed_ids_fb = np.flatnonzero(seed_mask_fb)
-            if len(seed_ids_fb) == 0:
-                seed_ids_fb = np.array(sorted(active_vids), dtype=np.int64)
-            ray_start_off = 0.04 / world_scale
-            ray_max_dist = 0.25 / world_scale
-            hit_fps: list[float] = []
-            seed_fps: list[float] = []
-            for si_fb in seed_ids_fb:
-                p_s = Vector(sk_coords[int(si_fb)])
-                seed_fps.append(float(p_s.dot(fdir)))
-                h_loc, _hn, _hi, _hd = proxy_bvh_bind.ray_cast(
-                    p_s + fdir * ray_start_off, -fdir, ray_max_dist
-                )
-                if h_loc is not None:
-                    hit_fps.append(float(h_loc.dot(fdir)))
-            if hit_fps and seed_fps:
-                skin_max_fp_fb = max(seed_fps)
-                est_wall_fp = float(np.percentile(hit_fps, 20.0))
-                min_solid_depth = max(voxel_local * 2.2, 0.015 / world_scale)
-                cut_fp = min(est_wall_fp + pad_fwd_local, skin_max_fp_fb - min_solid_depth)
-                plane_co_fb = fdir * cut_fp
-                pre_signed_fb = [float((v.co - plane_co_fb).dot(fdir)) for v in bm_pre.verts]
-                max_pre_front = max(pre_signed_fb)
-                min_pre_front = min(pre_signed_fb)
-                if (
-                    max_pre_front > max(voxel_local * 1.5, 0.015 / world_scale)
-                    and min_pre_front < (-voxel_local * 0.5)
-                ):
-                    geom_all = list(bm_pre.verts) + list(bm_pre.edges) + list(bm_pre.faces)
-                    bmesh.ops.bisect_plane(
-                        bm_pre,
-                        geom=geom_all,
-                        plane_co=plane_co_fb,
-                        plane_no=fdir,
-                        clear_inner=True,
-                        clear_outer=False,
-                    )
-                    bm_pre.edges.ensure_lookup_table()
-                    b_edges_cut = [e for e in bm_pre.edges if len(e.link_faces) == 1]
-                    if b_edges_cut:
-                        res_fill = bmesh.ops.holes_fill(bm_pre, edges=b_edges_cut, sides=0)
-                        cap_faces = [
-                            g for g in res_fill.get("geom", []) if isinstance(g, bmesh.types.BMFace)
-                        ]
-                        if cap_faces:
-                            bmesh.ops.triangulate(bm_pre, faces=cap_faces, quad_method="BEAUTY")
-                            long_cap_edges = [
-                                e
-                                for e in bm_pre.edges
-                                if e.calc_length() > voxel_local * 2.0
-                            ]
-                            if long_cap_edges:
-                                bmesh.ops.subdivide_edges(
-                                    bm_pre,
-                                    edges=long_cap_edges,
-                                    cuts=2,
-                                    use_grid_fill=False,
-                                )
-                                bmesh.ops.triangulate(
-                                    bm_pre, faces=bm_pre.faces, quad_method="BEAUTY"
-                                )
-                    ensure_outward_normals(bm_pre)
-
-        if side_sign != 0.0 and midline_gap_m > 0.0:
-            mid_no = side_axis * side_sign
-            mid_co = side_axis * (
-                mid_side + side_sign * (midline_gap_local + (0.001 / world_scale))
-            )
-            max_pre_side = max(float((v.co - mid_co).dot(mid_no)) for v in bm_pre.verts)
-            if max_pre_side > max(voxel_local * 1.5, 0.012 / world_scale):
-                geom_all = list(bm_pre.verts) + list(bm_pre.edges) + list(bm_pre.faces)
-                bmesh.ops.bisect_plane(
-                    bm_pre,
-                    geom=geom_all,
-                    plane_co=mid_co,
-                    plane_no=mid_no,
-                    clear_inner=True,
-                    clear_outer=False,
-                )
-                bm_pre.edges.ensure_lookup_table()
-                b_edges_mid = [e for e in bm_pre.edges if len(e.link_faces) == 1]
-                if b_edges_mid:
-                    bmesh.ops.holes_fill(bm_pre, edges=b_edges_mid, sides=0)
-                ensure_outward_normals(bm_pre)
-
-        # 3b. Thickness-aware back-only conformal proxy clearance BEFORE final remesh:
-        # Push thick back-cap vertices off the curved proxy wall (including curved RADIAL_NORMAL
-        # pockets), and cleanly trim wafer-thin unrecessed outer skirts without destroying the cage
-        # on shallow/zero-recess proxies, while locking the front dome strictly to the visible skin.
-        bm_pre.verts.ensure_lookup_table()
-        if len(bm_pre.verts) > 0:
-            pre_fp_arr = np.array([v.co.dot(fdir) for v in bm_pre.verts], dtype=np.float64)
-            pre_fp_min = float(pre_fp_arr.min())
-            pre_fp_max = float(pre_fp_arr.max())
-            pre_fp_span = max(pre_fp_max - pre_fp_min, 1.0e-4 / world_scale)
-            pre_clear_local = min_proxy_clearance_local + max(
-                0.0024 / world_scale, voxel_local * 0.45
-            )
-            trim_clear_local = pre_clear_local
-            med_limit_pre = mid_side + side_sign * (midline_gap_local + (0.0008 / world_scale))
-            bm_pre.normal_update()
-
-            # First pass: trim wafer-thin rear/rim fringes whose front wall sits inside trim_clear_local
-            pre_bvh_chk = BVHTree.FromBMesh(bm_pre)
-            min_wall_thick = max(voxel_local * 0.62, 0.0040 / world_scale)
-            min_wall_thick_push = max(voxel_local * 0.60, 0.0038 / world_scale)
-            ray_eps = max(1.0e-4, voxel_local * 0.12)
-            front_verts_pre = [v for v in bm_pre.verts if float(v.normal.dot(fdir)) > 0.20]
-            genuine_front_clear = sum(
-                1
-                for v in front_verts_pre
-                if bvh_signed_dist(proxy_bvh_bind, v.co)[0] >= (trim_clear_local + min_wall_thick)
-            )
-            thin_fringe: list[bmesh.types.BMVert] = []
-            for v in bm_pre.verts:
-                front_frac = float(np.clip((v.co.dot(fdir) - pre_fp_min) / pre_fp_span, 0.0, 1.0))
-                ndot_v = float(v.normal.dot(fdir))
-                if front_frac >= 0.70 and ndot_v > 0.20:
-                    continue
-                sd, _loc, pdir = bvh_signed_dist(proxy_bvh_bind, v.co)
-                if sd >= trim_clear_local:
-                    continue
-                need = trim_clear_local - sd
-                if float(pdir.dot(fdir)) >= 0.35:
-                    mdir = pdir
-                else:
-                    cand_d = pdir + fdir * 0.85
-                    mdir = cand_d.normalized() if cand_d.length > 1.0e-8 else fdir
-                if float(v.normal.dot(mdir)) > 0.30:
-                    # Front-facing surface itself violates proxy clearance -> thin unrecessed fringe
-                    thin_fringe.append(v)
-                else:
-                    h_loc, _hn, _hi, h_dist = pre_bvh_chk.ray_cast(v.co + mdir * ray_eps, mdir)
-                    if h_loc is None or (float(h_dist) + ray_eps) < (need + min_wall_thick):
-                        thin_fringe.append(v)
-
-            thin_set = set(thin_fringe)
-            surv_verts_pre = [v for v in bm_pre.verts if v not in thin_set]
-            surv_fp_span = (
-                (
-                    max(float(v.co.dot(fdir)) for v in surv_verts_pre)
-                    - min(float(v.co.dot(fdir)) for v in surv_verts_pre)
-                )
-                if len(surv_verts_pre) >= 36
-                else 0.0
-            )
-            min_keep_front = max(20, int(0.18 * max(len(front_verts_pre), 1)))
-            if (
-                thin_fringe
-                and genuine_front_clear >= min_keep_front
-                and len(surv_verts_pre) >= max(36, int(0.25 * len(bm_pre.verts)))
-                and surv_fp_span >= max(voxel_local * 1.4, 0.009 / world_scale)
-            ):
-                bmesh.ops.delete(bm_pre, geom=thin_fringe, context="VERTS")
-                loose_e = [e for e in bm_pre.edges if len(e.link_faces) == 0]
-                if loose_e:
-                    bmesh.ops.delete(bm_pre, geom=loose_e, context="EDGES")
-                loose_v = [v for v in bm_pre.verts if len(v.link_faces) == 0]
-                if loose_v:
-                    bmesh.ops.delete(bm_pre, geom=loose_v, context="VERTS")
-                bm_pre.verts.ensure_lookup_table()
-                bm_pre.verts.index_update()
-                vis_p: set[int] = set()
-                comps_p: list[list[bmesh.types.BMVert]] = []
-                for vp in bm_pre.verts:
-                    if vp.index in vis_p:
-                        continue
-                    cp: list[bmesh.types.BMVert] = []
-                    sp = [vp]
-                    vis_p.add(vp.index)
-                    while sp:
-                        cur_p = sp.pop()
-                        cp.append(cur_p)
-                        for ep in cur_p.link_edges:
-                            nbp = ep.other_vert(cur_p)
-                            if nbp.index not in vis_p:
-                                vis_p.add(nbp.index)
-                                sp.append(nbp)
-                    comps_p.append(cp)
-                if len(comps_p) > 1:
-                    comps_p.sort(key=len, reverse=True)
-                    bmesh.ops.delete(bm_pre, geom=[v for c in comps_p[1:] for v in c], context="VERTS")
-                _cap_boundary_loops_fan(bm_pre)
-                long_e_pre = [e for e in bm_pre.edges if e.calc_length() > voxel_local * 2.2]
-                if long_e_pre:
-                    bmesh.ops.subdivide_edges(bm_pre, edges=long_e_pre, cuts=2, use_grid_fill=False)
-                    bmesh.ops.triangulate(bm_pre, faces=bm_pre.faces, quad_method="BEAUTY")
-                ensure_outward_normals(bm_pre)
-                bm_pre.verts.ensure_lookup_table()
-                bm_pre.verts.index_update()
-
-            # Conformal back-only push BEFORE final remesh, strictly thickness-clamped against the
-            # opposing front wall so rear vertices never invert through the front dome.
-            for _pre_it in range(10):
-                bm_pre.verts.ensure_lookup_table()
-                bm_pre.verts.index_update()
-                bm_pre.normal_update()
-                pre_bvh_it = BVHTree.FromBMesh(bm_pre)
-                moved_pre: set[int] = set()
-                max_step_pre = voxel_local * 0.75
-                for v in bm_pre.verts:
-                    ndot_v = float(v.normal.dot(fdir))
-                    if ndot_v > 0.20:
-                        continue
-                    sd, _loc, pdir = bvh_signed_dist(proxy_bvh_bind, v.co)
-                    if sd < pre_clear_local:
-                        if float(pdir.dot(fdir)) >= 0.35:
-                            mdir = pdir
-                        else:
-                            cand_d = pdir + fdir * 0.85
-                            mdir = cand_d.normalized() if cand_d.length > 1.0e-8 else fdir
-                        h_loc, _hn, _hi, h_dist = pre_bvh_it.ray_cast(v.co + mdir * ray_eps, mdir)
-                        if h_loc is None:
-                            continue
-                        avail = (float(h_dist) + ray_eps) - min_wall_thick_push
-                        if avail <= 1.0e-5:
-                            continue
-                        back_w = 1.0 - smoothstep_scalar(-0.15, 0.20, ndot_v)
-                        step = min(pre_clear_local - sd, avail, max_step_pre) * back_w
-                        if step <= 1.0e-6:
-                            continue
-                        new_co = v.co + mdir * step
-                        if side_sign != 0.0 and midline_gap_m > 0.0:
-                            c_side = float(new_co.dot(side_axis))
-                            if (c_side - med_limit_pre) * side_sign < 0.0:
-                                new_co += side_axis * (med_limit_pre - c_side)
-                        v.co = new_co
-                        moved_pre.add(v.index)
-                if not moved_pre:
-                    break
-                bm_pre.verts.ensure_lookup_table()
-                old_pos = {vi: bm_pre.verts[vi].co.copy() for vi in moved_pre}
-                for vi in moved_pre:
-                    v = bm_pre.verts[vi]
-                    nbs = [e.other_vert(v) for e in v.link_edges]
-                    if nbs:
-                        avg = (
-                            sum((old_pos.get(nb.index, nb.co) for nb in nbs), Vector((0.0, 0.0, 0.0)))
-                            / float(len(nbs))
-                        )
-                        cand = old_pos[vi].lerp(avg, 0.35)
-                        delta_c = cand - old_pos[vi]
-                        if delta_c.length > 1.0e-6:
-                            dc_dir = delta_c.normalized()
-                            h_loc_s, _hn_s, _hi_s, h_dist_s = pre_bvh_it.ray_cast(
-                                old_pos[vi] + dc_dir * ray_eps, dc_dir
-                            )
-                            if h_loc_s is None or (float(h_dist_s) + ray_eps - delta_c.length) >= (
-                                min_wall_thick_push * 0.85
-                            ):
-                                v.co = cand
-                bm_pre.normal_update()
-            ensure_outward_normals(bm_pre)
-
-        sliced_mesh = bpy.data.meshes.new(f"{tmp_name}_Sliced")
-        temp_meshes.append(sliced_mesh)
-        bm_pre.to_mesh(sliced_mesh)
-        bm_pre.free()
-        bm_pre = None
-        cage_obj.data = sliced_mesh
-        _safe_remove_mesh(raw_mesh)
-
-        # 4. FINAL CLEAN VOXEL REMESH + SMOOTH + BEAUTY TRIANGULATION (ZERO rigid forward shift!)
         def _keep_largest_shell_and_triangulate(bm_shell: bmesh.types.BMesh) -> None:
             bm_shell.verts.ensure_lookup_table()
             bm_shell.verts.index_update()
@@ -2188,22 +1890,445 @@ def build_soft_cage_from_weights(
             bmesh.ops.triangulate(bm_shell, faces=bm_shell.faces, quad_method="BEAUTY")
             ensure_outward_normals(bm_shell)
 
-        bm_f = _run_voxel_smooth(cage_obj, vox=voxel_local, sm_factor=0.50, sm_iters=4)
-        _keep_largest_shell_and_triangulate(bm_f)
+        if mirror_source_cage is not None and mirror_source_cage.type == "MESH":
+            # Fast symmetric mirror-pair path: reflect the validated opposite-side cage across
+            # the anatomical mirror plane, then flow through full R-side clearance, Pin, skinning,
+            # and watertight/blunt-rim QA so L and R share identical silhouette and zero spikes.
+            bm_src.free()
+            bm_src = None
+            m_axis = (
+                mirror_plane_axis.normalized()
+                if mirror_plane_axis is not None and mirror_plane_axis.length > 1.0e-6
+                else side_axis
+            )
+            m_mid = float(mirror_plane_mid)
+            src_to_body = body_obj.matrix_world.inverted() @ mirror_source_cage.matrix_world
+            bm_f = bmesh.new()
+            bm_f.from_mesh(mirror_source_cage.data)
+            for v in bm_f.verts:
+                co_b = src_to_body @ v.co
+                v.co = co_b - m_axis * (2.0 * (float(co_b.dot(m_axis)) - m_mid))
+            bmesh.ops.reverse_faces(bm_f, faces=bm_f.faces)
+            _keep_largest_shell_and_triangulate(bm_f)
+            sliced_mesh = bpy.data.meshes.new(f"{tmp_name}_Sliced")
+            temp_meshes.append(sliced_mesh)
+            bm_f.to_mesh(sliced_mesh)
+            cage_obj = bpy.data.objects.new(tmp_name, sliced_mesh)
+            cage_obj.matrix_world = body_obj.matrix_world.copy()
+            target_col.objects.link(cage_obj)
+        else:
+            # 1. Extract largest connected surface patch & cap deeply behind wall plane
+            keep_faces = [
+                f for f in bm_src.faces if sum(1 for v in f.verts if v.index in active_vids) >= 2
+            ]
+            keep_set = set(keep_faces)
+            drop_faces = [f for f in bm_src.faces if f not in keep_set]
+            bmesh.ops.delete(bm_src, geom=drop_faces, context="FACES")
+            orphans = [v for v in bm_src.verts if not v.link_faces]
+            if orphans:
+                bmesh.ops.delete(bm_src, geom=orphans, context="VERTS")
+
+            bm_src.verts.ensure_lookup_table()
+            visited: set[int] = set()
+            comps: list[list[bmesh.types.BMVert]] = []
+            for v in bm_src.verts:
+                if v.index in visited:
+                    continue
+                comp: list[bmesh.types.BMVert] = []
+                stack = [v]
+                visited.add(v.index)
+                while stack:
+                    cur = stack.pop()
+                    comp.append(cur)
+                    for e in cur.link_edges:
+                        nb = e.other_vert(cur)
+                        if nb.index not in visited:
+                            visited.add(nb.index)
+                            stack.append(nb)
+                comps.append(comp)
+            comps.sort(key=len, reverse=True)
+            if len(comps) > 1:
+                bmesh.ops.delete(bm_src, geom=[v for c in comps[1:] for v in c], context="VERTS")
+
+            bm_src.verts.ensure_lookup_table()
+            bm_src.edges.ensure_lookup_table()
+            boundary_edges = [e for e in bm_src.edges if len(e.link_faces) == 1]
+            if boundary_edges:
+                b_verts = list({v for e in boundary_edges for v in e.verts})
+                b_fprojs = [v.co.dot(fdir) for v in b_verts]
+                back_fp = float(np.percentile(b_fprojs, 10.0)) - (0.035 / world_scale)
+                mean_co = sum((v.co for v in b_verts), Vector((0.0, 0.0, 0.0))) / len(b_verts)
+                center_back = mean_co + fdir * (back_fp - mean_co.dot(fdir))
+                v_center = bm_src.verts.new(center_back)
+                for e in boundary_edges:
+                    try:
+                        bm_src.faces.new((e.verts[0], e.verts[1], v_center))
+                    except ValueError:
+                        pass
+            ensure_outward_normals(bm_src)
+
+            raw_mesh = bpy.data.meshes.new(f"{tmp_name}_Raw")
+            temp_meshes.append(raw_mesh)
+            bm_src.to_mesh(raw_mesh)
+            bm_src.free()
+            bm_src = None
+
+            cage_obj = bpy.data.objects.new(tmp_name, raw_mesh)
+            cage_obj.matrix_world = body_obj.matrix_world.copy()
+            target_col.objects.link(cage_obj)
+
+            # 2. Pre-remesh + smooth outward inflation into tight skin-hugging pre-solid
+            pre_vox_local = max(0.004 / world_scale, voxel_local * 0.85)
+            bm_pre = _run_voxel_smooth(cage_obj, vox=pre_vox_local, sm_factor=0.45, sm_iters=2)
+            bm_pre.verts.ensure_lookup_table()
+            fprojs = np.array([v.co.dot(fdir) for v in bm_pre.verts], dtype=np.float64)
+            fp_min, fp_max = float(fprojs.min()), float(fprojs.max())
+            fp_span = max(fp_max - fp_min, 1.0e-4 / world_scale)
+            # Compensate extra voxel-smooth dome shrinkage ONLY when coarse voxels (> 6.5 mm) are requested
+            vox_shrink_comp = max(0.0, float(voxel_size) - 0.0065) * 0.70 / world_scale
+            for v in bm_pre.verts:
+                front_t = float(np.clip((v.co.dot(fdir) - fp_min) / fp_span, 0.0, 1.0))
+                inflate = (
+                    rim_inflate_local
+                    + (front_inflate_local - rim_inflate_local) * front_t
+                    + vox_shrink_comp * (0.4 + 0.6 * front_t)
+                )
+                v.co += v.normal * inflate
+            ensure_outward_normals(bm_pre)
+
+            # 3. Clean solid planar bisections BEFORE final remesh (prevents knife-edge slivers!)
+            wall_lo_hi, z_lo_hi, recess_up = _resolve_proxy_recess_wall(proxy_obj, fdir, up_local)
+            pad_fwd_local = min_proxy_clearance_local + (0.0022 / world_scale)
+
+            if (
+                wall_lo_hi is not None
+                and z_lo_hi is not None
+                and len(wall_lo_hi) == 2
+                and len(z_lo_hi) == 2
+            ):
+                rf_lo, rf_hi = float(wall_lo_hi[0]), float(wall_lo_hi[1])
+                bz_lo, bz_hi = float(z_lo_hi[0]), float(z_lo_hi[1])
+                slope = (rf_hi - rf_lo) / max(bz_hi - bz_lo, 1.0e-4 / world_scale)
+                plane_no_raw = fdir - recess_up * slope
+                plane_no = plane_no_raw.normalized()
+                d_plane = (rf_lo + pad_fwd_local) - slope * bz_lo
+                plane_co = plane_no_raw * (d_plane / max(plane_no_raw.length_squared, 1.0e-12))
+                # Only bisect if enough solid remains in front of the plane
+                max_pre_front = max(float((v.co - plane_co).dot(plane_no)) for v in bm_pre.verts)
+                if max_pre_front > max(voxel_local * 1.5, 0.015 / world_scale):
+                    geom_all = list(bm_pre.verts) + list(bm_pre.edges) + list(bm_pre.faces)
+                    bmesh.ops.bisect_plane(
+                        bm_pre,
+                        geom=geom_all,
+                        plane_co=plane_co,
+                        plane_no=plane_no,
+                        clear_inner=True,
+                        clear_outer=False,
+                    )
+                    bm_pre.edges.ensure_lookup_table()
+                    b_edges_cut = [e for e in bm_pre.edges if len(e.link_faces) == 1]
+                    if b_edges_cut:
+                        bmesh.ops.holes_fill(bm_pre, edges=b_edges_cut, sides=0)
+                    ensure_outward_normals(bm_pre)
+            else:
+                # Fallback back-plane bisection for RADIAL_NORMAL, recess_depth=0.0, or custom proxies:
+                # ray-cast behind region skin seeds into proxy_bvh_bind so the deep Step-1 (-35 mm) cap
+                # is trimmed cleanly before conformal back carving.
+                seed_mask_fb = w_raw >= 0.30
+                if side_sign != 0.0:
+                    seed_mask_fb &= ((body_side_projs - mid_side) * side_sign) > (-0.002 / world_scale)
+                seed_ids_fb = np.flatnonzero(seed_mask_fb)
+                if len(seed_ids_fb) == 0:
+                    seed_ids_fb = np.array(sorted(active_vids), dtype=np.int64)
+                ray_start_off = 0.04 / world_scale
+                ray_max_dist = 0.25 / world_scale
+                hit_fps: list[float] = []
+                seed_fps: list[float] = []
+                for si_fb in seed_ids_fb:
+                    p_s = Vector(sk_coords[int(si_fb)])
+                    seed_fps.append(float(p_s.dot(fdir)))
+                    h_loc, _hn, _hi, _hd = proxy_bvh_bind.ray_cast(
+                        p_s + fdir * ray_start_off, -fdir, ray_max_dist
+                    )
+                    if h_loc is not None:
+                        hit_fps.append(float(h_loc.dot(fdir)))
+                if hit_fps and seed_fps:
+                    skin_max_fp_fb = max(seed_fps)
+                    est_wall_fp = float(np.percentile(hit_fps, 20.0))
+                    min_solid_depth = max(voxel_local * 2.2, 0.015 / world_scale)
+                    cut_fp = min(est_wall_fp + pad_fwd_local, skin_max_fp_fb - min_solid_depth)
+                    plane_co_fb = fdir * cut_fp
+                    pre_signed_fb = [float((v.co - plane_co_fb).dot(fdir)) for v in bm_pre.verts]
+                    max_pre_front = max(pre_signed_fb)
+                    min_pre_front = min(pre_signed_fb)
+                    if (
+                        max_pre_front > max(voxel_local * 1.5, 0.015 / world_scale)
+                        and min_pre_front < (-voxel_local * 0.5)
+                    ):
+                        geom_all = list(bm_pre.verts) + list(bm_pre.edges) + list(bm_pre.faces)
+                        bmesh.ops.bisect_plane(
+                            bm_pre,
+                            geom=geom_all,
+                            plane_co=plane_co_fb,
+                            plane_no=fdir,
+                            clear_inner=True,
+                            clear_outer=False,
+                        )
+                        bm_pre.edges.ensure_lookup_table()
+                        b_edges_cut = [e for e in bm_pre.edges if len(e.link_faces) == 1]
+                        if b_edges_cut:
+                            res_fill = bmesh.ops.holes_fill(bm_pre, edges=b_edges_cut, sides=0)
+                            cap_faces = [
+                                g for g in res_fill.get("geom", []) if isinstance(g, bmesh.types.BMFace)
+                            ]
+                            if cap_faces:
+                                bmesh.ops.triangulate(bm_pre, faces=cap_faces, quad_method="BEAUTY")
+                                long_cap_edges = [
+                                    e
+                                    for e in bm_pre.edges
+                                    if e.calc_length() > voxel_local * 2.0
+                                ]
+                                if long_cap_edges:
+                                    bmesh.ops.subdivide_edges(
+                                        bm_pre,
+                                        edges=long_cap_edges,
+                                        cuts=2,
+                                        use_grid_fill=False,
+                                    )
+                                    bmesh.ops.triangulate(
+                                        bm_pre, faces=bm_pre.faces, quad_method="BEAUTY"
+                                    )
+                        ensure_outward_normals(bm_pre)
+
+            if side_sign != 0.0 and midline_gap_m > 0.0:
+                mid_no = side_axis * side_sign
+                mid_co = side_axis * (
+                    mid_side + side_sign * (midline_gap_local + (0.0004 / world_scale))
+                )
+                max_pre_side = max(float((v.co - mid_co).dot(mid_no)) for v in bm_pre.verts)
+                if max_pre_side > max(voxel_local * 1.5, 0.012 / world_scale):
+                    geom_all = list(bm_pre.verts) + list(bm_pre.edges) + list(bm_pre.faces)
+                    bmesh.ops.bisect_plane(
+                        bm_pre,
+                        geom=geom_all,
+                        plane_co=mid_co,
+                        plane_no=mid_no,
+                        clear_inner=True,
+                        clear_outer=False,
+                    )
+                    bm_pre.edges.ensure_lookup_table()
+                    b_edges_mid = [e for e in bm_pre.edges if len(e.link_faces) == 1]
+                    if b_edges_mid:
+                        bmesh.ops.holes_fill(bm_pre, edges=b_edges_mid, sides=0)
+                    ensure_outward_normals(bm_pre)
+
+            # 3b. Thickness-aware back-only conformal proxy clearance BEFORE final remesh:
+            # Push thick back-cap vertices off the curved proxy wall (including curved RADIAL_NORMAL
+            # pockets), and cleanly trim wafer-thin unrecessed outer skirts without destroying the cage
+            # on shallow/zero-recess proxies, while locking the front dome strictly to the visible skin.
+            bm_pre.verts.ensure_lookup_table()
+            if len(bm_pre.verts) > 0:
+                pre_fp_arr = np.array([v.co.dot(fdir) for v in bm_pre.verts], dtype=np.float64)
+                pre_fp_min = float(pre_fp_arr.min())
+                pre_fp_max = float(pre_fp_arr.max())
+                pre_fp_span = max(pre_fp_max - pre_fp_min, 1.0e-4 / world_scale)
+                pre_clear_local = min_proxy_clearance_local + max(
+                    0.0024 / world_scale, voxel_local * 0.45
+                )
+                trim_clear_local = min_proxy_clearance_local + min(
+                    0.0012 / world_scale, voxel_local * 0.14
+                )
+                med_limit_pre = mid_side + side_sign * (midline_gap_local + (0.0003 / world_scale))
+                bm_pre.normal_update()
+
+                # First pass: trim wafer-thin rear/rim fringes whose front wall sits inside trim_clear_local
+                pre_bvh_chk = BVHTree.FromBMesh(bm_pre)
+                min_wall_thick = max(voxel_local * 0.62, 0.0040 / world_scale)
+                min_wall_thick_push = max(voxel_local * 0.60, 0.0038 / world_scale)
+                ray_eps = max(1.0e-4, voxel_local * 0.12)
+                front_verts_pre = [v for v in bm_pre.verts if float(v.normal.dot(fdir)) > 0.20]
+                genuine_front_clear = sum(
+                    1
+                    for v in front_verts_pre
+                    if bvh_signed_dist(proxy_bvh_bind, v.co)[0] >= (trim_clear_local + min_wall_thick)
+                )
+                thin_fringe: list[bmesh.types.BMVert] = []
+                for v in bm_pre.verts:
+                    front_frac = float(np.clip((v.co.dot(fdir) - pre_fp_min) / pre_fp_span, 0.0, 1.0))
+                    ndot_v = float(v.normal.dot(fdir))
+                    if front_frac >= 0.70 and ndot_v > 0.20:
+                        continue
+                    sd, _loc, pdir = bvh_signed_dist(proxy_bvh_bind, v.co)
+                    if sd >= trim_clear_local:
+                        continue
+                    need = trim_clear_local - sd
+                    if float(pdir.dot(fdir)) >= 0.35:
+                        mdir = pdir
+                    else:
+                        cand_d = pdir + fdir * 0.85
+                        mdir = cand_d.normalized() if cand_d.length > 1.0e-8 else fdir
+                    if float(v.normal.dot(mdir)) > 0.30:
+                        # Front-facing surface itself violates proxy clearance -> thin unrecessed fringe
+                        thin_fringe.append(v)
+                    else:
+                        h_loc, _hn, _hi, h_dist = pre_bvh_chk.ray_cast(v.co + mdir * ray_eps, mdir)
+                        if h_loc is None or (float(h_dist) + ray_eps) < (need + min_wall_thick):
+                            thin_fringe.append(v)
+
+                thin_set = set(thin_fringe)
+                surv_verts_pre = [v for v in bm_pre.verts if v not in thin_set]
+                surv_fp_span = (
+                    (
+                        max(float(v.co.dot(fdir)) for v in surv_verts_pre)
+                        - min(float(v.co.dot(fdir)) for v in surv_verts_pre)
+                    )
+                    if len(surv_verts_pre) >= 36
+                    else 0.0
+                )
+                min_keep_front = max(20, int(0.18 * max(len(front_verts_pre), 1)))
+                if (
+                    thin_fringe
+                    and genuine_front_clear >= min_keep_front
+                    and len(surv_verts_pre) >= max(36, int(0.25 * len(bm_pre.verts)))
+                    and surv_fp_span >= max(voxel_local * 1.4, 0.009 / world_scale)
+                ):
+                    bmesh.ops.delete(bm_pre, geom=thin_fringe, context="VERTS")
+                    # Prune isolated 1-face boundary teeth/peninsulas left by voxel-edge trimming.
+                    for _ear_pass in range(3):
+                        bm_pre.faces.ensure_lookup_table()
+                        ear_faces = [
+                            f
+                            for f in bm_pre.faces
+                            if sum(1 for e in f.edges if len(e.link_faces) == 1) >= 2
+                        ]
+                        if not ear_faces or len(bm_pre.faces) - len(ear_faces) < 24:
+                            break
+                        bmesh.ops.delete(bm_pre, geom=ear_faces, context="FACES")
+                    loose_e = [e for e in bm_pre.edges if len(e.link_faces) == 0]
+                    if loose_e:
+                        bmesh.ops.delete(bm_pre, geom=loose_e, context="EDGES")
+                    loose_v = [v for v in bm_pre.verts if len(v.link_faces) == 0]
+                    if loose_v:
+                        bmesh.ops.delete(bm_pre, geom=loose_v, context="VERTS")
+                    bm_pre.verts.ensure_lookup_table()
+                    bm_pre.verts.index_update()
+                    vis_p: set[int] = set()
+                    comps_p: list[list[bmesh.types.BMVert]] = []
+                    for vp in bm_pre.verts:
+                        if vp.index in vis_p:
+                            continue
+                        cp: list[bmesh.types.BMVert] = []
+                        sp = [vp]
+                        vis_p.add(vp.index)
+                        while sp:
+                            cur_p = sp.pop()
+                            cp.append(cur_p)
+                            for ep in cur_p.link_edges:
+                                nbp = ep.other_vert(cur_p)
+                                if nbp.index not in vis_p:
+                                    vis_p.add(nbp.index)
+                                    sp.append(nbp)
+                        comps_p.append(cp)
+                    if len(comps_p) > 1:
+                        comps_p.sort(key=len, reverse=True)
+                        bmesh.ops.delete(bm_pre, geom=[v for c in comps_p[1:] for v in c], context="VERTS")
+                    _cap_boundary_loops_fan(bm_pre)
+                    long_e_pre = [e for e in bm_pre.edges if e.calc_length() > voxel_local * 2.2]
+                    if long_e_pre:
+                        bmesh.ops.subdivide_edges(bm_pre, edges=long_e_pre, cuts=2, use_grid_fill=False)
+                        bmesh.ops.triangulate(bm_pre, faces=bm_pre.faces, quad_method="BEAUTY")
+                    ensure_outward_normals(bm_pre)
+                    bm_pre.verts.ensure_lookup_table()
+                    bm_pre.verts.index_update()
+
+                # Conformal back-only push BEFORE final remesh, strictly thickness-clamped against the
+                # opposing front wall so rear vertices never invert through the front dome.
+                for _pre_it in range(10):
+                    bm_pre.verts.ensure_lookup_table()
+                    bm_pre.verts.index_update()
+                    bm_pre.normal_update()
+                    pre_bvh_it = BVHTree.FromBMesh(bm_pre)
+                    moved_pre: set[int] = set()
+                    max_step_pre = voxel_local * 0.75
+                    for v in bm_pre.verts:
+                        ndot_v = float(v.normal.dot(fdir))
+                        if ndot_v > 0.20:
+                            continue
+                        sd, _loc, pdir = bvh_signed_dist(proxy_bvh_bind, v.co)
+                        if sd < pre_clear_local:
+                            if float(pdir.dot(fdir)) >= 0.35:
+                                mdir = pdir
+                            else:
+                                cand_d = pdir + fdir * 0.85
+                                mdir = cand_d.normalized() if cand_d.length > 1.0e-8 else fdir
+                            h_loc, _hn, _hi, h_dist = pre_bvh_it.ray_cast(v.co + mdir * ray_eps, mdir)
+                            if h_loc is None:
+                                continue
+                            avail = (float(h_dist) + ray_eps) - min_wall_thick_push
+                            if avail <= 1.0e-5:
+                                continue
+                            back_w = 1.0 - smoothstep_scalar(-0.15, 0.20, ndot_v)
+                            step = min(pre_clear_local - sd, avail, max_step_pre) * back_w
+                            if step <= 1.0e-6:
+                                continue
+                            new_co = v.co + mdir * step
+                            if side_sign != 0.0 and midline_gap_m > 0.0:
+                                c_side = float(new_co.dot(side_axis))
+                                if (c_side - med_limit_pre) * side_sign < 0.0:
+                                    new_co += side_axis * (med_limit_pre - c_side)
+                            v.co = new_co
+                            moved_pre.add(v.index)
+                    if not moved_pre:
+                        break
+                    bm_pre.verts.ensure_lookup_table()
+                    old_pos = {vi: bm_pre.verts[vi].co.copy() for vi in moved_pre}
+                    for vi in moved_pre:
+                        v = bm_pre.verts[vi]
+                        nbs = [e.other_vert(v) for e in v.link_edges]
+                        if nbs:
+                            avg = (
+                                sum((old_pos.get(nb.index, nb.co) for nb in nbs), Vector((0.0, 0.0, 0.0)))
+                                / float(len(nbs))
+                            )
+                            cand = old_pos[vi].lerp(avg, 0.35)
+                            delta_c = cand - old_pos[vi]
+                            if delta_c.length > 1.0e-6:
+                                dc_dir = delta_c.normalized()
+                                h_loc_s, _hn_s, _hi_s, h_dist_s = pre_bvh_it.ray_cast(
+                                    old_pos[vi] + dc_dir * ray_eps, dc_dir
+                                )
+                                if h_loc_s is None or (float(h_dist_s) + ray_eps - delta_c.length) >= (
+                                    min_wall_thick_push * 0.85
+                                ):
+                                    v.co = cand
+                    bm_pre.normal_update()
+                ensure_outward_normals(bm_pre)
+
+            sliced_mesh = bpy.data.meshes.new(f"{tmp_name}_Sliced")
+            temp_meshes.append(sliced_mesh)
+            bm_pre.to_mesh(sliced_mesh)
+            bm_pre.free()
+            bm_pre = None
+            cage_obj.data = sliced_mesh
+            _safe_remove_mesh(raw_mesh)
+
+            # 4. FINAL CLEAN VOXEL REMESH + SMOOTH + BEAUTY TRIANGULATION (ZERO rigid forward shift!)
+            bm_f = _run_voxel_smooth(cage_obj, vox=voxel_local, sm_factor=0.50, sm_iters=4)
+            _keep_largest_shell_and_triangulate(bm_f)
 
         rigid_shift_mm = 0.0
         target_clear_local = min_proxy_clearance_local + (0.0004 / world_scale)
         med_limit_post = (
-            mid_side + side_sign * max(0.002 / world_scale, midline_gap_local * 0.65)
+            mid_side + side_sign * max(0.0012 / world_scale, midline_gap_local * 0.65)
         )
         # RADIAL_NORMAL has no flat wall to hide thin rear skirts behind, so it keeps the same 4.0 mm
         # wall floor as the pre-remesh pass (and never relaxes it while smoothing/polishing).
         radial_proxy = proxy_mode == RECESS_MODE_RADIAL
         if radial_proxy:
-            min_cage_thick_post = max(voxel_local * 0.62, 0.0040 / world_scale)
+            min_cage_thick_post = min(0.0050 / world_scale, max(voxel_local * 0.62, 0.0040 / world_scale))
             thick_relax_guard = thick_relax_polish = 1.0
         else:
-            min_cage_thick_post = max(voxel_local * 0.55, 0.0036 / world_scale)
+            min_cage_thick_post = min(0.0046 / world_scale, max(voxel_local * 0.55, 0.0036 / world_scale))
             thick_relax_guard, thick_relax_polish = 0.80, 0.75
         ray_eps_post = max(1.0e-4, voxel_local * 0.12)
 
@@ -2432,7 +2557,7 @@ def build_soft_cage_from_weights(
             r_inner = max(voxel_local * 0.85, 0.006 / world_scale)
             r_outer = max(voxel_local * 3.2, 0.022 / world_scale)
             med_limit = (
-                mid_side + side_sign * max(0.002 / world_scale, midline_gap_local * 0.65)
+                mid_side + side_sign * max(0.0012 / world_scale, midline_gap_local * 0.65)
             )
             total_puff = np.zeros(len(bm_target.verts), dtype=np.float64)
             triggered_ids: set[int] = set()
@@ -2509,8 +2634,14 @@ def build_soft_cage_from_weights(
         _apply_localized_apex_puff(bm_f)
 
         # Blunt-rim safety polish with tangential iso-surface projection so pinched rear edges
-        # (e.g. coarse A-cup / tight skirts) unfold cleanly without freezing or shrinking the front apex.
-        def _polish_blunt_rim(bm_target: bmesh.types.BMesh) -> None:
+        # (e.g. coarse A-cup / tight skirts / curved glutes & thighs) unfold cleanly without
+        # freezing or shrinking the front apex.
+        def _polish_blunt_rim(
+            bm_target: bmesh.types.BMesh,
+            *,
+            allow_front_seeds: bool = False,
+            max_iters: int = 16,
+        ) -> None:
             bm_target.verts.ensure_lookup_table()
             bm_target.verts.index_update()
             if len(bm_target.verts) == 0:
@@ -2518,19 +2649,39 @@ def build_soft_cage_from_weights(
             f_fp_chk = np.array([v.co.dot(fdir) for v in bm_target.verts], dtype=np.float64)
             fp_c_min = float(f_fp_chk.min())
             fp_c_span = max(float(f_fp_chk.max()) - fp_c_min, 1.0e-4 / world_scale)
-            for _blunt_it in range(16):
+            best_sharp = 10**9
+            best_min_dih = -1.0
+            best_cos: list[Vector] | None = None
+            for _blunt_it in range(max_iters):
                 bm_target.normal_update()
                 sharp_seeds: set[int] = set()
+                acute_seeds: set[int] = set()
+                cur_sharp_lt25 = 0
+                cur_min_dih = 180.0
                 for e in bm_target.edges:
                     if len(e.link_faces) == 2:
                         dot_e = max(
                             -1.0,
                             min(1.0, float(e.link_faces[0].normal.dot(e.link_faces[1].normal))),
                         )
-                        if (180.0 - math.degrees(math.acos(dot_e))) < 34.0:
+                        dih_deg = 180.0 - math.degrees(math.acos(dot_e))
+                        if dih_deg < cur_min_dih:
+                            cur_min_dih = dih_deg
+                        if dih_deg < 25.0:
+                            cur_sharp_lt25 += 1
+                        if dih_deg < 34.0:
                             sharp_seeds.add(e.verts[0].index)
                             sharp_seeds.add(e.verts[1].index)
-                if not sharp_seeds:
+                            if dih_deg < 26.0:
+                                acute_seeds.add(e.verts[0].index)
+                                acute_seeds.add(e.verts[1].index)
+                if (cur_sharp_lt25 < best_sharp) or (
+                    cur_sharp_lt25 == best_sharp and cur_min_dih > best_min_dih
+                ):
+                    best_sharp = cur_sharp_lt25
+                    best_min_dih = cur_min_dih
+                    best_cos = [v.co.copy() for v in bm_target.verts]
+                if not sharp_seeds or (cur_sharp_lt25 == 0 and cur_min_dih >= 29.0):
                     break
                 relax_ring: set[int] = set(sharp_seeds)
                 for _r in range(2):
@@ -2546,7 +2697,12 @@ def build_soft_cage_from_weights(
                 for vi in relax_ring:
                     v = bm_target.verts[vi]
                     ff_v = float(np.clip((v.co.dot(fdir) - fp_c_min) / fp_c_span, 0.0, 1.0))
-                    if ff_v >= 0.65 and float(v.normal.dot(fdir)) > 0.20:
+                    is_acute = vi in acute_seeds
+                    if (
+                        ff_v >= 0.65
+                        and float(v.normal.dot(fdir)) > 0.20
+                        and not (allow_front_seeds and (vi in sharp_seeds))
+                    ):
                         continue
                     nbs = [e.other_vert(v).index for e in v.link_edges]
                     if not nbs:
@@ -2555,7 +2711,7 @@ def build_soft_cage_from_weights(
                         sum((cur_cos_b[nb] for nb in nbs), Vector((0.0, 0.0, 0.0)))
                         / float(len(nbs))
                     )
-                    alpha = 0.55 if vi in sharp_seeds else 0.30
+                    alpha = 0.42 if (allow_front_seeds and is_acute) else (0.38 if vi in sharp_seeds else 0.22)
                     cand = cur_cos_b[vi].lerp(avg_co, alpha)
                     if side_sign != 0.0 and midline_gap_m > 0.0:
                         c_side = float(cand.dot(side_axis))
@@ -2576,16 +2732,35 @@ def build_soft_cage_from_weights(
                                 cur_cos_b[vi] + (delta_b / dl_b) * ray_eps_post,
                                 delta_b / dl_b,
                             )
-                            if (
-                                hb_loc is None
-                                or (float(hb_dist) + ray_eps_post - dl_b)
-                                >= min_cage_thick_post * thick_relax_polish
-                            ):
+                            thick_req = (
+                                min_cage_thick_post * (0.45 if (allow_front_seeds and is_acute) else thick_relax_polish)
+                            )
+                            if hb_loc is None or (float(hb_dist) + ray_eps_post - dl_b) >= thick_req:
                                 v.co = cand
                                 moved_any = True
                 if not moved_any:
                     break
                 ensure_outward_normals(bm_target)
+            # Restore best non-regressing iterate if final step oscillated back down
+            if best_cos is not None and len(best_cos) == len(bm_target.verts):
+                bm_target.normal_update()
+                end_sharp = 0
+                end_min_dih = 180.0
+                for e in bm_target.edges:
+                    if len(e.link_faces) == 2:
+                        dot_e = max(
+                            -1.0,
+                            min(1.0, float(e.link_faces[0].normal.dot(e.link_faces[1].normal))),
+                        )
+                        dih_deg = 180.0 - math.degrees(math.acos(dot_e))
+                        if dih_deg < end_min_dih:
+                            end_min_dih = dih_deg
+                        if dih_deg < 25.0:
+                            end_sharp += 1
+                if (end_sharp > best_sharp) or (end_sharp == best_sharp and end_min_dih < best_min_dih):
+                    for vi, co_b in enumerate(best_cos):
+                        bm_target.verts[vi].co = co_b
+                    ensure_outward_normals(bm_target)
 
         def _count_bm_defects(bm_chk_d: bmesh.types.BMesh) -> tuple[int, int]:
             bm_chk_d.verts.ensure_lookup_table()
@@ -2619,17 +2794,310 @@ def build_soft_cage_from_weights(
                     si_cnt += 1
             return sharp_cnt, si_cnt
 
-        # Pinned-base guarantee: the back-most 28% of cage vertices become the `Pin` group and must sit
+        def _is_bm_watertight(bm_w: bmesh.types.BMesh) -> bool:
+            if len(bm_w.faces) == 0:
+                return False
+            for e in bm_w.edges:
+                if len(e.link_faces) != 2:
+                    return False
+            return True
+
+        def _bm_min_dihedral_deg(bm_m: bmesh.types.BMesh) -> float:
+            bm_m.normal_update()
+            min_d = 180.0
+            for e in bm_m.edges:
+                if len(e.link_faces) == 2:
+                    dot_e = max(
+                        -1.0,
+                        min(1.0, float(e.link_faces[0].normal.dot(e.link_faces[1].normal))),
+                    )
+                    d = 180.0 - math.degrees(math.acos(dot_e))
+                    if d < min_d:
+                        min_d = d
+            return min_d
+
+        def _repair_sliver_and_sharp_edges(bm_target: bmesh.types.BMesh, vox_ref: float) -> bool:
+            """Manifold-safe local collapse & unfold for micro-slivers and <25 deg creases."""
+            bm_work = bm_target.copy()
+            changed = False
+            short_thresh = max(0.035 * float(vox_ref), 1.5e-4 / world_scale)
+            try:
+                for _pass in range(6):
+                    bm_work.verts.ensure_lookup_table()
+                    bm_work.edges.ensure_lookup_table()
+                    bm_work.faces.ensure_lookup_table()
+                    bm_work.normal_update()
+
+                    # Find shortest bad edges (micro-slivers or <25.5 deg folds)
+                    bad_edges: list[tuple[float, bmesh.types.BMEdge]] = []
+                    for e in bm_work.edges:
+                        if len(e.link_faces) != 2:
+                            continue
+                        elen = float(e.calc_length())
+                        dot_e = max(
+                            -1.0,
+                            min(1.0, float(e.link_faces[0].normal.dot(e.link_faces[1].normal))),
+                        )
+                        dih = 180.0 - math.degrees(math.acos(dot_e))
+                        if elen < short_thresh or dih < 25.5:
+                            bad_edges.append((elen, e))
+                    if not bad_edges:
+                        break
+                    bad_edges.sort(key=lambda pair: pair[0])
+
+                    collapsed_this_pass = False
+                    for _elen, e in bad_edges:
+                        if not e.is_valid or len(e.link_faces) != 2:
+                            continue
+                        v0, v1 = e.verts[0], e.verts[1]
+                        if len(v0.link_edges) < 4 or len(v1.link_edges) < 4:
+                            continue
+                        n0 = {ne.other_vert(v0) for ne in v0.link_edges if ne != e}
+                        n1 = {ne.other_vert(v1) for ne in v1.link_edges if ne != e}
+                        # Closed-manifold link condition: exactly 2 shared neighbors (the 2 opposite verts)
+                        if len(n0 & n1) != 2:
+                            continue
+                        mid = (v0.co + v1.co) * 0.5
+                        if side_sign != 0.0 and midline_gap_m > 0.0:
+                            c_side = float(mid.dot(side_axis))
+                            if (c_side - med_limit_post) * side_sign < 0.0:
+                                mid += side_axis * (med_limit_post - c_side)
+                        sd_mid = bvh_signed_dist(proxy_bvh_bind, mid)[0]
+                        sd_end = min(
+                            bvh_signed_dist(proxy_bvh_bind, v0.co)[0],
+                            bvh_signed_dist(proxy_bvh_bind, v1.co)[0],
+                        )
+                        if sd_mid < min(min_proxy_clearance_local, sd_end) - 2.0e-4 / world_scale:
+                            continue
+                        v0.co = mid
+                        v1.co = mid
+                        try:
+                            bmesh.ops.collapse(bm_work, edges=[e], uvs=False)
+                        except Exception:
+                            continue
+                        collapsed_this_pass = True
+                        changed = True
+                        break
+
+                    if collapsed_this_pass:
+                        bmesh.ops.triangulate(bm_work, faces=bm_work.faces, quad_method="BEAUTY")
+                        ensure_outward_normals(bm_work)
+                    else:
+                        break
+
+                if changed:
+                    _polish_blunt_rim(bm_work, allow_front_seeds=True, max_iters=24)
+                    ensure_outward_normals(bm_work)
+                    if _is_bm_watertight(bm_work):
+                        old_s, old_si = _count_bm_defects(bm_target)
+                        new_s, new_si = _count_bm_defects(bm_work)
+                        if (new_si <= old_si) and (
+                            new_s < old_s
+                            or (new_s == old_s and _bm_min_dihedral_deg(bm_work) >= _bm_min_dihedral_deg(bm_target))
+                        ):
+                            tmp_sync = bpy.data.meshes.new(f"{tmp_name}_SliverSync")
+                            try:
+                                bm_work.to_mesh(tmp_sync)
+                                bm_target.clear()
+                                bm_target.from_mesh(tmp_sync)
+                                ensure_outward_normals(bm_target)
+                                return True
+                            finally:
+                                _safe_remove_mesh(tmp_sync)
+                return False
+            finally:
+                bm_work.free()
+
+        # Pinned-base guarantee: a contiguous curved chest-wall backing patch (16%–22% of cage verts,
+        # strictly back-facing toward the recessed proxy wall) becomes the `Pin` group and must sit
         # OUTSIDE the proxy collider (no proxy recess mode may silently accept a pinned vertex inside it).
-        min_hard_clearance_local = 0.0005 / world_scale  # 0.5 mm: below this a pinned vertex is a failure
-        strict_outside_local = 0.0010 / world_scale  # 1 mm: minimum target when thickness-constrained
-        lift_r_in_local = max(voxel_local * 2.0, 0.008 / world_scale)
+        lift_r_in_local = max(voxel_local * 2.0, 2.0 * min_cage_thick_post, 0.008 / world_scale)
         lift_r_out_local = lift_r_in_local + max(voxel_local * 4.0, 0.016 / world_scale)
 
         def _pinned_vertex_ids(bm_target: bmesh.types.BMesh) -> np.ndarray:
             bm_target.verts.ensure_lookup_table()
-            fp_all = np.array([v.co.dot(fdir) for v in bm_target.verts], dtype=np.float64)
-            return np.flatnonzero(fp_all <= float(np.percentile(fp_all, 28.0)))
+            bm_target.verts.index_update()
+            bm_target.normal_update()
+            n_verts = len(bm_target.verts)
+            if n_verts < 8:
+                raise RuntimeError(
+                    f"Cage '{region.cage_name}' has too few vertices ({n_verts}) to form a valid Pin patch."
+                )
+
+            ndot = np.empty(n_verts, dtype=np.float64)
+            pdot = np.empty(n_verts, dtype=np.float64)
+            sds = np.empty(n_verts, dtype=np.float64)
+            fp = np.empty(n_verts, dtype=np.float64)
+            coords = np.empty((n_verts, 3), dtype=np.float64)
+            for vi, v in enumerate(bm_target.verts):
+                co = v.co
+                vn = v.normal
+                sd_v, _loc_v, pdir_v = bvh_signed_dist(proxy_bvh_bind, co)
+                ndot[vi] = float(vn.dot(fdir))
+                pdot[vi] = float(vn.dot(pdir_v))
+                sds[vi] = float(sd_v)
+                fp[vi] = float(co.dot(fdir))
+                coords[vi, 0] = float(co.x)
+                coords[vi, 1] = float(co.y)
+                coords[vi, 2] = float(co.z)
+
+            finite_sds = np.isfinite(sds)
+            sd_fallback = (
+                float(np.max(sds[finite_sds])) + (0.05 / world_scale)
+                if np.any(finite_sds)
+                else (0.05 / world_scale)
+            )
+            sd_clean = np.where(finite_sds, sds, sd_fallback)
+            # Clamp below at min_proxy_clearance_local so lifting pinned vertices to clearance
+            # during _enforce_pinned_clearance does not oscillate pin membership.
+            sd_eff = np.maximum(sd_clean, float(min_proxy_clearance_local))
+
+            # Cap strictly below half the mesh even on small cages so we never pin all vertices
+            hard_cap = max(4, min(n_verts - 4, n_verts // 2, int(round(0.22 * n_verts))))
+            min_k = (
+                min(hard_cap, max(12, int(0.14 * n_verts)))
+                if n_verts >= 60
+                else min(hard_cap, max(4, int(0.14 * n_verts)))
+            )
+            max_k = max(min_k, hard_cap)
+            target_k = min(max_k, max(min_k, int(round(0.19 * n_verts))))
+
+            def _largest_component(mask_arr: np.ndarray) -> list[int]:
+                cand_set_loc = {int(i) for i in np.flatnonzero(mask_arr).tolist()}
+                if not cand_set_loc:
+                    return []
+                visited_loc: set[int] = set()
+                best_comp: list[int] = []
+                best_key: tuple[int, float, int] = (0, 1.0e18, 10**9)
+                for start_i in sorted(cand_set_loc):
+                    if start_i in visited_loc:
+                        continue
+                    comp: list[int] = []
+                    stack = [start_i]
+                    visited_loc.add(start_i)
+                    while stack:
+                        cur_i = stack.pop()
+                        comp.append(cur_i)
+                        v_bm = bm_target.verts[cur_i]
+                        for e in v_bm.link_edges:
+                            nb_i = e.other_vert(v_bm).index
+                            if nb_i in cand_set_loc and nb_i not in visited_loc:
+                                visited_loc.add(nb_i)
+                                stack.append(nb_i)
+                    comp_min_sd = float(np.min(sd_eff[comp]))
+                    comp_key = (-len(comp), round(comp_min_sd, 9), min(comp))
+                    if not best_comp or comp_key < best_key:
+                        best_comp = comp
+                        best_key = comp_key
+                return best_comp
+
+            # Tiered back-facing (-fdir) + proxy-facing (-pdir) pools; NEVER pin exterior skin (ndot > 0.05)
+            strict_need = max(min_k, int(math.ceil(0.12 * n_verts)))
+            main_comp = _largest_component((ndot <= -0.15) & (pdot <= -0.15))
+            if len(main_comp) < strict_need:
+                comp_relax0 = _largest_component((ndot <= 0.0) & (pdot < 0.0))
+                if len(comp_relax0) > len(main_comp):
+                    main_comp = comp_relax0
+            if len(main_comp) < min_k:
+                comp_relax1 = _largest_component((ndot <= 0.05) & (pdot <= 0.0))
+                if len(comp_relax1) > len(main_comp):
+                    main_comp = comp_relax1
+            if len(main_comp) < 4:
+                raise RuntimeError(
+                    f"Cage '{region.cage_name}': only {len(main_comp)} contiguous back-facing "
+                    f"chest-wall vertices found (need >= 4); refusing to pin exterior skin."
+                )
+
+            cand_ids = np.array(sorted(main_comp), dtype=np.int64)
+
+            # Normalize proximity to proxy wall, rear depth along outward_dir, and back-facing alignment
+            sd_c = sd_eff[cand_ids]
+            sd_lo = float(np.percentile(sd_c, 5.0))
+            sd_hi = float(np.percentile(sd_c, 95.0))
+            sd_span = max(sd_hi - sd_lo, 0.008 / world_scale)
+            sd_norm = np.clip((sd_eff - sd_lo) / sd_span, 0.0, 2.0)
+
+            fp_c = fp[cand_ids]
+            fp_min = float(np.min(fp_c))
+            fp_span = max(float(np.max(fp_c)) - fp_min, 0.012 / world_scale, 1.0e-6)
+            fp_norm = np.clip((fp - fp_min) / fp_span, 0.0, 2.0)
+
+            # Alignment: -1.0 -> 0.0 (squarely facing chest wall / proxy), 0.0 -> 1.0
+            ndot_norm = np.clip(ndot + 1.0, 0.0, 2.0)
+            pdot_norm = np.clip(pdot + 1.0, 0.0, 2.0)
+
+            # Mild centering around the deep proxy-adjacent back-wall centroid so back caps
+            # concentrate on the chest-wall backing rather than creeping onto lower/outer flanks.
+            core_w = (
+                np.exp(-0.6 * sd_norm[cand_ids])
+                * np.exp(-2.0 * fp_norm[cand_ids])
+                * np.maximum(0.05, -ndot[cand_ids])
+                * np.maximum(0.05, -pdot[cand_ids])
+            )
+            w_sum = float(np.sum(core_w))
+            if w_sum > 1.0e-12:
+                c_back = np.sum(coords[cand_ids] * core_w[:, None], axis=0) / w_sum
+            else:
+                c_back = coords[cand_ids].mean(axis=0)
+            r_dist = np.linalg.norm(coords - c_back[None, :], axis=1)
+            r_scale = max(float(np.percentile(r_dist[cand_ids], 95.0)), 0.010 / world_scale)
+            r_norm = np.clip(r_dist / r_scale, 0.0, 2.0)
+
+            scores = (
+                0.35 * sd_norm
+                + 1.35 * fp_norm
+                + 0.45 * ndot_norm
+                + 0.45 * pdot_norm
+                + 0.20 * r_norm
+            )
+
+            # Best-first contiguous growth strictly inside the largest back-facing component
+            cand_set = set(main_comp)
+            seed = min(
+                main_comp,
+                key=lambda i: (round(float(scores[i]), 9), round(float(fp[i]), 9), int(i)),
+            )
+
+            selected: set[int] = {int(seed)}
+            heap: list[tuple[float, float, int]] = []
+            pushed: set[int] = {int(seed)}
+
+            def _push_neighbors(vi: int) -> None:
+                v_bm = bm_target.verts[vi]
+                for e in v_bm.link_edges:
+                    nb = e.other_vert(v_bm).index
+                    if nb in cand_set and nb not in pushed:
+                        pushed.add(nb)
+                        heapq.heappush(
+                            heap,
+                            (round(float(scores[nb]), 9), round(float(fp[nb]), 9), int(nb)),
+                        )
+
+            _push_neighbors(int(seed))
+            while len(selected) < target_k and heap:
+                _sc, _fp_v, vi = heapq.heappop(heap)
+                if vi in selected:
+                    continue
+                selected.add(vi)
+                _push_neighbors(vi)
+
+            # Close isolated 1-vertex interior pin-holes completely surrounded by pinned neighbors
+            if len(selected) < max_k:
+                holes = [
+                    v.index
+                    for v in bm_target.verts
+                    if v.index not in selected
+                    and ndot[v.index] <= 0.05
+                    and pdot[v.index] <= 0.0
+                    and len(v.link_edges) > 0
+                    and all(e.other_vert(v).index in selected for e in v.link_edges)
+                ]
+                for hi in holes:
+                    if len(selected) >= max_k:
+                        break
+                    selected.add(int(hi))
+
+            return np.array(sorted(selected), dtype=np.int64)
 
         def _pinned_clearances(bm_target: bmesh.types.BMesh, ids: np.ndarray) -> np.ndarray:
             return np.array(
@@ -2644,20 +3112,30 @@ def build_soft_cage_from_weights(
             along the proxy outward normal. The push is applied to the WHOLE local patch (back wall and
             exterior wall alike) through a smooth distance falloff, so the wall thickness is unchanged by
             construction (the exterior wall is nudged outward together with the pins and never collapses
-            below ``wall_floor_local``) and the surface stays free of creases.
+            below the thickness guard) and the surface stays free of creases.
             """
             for _ in range(max_iters):
                 bm_target.verts.ensure_lookup_table()
                 bm_target.verts.index_update()
-                ids = _pinned_vertex_ids(bm_target)
                 pin_pos, pin_push, pin_dir = [], [], []
-                for vi in ids.tolist():
-                    co = bm_target.verts[vi].co
+                # A recessed rim can include free points that would fail
+                # the solver's rest-contact check even after all pins clear.
+                required = np.full(len(bm_target.verts), min_proxy_clearance_local)
+                if not radial_proxy:
+                    # Allow for differential armature deformation between the
+                    # rigid cage and the skinned collider at the bind frame.
+                    required.fill((contact_radius + 0.00035) / world_scale)
+                    try:
+                        required[_pinned_vertex_ids(bm_target)] = min_proxy_clearance_local
+                    except RuntimeError:
+                        required.fill(min_proxy_clearance_local)
+                for vertex in bm_target.verts:
+                    co = vertex.co
                     sd, _loc, pdir = bvh_signed_dist(proxy_bvh_bind, co)
-                    if sd < min_proxy_clearance_local:
-                        # Never ask for less than the hard floor, and cover the 1 mm "strictly outside" tier.
+                    clearance = required[vertex.index]
+                    if sd < clearance:
                         pin_pos.append((co.x, co.y, co.z))
-                        pin_push.append(max(min_proxy_clearance_local - sd, strict_outside_local - sd))
+                        pin_push.append(clearance - sd + 0.00002 / world_scale)
                         pin_dir.append((pdir.x, pdir.y, pdir.z))
                 if not pin_pos:
                     return
@@ -2679,15 +3157,16 @@ def build_soft_cage_from_weights(
                     d = dir_sum[vi] / dir_len[vi] * mag[vi]
                     bm_target.verts[vi].co += Vector((float(d[0]), float(d[1]), float(d[2])))
                 ensure_outward_normals(bm_target)
+
         def _verify_pinned_clearance(bm_target: bmesh.types.BMesh) -> np.ndarray:
-            """Return the pinned vertex mask; raise if ANY pinned vertex is inside / < 0.5 mm from the proxy."""
+            """Verify the actual final pin group against the full P0-3 clearance requirement."""
             ids = _pinned_vertex_ids(bm_target)
             sds = _pinned_clearances(bm_target, ids)
-            bad = (sds <= 0.0) | (sds < min_hard_clearance_local)
+            bad = ~np.isfinite(sds) | (sds < min_proxy_clearance_local)
             if np.any(bad):
                 raise RuntimeError(
                     f"Cage '{region.cage_name}': {int(bad.sum())} of {len(ids)} pinned vertices stay inside or "
-                    f"closer than {min_hard_clearance_local * world_scale * 1000.0:.2f} mm to the proxy collider "
+                    f"closer than {min_proxy_clearance_local * world_scale * 1000.0:.2f} mm to the proxy collider "
                     f"(worst clearance {float(sds.min()) * world_scale * 1000.0:.2f} mm, required "
                     f"{min_proxy_clearance_local * world_scale * 1000.0:.2f} mm, proxy recess mode {proxy_mode}). "
                     "Reduce the recess depth, lower the cage voxel size or move the pin region."
@@ -2696,35 +3175,112 @@ def build_soft_cage_from_weights(
             mask[ids] = True
             return mask
 
-        _polish_blunt_rim(bm_f)
+        def _count_real_bm_self_intersections(bm_chk_si: bmesh.types.BMesh) -> int:
+            """Count genuine non-adjacent triangle-triangle self-intersections (not AABB false positives)."""
+            bm_chk_si.verts.ensure_lookup_table()
+            bm_chk_si.verts.index_update()
+            bm_chk_si.faces.ensure_lookup_table()
+            if len(bm_chk_si.faces) == 0:
+                return 0
+            verts_np = np.array([(v.co.x, v.co.y, v.co.z) for v in bm_chk_si.verts], dtype=np.float64)
+            tris_list = [
+                (f.verts[0].index, f.verts[1].index, f.verts[2].index)
+                for f in bm_chk_si.faces
+                if len(f.verts) == 3
+            ]
+            if not tris_list:
+                return 0
+            from .deep_preflight import find_triangle_intersections  # noqa: PLC0415
 
-        # Clean voxel re-remesh safety fallback ONLY if sharp creases (< 25 deg) or self-intersections
-        # remain after heavy rear carving (0-op on clean domes!).
-        rem_sharp, rem_si = _count_bm_defects(bm_f)
-        if rem_sharp > 0 or rem_si > 0:
-            repair_mesh = bpy.data.meshes.new(f"{tmp_name}_Repair")
-            temp_meshes.append(repair_mesh)
-            bm_f.to_mesh(repair_mesh)
-            bm_f.free()
-            bm_f = None
-            cage_obj.data = repair_mesh
-            bm_f = _run_voxel_smooth(cage_obj, vox=voxel_local, sm_factor=0.45, sm_iters=3)
-            _keep_largest_shell_and_triangulate(bm_f)
-            _rear_only_clearance_guard(bm_f, max_iters=3)
-            _apply_localized_apex_puff(bm_f)
-            _polish_blunt_rim(bm_f)
-            cage_obj.data = sliced_mesh
-            _safe_remove_mesh(repair_mesh)
+            tris_np = np.asarray(tris_list, dtype=np.int64)
+            return len(find_triangle_intersections(verts_np, tris_np, max_pairs=4))
 
-        # Final pinned-base repair + verification (re-run after any repair re-remesh). Raises if a
-        # pinned vertex still sits inside the proxy instead of silently shipping an interpenetrating cage.
-        # Scoped to RADIAL_NORMAL: wall recess modes keep their established back-wall behaviour.
+        def _candidate_passes_all_qa(bm_cand: bmesh.types.BMesh) -> tuple[bool, np.ndarray]:
+            if not _is_bm_watertight(bm_cand):
+                return False, np.zeros(0, dtype=bool)
+            if _bm_min_dihedral_deg(bm_cand) < 25.0:
+                return False, np.zeros(0, dtype=bool)
+            if _count_real_bm_self_intersections(bm_cand) > 0:
+                return False, np.zeros(0, dtype=bool)
+            try:
+                return True, _verify_pinned_clearance(bm_cand)
+            except RuntimeError:
+                return False, np.zeros(0, dtype=bool)
+
+        # Preserve a clean pre-repair baseline so bounded fallback remeshes never re-inflate.
+        bm_pre_repair = bm_f.copy()
         pin_mask_final = np.zeros(0, dtype=bool)
-        if radial_proxy:
+        try:
+            # Stage 0 (fast path — 0-op overhead on clean domes): polish + pinned clearance.
+            _polish_blunt_rim(bm_f)
             _enforce_pinned_clearance(bm_f)
             _polish_blunt_rim(bm_f)
             _enforce_pinned_clearance(bm_f, max_iters=6)
-            pin_mask_final = _verify_pinned_clearance(bm_f)
+
+            qa_ok, pin_mask_final = _candidate_passes_all_qa(bm_f)
+
+            # Stage 1: local constrained unfold (including sharp front creases) + manifold sliver collapse.
+            if not qa_ok:
+                _polish_blunt_rim(bm_f, allow_front_seeds=True, max_iters=28)
+                _repair_sliver_and_sharp_edges(bm_f, voxel_local)
+                _enforce_pinned_clearance(bm_f, max_iters=8)
+                _polish_blunt_rim(bm_f, allow_front_seeds=True, max_iters=16)
+                _enforce_pinned_clearance(bm_f, max_iters=6)
+                qa_ok, pin_mask_final = _candidate_passes_all_qa(bm_f)
+
+            # Stages 2..6: bounded voxel remesh fallback ladder starting from preserved bm_pre_repair.
+            # Never degrade a mirrored L/R pair into a coarse remesh; let the caller fall back to a
+            # normal full-resolution independent build on the R side instead.
+            if not qa_ok and mirror_source_cage is None:
+                coarse_10mm_scale = max(1.55, (0.010 / world_scale) / max(voxel_local, 1e-6))
+                remesh_ladder = (
+                    (1.00, 0.50, 5),
+                    (1.15, 0.55, 6),
+                    (0.85, 0.50, 6),
+                    (1.30, 0.55, 8),
+                    (coarse_10mm_scale, 0.55, 6),
+                )
+                for r_scale, r_sm, r_iters in remesh_ladder:
+                    repair_mesh = bpy.data.meshes.new(f"{tmp_name}_Repair")
+                    temp_meshes.append(repair_mesh)
+                    bm_cand: bmesh.types.BMesh | None = None
+                    try:
+                        bm_pre_repair.to_mesh(repair_mesh)
+                        cage_obj.data = repair_mesh
+                        vox_try = max(0.004 / world_scale, voxel_local * float(r_scale))
+                        bm_cand = _run_voxel_smooth(
+                            cage_obj, vox=vox_try, sm_factor=float(r_sm), sm_iters=int(r_iters)
+                        )
+                        _keep_largest_shell_and_triangulate(bm_cand)
+                        _rear_only_clearance_guard(bm_cand, max_iters=3)
+                        _apply_localized_apex_puff(bm_cand)
+                        _polish_blunt_rim(bm_cand, allow_front_seeds=True, max_iters=24)
+                        _repair_sliver_and_sharp_edges(bm_cand, vox_try)
+                        _enforce_pinned_clearance(bm_cand)
+                        _polish_blunt_rim(bm_cand, allow_front_seeds=True, max_iters=16)
+                        _enforce_pinned_clearance(bm_cand, max_iters=6)
+                        ensure_outward_normals(bm_cand)
+                        cand_ok, cand_pm = _candidate_passes_all_qa(bm_cand)
+                        if cand_ok:
+                            bm_f.free()
+                            bm_f = bm_cand
+                            bm_cand = None
+                            pin_mask_final = cand_pm
+                            qa_ok = True
+                            break
+                    finally:
+                        cage_obj.data = sliced_mesh
+                        if bm_cand is not None:
+                            bm_cand.free()
+                        _safe_remove_mesh(repair_mesh)
+
+            if not qa_ok:
+                _verify_pinned_clearance(bm_f)
+                raise RuntimeError(f"Cage '{region.cage_name}' failed blunt-rim QA or surface integrity checks.")
+        finally:
+            bm_pre_repair.free()
+
+        pin_mask_final = _verify_pinned_clearance(bm_f)
 
         final_mesh = bpy.data.meshes.new(f"{region.cage_name}_Mesh__tmp")
         temp_meshes.append(final_mesh)
@@ -2750,12 +3306,9 @@ def build_soft_cage_from_weights(
         if surf_qa["min_interior_dihedral_deg"] < 25.0 or surf_qa["sharp_edges_lt25"] > 0:
             raise RuntimeError(f"Cage '{region.cage_name}' failed blunt-rim QA: {surf_qa}")
 
-        # Assign Pin group on back wall-facing cap (backmost 28% along -fdir)
+        # Assign Pin group on curved chest-wall backing patch (exact set verified outside the proxy)
         final_fp = np.array([Vector(v.co).dot(fdir) for v in final_mesh.vertices], dtype=np.float64)
-        fp_pin_thresh = float(np.percentile(final_fp, 28.0))
-        pin_weights = (final_fp <= fp_pin_thresh).astype(np.float32)
-        if len(pin_mask_final) == len(final_fp):
-            pin_weights = pin_mask_final.astype(np.float32)  # exactly the set verified outside the proxy
+        pin_weights = pin_mask_final.astype(np.float32)
         set_vgroup_weights(cage_obj, "Pin", pin_weights)
 
         # Follow body world transform & bind cage rigidly to anchor_bone (if rigged)
@@ -2771,20 +3324,23 @@ def build_soft_cage_from_weights(
             arm_mod.object = rig_obj
             arm_mod.use_vertex_groups = True
 
-        cage_obj.color = (1.0, 0.56, 0.18, 0.50)
+        cage_obj.color = (0.76, 0.42, 1.00, 0.90)
         cage_obj.display_type = "WIRE"
         cage_obj.hide_render = True
         cage_obj["nedo_outward_dir"] = [float(fdir.x), float(fdir.y), float(fdir.z)]
 
         # Atomic swap: remove previous cage ONLY AFTER watertight & blunt-rim QA have passed!
-        existing = bpy.data.objects.get(region.cage_name)
-        if existing is not None and existing != cage_obj:
-            od = existing.data
-            bpy.data.objects.remove(existing, do_unlink=True)
-            _safe_remove_mesh(od)
-        cage_obj.name = region.cage_name
-        final_mesh.name = f"{region.cage_name}_Mesh"
-        swapped = True
+        # When called inside an outer CageBuildTransaction (defer_commit=True), keep staged under
+        # its temporary name until EVERY cage in the transaction passes QA.
+        if not defer_commit:
+            existing = bpy.data.objects.get(region.cage_name)
+            if existing is not None and existing != cage_obj:
+                od = existing.data
+                bpy.data.objects.remove(existing, do_unlink=True)
+                _safe_remove_mesh(od)
+            cage_obj.name = region.cage_name
+            final_mesh.name = f"{region.cage_name}_Mesh"
+            swapped = True
 
         # 5. Zero-cliff BFS + depth-inside-cage smooth skinning target vertex group on body_obj
         bm_chk = bmesh.new()
@@ -2846,47 +3402,165 @@ def build_soft_cage_from_weights(
         hop_ramp = float(min(5, max(2, max_obs_hop)))
 
         w_hop = _smoothstep_arr(0.0, hop_ramp, hop_dist.astype(np.float32))
+        w_hop_cap = np.clip(hop_dist.astype(np.float32) / max(hop_ramp, 1.0), 0.0, 1.0)
+        # Physical-distance-aware perimeter ramp so dense meshes (2-3 mm edges) taper smoothly over
+        # ~12-22 mm instead of forming a narrow hop-only cliff, while coarse meshes keep hop feathering.
+        w_edge = np.ones(len(sk_coords), dtype=np.float32)
+        w_edge_cap = np.ones(len(sk_coords), dtype=np.float32)
+        if active_cand:
+            act_arr_edge = np.asarray(active_cand, dtype=np.int64)
+            boundary_ref_set: set[int] = set()
+            for ci in active_cand:
+                for nb in body_neighbors[ci]:
+                    if not safe_interior[nb]:
+                        boundary_ref_set.add(int(nb))
+            if not boundary_ref_set:
+                boundary_ref_set = {int(ci) for ci in active_cand if hop_dist[ci] == 1}
+            if boundary_ref_set:
+                b_pts = sk_coords[np.asarray(sorted(boundary_ref_set), dtype=np.int64)].astype(np.float64)
+                d_boundary = np.empty(len(act_arr_edge), dtype=np.float64)
+                chunk_b = 512
+                for s0 in range(0, len(act_arr_edge), chunk_b):
+                    pts_c = sk_coords[act_arr_edge[s0 : s0 + chunk_b]].astype(np.float64)
+                    diff_c = pts_c[:, None, :] - b_pts[None, :, :]
+                    d_boundary[s0 : s0 + chunk_b] = np.sqrt(
+                        np.min(np.sum(diff_c * diff_c, axis=2), axis=1)
+                    )
+                max_d_boundary = float(np.max(d_boundary)) if len(d_boundary) > 0 else 0.0
+                if max_d_boundary > 1.0e-9:
+                    edge_ramp_local = min(
+                        0.022 / world_scale,
+                        max(0.012 / world_scale, 0.30 * max_d_boundary),
+                    )
+                    edge_ramp_local = min(edge_ramp_local, max(1.0e-6, 0.80 * max_d_boundary))
+                    w_edge[act_arr_edge] = _smoothstep_arr(
+                        0.0, float(edge_ramp_local), d_boundary.astype(np.float32)
+                    )
+                    w_edge_cap[act_arr_edge] = np.clip(
+                        d_boundary.astype(np.float32) / float(edge_ramp_local), 0.0, 1.0
+                    )
+        w_edge[~safe_interior] = 0.0
+        w_edge_cap[~safe_interior] = 0.0
+        w_perim = np.minimum(w_hop, w_edge)
+        w_perim_cap = np.minimum(w_hop_cap, w_edge_cap)
+
         w_depth = _smoothstep_arr(interior_zero_margin, interior_full_depth, depth_inside)
         w_anat = _smoothstep_arr(0.18, 0.72, w_raw)
 
         body_fp = sk_coords @ np.array([fdir.x, fdir.y, fdir.z], dtype=np.float32)
-        if active_cand:
-            skin_fp_max = float(body_fp[active_cand].max())
-            skin_fp_span = max(skin_fp_max - fp_pin_thresh, 0.015 / world_scale)
-        else:
-            skin_fp_span = max(float(final_fp.max() - fp_pin_thresh), 0.015 / world_scale)
-        fade_lo = min(0.010 / world_scale, 0.18 * skin_fp_span)
-        fade_hi = min(0.036 / world_scale, 0.65 * skin_fp_span)
-        w_front_fade = _smoothstep_arr(
-            float(fp_pin_thresh + fade_lo), float(fp_pin_thresh + fade_hi), body_fp
-        )
+        # True point-to-pinned-surface BVH distance + thickness-adaptive smoothstep (2 mm -> 12 mm
+        # on normal cages, continuous taper on paper-thin synthetic domes), replacing the flat Y-plane
+        # guillotine so curved side flanks feather smoothly with zero crease or scalloping.
+        w_pin_clear = np.ones(len(sk_coords), dtype=np.float32)
+        pin_bool = pin_weights > 0.5
+        if np.any(pin_bool) and active_cand:
+            act_arr = np.asarray(active_cand, dtype=np.int64)
+            pin_polys = [
+                tuple(p.vertices)
+                for p in final_mesh.polygons
+                if all(pin_bool[vi] for vi in p.vertices)
+            ]
+            if not pin_polys:
+                pin_polys = [
+                    tuple(p.vertices)
+                    for p in final_mesh.polygons
+                    if sum(1 for vi in p.vertices if pin_bool[vi]) >= 2
+                ]
 
-        w_smooth = (w_hop * w_anat * w_depth * w_front_fade).astype(np.float32)
+            d_to_pin = np.empty(len(act_arr), dtype=np.float64)
+            if pin_polys:
+                pin_bvh = BVHTree.FromPolygons(
+                    [Vector(v.co) for v in final_mesh.vertices], pin_polys
+                )
+                for idx_k, ci in enumerate(active_cand):
+                    loc_p, _nrm_p, _fi_p, dist_p = pin_bvh.find_nearest(Vector(sk_coords[ci]))
+                    d_to_pin[idx_k] = (
+                        float(dist_p)
+                        if (loc_p is not None and math.isfinite(float(dist_p)))
+                        else 1.0e6
+                    )
+            else:
+                pin_pts = c_verts_np[pin_bool]
+                chunk = 512
+                for s0 in range(0, len(act_arr), chunk):
+                    pts_c = sk_coords[act_arr[s0 : s0 + chunk]].astype(np.float64)
+                    diff_c = pts_c[:, None, :] - pin_pts[None, :, :]
+                    d_to_pin[s0 : s0 + chunk] = np.sqrt(
+                        np.min(np.sum(diff_c * diff_c, axis=2), axis=1)
+                    )
+
+            pin_excl_local = 0.002 / world_scale
+            max_d = float(np.max(d_to_pin)) if len(d_to_pin) > 0 else 0.0
+            if max_d > pin_excl_local + 1.0e-9:
+                pin_lo = pin_excl_local
+                pin_hi = min(
+                    0.026 / world_scale,
+                    max(pin_lo + 0.001 / world_scale, 0.85 * max_d),
+                )
+                t_pin = np.clip(
+                    (d_to_pin.astype(np.float32) - float(pin_lo))
+                    / max(float(pin_hi) - float(pin_lo), 1.0e-9),
+                    0.0,
+                    1.0,
+                )
+                # Blend smoothstep & linear ramp so <=2mm stays strictly 0 while avoiding the steep
+                # mid-slope spike of pure cubic smoothstep on coarse torso edges.
+                w_pin_clear[act_arr] = 0.5 * (t_pin * t_pin * (3.0 - 2.0 * t_pin) + t_pin)
+            else:
+                w_pin_clear[act_arr] = 0.0
+            # Unconditionally zero the <= 2 mm pin-exclusion zone regardless of cage thickness.
+            w_pin_clear[act_arr[d_to_pin <= pin_excl_local]] = 0.0
+
+        w_upper = np.minimum(w_pin_clear, w_perim_cap)
+        w_upper[~safe_interior] = 0.0
+        # Monotone downward 1-ring Lipschitz envelope (<= 0.20 per mesh edge) on w_upper so
+        # coarse boundary/pin edges never form a >0.20 step cliff, while strictly preserving
+        # w_upper <= w_pin_clear and w_upper[~safe_interior] == 0.0.
+        max_env_step = 0.20
+        if active_cand:
+            for _ in range(6):
+                changed_u = False
+                u_next = w_upper.copy()
+                for ci in active_cand:
+                    nbs = body_neighbors[ci]
+                    if not nbs:
+                        continue
+                    cap_nb = min(float(w_upper[nb]) for nb in nbs) + max_env_step
+                    if cap_nb < u_next[ci] - 1.0e-6:
+                        u_next[ci] = cap_nb
+                        changed_u = True
+                w_upper = u_next
+                if not changed_u:
+                    break
+
+        w_smooth = np.minimum(
+            (w_perim * w_anat * w_depth * w_pin_clear).astype(np.float32),
+            w_upper,
+        )
         w_smooth[~safe_interior] = 0.0
 
-        for _ in range(5):
+        for _ in range(8):
             w_next = w_smooth.copy()
             for ci in active_cand:
                 nbs = body_neighbors[ci]
                 if not nbs:
                     continue
                 nb_mean = float(np.mean([w_smooth[nb] for nb in nbs]))
-                blend = 0.40 if w_smooth[ci] < 0.88 else 0.08
+                blend = 0.45 if w_smooth[ci] < 0.90 else 0.12
                 w_next[ci] = (1.0 - blend) * w_smooth[ci] + blend * nb_mean
+            w_next = np.minimum(w_next, w_upper)
             w_next[~safe_interior] = 0.0
             w_smooth = w_next
 
-        w_smooth[body_fp < float(fp_pin_thresh + min(0.010 / world_scale, 0.14 * skin_fp_span))] = 0.0
         w_smooth[w_smooth < 1.0e-3] = 0.0
 
-        # Fallback if aggressive front_fade zeroed a thin synthetic dome while still inside safe_interior
-        if int(np.sum(w_smooth > 0.0)) == 0 and active_cand:
-            w_fallback = (w_hop * w_anat * w_depth).astype(np.float32)
-            w_fallback[~safe_interior] = 0.0
-            w_fallback[w_fallback < 1.0e-3] = 0.0
-            w_smooth = w_fallback
-
-        set_vgroup_weights(body_obj, region.target_vgroup_name, w_smooth, eps=1.0e-4)
+        if defer_commit and deferred_target_out is not None:
+            deferred_target_out["target_vgroup_name"] = region.target_vgroup_name
+            deferred_target_out["target_weights"] = w_smooth.copy()
+            deferred_target_out["final_cage_name"] = region.cage_name
+            deferred_target_out["final_mesh_name"] = f"{region.cage_name}_Mesh"
+        else:
+            set_vgroup_weights(body_obj, region.target_vgroup_name, w_smooth, eps=1.0e-4)
 
         max_edge_dw = 0.0
         for ci in active_cand:
@@ -2968,7 +3642,7 @@ def build_soft_region_from_vertices(
     *,
     region_name: str = "Custom",
     auto_split_lr: bool = True,
-    feather_rings: int = 2,
+    feather_rings: int = 4,
     young_kpa: float | None = None,
 ) -> dict[str, object]:
     """Create feathered vertex group(s) from arbitrary vertex indices and build soft cage(s).
@@ -2980,6 +3654,11 @@ def build_soft_region_from_vertices(
     body_obj = settings.body_object
     if body_obj is None or body_obj.type != "MESH":
         raise ValueError("Assign a Body Object first.")
+    if isinstance(feather_rings, bool) or not isinstance(feather_rings, (int, np.integer)):
+        raise ValueError(f"feather_rings must be an integer in [0, 16], got {feather_rings!r}.")
+    max_r = int(feather_rings)
+    if max_r < 0 or max_r > 16:
+        raise ValueError(f"feather_rings must be in [0, 16], got {max_r}.")
     ensure_object_mode(context, [body_obj])
 
     nv = len(body_obj.data.vertices)
@@ -2989,22 +3668,27 @@ def build_soft_region_from_vertices(
             f"Selection has too few vertices ({len(sel_set)} < 12). Select a larger soft region on '{body_obj.name}'."
         )
 
-    # Smooth 2-ring BFS feathering around the selected patch so soft-skin blending has no harsh step
+    # Smooth multi-ring cosine BFS feathering + 3-pass topology Laplacian smoothing around the
+    # selected patch so pure manual selections transition organically without a perimeter cliff.
+    vert_neighbors: list[list[int]] = [[] for _ in range(nv)]
     bm = bmesh.new()
     try:
         bm.from_mesh(body_obj.data)
         bm.verts.ensure_lookup_table()
+        for e in bm.edges:
+            u, v = e.verts[0].index, e.verts[1].index
+            vert_neighbors[u].append(v)
+            vert_neighbors[v].append(u)
+
         ring_dist = np.full(nv, -1, dtype=np.int32)
         frontier: list[int] = []
         for idx in sel_set:
             ring_dist[idx] = 0
             frontier.append(idx)
-        max_r = max(0, int(feather_rings))
         for step in range(1, max_r + 1):
             nxt: list[int] = []
             for vi in frontier:
-                for e in bm.verts[vi].link_edges:
-                    oi = e.other_vert(bm.verts[vi]).index
+                for oi in vert_neighbors[vi]:
                     if ring_dist[oi] == -1:
                         ring_dist[oi] = step
                         nxt.append(oi)
@@ -3015,10 +3699,36 @@ def build_soft_region_from_vertices(
         bm.free()
 
     w_full = np.zeros(nv, dtype=np.float32)
-    w_full[ring_dist == 0] = 1.0
-    for step in range(1, max(1, int(feather_rings)) + 1):
-        decay = float(max(1, int(feather_rings) + 1 - step)) / float(max(1, int(feather_rings) + 1))
-        w_full[ring_dist == step] = decay * 0.65
+    core_mask = ring_dist == 0
+    w_full[core_mask] = 1.0
+    if max_r > 0:
+        observed_r = int(ring_dist.max(initial=0))
+        for step in range(1, min(max_r, observed_r) + 1):
+            decay = 0.5 * (1.0 + math.cos(math.pi * float(step) / float(max_r + 1)))
+            w_full[ring_dist == step] = float(decay * 0.85)
+
+        active_smooth_ids = [int(i) for i in np.flatnonzero(ring_dist >= 0).tolist()]
+        core_rim_mask = np.zeros(nv, dtype=bool)
+        for vi in sel_set:
+            if any(ring_dist[nb] != 0 for nb in vert_neighbors[vi]):
+                core_rim_mask[vi] = True
+        core_interior_mask = core_mask & (~core_rim_mask)
+
+        for _ in range(3):
+            w_next = w_full.copy()
+            for vi in active_smooth_ids:
+                if core_interior_mask[vi]:
+                    w_next[vi] = 1.0
+                    continue
+                nbs = vert_neighbors[vi]
+                if not nbs:
+                    continue
+                nb_mean = float(np.mean([w_full[nb] for nb in nbs]))
+                w_next[vi] = 0.5 * float(w_full[vi]) + 0.5 * nb_mean
+            w_next[core_interior_mask] = 1.0
+            w_next[core_rim_mask] = np.maximum(w_next[core_rim_mask], 0.75)
+            w_next[ring_dist < 0] = 0.0
+            w_full = w_next
 
     safe_tag = re.sub(r"[^A-Za-z0-9_]+", "_", str(region_name or "Custom")).strip("_") or "Custom"
     sk_coords, bm_b = eval_bind_mesh_with_shapekeys(context, body_obj)
@@ -3043,8 +3753,8 @@ def build_soft_region_from_vertices(
         if auto_split_lr and has_l and has_r:
             vg_l = f"NeDO_Sel_{safe_tag}_L"
             vg_r = f"NeDO_Sel_{safe_tag}_R"
-            wl = np.where(lat_rel >= (0.002 / world_scale), w_full, 0.0).astype(np.float32)
-            wr = np.where(lat_rel <= -(0.002 / world_scale), w_full, 0.0).astype(np.float32)
+            wl = np.where(lat_rel >= (0.0005 / world_scale), w_full, 0.0).astype(np.float32)
+            wr = np.where(lat_rel <= -(0.0005 / world_scale), w_full, 0.0).astype(np.float32)
             set_vgroup_weights(body_obj, vg_l, wl)
             set_vgroup_weights(body_obj, vg_r, wr)
             settings.auto_cage_region = "CUSTOM"
@@ -3070,9 +3780,255 @@ def build_soft_region_from_vertices(
         settings.auto_cage_vgroup_r = prev_vg_r
 
 
+class _CageBuildTransaction:
+    """All-or-nothing transaction across single-region and multi-region (AUTO_ALL) soft-cage builds.
+
+    Stages every newly built cage object, mesh, proxy replacement, target vertex-group weight array,
+    and soft_items slot registration; commits ONLY after every cage in the build request passes
+    watertight, blunt-rim, and pinned-clearance QA, and rolls back cleanly with zero leaked objects,
+    meshes, or vertex-group mutations on any exception.
+    """
+
+    def __init__(self, context: bpy.types.Context, settings, body_obj: bpy.types.Object) -> None:
+        self.context = context
+        self.settings = settings
+        self.body_obj = body_obj
+        self._orig_recess_vgroup = str(getattr(settings, "recess_vgroup", "") or "")
+        self._orig_proxy = getattr(settings, "proxy_collider", None)
+        self._orig_proxy_name = self._orig_proxy.name if self._orig_proxy is not None else ""
+        self._orig_proxy_mesh_name = (
+            self._orig_proxy.data.name
+            if (self._orig_proxy is not None and self._orig_proxy.data is not None)
+            else ""
+        )
+        self._backup_proxy: bpy.types.Object | None = None
+        self._created_proxies: list[bpy.types.Object] = []
+        self._vgroup_snapshots: dict[str, np.ndarray | None] = {}
+        self._staged_entries: list[dict[str, object]] = []
+        self._committed = False
+
+    def snapshot_vgroup(self, vg_name: str) -> None:
+        if not vg_name or vg_name in self._vgroup_snapshots:
+            return
+        if vg_name in self.body_obj.vertex_groups:
+            self._vgroup_snapshots[vg_name] = get_vgroup_weights(self.body_obj, vg_name).copy()
+        else:
+            self._vgroup_snapshots[vg_name] = None
+
+    def staged_cage_names(self) -> set[str]:
+        return {str(e["final_cage_name"]) for e in self._staged_entries}
+
+    def prepare_proxy_rebuild(self) -> None:
+        """Preserve any pre-existing proxy collider under a temporary backup name before rebuilding."""
+        cur = getattr(self.settings, "proxy_collider", None)
+        if cur is None:
+            return
+        if cur in self._created_proxies:
+            # Intermediate proxy created earlier in this same transaction (e.g. AUTO_ALL bust -> glutes)
+            return
+        if self._backup_proxy is None and cur == self._orig_proxy:
+            self._backup_proxy = cur
+            try:
+                cur.name = f"__nedo_tx_bak_{self._orig_proxy_name}"[:60]
+                if cur.data is not None:
+                    cur.data.name = f"__nedo_tx_bakm_{self._orig_proxy_mesh_name}"[:60]
+            except ReferenceError:
+                self._backup_proxy = None
+
+    def register_new_proxy(self, proxy_obj: bpy.types.Object) -> None:
+        # Remove any intermediate proxy built earlier in THIS same transaction (keep _backup_proxy intact)
+        for prev in list(self._created_proxies):
+            if prev != proxy_obj:
+                try:
+                    pm = prev.data
+                    bpy.data.objects.remove(prev, do_unlink=True)
+                    _safe_remove_mesh(pm)
+                except ReferenceError:
+                    pass
+                self._created_proxies.remove(prev)
+        if proxy_obj not in self._created_proxies:
+            self._created_proxies.append(proxy_obj)
+        try:
+            proxy_obj.color = (0.20, 0.72, 0.92, 0.45)
+        except (AttributeError, ReferenceError):
+            pass
+
+    def stage_cage(
+        self,
+        cage_obj: bpy.types.Object,
+        *,
+        final_cage_name: str,
+        final_mesh_name: str,
+        target_vgroup_name: str,
+        target_weights: np.ndarray,
+        cage_preset: str,
+        auto_kpa: float | None,
+        stats: dict[str, object],
+    ) -> None:
+        self.snapshot_vgroup(target_vgroup_name)
+        # If an earlier step in this same transaction already staged the same final_cage_name, clean it up
+        for i in range(len(self._staged_entries) - 1, -1, -1):
+            if str(self._staged_entries[i]["final_cage_name"]) == final_cage_name:
+                old_stage = self._staged_entries.pop(i)["cage_obj"]
+                try:
+                    od = old_stage.data  # type: ignore[union-attr]
+                    bpy.data.objects.remove(old_stage, do_unlink=True)  # type: ignore[arg-type]
+                    _safe_remove_mesh(od)
+                except ReferenceError:
+                    pass
+        self._staged_entries.append(
+            {
+                "cage_obj": cage_obj,
+                "final_cage_name": final_cage_name,
+                "final_mesh_name": final_mesh_name,
+                "target_vgroup_name": target_vgroup_name,
+                "target_weights": target_weights,
+                "cage_preset": cage_preset,
+                "auto_kpa": auto_kpa,
+                "stats": stats,
+            }
+        )
+
+    def commit(self) -> None:
+        if self._committed:
+            return
+        settings = self.settings
+        body_obj = self.body_obj
+
+        first_slot_idx: int | None = None
+        bust_slot_idx: int | None = None
+        for entry in self._staged_entries:
+            cage_obj: bpy.types.Object = entry["cage_obj"]  # type: ignore[assignment]
+            final_cage_name = str(entry["final_cage_name"])
+            final_mesh_name = str(entry["final_mesh_name"])
+            target_vg = str(entry["target_vgroup_name"])
+            target_w: np.ndarray = entry["target_weights"]  # type: ignore[assignment]
+            cage_preset = str(entry["cage_preset"])
+            auto_kpa = entry["auto_kpa"]
+
+            existing = bpy.data.objects.get(final_cage_name)
+            if existing is not None and existing != cage_obj:
+                od = existing.data
+                bpy.data.objects.remove(existing, do_unlink=True)
+                _safe_remove_mesh(od)
+            cage_obj.name = final_cage_name
+            if cage_obj.data is not None:
+                cage_obj.data.name = final_mesh_name
+
+            set_vgroup_weights(body_obj, target_vg, target_w, eps=1.0e-4)
+
+            slot = None
+            slot_idx = -1
+            for idx, existing_slot in enumerate(settings.soft_items):
+                if (
+                    existing_slot.cage_obj == cage_obj
+                    or (
+                        existing_slot.target_body_obj == body_obj
+                        and existing_slot.target_vgroup == target_vg
+                    )
+                ):
+                    slot = existing_slot
+                    slot_idx = idx
+                    break
+            if slot is None:
+                slot = settings.soft_items.add()
+                slot_idx = len(settings.soft_items) - 1
+
+            if first_slot_idx is None:
+                first_slot_idx = slot_idx
+            if bust_slot_idx is None and (
+                re.search(r"(?:^|[_\-\s])bust(?:$|[_\-\s])", final_cage_name, re.I)
+                or re.search(r"(?:^|[_\-\s])bust(?:$|[_\-\s])", target_vg, re.I)
+            ):
+                bust_slot_idx = slot_idx
+
+            slot.cage_obj = cage_obj
+            slot.target_body_obj = body_obj
+            slot.target_vgroup = target_vg
+            slot.pin_vgroup = "Pin"
+            slot.preset = cage_preset
+            if cage_preset == "CUSTOM" and auto_kpa is not None:
+                kpa_val = _clamp_kpa(float(auto_kpa))
+                if hasattr(slot, "young_modulus_kpa"):
+                    slot.young_modulus_kpa = kpa_val
+                slot.young_modulus = kpa_val * 1000.0
+
+        focus_idx = bust_slot_idx if bust_slot_idx is not None else first_slot_idx
+        if focus_idx is not None:
+            settings.soft_active_index = focus_idx
+
+        # Remove replaced backup proxy ONLY after all cages & slots committed cleanly
+        if self._backup_proxy is not None and self._created_proxies:
+            try:
+                old_pm = self._backup_proxy.data
+                bpy.data.objects.remove(self._backup_proxy, do_unlink=True)
+                _safe_remove_mesh(old_pm)
+            except ReferenceError:
+                pass
+            self._backup_proxy = None
+
+        self._committed = True
+
+    def rollback(self) -> None:
+        if self._committed:
+            return
+        settings = self.settings
+        body_obj = self.body_obj
+
+        # 1. Remove every staged cage object & its mesh created during this failed transaction
+        for entry in self._staged_entries:
+            cage_obj = entry["cage_obj"]
+            try:
+                od = cage_obj.data  # type: ignore[union-attr]
+                bpy.data.objects.remove(cage_obj, do_unlink=True)  # type: ignore[arg-type]
+                _safe_remove_mesh(od)
+            except ReferenceError:
+                pass
+        self._staged_entries.clear()
+
+        # 2. Remove any newly created proxy and restore original proxy identity & pointer
+        for new_p in list(self._created_proxies):
+            try:
+                pm = new_p.data
+                bpy.data.objects.remove(new_p, do_unlink=True)
+                _safe_remove_mesh(pm)
+            except ReferenceError:
+                pass
+        self._created_proxies.clear()
+
+        if self._backup_proxy is not None:
+            try:
+                if self._orig_proxy_name:
+                    self._backup_proxy.name = self._orig_proxy_name
+                if self._backup_proxy.data is not None and self._orig_proxy_mesh_name:
+                    self._backup_proxy.data.name = self._orig_proxy_mesh_name
+                settings.proxy_collider = self._backup_proxy
+            except ReferenceError:
+                pass
+            self._backup_proxy = None
+        else:
+            try:
+                settings.proxy_collider = self._orig_proxy
+            except ReferenceError:
+                pass
+
+        # 3. Restore all touched vertex groups on body_obj
+        for vg_name, orig_weights in self._vgroup_snapshots.items():
+            if orig_weights is None:
+                vg = body_obj.vertex_groups.get(vg_name)
+                if vg is not None:
+                    body_obj.vertex_groups.remove(vg)
+            else:
+                set_vgroup_weights(body_obj, vg_name, orig_weights, eps=1.0e-5)
+
+        settings.recess_vgroup = self._orig_recess_vgroup
+
+
 def auto_build_soft_cages(
     context: bpy.types.Context,
     settings,
+    *,
+    _tx: _CageBuildTransaction | None = None,
 ) -> dict[str, object]:
     """One-click orchestrator: detect regions -> build fold-free proxy -> build cages & wire UI."""
     body_obj = settings.body_object
@@ -3080,10 +4036,12 @@ def auto_build_soft_cages(
         raise ValueError("Assign a Body Object first.")
     ensure_object_mode(context, [body_obj, getattr(settings, "proxy_collider", None)])
 
-    # One-click AUTO_ALL: build Bust (with boneless fallback) + Glutes if present, cumulatively!
+    # One-click AUTO_ALL: build Bust (with boneless fallback) + Glutes if present, atomically!
     if str(settings.auto_cage_region).upper() == "AUTO_ALL":
         prev_region = str(settings.auto_cage_region)
         prev_rebuild = bool(settings.auto_cage_rebuild_proxy)
+        outer_tx = _tx if _tx is not None else _CageBuildTransaction(context, settings, body_obj)
+        owns_outer_tx = _tx is None
         combined_cages: list[dict[str, object]] = []
         built_regions: list[str] = []
         last_proxy = ""
@@ -3092,7 +4050,7 @@ def auto_build_soft_cages(
         try:
             try:
                 settings.auto_cage_region = "BUST_AUTO"
-                bust_res = auto_build_soft_cages(context, settings)
+                bust_res = auto_build_soft_cages(context, settings, _tx=outer_tx)
                 combined_cages.extend(bust_res.get("cages", []))  # type: ignore[arg-type]
                 built_regions.append("BUST_AUTO")
                 last_proxy = str(bust_res.get("proxy") or bust_res.get("proxy_name") or "")
@@ -3100,7 +4058,7 @@ def auto_build_soft_cages(
             except ValueError as exc:
                 bust_err = exc
 
-            # Check if glute vertex groups exist; if so, add them cumulatively!
+            # Check if glute vertex groups exist; if so, add them cumulatively inside the SAME transaction!
             try:
                 glute_specs = detect_anatomical_vgroups(
                     body_obj, "GLUTES_AUTO", allow_geometric_fallback=False
@@ -3110,7 +4068,7 @@ def auto_build_soft_cages(
             if glute_specs:
                 settings.auto_cage_region = "GLUTES_AUTO"
                 settings.auto_cage_rebuild_proxy = False if built_regions else prev_rebuild
-                glute_res = auto_build_soft_cages(context, settings)
+                glute_res = auto_build_soft_cages(context, settings, _tx=outer_tx)
                 combined_cages.extend(glute_res.get("cages", []))  # type: ignore[arg-type]
                 built_regions.append("GLUTES_AUTO")
                 last_proxy = str(
@@ -3120,6 +4078,15 @@ def auto_build_soft_cages(
                     last_anchor = str(glute_res.get("anchor_bone", ""))
             elif bust_err is not None:
                 raise bust_err
+
+            if owns_outer_tx:
+                outer_tx.commit()
+                context.view_layer.update()
+        except BaseException:
+            if owns_outer_tx:
+                outer_tx.rollback()
+                context.view_layer.update()
+            raise
         finally:
             settings.auto_cage_region = prev_region
             settings.auto_cage_rebuild_proxy = prev_rebuild
@@ -3139,6 +4106,9 @@ def auto_build_soft_cages(
     if need_frame_switch:
         scene.frame_set(rest_frame)
         context.view_layer.update()
+
+    tx = _tx if _tx is not None else _CageBuildTransaction(context, settings, body_obj)
+    owns_tx = _tx is None
 
     try:
         sk_coords, bm_bind = eval_bind_mesh_with_shapekeys(context, body_obj)
@@ -3235,6 +4205,7 @@ def auto_build_soft_cages(
                 else:
                     p_key = f"{region_key}_{side_tag}".upper()
                 raw_p_vg = f"NeDO_Recess_{p_key}"[:60]
+                tx.snapshot_vgroup(raw_p_vg)
                 vg_obj = set_vgroup_weights(body_obj, raw_p_vg, np.clip(reg.seed_weights, 0.0, 1.0))
                 p_vg = str(vg_obj.name)
                 new_pass_keys.add(p_key)
@@ -3250,6 +4221,7 @@ def auto_build_soft_cages(
                 )
         else:
             raw_region_vg = f"NeDO_Proxy_Recess_{region_key}"[:60]
+            tx.snapshot_vgroup(raw_region_vg)
             vg_obj = set_vgroup_weights(body_obj, raw_region_vg, np.clip(combined_seed, 0.0, 1.0))
             region_recess_vg = str(vg_obj.name)
             new_pass_keys.add(region_key)
@@ -3288,7 +4260,7 @@ def auto_build_soft_cages(
                         it.cage_obj.name
                         for it in settings.soft_items
                         if it.cage_obj is not None and it.target_body_obj == body_obj
-                    }
+                    } | tx.staged_cage_names()
                     for rk, rmeta in parsed.items():
                         if not isinstance(rmeta, dict):
                             continue
@@ -3338,6 +4310,7 @@ def auto_build_soft_cages(
         recess_passes.extend(new_pass_entries)
 
         recess_vg_name = "NeDO_Proxy_Recess"
+        tx.snapshot_vgroup(recess_vg_name)
         set_vgroup_weights(body_obj, recess_vg_name, np.clip(combined_recess, 0.0, 1.0))
         settings.recess_vgroup = recess_vg_name
 
@@ -3349,6 +4322,7 @@ def auto_build_soft_cages(
             or not new_pass_keys.issubset(set(prior_regions.keys()))
         )
         if need_proxy_rebuild:
+            tx.prepare_proxy_rebuild()
             proxy_obj = create_watertight_proxy(
                 context,
                 body_obj,
@@ -3368,6 +4342,7 @@ def auto_build_soft_cages(
                 collider_z_max=float(getattr(settings, "proxy_z_max", 1.0)),
                 surface_offset_m=float(getattr(settings, "proxy_surface_offset_mm", 0.0)) / 1000.0,
             )
+            tx.register_new_proxy(proxy_obj)
             settings.proxy_collider = proxy_obj
         else:
             proxy_obj = settings.proxy_collider
@@ -3380,53 +4355,119 @@ def auto_build_soft_cages(
         )
         cage_vox = float(settings.auto_cage_voxel_size)
         cage_preset = str(settings.auto_cage_preset)
+        auto_kpa = getattr(settings, "auto_cage_young_kpa", None)
 
+        world_scale_auto, up_local_auto = _world_scale_and_up_local(body_obj)
+        sym_plane = _detect_symmetric_lr_pair(
+            sk_coords,
+            regions,
+            world_scale_auto,
+            up_local_auto,
+            shared_outward,
+            per_region_outward,
+        )
+        first_built_cage: bpy.types.Object | None = None
         built_reports: list[dict[str, object]] = []
-        for reg, reg_out, reg_anchor in zip(regions, per_region_outward, per_region_anchors):
-            cage_obj, stats = build_soft_cage_from_weights(
-                context,
-                body_obj,
-                proxy_obj,
-                proxy_bvh_bind,
-                reg,
-                outward_dir=reg_out,
-                rig_obj=rig_obj,
-                anchor_bone=reg_anchor,
-                voxel_size=cage_vox,
-                min_proxy_clearance_m=min_proxy_clearance,
-                rest_frame=rest_frame,
-            )
-
-            # Update existing matching soft_items slot or append a new one (idempotent!)
-            slot = None
-            for idx, existing_slot in enumerate(settings.soft_items):
-                if (
-                    existing_slot.cage_obj == cage_obj
-                    or (
-                        existing_slot.target_body_obj == body_obj
-                        and existing_slot.target_vgroup == reg.target_vgroup_name
+        for reg_idx, (reg, reg_out, reg_anchor) in enumerate(
+            zip(regions, per_region_outward, per_region_anchors)
+        ):
+            deferred_meta: dict[str, object] = {}
+            use_mirror = bool(reg_idx == 1 and sym_plane is not None and first_built_cage is not None)
+            try:
+                if use_mirror:
+                    try:
+                        cage_obj, stats = build_soft_cage_from_weights(
+                            context,
+                            body_obj,
+                            proxy_obj,
+                            proxy_bvh_bind,
+                            reg,
+                            outward_dir=reg_out,
+                            rig_obj=rig_obj,
+                            anchor_bone=reg_anchor,
+                            voxel_size=cage_vox,
+                            min_proxy_clearance_m=min_proxy_clearance,
+                            rest_frame=rest_frame,
+                            defer_commit=True,
+                            deferred_target_out=deferred_meta,
+                            mirror_source_cage=first_built_cage,
+                            mirror_plane_axis=sym_plane[0],
+                            mirror_plane_mid=sym_plane[1],
+                        )
+                        stats["mirrored_from"] = str(regions[0].cage_name)
+                    except RuntimeError:
+                        # Mirror-pair QA failed (e.g. asymmetric proxy pocket on R); fall back cleanly.
+                        deferred_meta.clear()
+                        cage_obj, stats = build_soft_cage_from_weights(
+                            context,
+                            body_obj,
+                            proxy_obj,
+                            proxy_bvh_bind,
+                            reg,
+                            outward_dir=reg_out,
+                            rig_obj=rig_obj,
+                            anchor_bone=reg_anchor,
+                            voxel_size=cage_vox,
+                            min_proxy_clearance_m=min_proxy_clearance,
+                            rest_frame=rest_frame,
+                            defer_commit=True,
+                            deferred_target_out=deferred_meta,
+                        )
+                else:
+                    cage_obj, stats = build_soft_cage_from_weights(
+                        context,
+                        body_obj,
+                        proxy_obj,
+                        proxy_bvh_bind,
+                        reg,
+                        outward_dir=reg_out,
+                        rig_obj=rig_obj,
+                        anchor_bone=reg_anchor,
+                        voxel_size=cage_vox,
+                        min_proxy_clearance_m=min_proxy_clearance,
+                        rest_frame=rest_frame,
+                        defer_commit=True,
+                        deferred_target_out=deferred_meta,
                     )
-                ):
-                    slot = existing_slot
-                    settings.soft_active_index = idx
-                    break
-            if slot is None:
-                slot = settings.soft_items.add()
-                settings.soft_active_index = len(settings.soft_items) - 1
-
-            slot.cage_obj = cage_obj
-            slot.target_body_obj = body_obj
-            slot.target_vgroup = reg.target_vgroup_name
-            slot.pin_vgroup = "Pin"
-            slot.preset = cage_preset
-            if cage_preset == "CUSTOM" and hasattr(settings, "auto_cage_young_kpa"):
-                kpa_val = _clamp_kpa(float(settings.auto_cage_young_kpa))
-                if hasattr(slot, "young_modulus_kpa"):
-                    slot.young_modulus_kpa = kpa_val
-                slot.young_modulus = kpa_val * 1000.0
+            except RuntimeError as exc:
+                # Legacy saved .blend files with fine voxel_size (< 10 mm) can produce pinched
+                # curved rear skirts on glutes/thighs; retry cleanly from scratch at 10.0 mm.
+                if "blunt-rim QA" not in str(exc) or cage_vox >= 0.0098:
+                    raise
+                deferred_meta.clear()
+                cage_obj, stats = build_soft_cage_from_weights(
+                    context,
+                    body_obj,
+                    proxy_obj,
+                    proxy_bvh_bind,
+                    reg,
+                    outward_dir=reg_out,
+                    rig_obj=rig_obj,
+                    anchor_bone=reg_anchor,
+                    voxel_size=0.010,
+                    min_proxy_clearance_m=min_proxy_clearance,
+                    rest_frame=rest_frame,
+                    defer_commit=True,
+                    deferred_target_out=deferred_meta,
+                )
+                stats["voxel_fallback_m"] = 0.010
+            if reg_idx == 0:
+                first_built_cage = cage_obj
+            tx.stage_cage(
+                cage_obj,
+                final_cage_name=str(deferred_meta.get("final_cage_name", reg.cage_name)),
+                final_mesh_name=str(deferred_meta.get("final_mesh_name", f"{reg.cage_name}_Mesh")),
+                target_vgroup_name=str(deferred_meta.get("target_vgroup_name", reg.target_vgroup_name)),
+                target_weights=deferred_meta["target_weights"],  # type: ignore[arg-type]
+                cage_preset=cage_preset,
+                auto_kpa=float(auto_kpa) if auto_kpa is not None else None,
+                stats=stats,
+            )
             built_reports.append(stats)
 
-        context.view_layer.update()
+        if owns_tx:
+            tx.commit()
+            context.view_layer.update()
         return {
             "proxy": proxy_obj.name,
             "proxy_name": proxy_obj.name,
@@ -3441,6 +4482,11 @@ def auto_build_soft_cages(
             ],
             "cages": built_reports,
         }
+    except BaseException:
+        if owns_tx:
+            tx.rollback()
+            context.view_layer.update()
+        raise
     finally:
         if need_frame_switch:
             scene.frame_set(orig_frame)
@@ -4057,3 +5103,378 @@ def repair_cloth_non_manifold_edges(cloth_obj: bpy.types.Object) -> dict[str, in
         "non_manifold_after": int(nm_after),
         "verts_added": int(max(0, verts_after - verts_before)),
     }
+
+
+def _is_nearly_identity(mat: Matrix, tol: float = 1.0e-6) -> bool:
+    for r in range(4):
+        for c in range(4):
+            target = 1.0 if r == c else 0.0
+            if abs(float(mat[r][c]) - target) > tol:
+                return False
+    return True
+
+
+def _eval_mesh_coords_readonly(obj: bpy.types.Object) -> np.ndarray:
+    """Read local bind-pose vertex coordinates with active Shape Keys (strictly read-only)."""
+    mesh = obj.data
+    nv = len(mesh.vertices)
+    if nv == 0:
+        return np.zeros((0, 3), dtype=np.float64)
+
+    sk = getattr(mesh, "shape_keys", None)
+    if sk is None or not getattr(sk, "key_blocks", None):
+        buf = np.empty(nv * 3, dtype=np.float32)
+        mesh.vertices.foreach_get("co", buf)
+        return buf.reshape((-1, 3)).astype(np.float64)
+
+    def _kb_coords(kb) -> np.ndarray:
+        arr = np.empty(nv * 3, dtype=np.float32)
+        kb.data.foreach_get("co", arr)
+        return arr.reshape((-1, 3)).astype(np.float64)
+
+    kbs = list(sk.key_blocks)
+    if not getattr(sk, "use_relative", True):
+        raise ValueError("Absolute shape-key diagnostics are unsupported.")
+
+    if getattr(obj, "show_only_shape_key", False):
+        idx = int(getattr(obj, "active_shape_key_index", 0))
+        if 0 <= idx < len(kbs):
+            return _kb_coords(kbs[idx])
+        return _kb_coords(kbs[0])
+
+    basis_kb = getattr(sk, "reference_key", None) or kbs[0]
+    coords = _kb_coords(basis_kb)
+    kb_cache: dict[object, np.ndarray] = {_shape_key_id(basis_kb): coords.copy()}
+    for kb in kbs:
+        if kb == basis_kb or bool(getattr(kb, "mute", False)):
+            continue
+        val = float(getattr(kb, "value", 0.0))
+        if abs(val) <= 1.0e-8:
+            continue
+        rel_kb = getattr(kb, "relative_key", None) or basis_kb
+        rel_id = _shape_key_id(rel_kb)
+        if rel_id not in kb_cache:
+            kb_cache[rel_id] = _kb_coords(rel_kb)
+        delta = _kb_coords(kb) - kb_cache[rel_id]
+        vg_name = str(getattr(kb, "vertex_group", "") or "")
+        if vg_name and vg_name in obj.vertex_groups:
+            w_vg = get_vgroup_weights(obj, vg_name).astype(np.float64)
+            delta *= w_vg[:, None]
+        coords += val * delta
+    return coords
+
+
+def inspect_cage_geometry_diagnostics(
+    body_obj: bpy.types.Object,
+    cage_obj: bpy.types.Object,
+    target_vgroup: str,
+    *,
+    partner_cage: bpy.types.Object | None = None,
+) -> dict[str, object]:
+    """Read-only quantitative geometry, Pin, skin-weight, and L/R symmetry diagnostics for a soft cage."""
+    if body_obj is None or body_obj.type != "MESH":
+        raise ValueError("body_obj must be a valid MESH object.")
+    if cage_obj is None or cage_obj.type != "MESH":
+        raise ValueError("cage_obj must be a valid MESH object.")
+    if partner_cage is not None and partner_cage.type != "MESH":
+        raise ValueError("partner_cage must be a valid MESH object or None.")
+
+    world_scale, up_local = _world_scale_and_up_local(body_obj)
+    cage_mesh = cage_obj.data
+    body_mesh = body_obj.data
+
+    b_e, nm_e, f_c = inspect_mesh_manifold(cage_mesh)
+    watertight = bool(f_c > 0 and b_e == 0 and nm_e == 0)
+    surf_qa = audit_closed_surface_quality(cage_mesh, world_scale=world_scale)
+    min_dih_deg = float(surf_qa["min_interior_dihedral_deg"])
+
+    body_inv = body_obj.matrix_world.inverted()
+    cage_to_body = body_inv @ cage_obj.matrix_world
+    cage_needs_xform = not _is_nearly_identity(cage_to_body)
+    cage_rot_3x3 = cage_to_body.to_3x3()
+
+    def _resolve_cage_outward(
+        obj: bpy.types.Object,
+        pts_body: np.ndarray,
+        rot_3x3: Matrix,
+        needs_xform: bool,
+        pin_mask_bool: np.ndarray | None = None,
+    ) -> Vector:
+        raw = obj.get("nedo_outward_dir")
+        if raw is not None:
+            try:
+                if len(raw) == 3:
+                    v = Vector((float(raw[0]), float(raw[1]), float(raw[2])))
+                    if all(math.isfinite(c) for c in v) and v.length > 1.0e-6:
+                        v_body = (rot_3x3 @ v) if needs_xform else v
+                        if all(math.isfinite(c) for c in v_body) and v_body.length > 1.0e-6:
+                            return v_body.normalized()
+            except (TypeError, ValueError):
+                pass
+        if (
+            pin_mask_bool is not None
+            and len(pts_body) == len(pin_mask_bool)
+            and np.any(pin_mask_bool)
+            and np.any(~pin_mask_bool)
+        ):
+            diff = pts_body[~pin_mask_bool].mean(axis=0) - pts_body[pin_mask_bool].mean(axis=0)
+            dv = Vector((float(diff[0]), float(diff[1]), float(diff[2])))
+            if all(math.isfinite(c) for c in dv) and dv.length > 1.0e-6:
+                return dv.normalized()
+        return Vector((0.0, -1.0, 0.0))
+
+    bm_cage = bmesh.new()
+    try:
+        bm_cage.from_mesh(cage_mesh)
+        bm_cage.verts.ensure_lookup_table()
+        bm_cage.verts.index_update()
+        if cage_needs_xform:
+            for v in bm_cage.verts:
+                v.co = cage_to_body @ v.co
+        ensure_outward_normals(bm_cage)
+        bm_cage.normal_update()
+
+        n_verts = len(bm_cage.verts)
+        cage_coords = np.array([(v.co.x, v.co.y, v.co.z) for v in bm_cage.verts], dtype=np.float64)
+        pin_w = get_vgroup_weights(cage_obj, "Pin")
+        if len(pin_w) != n_verts:
+            pin_w = np.zeros(n_verts, dtype=np.float32)
+        pin_bool = pin_w > 0.5
+        pin_ids = [int(i) for i in np.flatnonzero(pin_bool).tolist()]
+        pin_count = len(pin_ids)
+        pin_fraction = round(float(pin_count) / float(max(1, n_verts)), 4)
+
+        fdir_body = _resolve_cage_outward(
+            cage_obj, cage_coords, cage_rot_3x3, cage_needs_xform, pin_bool
+        )
+
+        outer_front_pin_count = 0
+        for vi in pin_ids:
+            if float(bm_cage.verts[vi].normal.dot(fdir_body)) > 0.05:
+                outer_front_pin_count += 1
+
+        pin_set = set(pin_ids)
+        visited: set[int] = set()
+        pin_components = 0
+        for start_i in pin_ids:
+            if start_i in visited:
+                continue
+            pin_components += 1
+            stack = [start_i]
+            visited.add(start_i)
+            while stack:
+                cur_i = stack.pop()
+                v_bm = bm_cage.verts[cur_i]
+                for e in v_bm.link_edges:
+                    nb_i = e.other_vert(v_bm).index
+                    if nb_i in pin_set and nb_i not in visited:
+                        visited.add(nb_i)
+                        stack.append(nb_i)
+
+        cage_bvh = BVHTree.FromBMesh(bm_cage)
+    finally:
+        bm_cage.free()
+
+    body_coords = _eval_mesh_coords_readonly(body_obj)
+    n_body = len(body_coords)
+    vg_name = str(target_vgroup or "")
+    if vg_name and vg_name in body_obj.vertex_groups:
+        skin_w = get_vgroup_weights(body_obj, vg_name)
+    else:
+        skin_w = np.zeros(n_body, dtype=np.float32)
+
+    active_ids = np.flatnonzero(skin_w > 0.0)
+    active_skin_verts = int(len(active_ids))
+
+    max_skin_outside_mm = 0.0
+    if active_skin_verts > 0 and n_verts > 0 and f_c > 0:
+        for vi in active_ids.tolist():
+            sd, _, _ = bvh_signed_dist(cage_bvh, Vector(body_coords[vi]))
+            if math.isfinite(sd) and sd > 0.0:
+                out_mm = float(sd * world_scale * 1000.0)
+                if out_mm > max_skin_outside_mm:
+                    max_skin_outside_mm = out_mm
+
+    max_1ring_weight_jump = 0.0
+    if active_skin_verts > 0 and len(body_mesh.edges) > 0:
+        n_edges = len(body_mesh.edges)
+        edge_v = np.empty(n_edges * 2, dtype=np.int32)
+        body_mesh.edges.foreach_get("vertices", edge_v)
+        edge_v = edge_v.reshape((-1, 2))
+        w0 = skin_w[edge_v[:, 0]]
+        w1 = skin_w[edge_v[:, 1]]
+        inc = (w0 > 0.0) | (w1 > 0.0)
+        if np.any(inc):
+            max_1ring_weight_jump = float(np.max(np.abs(w0[inc] - w1[inc])))
+
+    fdir_np = np.array([fdir_body.x, fdir_body.y, fdir_body.z], dtype=np.float64)
+    skin_weight_bands: list[dict[str, object]] = []
+    if active_skin_verts > 0:
+        act_fp = body_coords[active_ids] @ fdir_np
+        act_w = skin_w[active_ids].astype(np.float64)
+        fp_lo = float(np.min(act_fp))
+        fp_hi = float(np.max(act_fp))
+        span = fp_hi - fp_lo
+        step = span / 5.0 if span > 1.0e-9 else 0.0
+        for b in range(5):
+            b_lo = fp_lo + b * step
+            b_hi = fp_hi if b == 4 else (fp_lo + (b + 1) * step)
+            if span <= 1.0e-9:
+                mask = (
+                    np.ones(active_skin_verts, dtype=bool)
+                    if b == 0
+                    else np.zeros(active_skin_verts, dtype=bool)
+                )
+            elif b < 4:
+                mask = (act_fp >= b_lo) & (act_fp < b_hi)
+            else:
+                mask = (act_fp >= b_lo) & (act_fp <= b_hi)
+            bw = act_w[mask]
+            skin_weight_bands.append(
+                {
+                    "band": b,
+                    "depth_range_mm": [
+                        round((b_lo - fp_lo) * world_scale * 1000.0, 2),
+                        round((b_hi - fp_lo) * world_scale * 1000.0, 2),
+                    ],
+                    "count": int(len(bw)),
+                    "mean_weight": round(float(np.mean(bw)), 4) if len(bw) > 0 else 0.0,
+                    "max_weight": round(float(np.max(bw)), 4) if len(bw) > 0 else 0.0,
+                }
+            )
+    else:
+        for b in range(5):
+            skin_weight_bands.append(
+                {
+                    "band": b,
+                    "depth_range_mm": [0.0, 0.0],
+                    "count": 0,
+                    "mean_weight": 0.0,
+                    "max_weight": 0.0,
+                }
+            )
+
+    result: dict[str, object] = {
+        "cage_name": str(cage_obj.name),
+        "verts": int(n_verts),
+        "faces": int(f_c),
+        "watertight": bool(watertight),
+        "min_interior_dihedral_deg": round(min_dih_deg, 2),
+        "pin_count": int(pin_count),
+        "pin_fraction": float(pin_fraction),
+        "outer_front_pin_count": int(outer_front_pin_count),
+        "pin_connected_components": int(pin_components),
+        "active_skin_verts": int(active_skin_verts),
+        "max_skin_outside_mm": round(float(max_skin_outside_mm), 3),
+        "max_1ring_weight_jump": round(float(max_1ring_weight_jump), 4),
+        "skin_weight_bands": skin_weight_bands,
+    }
+
+    if partner_cage is not None:
+        partner_to_body = body_inv @ partner_cage.matrix_world
+        partner_needs_xform = not _is_nearly_identity(partner_to_body)
+        partner_rot_3x3 = partner_to_body.to_3x3()
+        bm_p = bmesh.new()
+        try:
+            bm_p.from_mesh(partner_cage.data)
+            bm_p.verts.ensure_lookup_table()
+            bm_p.verts.index_update()
+            if partner_needs_xform:
+                for v in bm_p.verts:
+                    v.co = partner_to_body @ v.co
+            ensure_outward_normals(bm_p)
+            partner_coords = np.array([(v.co.x, v.co.y, v.co.z) for v in bm_p.verts], dtype=np.float64)
+            partner_bvh = BVHTree.FromBMesh(bm_p)
+        finally:
+            bm_p.free()
+
+        if len(cage_coords) > 0 and len(partner_coords) > 0:
+            partner_pin_w = get_vgroup_weights(partner_cage, "Pin")
+            partner_pin_bool = (
+                (partner_pin_w > 0.5)
+                if len(partner_pin_w) == len(partner_coords)
+                else np.zeros(len(partner_coords), dtype=bool)
+            )
+            p_fdir_body = _resolve_cage_outward(
+                partner_cage,
+                partner_coords,
+                partner_rot_3x3,
+                partner_needs_xform,
+                partner_pin_bool,
+            )
+            shared_fdir = fdir_body + p_fdir_body
+            shared_fdir = shared_fdir.normalized() if shared_fdir.length > 1.0e-4 else fdir_body
+
+            mirror_axis = up_local.cross(shared_fdir)
+            if mirror_axis.length <= 1.0e-6:
+                cand = Vector((1.0, 0.0, 0.0)) - up_local * up_local.x
+                if cand.length <= 1.0e-4:
+                    cand = Vector((0.0, 1.0, 0.0)) - up_local * up_local.y
+                mirror_axis = cand
+            mirror_axis.normalize()
+
+            axis_np = np.array([mirror_axis.x, mirror_axis.y, mirror_axis.z], dtype=np.float64)
+            body_proj = body_coords @ axis_np if len(body_coords) > 0 else np.zeros(0, dtype=np.float64)
+            body_med = float(np.median(body_proj)) if len(body_proj) > 0 else 0.0
+            mirror_mid = body_med if abs(body_med) > (0.05 / world_scale) else 0.0
+
+            p_proj = (partner_coords @ axis_np) - mirror_mid
+            partner_mir = partner_coords - (2.0 * p_proj[:, None]) * axis_np[None, :]
+
+            chunk = 256
+            d_ab = np.empty(len(cage_coords), dtype=np.float64)
+            for s0 in range(0, len(cage_coords), chunk):
+                pts = cage_coords[s0 : s0 + chunk]
+                diff = pts[:, None, :] - partner_mir[None, :, :]
+                d_ab[s0 : s0 + chunk] = np.sqrt(np.min(np.sum(diff * diff, axis=2), axis=1))
+            d_ba = np.empty(len(partner_mir), dtype=np.float64)
+            for s0 in range(0, len(partner_mir), chunk):
+                pts = partner_mir[s0 : s0 + chunk]
+                diff = pts[:, None, :] - cage_coords[None, :, :]
+                d_ba[s0 : s0 + chunk] = np.sqrt(np.min(np.sum(diff * diff, axis=2), axis=1))
+
+            sym_mean_mm: float | None = round(
+                0.5 * (float(np.mean(d_ab)) + float(np.mean(d_ba))) * world_scale * 1000.0, 3
+            )
+            sym_max_mm: float | None = round(
+                max(float(np.max(d_ab)), float(np.max(d_ba))) * world_scale * 1000.0, 3
+            )
+
+            p_b_e, p_nm_e, p_f_c = inspect_mesh_manifold(partner_cage.data)
+            partner_watertight = bool(p_f_c > 0 and p_b_e == 0 and p_nm_e == 0)
+
+            overlaps = cage_bvh.overlap(partner_bvh)
+            min_gap_local = float("inf")
+            for pt in cage_coords:
+                sd, _, _ = bvh_signed_dist(partner_bvh, Vector(pt))
+                if math.isfinite(sd) and sd < min_gap_local:
+                    min_gap_local = float(sd)
+            for pt in partner_coords:
+                sd, _, _ = bvh_signed_dist(cage_bvh, Vector(pt))
+                if math.isfinite(sd) and sd < min_gap_local:
+                    min_gap_local = float(sd)
+            inter_cage_intersecting = bool(overlaps) or (
+                watertight
+                and partner_watertight
+                and math.isfinite(min_gap_local)
+                and min_gap_local < 0.0
+            )
+            if math.isfinite(min_gap_local):
+                raw_gap_mm = float(min_gap_local * world_scale * 1000.0)
+                if inter_cage_intersecting:
+                    raw_gap_mm = min(raw_gap_mm, 0.0)
+                min_gap_mm: float | None = round(raw_gap_mm, 3)
+            else:
+                min_gap_mm = 0.0 if inter_cage_intersecting else None
+        else:
+            sym_mean_mm = None
+            sym_max_mm = None
+            min_gap_mm = None
+            inter_cage_intersecting = False
+
+        result["mirror_symmetry_mean_mm"] = sym_mean_mm
+        result["mirror_symmetry_max_mm"] = sym_max_mm
+        result["min_inter_cage_gap_mm"] = min_gap_mm
+        result["inter_cage_intersecting"] = bool(inter_cage_intersecting)
+
+    return result

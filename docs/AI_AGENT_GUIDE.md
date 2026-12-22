@@ -1,6 +1,6 @@
 # AI Agent & Headless Scripting Guide (`blender_nedo.api`)
 
-`nedo-character-physics` exposes a deterministic, JSON-first Python API (`blender_nedo.api`) so external AI agents (Claude, Codex, Gemini, Blender MCP servers, or CI scripts) can inspect any rigged character, configure collider scope and soft-body cages (even on boneless meshes), clear cloth penetrations, and validate pre-flight checks in 1–3 calls without navigating GUI panels.
+`nedo-character-physics` (`v0.8.0`) exposes a **38-function**, deterministic, JSON-first Python API (`blender_nedo.api`) with **100% Human <-> LLM feature parity**. External AI agents (Claude, Codex, Gemini, Blender MCP servers, or CI scripts) can call `nedo.api.describe_capabilities()` to discover every supported function, inspect rigged characters, configure anatomical tissue layering and zero-crease soft cages (auto or manual vertices), run Live Preview, apply 1-click Pre-Flight repairs, and submit solves without touching GUI panels.
 
 ---
 
@@ -90,6 +90,23 @@ nedo.api.build_soft_region(
 
 ### `nedo.api.get_last_report()`
 Returns the parsed JSON dictionary produced by the latest `nedo.api.*` or `bpy.ops.nedo.*` execution.
+
+---
+
+## 2b. Full 38-Function Human <-> LLM Parity (`v0.8.0`)
+
+Call `nedo.api.describe_capabilities()` first to inspect all 38 exported functions, parameter contracts, presets, and current plugin version:
+
+```python
+caps = nedo.api.describe_capabilities()
+print(caps["version"], len(caps["functions"]))  # "0.8.0", 38
+```
+
+Key additions alongside the core setup workflow:
+- **Soft-Region Refinement & Diagnostics**: `refine_soft_region(...)`, `enter_manual_selection(...)`, `exit_manual_selection(...)`, `set_helper_visibility(...)`, `inspect_soft_cage_diagnostics(...)`, `configure_soft_item(...)` (supports `young_kpa`, `damping`, `tissue_preset`, `tissue_surface_softness`, `tissue_core_firmness`, `tissue_upper_support`, `gravity_scale`).
+- **Pre-Flight, Solver & Environment**: `run_preflight(...)`, `fix_preflight_issue(...)`, `fix_all_preflight_issues(...)`, `soft_body_only(...)`, `configure_solver(...)`, `check_environment(...)` (secret-redacted JSON), `get_status()`.
+- **Real-Time Live Preview**: `check_live_preview_env(...)`, `start_live_preview(...)`, `stop_live_preview(...)`, `reset_live_preview(...)`, `get_live_preview_status()`.
+- **Garments, Motions & Export**: `inspect_cloth_suitability(...)`, `split_cloth_parts(...)`, `auto_pin_cloth(...)`, `apply_test_motion(...)`, `clear_test_motion(...)`, `setup_preview_camera(...)`, `export_preview_mp4(...)`, `export_baked_cache(...)`.
 
 ---
 

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import re
 
 import bpy
@@ -27,6 +28,7 @@ CLOTH_PRESETS: dict[str, dict[str, float]] = {
 }
 
 SOFT_PRESETS: dict[str, dict[str, float]] = {
+    "SOFT_2KPA": {"young_modulus": 2000.0, "density": 940.0},
     "SOFT_4KPA": {"young_modulus": 4000.0, "density": 950.0},
     "MEDIUM_8KPA": {"young_modulus": 8000.0, "density": 980.0},
     "FIRM_13KPA": {"young_modulus": 13500.0, "density": 960.0},
@@ -37,7 +39,22 @@ _SOFT_KPA_MIN = 1.0
 _SOFT_KPA_MAX = 100.0
 _SOFT_PA_MIN = _SOFT_KPA_MIN * 1000.0
 _SOFT_PA_MAX = _SOFT_KPA_MAX * 1000.0
+_TISSUE_DEFAULT_SURFACE_SOFTNESS = 0.60
+_TISSUE_DEFAULT_CORE_FIRMNESS = 0.55
+_TISSUE_DEFAULT_UPPER_SUPPORT = 0.35
 _SYNCING_SOFT_PROPS: bool = False
+
+
+@contextmanager
+def suspend_soft_mirror_sync():
+    """Temporarily suspend L/R soft-item mirror callbacks during programmatic cage initialization."""
+    global _SYNCING_SOFT_PROPS
+    previous = _SYNCING_SOFT_PROPS
+    _SYNCING_SOFT_PROPS = True
+    try:
+        yield
+    finally:
+        _SYNCING_SOFT_PROPS = previous
 
 _SIDE_TOKEN_RE = re.compile(
     r"(?:(?<=[^A-Za-z])|^)(left|right)(?![A-Za-z])"
@@ -86,11 +103,20 @@ def _resolve_settings_for_soft_item(
     return getattr(scene, "nedo_settings", None) if scene is not None else None
 
 
+def _obj_pointer(obj: bpy.types.Object | None) -> int | None:
+    if obj is None:
+        return None
+    try:
+        return int(obj.as_pointer())
+    except Exception:
+        return id(obj)
+
+
 def _find_mirror_soft_items(
     item: "NedoSoftItem",
     context: bpy.types.Context | None,
 ) -> list["NedoSoftItem"]:
-    """Return paired opposite-side NedoSoftItem(s) when soft_mirror_sync is enabled."""
+    """Return the unique paired opposite-side NedoSoftItem on the same target body when mirror sync is on."""
     settings = _resolve_settings_for_soft_item(item, context)
     if settings is None or not getattr(settings, "soft_mirror_sync", True):
         return []
@@ -106,8 +132,10 @@ def _find_mirror_soft_items(
         self_ptr = item.as_pointer()
     except Exception:
         self_ptr = id(item)
+    self_body_ptr = _obj_pointer(getattr(item, "target_body_obj", None))
 
-    twins: list["NedoSoftItem"] = []
+    cage_matches: list["NedoSoftItem"] = []
+    vg_matches: list["NedoSoftItem"] = []
     for other in settings.soft_items:
         try:
             other_ptr = other.as_pointer()
@@ -115,13 +143,20 @@ def _find_mirror_soft_items(
             other_ptr = id(other)
         if other_ptr == self_ptr or other == item:
             continue
+        if _obj_pointer(getattr(other, "target_body_obj", None)) != self_body_ptr:
+            continue
         other_cage = other.cage_obj.name if other.cage_obj is not None else ""
         other_vg = str(other.target_vgroup or "")
-        if (opp_cage is not None and other_cage == opp_cage) or (
-            opp_vg is not None and other_vg == opp_vg
-        ):
-            twins.append(other)
-    return twins
+        if opp_cage is not None and other_cage == opp_cage:
+            cage_matches.append(other)
+        if opp_vg is not None and other_vg == opp_vg:
+            vg_matches.append(other)
+
+    if cage_matches:
+        return cage_matches if len(cage_matches) == 1 else []
+    if vg_matches:
+        return vg_matches if len(vg_matches) == 1 else []
+    return []
 
 
 def _poll_mesh_object(self, obj: bpy.types.Object) -> bool:
@@ -229,6 +264,58 @@ def _on_soft_gravity_scale_update(self: "NedoSoftItem", context: bpy.types.Conte
         _SYNCING_SOFT_PROPS = False
 
 
+def _on_soft_tissue_preset_update(self: "NedoSoftItem", context: bpy.types.Context) -> None:
+    global _SYNCING_SOFT_PROPS
+    if _SYNCING_SOFT_PROPS:
+        return
+    _SYNCING_SOFT_PROPS = True
+    try:
+        preset = str(self.tissue_preset)
+        for twin in _find_mirror_soft_items(self, context):
+            twin.tissue_preset = preset
+    finally:
+        _SYNCING_SOFT_PROPS = False
+
+
+def _on_soft_tissue_surface_softness_update(self: "NedoSoftItem", context: bpy.types.Context) -> None:
+    global _SYNCING_SOFT_PROPS
+    if _SYNCING_SOFT_PROPS:
+        return
+    _SYNCING_SOFT_PROPS = True
+    try:
+        val = float(self.tissue_surface_softness)
+        for twin in _find_mirror_soft_items(self, context):
+            twin.tissue_surface_softness = val
+    finally:
+        _SYNCING_SOFT_PROPS = False
+
+
+def _on_soft_tissue_core_firmness_update(self: "NedoSoftItem", context: bpy.types.Context) -> None:
+    global _SYNCING_SOFT_PROPS
+    if _SYNCING_SOFT_PROPS:
+        return
+    _SYNCING_SOFT_PROPS = True
+    try:
+        val = float(self.tissue_core_firmness)
+        for twin in _find_mirror_soft_items(self, context):
+            twin.tissue_core_firmness = val
+    finally:
+        _SYNCING_SOFT_PROPS = False
+
+
+def _on_soft_tissue_upper_support_update(self: "NedoSoftItem", context: bpy.types.Context) -> None:
+    global _SYNCING_SOFT_PROPS
+    if _SYNCING_SOFT_PROPS:
+        return
+    _SYNCING_SOFT_PROPS = True
+    try:
+        val = float(self.tissue_upper_support)
+        for twin in _find_mirror_soft_items(self, context):
+            twin.tissue_upper_support = val
+    finally:
+        _SYNCING_SOFT_PROPS = False
+
+
 def _on_auto_cage_preset_update(self: "NedoSceneSettings", context: bpy.types.Context) -> None:
     global _SYNCING_SOFT_PROPS
     if _SYNCING_SOFT_PROPS:
@@ -327,6 +414,19 @@ def _on_language_update(self: "NedoSceneSettings", context: bpy.types.Context) -
                 area.tag_redraw()
 
 
+def _on_selection_brush_radius_update(self: "NedoSceneSettings", context: bpy.types.Context) -> None:
+    ws = getattr(context, "workspace", None)
+    if ws is None:
+        return
+    try:
+        tool = ws.tools.from_space_view3d_mode("EDIT_MESH", create=True)
+        if tool is not None:
+            props = tool.operator_properties("view3d.select_circle")
+            props.radius = max(5, min(200, int(self.selection_brush_radius)))
+    except Exception:
+        pass
+
+
 # Dynamic bilingual EnumProperty item callbacks (returning immutable module-level tuples)
 def _items_execution_mode(self, context):
     return get_enum_items("execution_mode", context)
@@ -355,6 +455,10 @@ def _items_auto_cage_preset(self, context):
 
 def _items_soft_preset(self, context):
     return get_enum_items("soft_preset", context)
+
+
+def _items_tissue_preset(self, context):
+    return get_enum_items("tissue_preset", context)
 
 
 def _items_cloth_preset(self, context):
@@ -391,6 +495,10 @@ def _items_express_test_motion(self, context):
 
 def _items_express_camera_framing(self, context):
     return get_enum_items("express_camera_framing", context)
+
+
+def _items_live_preview_backend(self, context):
+    return get_enum_items("live_preview_backend", context)
 
 
 def get_addon_preferences(context: bpy.types.Context | None = None) -> "NedoAddonPreferences | None":
@@ -544,6 +652,23 @@ class NedoAddonPreferences(bpy.types.AddonPreferences):
         update=_invalidate_amd_opencl,
     )
 
+    live_preview_python_path: StringProperty(
+        name="Live Preview Python",
+        description=(
+            "Optional path to an external Python executable with `wgpu` + `numpy` + `scipy` installed "
+            "for real-time viewport preview. Leave blank to auto-detect."
+        ),
+        subtype="FILE_PATH",
+        default="",
+    )
+
+    live_preview_backend: EnumProperty(
+        name="Live Preview Backend",
+        description="WebGPU graphics backend for the resident Live Preview worker (Auto prefers D3D12 on Windows AMD)",
+        items=_items_live_preview_backend,
+        default=0,  # AUTO
+    )
+
     api_token: StringProperty(
         name="API Token (M4 Reserved)",
         description=(
@@ -591,6 +716,12 @@ class NedoAddonPreferences(bpy.types.AddonPreferences):
         box_sync = layout.box()
         box_sync.label(text=tr(context, "pref_sync_box"), icon="FILE_FOLDER")
         box_sync.prop(self, "default_sync_dir", text=tr(context, "pref_default_sync"))
+
+        box_live = layout.box()
+        box_live.label(text=tr(context, "pref_live_box"), icon="PLAY")
+        box_live.prop(self, "live_preview_python_path", text=tr(context, "pref_live_py"))
+        box_live.prop(self, "live_preview_backend", text=tr(context, "pref_live_backend"))
+        box_live.operator("nedo.check_live_preview_env", text=tr(context, "btn_check_live_env"), icon="CHECKMARK")
 
 
 class NedoClothItem(bpy.types.PropertyGroup):
@@ -738,10 +869,10 @@ class NedoSoftItem(bpy.types.PropertyGroup):
         default=13.5,
         min=_SOFT_KPA_MIN,
         max=_SOFT_KPA_MAX,
-        soft_min=2.0,
+        soft_min=1.0,
         soft_max=30.0,
         precision=1,
-        step=50,
+        step=20,
         update=_on_soft_kpa_update,
     )
 
@@ -781,6 +912,47 @@ class NedoSoftItem(bpy.types.PropertyGroup):
         description="How pinned tet vertices follow the moving proxy collider",
         items=_items_pin_attachment_mode,
         default=0,  # AUTO
+    )
+
+    tissue_preset: EnumProperty(
+        name="Tissue Distribution",
+        description="Spatial stiffness and density layering inside the soft cage (Uniform = v0.6 default)",
+        items=_items_tissue_preset,
+        default=0,  # UNIFORM (100% backward compatible for legacy .blend)
+        update=_on_soft_tissue_preset_update,
+    )
+
+    tissue_surface_softness: FloatProperty(
+        name="Surface Softness",
+        description="Subcutaneous surface compliance strength for layered tissue presets (0.60 = preset neutral)",
+        default=_TISSUE_DEFAULT_SURFACE_SOFTNESS,
+        min=0.0,
+        max=1.0,
+        precision=2,
+        subtype="FACTOR",
+        update=_on_soft_tissue_surface_softness_update,
+    )
+
+    tissue_core_firmness: FloatProperty(
+        name="Core Firmness",
+        description="Inner core stiffness contrast for layered tissue presets (0.55 = preset neutral)",
+        default=_TISSUE_DEFAULT_CORE_FIRMNESS,
+        min=0.0,
+        max=1.0,
+        precision=2,
+        subtype="FACTOR",
+        update=_on_soft_tissue_core_firmness_update,
+    )
+
+    tissue_upper_support: FloatProperty(
+        name="Upper Support",
+        description="Upper suspension ligament support strength for layered tissue presets (0.35 = preset neutral)",
+        default=_TISSUE_DEFAULT_UPPER_SUPPORT,
+        min=0.0,
+        max=1.0,
+        precision=2,
+        subtype="FACTOR",
+        update=_on_soft_tissue_upper_support_update,
     )
 
 
@@ -843,6 +1015,30 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
         default=False,
     )
 
+    show_advanced_tissue: BoolProperty(
+        name="Advanced Tissue",
+        description="Show advanced layered tissue fine-tuning sliders (surface softness, core firmness, upper support)",
+        default=False,
+    )
+
+    show_collider_scope_advanced: BoolProperty(
+        name="Custom Collider Range",
+        description="Expand advanced custom proxy collider range controls",
+        default=False,
+    )
+
+    body_edit_purpose: EnumProperty(
+        name="Body Edit Purpose",
+        description="Current manual body Edit-Mode workflow intent",
+        items=[
+            ("NONE", "None", ""),
+            ("SOFT_REFINE", "Refine Soft Region", ""),
+            ("SOFT_NEW", "New Soft Region", ""),
+            ("COLLIDER", "Collider Range", ""),
+        ],
+        default="NONE",
+    )
+
     execution_mode: EnumProperty(
         name="Mode",
         description="How NeDO jobs are dispatched to a solver (defaults to Local GPU)",
@@ -889,6 +1085,7 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
         default="",
     )
 
+    show_status_details: BoolProperty(name="Full Status", default=False, options={"SKIP_SAVE"})
     status_text: StringProperty(
         name="Status",
         description="Human-readable status of the current NeDO job",
@@ -908,6 +1105,73 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
         name="Job Running",
         description="True while a background job watcher is active",
         default=False,
+    )
+
+    # M2 Live Viewport Preview runtime state (strictly SKIP_SAVE so .blend stays clean)
+    live_preview_active: BoolProperty(
+        name="Live Preview Active",
+        description="True while the real-time viewport preview session is running",
+        default=False,
+        options={"SKIP_SAVE"},
+    )
+
+    live_preview_state: StringProperty(
+        name="Live Preview State",
+        description="Current Live Preview state machine phase (IDLE/PREPARING/RUNNING/PAUSED/STOPPING)",
+        default="IDLE",
+        options={"SKIP_SAVE"},
+    )
+
+    live_preview_status: StringProperty(
+        name="Live Preview Status",
+        description="Compact runtime status and diagnostics for the active Live Preview session",
+        default="",
+        options={"SKIP_SAVE"},
+    )
+
+    live_preview_env_ready: BoolProperty(
+        name="Live Preview GPU Ready",
+        description="True when the last Live Preview GPU probe succeeded",
+        default=False,
+        options={"SKIP_SAVE"},
+    )
+
+    live_preview_env_status: StringProperty(
+        name="Live Preview GPU Status",
+        description="Last Live Preview environment probe summary",
+        default="",
+        options={"SKIP_SAVE"},
+    )
+
+    live_preview_fps: FloatProperty(
+        name="Live Preview FPS",
+        description="Measured Live Preview viewport update rate (frames per second)",
+        default=0.0,
+        min=0.0,
+        options={"SKIP_SAVE"},
+    )
+
+    live_preview_worker_ms: FloatProperty(
+        name="Live Preview Worker ms",
+        description="Latest external GPU worker simulation latency in milliseconds",
+        default=0.0,
+        min=0.0,
+        options={"SKIP_SAVE"},
+    )
+
+    live_preview_min_j: FloatProperty(
+        name="Live Preview min J",
+        description="Minimum tetrahedral Jacobian determinant reported by the latest Live Preview frame",
+        default=1.0,
+        options={"SKIP_SAVE"},
+    )
+
+    live_preview_param_rev: IntProperty(
+        name="Live Preview Hot Sync Count",
+        description="Number of live parameter hot-updates synced to the active GPU worker",
+        default=0,
+        min=0,
+        options={"SKIP_SAVE"},
     )
 
     last_preflight_ok: BoolProperty(
@@ -1041,6 +1305,15 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
         default=True,
     )
 
+    selection_brush_radius: IntProperty(
+        name="Brush Radius",
+        description="Circle Select paint/eraser brush radius in viewport pixels",
+        default=35,
+        min=5,
+        max=200,
+        update=_on_selection_brush_radius_update,
+    )
+
     last_report_json: StringProperty(
         name="Last Report JSON",
         description="Structured JSON report written by the latest NeDO operator for AI agents and scripts",
@@ -1075,8 +1348,8 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
 
     auto_cage_voxel_size: FloatProperty(
         name="Cage Voxel Size",
-        description="Watertight soft-body cage Voxel Remesh resolution (0.0065 m recommended)",
-        default=0.0065,
+        description="Watertight soft-body cage Voxel Remesh resolution (0.010 m recommended)",
+        default=0.010,
         min=0.004,
         max=0.030,
         precision=4,
@@ -1087,7 +1360,7 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
         name="Cage Stiffness",
         description="Default tissue stiffness preset assigned to auto-built soft cages",
         items=_items_auto_cage_preset,
-        default=0,  # FIRM_13KPA
+        default=1,  # MEDIUM_8KPA
         update=_on_auto_cage_preset_update,
     )
 
@@ -1096,12 +1369,19 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
         description="Default soft-body elasticity in kPa assigned to auto-built soft cages",
         min=_SOFT_KPA_MIN,
         max=_SOFT_KPA_MAX,
-        soft_min=2.0,
+        soft_min=1.0,
         soft_max=30.0,
-        default=13.5,
+        default=8.0,
         precision=1,
-        step=50,
+        step=20,
         update=_on_auto_cage_kpa_update,
+    )
+
+    auto_cage_tissue_preset: EnumProperty(
+        name="Tissue Distribution",
+        description="Default spatial tissue distribution preset assigned to auto-built soft cages",
+        items=_items_tissue_preset,
+        default=0,  # UNIFORM
     )
 
     soft_mirror_sync: BoolProperty(
@@ -1273,9 +1553,9 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
         name="Soft Damping",
         description=(
             "Ribcage-relative viscoelastic velocity damping for soft tissue only (1/s). "
-            "0 = bouncy jelly, 8-14 = natural human tissue that settles smoothly, 20+ = ultra-calm (cloth unaffected)"
+            "0 = bouncy jelly, 5-8 = lively natural bounce, 10-14 = calmer settle, 20+ = ultra-calm (cloth unaffected)"
         ),
-        default=10.0,
+        default=6.0,
         min=0.0,
         max=30.0,
         soft_min=0.0,

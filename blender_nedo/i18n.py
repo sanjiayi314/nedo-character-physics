@@ -75,18 +75,26 @@ _ENUMS_ZH: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("HEIGHT_RANGE", "自定义高度区间 (Z%)", "按角色归一化身高比例 [Z_min, Z_max] 裁剪碰撞范围"),
     ),
     "auto_cage_preset": (
-        ("FIRM_13KPA", "真实自然 (13.5 kPa 推荐)", "M3 实测推荐弹性，既有自然晃动又不易甩过头"),
-        ("MEDIUM_8KPA", "偏软弹性 (8 kPa)", "明显柔和律动，适合慢速动作"),
+        ("FIRM_13KPA", "紧实自然 (13.5 kPa)", "较克制的自然弹性，不易大幅度下垂或过冲"),
+        ("MEDIUM_8KPA", "柔和律动 (8 kPa 推荐)", "明显柔和律动，日常与舞蹈晃动观感均衡"),
         ("SOFT_4KPA", "极软高弹 (4 kPa)", "非常柔软，大幅度舞蹈下垂与回弹较强"),
-        ("FIRM_15KPA", "紧实支撑 (15 kPa)", "更紧实克制的微弹效果"),
-        ("CUSTOM", "自定义弹性 (滑块)", "使用下方软硬弹性滑块指定的自定义 kPa 值"),
+        ("FIRM_15KPA", "强力支撑 (15 kPa)", "更紧实克制的微弹效果"),
+        ("CUSTOM", "自定义弹性 (滑块)", "使用下方软硬刚度滑块指定的自定义 kPa 值"),
+        ("SOFT_2KPA", "柔嫩超软 (2 kPa)", "真实软脂肪弹性区间 (2 kPa)，下垂与大动态晃动最明显"),
     ),
     "soft_preset": (
-        ("FIRM_13KPA", "真实自然 (13.5 kPa)", "M3 实测推荐弹性 (13.5 kPa)"),
-        ("MEDIUM_8KPA", "偏软弹性 (8 kPa)", "中等柔软度 (8 kPa)"),
+        ("FIRM_13KPA", "紧实自然 (13.5 kPa)", "较克制的自然弹性 (13.5 kPa)"),
+        ("MEDIUM_8KPA", "柔和律动 (8 kPa 推荐)", "明显柔和律动 (8 kPa)"),
         ("SOFT_4KPA", "极软高弹 (4 kPa)", "极软组织 (4 kPa)"),
-        ("FIRM_15KPA", "紧实支撑 (15 kPa)", "紧实支撑 (15 kPa)"),
+        ("FIRM_15KPA", "强力支撑 (15 kPa)", "强力支撑 (15 kPa)"),
         ("CUSTOM", "自定义物理参数", "手动填写杨氏模量与密度"),
+        ("SOFT_2KPA", "柔嫩超软 (2 kPa)", "柔嫩软脂肪组织 (2 kPa)"),
+    ),
+    "tissue_preset": (
+        ("UNIFORM", "均匀均质", "与 v0.6 兼容的均匀单刚度软体，不改变旧场景物理结果"),
+        ("NATURAL_SOFT", "自然柔软分层", "表层偏柔、胸壁根部平滑过渡的自然分层肉感"),
+        ("ANATOMICAL_LAYERED", "解剖级分层肉感", "皮下脂肪表层、内部核心与上部悬韧带四场分层，消除均质果冻感"),
+        ("ATHLETIC_FIRM", "紧致支撑分层", "核心更紧实、上部支撑更强，同时保留表层自然压陷"),
     ),
     "cloth_preset": (
         ("COTTON", "棉质日常 (Cotton)", "适中垂坠与挺括感，适合日常衣裙"),
@@ -137,6 +145,13 @@ _ENUMS_ZH: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("UPPER", "半身", "对准上半身与衣服互动区域"),
         ("CLOSEUP", "特写", "对准胸腰特写，清晰观察软体与布料贴合"),
     ),
+    "live_preview_backend": (
+        ("AUTO", "自动选择 (推荐)", "Windows AMD 自动优先 D3D12，NVIDIA/Linux 自动优先 Vulkan，macOS 使用 Metal"),
+        ("D3D12", "Direct3D 12 (Windows)", "强制使用 Windows D3D12 WebGPU 后端（AMD RDNA 推荐）"),
+        ("VULKAN", "Vulkan", "强制使用 Vulkan WebGPU 后端"),
+        ("METAL", "Metal (macOS)", "强制使用 Apple Metal WebGPU 后端"),
+        ("MOCK", "CPU 模拟回退 (仅测试)", "纯 CPU 弹性模拟回退，无需 WebGPU 驱动（用于测试或无显卡环境）"),
+    ),
 }
 
 _ENUMS_EN: dict[str, tuple[tuple[str, str, str], ...]] = {
@@ -174,11 +189,12 @@ _ENUMS_EN: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("HEIGHT_RANGE", "Height Range (Z%)", "Crop collider cleanly between normalized body height Z_min and Z_max"),
     ),
     "auto_cage_preset": (
-        ("FIRM_13KPA", "Realistic (13.5 kPa Rec.)", "M3-verified realistic bounce without excessive whip"),
-        ("MEDIUM_8KPA", "Medium Soft (8 kPa)", "Softer bounce for gentle motion"),
+        ("FIRM_13KPA", "Realistic (13.5 kPa)", "M3-verified realistic bounce without excessive whip"),
+        ("MEDIUM_8KPA", "Medium Soft (8 kPa Rec.)", "Softer bounce for gentle motion"),
         ("SOFT_4KPA", "Very Soft (4 kPa)", "Very soft tissue with strong sag and bounce"),
         ("FIRM_15KPA", "Firm Support (15 kPa)", "Subtle firm elastic support"),
         ("CUSTOM", "Custom (Slider)", "Use custom kPa elasticity from the slider below"),
+        ("SOFT_2KPA", "Ultra Soft (2 kPa)", "Biomechanical soft adipose range (2 kPa) with pronounced sag and jiggle"),
     ),
     "soft_preset": (
         ("FIRM_13KPA", "Realistic (13.5 kPa)", "M3-verified realistic stiffness (13.5 kPa)"),
@@ -186,6 +202,13 @@ _ENUMS_EN: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("SOFT_4KPA", "Very Soft (4 kPa)", "Very soft tissue (4 kPa)"),
         ("FIRM_15KPA", "Firm Support (15 kPa)", "Firm support (15 kPa)"),
         ("CUSTOM", "Custom Physics", "Manually set Young's modulus and density"),
+        ("SOFT_2KPA", "Ultra Soft (2 kPa)", "Ultra-soft adipose tissue (2 kPa)"),
+    ),
+    "tissue_preset": (
+        ("UNIFORM", "Uniform", "Homogeneous single-stiffness tissue (v0.6 default, 100% legacy compatible)"),
+        ("NATURAL_SOFT", "Natural Soft", "Gentle layered softness with compliant surface and smooth chest-wall transition"),
+        ("ANATOMICAL_LAYERED", "Anatomical Layered", "Four-field anatomical layering (base, subcutaneous fat, inner core, upper support)"),
+        ("ATHLETIC_FIRM", "Athletic Firm", "Firmer inner core and upper suspension support with subtle surface compliance"),
     ),
     "cloth_preset": (
         ("COTTON", "Cotton (Everyday)", "Balanced drape and stiffness"),
@@ -236,6 +259,13 @@ _ENUMS_EN: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("UPPER", "Upper Body", "Frame upper body & garment interaction"),
         ("CLOSEUP", "Close-Up", "Close-up bust/torso framing"),
     ),
+    "live_preview_backend": (
+        ("AUTO", "Auto (Recommended)", "Windows AMD prefers D3D12, NVIDIA/Linux prefers Vulkan, macOS uses Metal"),
+        ("D3D12", "Direct3D 12 (Windows)", "Force Windows D3D12 WebGPU backend (recommended for AMD RDNA)"),
+        ("VULKAN", "Vulkan", "Force Vulkan WebGPU backend"),
+        ("METAL", "Metal (macOS)", "Force Apple Metal WebGPU backend"),
+        ("MOCK", "CPU Mock Fallback (Test Only)", "Pure-CPU elastic mock fallback without WebGPU driver"),
+    ),
 }
 
 
@@ -269,16 +299,65 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "collider_offset_mm": ("表面偏置 (mm)", "Surface Offset (mm)"),
     "btn_edit_body": ("编辑选区", "Edit Body"),
     "btn_exit_edit": ("完成选区", "Done Edit"),
-    "btn_sel_include": ("选区→包含", "Sel->Include"),
-    "btn_sel_exclude": ("选区→排除", "Sel->Exclude"),
-    "btn_sel_recess": ("选区→凹陷", "Sel->Recess"),
-    "btn_sel_clear": ("重置全身", "Reset Full"),
+    "btn_sel_include": ("仅选中区域参与碰撞", "Selected Area Only"),
+    "btn_sel_exclude": ("排除选中区域碰撞", "Exclude Selected Area"),
+    "btn_sel_recess": ("让选中区域向内凹陷", "Recess Selected Area"),
+    "btn_sel_clear": ("恢复默认全身碰撞", "Reset to Full Body"),
+    "collider_adv_title": ("高级：自定义碰撞体范围", "Advanced: Custom Collider Range"),
+    "collider_adv_custom_tag": ("已自定义", "Custom"),
+    "btn_collider_paint": ("开始绘制碰撞区域", "Paint Collider Region"),
+    "btn_refine_soft": ("微调当前软体范围", "Refine Active Soft Region"),
+    "btn_refine_soft_one": ("微调：{region}范围", "Refine: {region}"),
+    "btn_refine_soft_multi": ("微调：{region}", "Refine: {region}"),
+    "region_fam_bust": ("胸部", "Bust"),
+    "region_fam_glutes": ("臀部", "Glutes"),
+    "region_fam_thigh": ("大腿", "Thigh"),
+    "region_fam_upperarm": ("上臂", "Upper Arm"),
+    "region_fam_abdomen": ("腹部", "Abdomen"),
+    "btn_apply_soft_sel": ("应用并更新软体笼", "Apply & Update Soft Cages"),
+    "btn_cancel_edit": ("取消退出", "Cancel"),
+    "btn_exit_edit_plain": ("退出编辑", "Exit Edit Mode"),
+    "sel_toolbar_refine": ("正在微调 · {region} 软体范围", "Refining · {region} Soft Region"),
+    "sel_refine_orange_hint": (
+        "橙色选中面 = 已载入的自动范围，直接涂抹或擦除微调即可",
+        "Orange faces = loaded auto region; paint or erase directly",
+    ),
+    "sel_toolbar_soft_new": ("正在绘制软体选区", "Painting Soft-Body Region"),
+    "sel_toolbar_collider": ("正在绘制碰撞体范围", "Painting Collider Region"),
+    "sel_toolbar_manual": ("身体编辑模式 · 刷选工具", "Body Edit Mode · Paint Tools"),
+    "sel_faces_ready": ("已选 {n} 个面（可应用）", "Selected: {n} faces (ready)"),
+    "sel_faces_need": ("已选 {n} 个面（请涂抹目标区域）", "Selected: {n} faces (paint target area)"),
+    "sel_all_selected_warn": (
+        "当前已全选，加选画笔不会有变化 — 请先「清空选区」或切「橡皮擦」",
+        "Whole mesh selected — Paint (+) has no effect. Click Clear or switch to Eraser (-).",
+    ),
+    "sel_brush_shortcut_hint": ("左键拖动涂抹 · Ctrl+左键临时擦除", "LMB drag to paint · Ctrl+LMB quick erase"),
     "vg_l": ("主/左顶点组", "VG (L / Primary)"),
     "vg_r": ("右顶点组(可选)", "VG (R Optional)"),
     "soft_stiffness": ("软硬弹性", "Stiffness"),
-    "soft_kpa_slider": ("弹性数值 (kPa)", "Elasticity (kPa)"),
+    "soft_kpa_slider": ("软硬刚度 (kPa，越小越软)", "Stiffness (kPa, lower=softer)"),
+    "soft_kpa_hint": ("2-4 kPa 偏软弹性，6-8 kPa 紧实自然", "2-4 kPa soft jiggle, 6-8 kPa natural firm"),
     "btn_auto_build": ("一键生成软体笼与碰撞体", "Auto-Build Soft Cages & Proxy"),
     "btn_toggle_helpers": ("显示/隐藏软体笼与代理", "Show/Hide Cages & Proxy"),
+    "btn_toggle_soft_cages": ("软体笼 (紫)", "Soft Cages (Purple)"),
+    "btn_toggle_proxy": ("碰撞代理 (青)", "Body Proxy (Cyan)"),
+    "helper_vis_legend": ("紫色=局部软体笼 · 青色=全身碰撞代理", "Purple = Soft Cages · Cyan = Body Proxy"),
+    "btn_paint_select": ("进入刷选", "Paint Select"),
+    "btn_clear_selection": ("清空选区", "Clear Selection"),
+    "btn_brush_add": ("加选画笔 (+)", "Paint (+)"),
+    "btn_brush_sub": ("橡皮擦 (-)", "Eraser (-)"),
+    "sel_brush_radius": ("笔刷大小", "Brush Radius"),
+    "btn_mirror_sel": ("左右镜像补齐", "Mirror L/R"),
+    "btn_load_soft_sel": ("载入现有软体微调", "Load Soft Region to Edit"),
+    "status_details": ("完整信息", "Full message"),
+    "sel_stale": (
+        "检测到旧选区（{n} 个顶点），点「进入刷选」将自动清空重选。",
+        "Existing selection ({n} vertices). Paint Select clears it so you can start fresh.",
+    ),
+    "sel_guide_1": ("① 左键累加涂选（松开再涂不丢失），可切「橡皮擦」取消", "1. Drag to ADD faces (keeps prior strokes) or switch to Eraser (-)"),
+    "sel_guide_2": ("② 可只涂一侧点「左右镜像补齐」，选好点生成软体笼", "2. Paint one side & click Mirror L/R, then Build Soft Cage"),
+    "sel_count_ready": ("已选 {n} 个顶点（可生成）", "Selected: {n} verts (ready)"),
+    "sel_count_need": ("已选 {n} 个顶点（需至少 12 个）", "Selected: {n} verts (need >= 12)"),
     "proxy_ready": ("碰撞代理已就绪", "Proxy Ready"),
     "proxy_missing": ("尚未生成碰撞代理（点下方一键生成）", "No proxy yet (click Auto-Build below)"),
     "soft_list_label": ("已配置软体区域", "Active Soft Regions"),
@@ -426,6 +505,25 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "cloth_pin_axes": ("固定约束轴", "Pin Axes"),
     "btn_sync_rigid_cores": ("同步刚性内核到身体与代理", "Sync Rigid Cores (Body + Proxy)"),
 
+    # v0.7.0: anatomical layered soft tissue
+    "tissue_preset": ("组织分布", "Tissue Distribution"),
+    "adv_tissue": ("高级组织微调", "Advanced Tissue"),
+    "tissue_surface_softness": ("表层柔软度", "Surface Softness"),
+    "tissue_core_firmness": ("核心紧实度", "Core Firmness"),
+    "tissue_upper_support": ("上部悬韧带支撑", "Upper Support"),
+
+    # v0.7.0: M2 Live Viewport Preview (WebGPU / tinyNeDO v2)
+    "pref_live_box": ("实时视口预览 GPU（WebGPU / tinyNeDO v2）", "Live Viewport Preview GPU (WebGPU / tinyNeDO v2)"),
+    "pref_live_py": ("实时预览 Python 路径", "Live Preview Python"),
+    "pref_live_backend": ("实时预览图形后端", "Live Preview Backend"),
+    "btn_check_live_env": ("检测实时预览 GPU", "Check Live Preview GPU"),
+    "btn_live_start": ("▶ 实时预览", "▶ Live Preview"),
+    "btn_live_stop": ("■ 停止预览", "■ Stop Preview"),
+    "btn_live_reset": ("重置", "Reset"),
+    "live_preview_label": ("视口实时预览", "Live Viewport Preview"),
+    "live_preview_no_soft_hint": ("请先生成软体笼以启用实时预览", "Build soft-body cages first to enable Live Preview"),
+    "live_sync_lbl": ("热同步", "Sync"),
+
     # v0.6.0: solver
     "draft_mode": ("快速预览模式 (3-4 分钟)", "Draft Preview (fast)"),
     "deep_preflight": ("深度本地体检 (5 项检查)", "Deep Local Pre-Flight (5 gates)"),
@@ -463,7 +561,7 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "exp_garment_type": ("衣服类型", "Garment Type"),
     "exp_pin_expand": ("固定范围", "Pin Width"),
     "exp_pin_hint": ("橙色=跟随身体，灰色=自由飘动", "Orange = pinned to body, Gray = free"),
-    "exp_issues_title": ("发现问题（可点右侧一键修复）", "Issues Found (Click Fix)"),
+    "exp_issues_title": ("发现问题（可点下方一键修复）", "Issues Found (Click Fix)"),
     "exp_issues_manual_title": ("发现问题（请按提示处理）", "Issues Found"),
     "exp_warnings_title": ("提示信息（不影响解算，无需修复）", "Notes (Safe to Solve)"),
     "btn_open_gpu_prefs": ("显卡设置", "GPU Setup"),
@@ -513,8 +611,8 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "issue_CLOTH_PIN_MISSING": ("指定的固定顶点组不存在", "Pin vertex group missing"),
     "issue_CLOTH_PIN_EMPTY": ("固定顶点组权重为空", "Pin vertex group is empty"),
     "issue_BODY_EMPTY": ("角色网格顶点数为 0", "Character mesh has 0 vertices"),
-    "issue_MMD_AUTOEXEC_DISABLED": ("未开启自动运行 Python 脚本（MMD 驱动建议开启）", "Auto Run Python Scripts is off (recommended for MMD)"),
-    "issue_BODY_SHAPE_KEYS_OVERRIDE": ("软体区内的形态键会由物理缓存接管（其余部位不受影响）", "Shape keys in soft region overridden by cache"),
+    "issue_MMD_AUTOEXEC_DISABLED": ("未开启自动运行 Python 脚本，建议为 MMD 开启", "Auto Run Python Scripts is off (enable for MMD)"),
+    "issue_BODY_SHAPE_KEYS_OVERRIDE": ("软体区形态键由物理缓存接管（其余部位不受影响）", "Shape keys in soft region overridden by cache"),
     "issue_CLOTH_MISSING": ("存在未指定网格的布料槽位", "Cloth slot has no mesh assigned"),
     "issue_CLOTH_EMPTY": ("衣服网格面数为 0", "Cloth mesh has 0 faces"),
     "issue_CLOTH_ALL_DEGENERATE": ("衣服全为零面积退化面", "Cloth has only degenerate faces"),
@@ -538,6 +636,38 @@ _STRINGS: dict[str, tuple[str, str]] = {
 
 
 _ZH_STATUS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^Check AMD OpenCL Preview before submitting\.$"), "提交前请先检测 AMD OpenCL 预览环境。"),
+    (re.compile(r"^AMD OpenCL Preview is off\..*$"), "AMD OpenCL 预览已关闭，请在 NeDO 插件偏好设置中启用。"),
+    (re.compile(r"^AMD OpenCL Preview is unavailable on this platform.*$"), "AMD OpenCL 预览仅支持 Windows x64。"),
+    (re.compile(r"^Choose the reviewed AMD Python.*$"), "请在 NeDO 插件偏好设置中选择已审核的 AMD Python 和运行时 JSON 文件。"),
+    (re.compile(r"^Checking (?:real AMD hardware and runtime|AMD OpenCL Preview).*$"), "正在检测 AMD 显卡和 OpenCL 运行环境…"),
+    (re.compile(r"^Preview probe passed: (AMD .+? \(OpenCL\))\. No solve submitted\.$"), r"\1 检测通过，尚未提交解算。"),
+    (re.compile(r"^(AMD .+? \(OpenCL\)) ready.*$"), r"\1 已就绪。"),
+    (re.compile(r"^AMD OpenCL Preview check timed out\..*$"), "AMD OpenCL 预览检测超时，未提交解算。"),
+    (re.compile(r"^AMD OpenCL Preview check failed:\s*(.+)$"), r"AMD OpenCL 预览检测失败：\1"),
+    (re.compile(r"^AMD OpenCL Preview (?:is )?unavailable[.:]?\s*(.*)$"), r"AMD OpenCL 预览不可用。\1"),
+    (re.compile(r"^An AMD OpenCL Preview check is already running\.$"), "AMD OpenCL 预览检测正在进行。"),
+    (re.compile(r"^AMD OpenCL Preview configuration check .+$"), "AMD OpenCL 预览配置缺失、已更改或不受信任。"),
+    (re.compile(r"^AMD OpenCL Preview did not verify .+$"), "所选 RX 6650 XT 与运行环境未通过验证。"),
+    (re.compile(r"^AMD OpenCL Preview runtime or configuration changed.*$"), "AMD OpenCL 运行环境或配置已更改，请重新检测。"),
+    (re.compile(r"^Choose the reviewed AMD runtime's python.exe.*$"), "请选择已审核的 AMD 运行环境中的 python.exe，避免使用别名或包装程序。"),
+    (re.compile(r"^Choose a reviewed AMD OpenCL Preview .json .+$"), "请选择已审核的 AMD OpenCL 预览 JSON 配置文件。"),
+    (re.compile(r"^Choose an absolute local (.+?) path .+$"), r"请为 \1 选择本地绝对路径，不能使用相对路径或网络路径。"),
+    (re.compile(r"^The AMD OpenCL Preview (.+?) must be a local file\.$"), r"AMD OpenCL 预览的 \1 必须是本地文件。"),
+    (re.compile(r"^The AMD OpenCL Preview runtime JSON is empty or too large\.$"), "AMD OpenCL 运行时 JSON 文件为空或过大。"),
+    (re.compile(r"^The installed AMD OpenCL Preview launcher must .+$"), "AMD OpenCL 预览启动器必须位于本扩展内。"),
+    (re.compile(r"^This extension does not include the AMD OpenCL Preview launcher\.$"), "本扩展缺少 AMD OpenCL 预览启动器。"),
+    (re.compile(r"^The installed AMD OpenCL source manifest must .+$"), "AMD OpenCL 源文件清单必须位于本扩展内。"),
+    (re.compile(r"^The installed AMD OpenCL source manifest is empty or too large\.$"), "AMD OpenCL 源文件清单为空或过大。"),
+    (re.compile(r"^Duplicate field in AMD OpenCL worker response\.$"), "AMD OpenCL 工作进程返回了重复字段。"),
+    (re.compile(r"^Nonfinite value in AMD OpenCL worker response\.$"), "AMD OpenCL 工作进程返回了非有限数值。"),
+    (re.compile(r"^AMD OpenCL worker response must be an object\.$"), "AMD OpenCL 工作进程必须返回 JSON 对象。"),
+    (re.compile(r"^AMD OpenCL Preview launcher did not return .+$"), "AMD OpenCL 预览启动器未返回预期结果。"),
+    (re.compile(r"^AMD OpenCL job identity .+$"), "AMD OpenCL 任务标识无效或已过期。"),
+    (re.compile(r"^AMD OpenCL Preview requires .+$"), "请使用本次导出的本地任务输入和输出目录。"),
+    (re.compile(r"^AMD OpenCL Preview log path .+$"), "AMD OpenCL 预览日志路径超出了本地工作目录。"),
+    (re.compile(r"^AMD OpenCL Preview blocked:\s*(.+)$"), r"AMD OpenCL 预览已阻止提交：\1"),
+    (re.compile(r"^AMD OpenCL Preview requested \((.+)\).+$"), r"已请求 AMD OpenCL 预览（\1），正在验证工作进程。"),
     (re.compile(r"^Idle$"), "空闲"),
     (re.compile(r"^Cancelled$"), "已取消"),
     (re.compile(r"^Cancelled:\s*(.+)$"), r"已取消：\1"),
@@ -579,6 +709,9 @@ _ZH_STATUS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^Selection cage failed:\s*(.+)$"), r"选区建笼失败：\1"),
     (re.compile(r"^GPUDock launch failed:\s*(.+)$"), r"GPUDock 启动失败：\1"),
     (re.compile(r"^Local solve launch failed:\s*(.+)$"), r"本地解算启动失败：\1"),
+    (re.compile(r"^Live Preview Ready:\s*(.+)$"), r"实时预览已就绪：\1"),
+    (re.compile(r"^Live Preview unavailable:\s*(.+)$"), r"实时预览不可用：\1"),
+    (re.compile(r"^Live Preview check failed:\s*(.+)$"), r"实时预览检测失败：\1"),
     (re.compile(r"^Failed:\s*(.+)$"), r"失败：\1"),
 )
 
@@ -594,9 +727,9 @@ def localize_runtime_text(context: bpy.types.Context | None, text: str) -> str:
         if count > 0:
             out = new_out
             # Allow nested "Pre-flight: OK (...)" / "Pre-flight: FAILED (...)" to translate both prefix and body
-            if out.startswith("导出体检："):
-                suffix = out[len("导出体检：") :]
-                out = "导出体检：" + localize_runtime_text(context, suffix)
+            for prefix in ("导出体检：", "AMD OpenCL 预览检测失败：", "AMD OpenCL 预览已阻止提交：", "失败："):
+                if out.startswith(prefix):
+                    return prefix + localize_runtime_text(context, out[len(prefix):])
             return out
     return out
 

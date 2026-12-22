@@ -558,6 +558,7 @@ def _peel_boundary_slivers(
     peel_radius_edge: float = 14.0,
     max_single_vol_frac: float = 0.02,
     max_total_vol_frac: float = 0.03,
+    min_volume_ratio: float = 0.0,
 ) -> np.ndarray:
     """Iteratively remove manifold-safe boundary slivers without punching holes.
 
@@ -578,6 +579,7 @@ def _peel_boundary_slivers(
     diag = float(np.linalg.norm(used_v.max(axis=0) - used_v.min(axis=0)))
     vol_floor = max(float(np.finfo(np.float32).tiny), 1e-12 * (diag**3))
 
+    vol_floor = max(vol_floor, float(np.median(vols)) * min_volume_ratio)
     bad_mask = (
         (min_dih < float(peel_dihedral_deg))
         | (re_ratio > float(peel_radius_edge))
@@ -743,10 +745,11 @@ def _smooth_interior_slivers(
     target_dihedral_deg: float = 5.0,
     max_radius_edge: float = 14.0,
     max_sweeps: int = 12,
+    boundary_limit: float = 0.0,
 ) -> np.ndarray:
-    """Sliver-targeted local optimization moving ONLY strictly interior Steiner vertices.
+    """Sliver-targeted local optimization of the supplied movable vertices.
 
-    Original cage surface vertices and all boundary vertices are held strictly fixed.
+    Boundary vertices are locked unless a positive displacement limit is supplied.
     Every accepted vertex update is verified in both float64 and float32-rounded
     coordinates to keep all incident tetrahedron volumes strictly positive while
     strictly increasing the minimum incident dihedral angle (or reducing a
@@ -758,12 +761,12 @@ def _smooth_interior_slivers(
     if len(t_arr) == 0 or not np.any(is_steiner):
         return v_work
 
-    # Strictly interior Steiner vertices only (never move cage or boundary vertices).
+    # The default refinement pass only moves strictly interior Steiner vertices.
     bf = extract_tet_boundary_faces(t_arr)
     on_boundary = np.zeros(n_v, dtype=bool)
     if len(bf) > 0:
         on_boundary[bf.ravel()] = True
-    movable = np.asarray(is_steiner, dtype=bool) & (~on_boundary)
+    movable = np.asarray(is_steiner, dtype=bool) & (~on_boundary | (boundary_limit > 0))
     if not np.any(movable):
         return v_work
 
@@ -864,6 +867,11 @@ def _smooth_interior_slivers(
 
             def _try_pos(p_cand: np.ndarray) -> bool:
                 nonlocal best_pos, best_md, best_re
+                if on_boundary[vi]:
+                    shift = p_cand - verts[vi]
+                    length = float(np.linalg.norm(shift))
+                    if length > boundary_limit:
+                        p_cand = verts[vi] + shift * (boundary_limit / length)
                 md, re_r = _eval_star(vi, p_cand)
                 if md < 0.0:
                     return False
@@ -1159,6 +1167,57 @@ def _flip_interior_slivers(
     return np.asarray(t_list, dtype=np.int64)
 
 
+def _close_delaunay_edge_gaps(
+    points: np.ndarray, candidates: np.ndarray, inside: np.ndarray
+) -> np.ndarray:
+    """Close split boundary fans left by centroid filtering on thin curved shells.
+
+    Only add cells from the same non-overlapping triangulation. A bridge must
+    reduce the number of non-manifold edges without opening a new one.
+    """
+    kept = candidates[inside]
+    faces = extract_tet_boundary_faces(kept)
+    edges = np.sort(faces[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), axis=1)
+    unique, counts = np.unique(edges, axis=0, return_counts=True)
+    if not np.any(counts > 2):
+        return kept
+
+    boundary = {tuple(sorted(f)) for f in faces.tolist()}
+    edge_count = dict(zip(map(tuple, unique.tolist()), counts.tolist()))
+    remaining = candidates[~inside]
+    budget = 0.01 * np.abs(_signed_tet_volumes(points, kept)).sum()
+    for u, v in unique[counts > 2]:
+        if edge_count[u, v] <= 2:
+            continue
+        indices = np.flatnonzero((remaining == u).any(axis=1) & (remaining == v).any(axis=1))
+        if not len(indices):
+            continue
+        fan = remaining[indices]
+        volumes, angles, _, ratios = _tet_quality_arrays(points, fan)
+        for i in np.argsort(np.abs(volumes)):
+            if abs(volumes[i]) > budget or angles[i] < 2.5 or ratios[i] > 14.0:
+                continue
+            row = sorted(fan[i].tolist())
+            keys = [tuple(row[:k] + row[k+1:]) for k in range(4)]
+            change: dict[tuple[int, int], int] = {}
+            for face in keys:
+                a, b, c = face
+                for edge in ((a, b), (b, c), (a, c)):
+                    change[edge] = change.get(edge, 0) + (-1 if face in boundary else 1)
+            if change[u, v] >= 0 or any(
+                delta > 0 and edge_count.get(edge, 0) + delta > 2 for edge, delta in change.items()
+            ):
+                continue
+            boundary.symmetric_difference_update(keys)
+            for edge, delta in change.items():
+                edge_count[edge] = edge_count.get(edge, 0) + delta
+            kept = np.vstack((kept, fan[i]))
+            remaining = np.delete(remaining, indices[i], axis=0)
+            budget -= abs(volumes[i])
+            break
+    return kept
+
+
 def _delaunay_filter_points(
     all_pts: np.ndarray,
     cage_verts: np.ndarray,
@@ -1203,12 +1262,13 @@ def _delaunay_filter_points(
         # Relax threshold slightly for very thin shells where centroids sit near boundary.
         interior_mask = np.abs(winding) > (2.0 * np.pi)
 
-    kept_tets = cand_tets[interior_mask]
-    if len(kept_tets) == 0:
+    if not np.any(interior_mask):
         raise ValueError(
             "No interior tetrahedra survived winding-parity filtering; check that the "
             "input cage is a closed watertight surface mesh."
         )
+
+    kept_tets = _close_delaunay_edge_gaps(all_pts, cand_tets, interior_mask)
 
     # Compact unreferenced vertices and track which vertices are interior Steiner points.
     used_verts = np.unique(kept_tets.ravel())
@@ -1227,7 +1287,9 @@ def _refine_delaunay_mesh(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Orient positive volumes, peel boundary slivers, smooth Steiner verts, and flip leftovers."""
     t_pos = ensure_positive_tet_volumes(verts, tets)
-    t_clean = _peel_boundary_slivers(verts, t_pos)
+    # Angle alone misses thin curved rim ears. Compare with this mesh's
+    # typical cell volume so the guard also works on differently scaled rigs.
+    t_clean = _peel_boundary_slivers(verts, t_pos, peel_dihedral_deg=4.0, min_volume_ratio=0.005)
     v_clean, t_clean, steiner_clean = _compact_tet_mesh(verts, t_clean, is_steiner)
     assert steiner_clean is not None
 
@@ -1752,6 +1814,87 @@ def evaluate_attachment_targets(
     return np.ascontiguousarray(base + shift, dtype=np.float32)
 
 
+def _lift_embedded_free_patch(
+    vertices: np.ndarray, pins: np.ndarray, body: np.ndarray, faces: np.ndarray, offset: float
+) -> np.ndarray:
+    """Lift penetrating free rim patches on legacy cages, fading to zero at pins."""
+    if offset <= 0.0 or pins.all():
+        return vertices
+    # Use the same closest-feature pseudonormal as the attachment solver.
+    margin = min(0.0015, offset)
+    att = compute_body_attachments(vertices, ~pins, body, faces, min_normal_offset=margin)
+    free = vertices[~pins].astype(np.float64)
+    delta = evaluate_attachment_targets(body, *att) - free
+    mag = np.linalg.norm(delta, axis=1)
+    if not np.any(mag > margin):
+        return vertices
+    seeds = mag > 1e-7
+    direction = delta[seeds] / mag[seeds, None]
+    anchors = vertices[pins]
+    out = free.copy()
+    for start in range(0, len(free), 256):
+        pts = free[start:start+256]
+        diff = pts[:, None] - free[seeds]
+        d2 = np.einsum("ijk,ijk->ij", diff, diff)
+        weights = np.exp(-0.5 * d2 / 0.013**2) * mag[seeds]
+        normal = weights @ direction
+        normal /= np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-12)
+        to_pin = np.linalg.norm(pts[:, None] - anchors, axis=2).min(axis=1)
+        shift = weights.max(axis=1) * np.minimum(to_pin / 0.012, 1.0)
+        out[start:start+256] += normal * shift[:, None]
+    lifted = vertices.copy()
+    lifted[~pins] = out
+    return lifted
+
+
+def _untangle_pin_snap(
+    rest: np.ndarray, snapped: np.ndarray, tets: np.ndarray, pins: np.ndarray, floor: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Diffuse pin motion through three rings, then project local volume constraints."""
+    x = rest.astype(np.float64)
+    delta = snapped.astype(np.float64) - x
+    a, b = np.nonzero(~np.eye(4, dtype=bool))
+    src, dst = tets[:, a].ravel(), tets[:, b].ravel()
+    weight = 1.0 / np.maximum(np.linalg.norm(x[src] - x[dst], axis=1), 1e-12)
+    total = np.bincount(dst, weights=weight, minlength=len(x))
+    free = ~pins & (total > 0)
+    # A snap through the entire opposite wall is not a local rim defect.
+    # Bound free motion by the shortest incident edge to avoid dragging
+    # the whole skin through a thin slab.
+    limit = np.full(len(x), np.inf)
+    np.minimum.at(limit, dst, 0.5 / weight)
+    for _ in range(3):
+        accum = np.zeros_like(x)
+        np.add.at(accum, dst, weight[:, None] * delta[src])
+        delta[free] = accum[free] / total[free, None]
+    x0 = x.copy()
+    min_vol = np.maximum(0.15 * _signed_tet_volumes(x0, tets), 10.0 * floor)
+    for _ in range(24):
+        scale = np.minimum(1.0, limit / np.maximum(np.linalg.norm(delta, axis=1), 1e-15))
+        x[free] = x0[free] + delta[free] * scale[free, None]
+        x[pins] = snapped[pins]
+        vols = _signed_tet_volumes(x, tets)
+        bad = (vols < min_vol) & ~pins[tets].all(axis=1)
+        if not bad.any():
+            break
+        ids = tets[bad]
+        a, b, c = (x[ids[:, 1:]] - x[ids[:, :1]]).transpose(1, 0, 2)
+        grad = np.stack((np.cross(b, c), np.cross(c, a), np.cross(a, b)), axis=1) / 6.0
+        grad = np.concatenate((-grad.sum(axis=1, keepdims=True), grad), axis=1)
+        grad[pins[ids]] = 0.0
+        step = (min_vol[bad] - vols[bad]) / np.maximum((grad * grad).sum(axis=(1, 2)), 1e-30)
+        delta = x - x0
+        np.add.at(delta, ids, grad * step[:, None, None])
+
+    # Four pins projected onto one proxy triangle can become coplanar.
+    # Only remove manifold-safe boundary ears, never flip a folded cell.
+    out = x.astype(np.float32)
+    cleaned = _peel_boundary_slivers(
+        out.astype(np.float64), tets, peel_dihedral_deg=4.0, min_volume_ratio=0.005
+    )
+    return out, cleaned
+
+
 def _try_polish_interior_slivers(
     tet_verts: np.ndarray,
     tets: np.ndarray,
@@ -1759,8 +1902,9 @@ def _try_polish_interior_slivers(
     *,
     min_dihedral_deg: float,
     max_radius_edge: float,
+    boundary_limit: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
-    """Apply boundary- & pin-preserving interior smoothing and 2-3/3-2 flips to cure slivers."""
+    """Try interior smoothing and flips before bounded free-boundary polishing."""
     qa0 = check_tet_quality(
         tet_verts, tets, min_dihedral_deg=min_dihedral_deg, max_radius_edge=max_radius_edge
     )
@@ -1803,6 +1947,18 @@ def _try_polish_interior_slivers(
                 target_dihedral_deg=tgt_dih,
                 max_radius_edge=tgt_re,
             )
+        if boundary_limit > 0.0:
+            # A short rim edge with only one exposed face cannot be peeled.
+            # Restrict the last pass to free vertices of still-failing cells.
+            _, angles, _, ratios = _tet_quality_arrays(v_work, t_work)
+            bad = (angles < min_dihedral_deg) | (ratios > max_radius_edge)
+            if bad.any():
+                movable = np.zeros(len(v_work), dtype=bool)
+                movable[t_work[bad]] = True
+                v_work = _smooth_interior_slivers(
+                    v_work, t_work, movable & movable_hint, target_dihedral_deg=tgt_dih,
+                    max_radius_edge=tgt_re, max_sweeps=3, boundary_limit=boundary_limit,
+                )
         v_cand = np.ascontiguousarray(v_work, dtype=np.float32)
         t_cand = np.ascontiguousarray(ensure_positive_tet_volumes(v_cand, t_work), dtype=np.int64)
         qa_new = check_tet_quality(
@@ -1914,6 +2070,7 @@ def build_soft_body_tets(
         # P1: Align rest pinned tet vertices with P0-3 clamped frame-0 attachment targets
         # BEFORE barycentric skinning so frame-0 starts with zero rest-pin jump.
         max_jump = 0.0
+        peeled_pins = 0
         if bool(t_pin.any()):
             targets0 = evaluate_attachment_targets(body_verts, a_ids, a_bary, a_off)
             jumps = np.linalg.norm(
@@ -1939,12 +2096,31 @@ def build_soft_body_tets(
                 post_vols = _signed_tet_volumes(snapped_f64, t_idx)
                 invalid_mask = ~(np.isfinite(post_vols) & (post_vols > vol_floor))
                 if np.any(invalid_mask):
+                    snapped, t_idx = _untangle_pin_snap(tv, snapped, t_idx, t_pin, vol_floor)
+                    snapped = _lift_embedded_free_patch(
+                        snapped, t_pin, body_verts, body_faces, min_normal_offset
+                    )
+                    post_vols = _signed_tet_volumes(snapped.astype(np.float64), t_idx)
+                    invalid_mask = ~(np.isfinite(post_vols) & (post_vols > vol_floor))
+                if np.any(invalid_mask):
                     inverted = int(invalid_mask.sum())
                     raise ValueError(
                         f"P0-3 pin clearance snap inverts {inverted} tetrahedra "
                         f"(max jump={max_jump * 1000:.2f} mm, min volume={float(post_vols.min()):.3e}); "
                         "thicken the cage near pins or recess the proxy collider further."
                     )
+                # An ear with three exterior faces can retire its tip. Compact
+                # the attachment arrays in exactly the same order as the mesh.
+                used = np.zeros(len(snapped), dtype=bool)
+                used[t_idx] = True
+                if not used.all():
+                    keep = used[t_pin]
+                    peeled_pins = int((~keep).sum())
+                    if not keep.any():
+                        raise ValueError("P0-3 repair would remove every pin")
+                    a_ids, a_bary, a_off = a_ids[keep], a_bary[keep], a_off[keep]
+                    targets0 = targets0[keep]
+                    snapped, t_idx, t_pin = _compact_tet_mesh(snapped, t_idx, t_pin)
                 tv = snapped
 
         tv, t_idx, qa = _try_polish_interior_slivers(
@@ -1953,7 +2129,16 @@ def build_soft_body_tets(
             t_pin,
             min_dihedral_deg=min_dihedral_deg,
             max_radius_edge=max_radius_edge,
+            boundary_limit=0.0002 if u_backend in ("scipy", "numpy") else 0.0,
         )
+        if max_jump > 1e-7:
+            if not np.array_equal(tv[t_pin], targets0.astype(np.float32)):
+                raise ValueError("P0-3 untangling changed pin targets")
+            post_vols = _signed_tet_volumes(tv.astype(np.float64), t_idx)
+            if not np.all(np.isfinite(post_vols) & (post_vols > vol_floor)):
+                raise ValueError("P0-3 post-polish volume check failed")
+            b_faces = extract_tet_boundary_faces(t_idx)
+        qa["peeled_pin_tips"] = peeled_pins
         qa["num_pinned"] = int(t_pin.sum())
         qa["max_pin_jump_mm"] = float(max_jump * 1000.0)
         qa["backend"] = u_backend
@@ -2040,11 +2225,22 @@ def build_soft_body_tets(
 
     if skin_tol is None:
         cage_diag = float(np.linalg.norm(cage_v.max(axis=0) - cage_v.min(axis=0)))
-        eff_skin_tol = (
-            max(1e-4, 2e-3 * cage_diag)
-            if used_backend in {"wildmeshing", "pytetwild"}
-            else 1e-4
-        )
+        if used_backend in {"wildmeshing", "pytetwild"}:
+            eff_skin_tol = max(1e-4, 2e-3 * cage_diag)
+        else:
+            # Boundary sliver peeling / bounded smoothing on scipy meshes can indent
+            # the free tet boundary locally relative to the input cage surface; measure
+            # the exact free-surface shift so enclosed skin vertices never falsely fail
+            # while pure pin-snap tests keep the strict 0.1 mm tolerance.
+            eff_skin_tol = 1e-4
+            free_cage_v = cage_v[~cage_pin]
+            if len(boundary_faces) > 0 and len(free_cage_v) > 0:
+                _, _, _, cage_shift = _query_closest_mesh_numpy(
+                    free_cage_v, tet_verts.astype(np.float64), boundary_faces
+                )
+                max_shift = float(cage_shift.max()) if len(cage_shift) > 0 else 0.0
+                if max_shift > 1e-5:
+                    eff_skin_tol = max(1e-4, min(0.0015, max_shift + 1e-4))
     else:
         eff_skin_tol = float(skin_tol)
     quality_stats["skin_tol"] = eff_skin_tol

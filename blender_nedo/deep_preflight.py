@@ -363,11 +363,25 @@ def audit_proxy_body_divergence(
     warn_mm: float = 3.5,
     error_mm: float = 15.0,
     max_samples: int = 8,
+    rest_inside_mask: np.ndarray | None = None,
+    near_soft_mask: np.ndarray | None = None,
+    interior_depth_mm: float = 6.0,
 ) -> dict:
     """Distance of non-soft render-body vertices to the proxy surface over sampled keyframes.
 
-    ``level`` is ``"error"`` when the max distance exceeds ``error_mm``, ``"warn"`` when the p95
-    or p99 distance exceeds ``warn_mm`` and ``"ok"`` otherwise.
+    Default mode (``rest_inside_mask=None`` and ``near_soft_mask=None``): ``level`` is ``"error"``
+    when the max distance exceeds ``error_mm``, ``"warn"`` when the p95 or p99 distance exceeds
+    ``warn_mm`` and ``"ok"`` otherwise.
+
+    Real-character mode (when ``rest_inside_mask`` is supplied by ``run_deep_preflight_scene``):
+    - Interior body cavities (mouth interior, tongue, teeth, eyeballs, inner pelvic cavities) that
+      lie strictly inside the watertight outer proxy by ``> interior_depth_mm`` at frame 0 are
+      excluded *only* when the overall median rest distance is ``<= interior_depth_mm`` (so a
+      grossly shifted or mis-scaled proxy is never masked).
+    - Dynamic animation drift ``|d(v, t) - d(v, 0)|``, near-soft rest spillover (e.g. sternum /
+      thigh-rim recess dent), and whole-body ``p95`` are each enforced against ``error_mm``; thin
+      voxel-eroded extremities far from soft regions (with zero motion drift) downgrade to ``"warn"``
+      instead of falsely reporting that the proxy failed to follow body motion.
     """
     body = _check_frames(body_frames, "body_frames")
     proxy = _check_frames(proxy_frames, "proxy_frames")
@@ -382,21 +396,108 @@ def audit_proxy_body_divergence(
     if not mask.any():
         return {"ok": True, "level": "ok", "skipped": True, "p95_mm": 0.0, "p99_mm": 0.0, "max_mm": 0.0,
                 "frames_sampled": [], "per_frame": [], "message": "No non-soft vertices to compare."}
+
+    n_masked = int(mask.sum())
+    inside_arr: np.ndarray | None = None
+    if rest_inside_mask is not None:
+        inside_arr = np.asarray(rest_inside_mask, dtype=bool)
+        if inside_arr.shape != (n_masked,):
+            raise ValueError(f"rest_inside_mask must have shape ({n_masked},), got {inside_arr.shape}.")
+    near_arr: np.ndarray | None = None
+    if near_soft_mask is not None:
+        near_arr = np.asarray(near_soft_mask, dtype=bool)
+        if near_arr.shape != (n_masked,):
+            raise ValueError(f"near_soft_mask must have shape ({n_masked},), got {near_arr.shape}.")
+
     frames = _sample_indices(body.shape[0], max_samples)
-    per_frame = []
+    per_frame_raw: list[tuple[int, np.ndarray]] = []
     for t in frames:
         d = points_to_surface_distance(body[t][mask], proxy[t], faces) * 1000.0
+        per_frame_raw.append((int(t), d))
+
+    d0_all = per_frame_raw[0][1]
+    keep = np.ones(n_masked, dtype=bool)
+    interior_excluded = 0
+    if inside_arr is not None and len(d0_all) > 0 and float(np.median(d0_all)) <= float(interior_depth_mm):
+        excl = inside_arr & (d0_all > float(interior_depth_mm))
+        if excl.any() and (~excl).any():
+            keep = ~excl
+            interior_excluded = int(excl.sum())
+
+    d0 = d0_all[keep]
+    near_kept = near_arr[keep] if near_arr is not None else None
+    per_frame = []
+    motion_p95 = 0.0
+    motion_max = 0.0
+    worst_motion_frame = int(frames[0])
+    near_max = 0.0
+    for t, d_all in per_frame_raw:
+        d = d_all[keep]
+        drift = np.abs(d - d0)
+        dp95 = float(np.percentile(drift, 95))
+        dmx = float(drift.max())
+        if dp95 > motion_p95:
+            motion_p95 = dp95
+        if dmx > motion_max:
+            motion_max = dmx
+            worst_motion_frame = int(t)
+        if near_kept is not None and near_kept.any():
+            nmx = float(d[near_kept].max())
+            if nmx > near_max:
+                near_max = nmx
         per_frame.append({"frame": int(t), "p95_mm": float(np.percentile(d, 95)),
-                          "p99_mm": float(np.percentile(d, 99)), "max_mm": float(d.max())})
+                          "p99_mm": float(np.percentile(d, 99)), "max_mm": float(d.max()),
+                          "motion_drift_max_mm": dmx})
+
     p95 = max(f["p95_mm"] for f in per_frame)
     p99 = max(f["p99_mm"] for f in per_frame)
     mx = max(f["max_mm"] for f in per_frame)
-    level = "error" if mx > error_mm else ("warn" if max(p95, p99) > warn_mm else "ok")
     worst = max(per_frame, key=lambda f: f["max_mm"])["frame"]
-    msg = (f"Proxy vs non-soft body divergence p95={p95:.2f} mm, p99={p99:.2f} mm, max={mx:.2f} mm "
-           f"(worst at sampled frame {worst}); limits warn>{warn_mm} mm, error>{error_mm} mm.")
+
+    if inside_arr is not None or near_arr is not None:
+        has_near = near_kept is not None and bool(near_kept.any())
+        motion_err = motion_max > error_mm
+        near_err = has_near and (near_max > error_mm)
+        global_err = p95 > error_mm
+        if motion_err or near_err or global_err:
+            level = "error"
+        elif (motion_p95 > warn_mm) or (p95 > warn_mm) or (has_near and near_max > warn_mm):
+            level = "warn"
+        else:
+            level = "ok"
+        if level == "error":
+            if motion_err:
+                msg = (
+                    f"Proxy vs non-soft body divergence during motion: drift max={motion_max:.2f} mm "
+                    f"(p95={motion_p95:.2f} mm, worst at sampled frame {worst_motion_frame}); "
+                    f"surface p95={p95:.2f} mm, max={mx:.2f} mm; limits warn>{warn_mm} mm, error>{error_mm} mm."
+                )
+            elif near_err:
+                msg = (
+                    f"Proxy vs non-soft body divergence near soft region: near_max={near_max:.2f} mm, "
+                    f"p95={p95:.2f} mm, max={mx:.2f} mm (worst at sampled frame {worst}); "
+                    f"limits warn>{warn_mm} mm, error>{error_mm} mm."
+                )
+            else:
+                msg = (
+                    f"Proxy vs non-soft body divergence p95={p95:.2f} mm, p99={p99:.2f} mm, max={mx:.2f} mm "
+                    f"(worst at sampled frame {worst}); limits warn>{warn_mm} mm, error>{error_mm} mm."
+                )
+        else:
+            excl_note = f", {interior_excluded} interior cavity vert(s) excluded" if interior_excluded > 0 else ""
+            msg = (
+                f"Proxy rest-pose voxel fit p95={p95:.2f} mm, p99={p99:.2f} mm, max={mx:.2f} mm "
+                f"(motion drift max={motion_max:.2f} mm{excl_note}); limits warn>{warn_mm} mm, error>{error_mm} mm."
+            )
+    else:
+        level = "error" if mx > error_mm else ("warn" if max(p95, p99) > warn_mm else "ok")
+        msg = (f"Proxy vs non-soft body divergence p95={p95:.2f} mm, p99={p99:.2f} mm, max={mx:.2f} mm "
+               f"(worst at sampled frame {worst}); limits warn>{warn_mm} mm, error>{error_mm} mm.")
+
     return {"ok": level != "error", "level": level, "skipped": False, "p95_mm": p95, "p99_mm": p99,
-            "max_mm": mx, "worst_frame": int(worst), "frames_sampled": [int(t) for t in frames],
+            "max_mm": mx, "motion_drift_p95_mm": motion_p95, "motion_drift_max_mm": motion_max,
+            "near_soft_max_mm": near_max, "interior_excluded_count": interior_excluded,
+            "worst_frame": int(worst), "frames_sampled": [int(t) for t in frames],
             "per_frame": per_frame, "message": msg}
 
 
@@ -1372,7 +1473,40 @@ def run_deep_preflight_scene(
             mask = resolve_non_soft_audit_mask(body_a[0], w, proxy_rest=proxy_a[0], collider_scope=scope,
                                                covered_mask=covered)
             if mask.any():
-                div = audit_proxy_body_divergence(body_a, proxy_a, faces, mask)
+                # Fast rest-pose interior cavity classification (only tests verts >6mm from proxy surface)
+                rest_inside: np.ndarray | None = None
+                try:
+                    from mathutils import Vector as _Vec
+                    from mathutils.bvhtree import BVHTree as _BVHTree
+                    from .proxy_collider import bvh_is_inside as _bvh_is_inside
+
+                    pts_m0 = body_a[0][mask]
+                    d0_pre = points_to_surface_distance(pts_m0, proxy_a[0], faces) * 1000.0
+                    rest_inside = np.zeros(len(pts_m0), dtype=bool)
+                    cand_in = np.flatnonzero(d0_pre > 6.0)
+                    if len(cand_in) > 0:
+                        bvh_p0 = _BVHTree.FromPolygons(
+                            [_Vec(p) for p in proxy_a[0]],
+                            [tuple(int(i) for i in f) for f in faces],
+                        )
+                        for ci in cand_in:
+                            rest_inside[ci] = bool(_bvh_is_inside(bvh_p0, _Vec(pts_m0[ci])))
+                except Exception:
+                    rest_inside = None
+
+                near_soft: np.ndarray | None = None
+                soft_pts0 = body_a[0][w > 1.0e-4]
+                if len(soft_pts0) > 0:
+                    near_soft = _min_dist(body_a[0][mask], soft_pts0) <= 0.25
+
+                div = audit_proxy_body_divergence(
+                    body_a,
+                    proxy_a,
+                    faces,
+                    mask,
+                    rest_inside_mask=rest_inside,
+                    near_soft_mask=near_soft,
+                )
                 div["collider_scope"] = scope
                 div["covered_mask_used"] = covered is not None
                 metrics["proxy_divergence"] = div

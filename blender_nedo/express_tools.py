@@ -11,6 +11,7 @@ Provides four self-contained tool groups compatible with Blender 4.2+ and 5.4
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import math
@@ -142,6 +143,21 @@ def _move_modifier(context: bpy.types.Context, obj: bpy.types.Object, name: str,
         bpy.ops.object.modifier_move_to_index(modifier=name, index=index)
 
 
+def is_helper_visible(context: bpy.types.Context | None, obj: bpy.types.Object | None) -> bool:
+    """Return True if a NeDO helper object is currently visible in the viewport."""
+    if obj is None:
+        return False
+    try:
+        if obj.hide_viewport:
+            return False
+        vl = getattr(context, "view_layer", None) if context is not None else None
+        if vl is not None:
+            return not obj.hide_get(view_layer=vl)
+        return not obj.hide_get()
+    except (AttributeError, RuntimeError, ReferenceError):
+        return False
+
+
 def hide_helper_keep_depsgraph(context: bpy.types.Context, obj: bpy.types.Object | None) -> None:
     """Visually hide a NeDO helper mesh using the Outliner Eye icon while keeping Depsgraph alive."""
     if obj is None:
@@ -154,25 +170,368 @@ def hide_helper_keep_depsgraph(context: bpy.types.Context, obj: bpy.types.Object
             obj.hide_set(True, view_layer=vl)
         else:
             obj.hide_set(True)
-    except (AttributeError, RuntimeError):
+    except (AttributeError, RuntimeError, ReferenceError):
         pass
+    invalidate_helper_overlay_cache()
 
 
-def show_helper_wireframe(context: bpy.types.Context, obj: bpy.types.Object | None) -> None:
-    """Show a NeDO helper mesh as non-renderable wireframe in the active view layer."""
+def show_helper_wireframe(
+    context: bpy.types.Context,
+    obj: bpy.types.Object | None,
+    *,
+    role: str = "AUTO",
+) -> None:
+    """Show a NeDO helper mesh as non-renderable color-coded wireframe in the active view layer."""
     if obj is None:
         return
     try:
         obj.hide_viewport = False
         obj.hide_render = True
         obj.display_type = "WIRE"
+        eff_role = str(role or "AUTO").upper()
+        if eff_role == "AUTO":
+            eff_role = "PROXY" if "proxy" in obj.name.lower() else "SOFT_CAGE"
+        if eff_role == "SOFT_CAGE":
+            obj.color = (0.76, 0.42, 1.00, 0.90)
+        else:
+            obj.show_in_front = False
+            obj.color = _PROXY_WIRE_RGBA
         vl = getattr(context, "view_layer", None)
         if vl is not None:
             obj.hide_set(False, view_layer=vl)
         else:
             obj.hide_set(False)
-    except (AttributeError, RuntimeError):
+    except (AttributeError, RuntimeError, ReferenceError):
         pass
+    invalidate_helper_overlay_cache()
+
+
+def _iter_settings_helpers(settings) -> list[tuple[bpy.types.Object, str]]:
+    """Return deduplicated ``(obj, role)`` pairs for proxy collider and soft cages on ``settings``."""
+    if settings is None:
+        return []
+    helpers: list[tuple[bpy.types.Object, str]] = []
+    seen_names: set[str] = set()
+    seen_objs: list[bpy.types.Object] = []
+
+    def _add(obj: bpy.types.Object | None, role: str) -> None:
+        if obj is None:
+            return
+        try:
+            name = getattr(obj, "name", None)
+        except ReferenceError:
+            return
+        if isinstance(name, str) and name:
+            if name in seen_names:
+                return
+            seen_names.add(name)
+        else:
+            if any(existing is obj for existing in seen_objs):
+                return
+            seen_objs.append(obj)
+        helpers.append((obj, role))
+
+    _add(getattr(settings, "proxy_collider", None), "PROXY")
+    for s_item in getattr(settings, "soft_items", ()) or ():
+        _add(getattr(s_item, "cage_obj", None), "SOFT_CAGE")
+    return helpers
+
+
+def suspend_helpers_for_body_edit(context: bpy.types.Context, settings) -> int:
+    """Temporarily hide visible helper meshes while editing the body, preserving the initial visibility snapshot."""
+    if settings is None:
+        return 0
+    preserve_snapshot = bool(_EDIT_SUSPENDED_HELPER_NAMES)
+    hidden = 0
+    for obj, _role in _iter_settings_helpers(settings):
+        if not is_helper_visible(context, obj):
+            continue
+        if not preserve_snapshot:
+            try:
+                name = getattr(obj, "name", "")
+            except ReferenceError:
+                continue
+            if isinstance(name, str) and name:
+                _EDIT_SUSPENDED_HELPER_NAMES.add(name)
+        hide_helper_keep_depsgraph(context, obj)
+        hidden += 1
+    invalidate_helper_overlay_cache()
+    return hidden
+
+
+def restore_helpers_after_body_edit(context: bpy.types.Context, settings) -> int:
+    """Restore helper meshes temporarily hidden by :func:`suspend_helpers_for_body_edit`."""
+    names = list(_EDIT_SUSPENDED_HELPER_NAMES)
+    _EDIT_SUSPENDED_HELPER_NAMES.clear()
+    if not names:
+        invalidate_helper_overlay_cache()
+        return 0
+
+    live_helpers: dict[str, tuple[bpy.types.Object, str]] = {}
+    for obj, role in _iter_settings_helpers(settings):
+        try:
+            name = getattr(obj, "name", "")
+        except ReferenceError:
+            continue
+        if isinstance(name, str) and name and name not in live_helpers:
+            live_helpers[name] = (obj, role)
+
+    restored = 0
+    for name in names:
+        entry = live_helpers.get(name)
+        if entry is None:
+            continue
+        obj, role = entry
+        show_helper_wireframe(context, obj, role=role)
+        restored += 1
+
+    invalidate_helper_overlay_cache()
+    return restored
+
+
+# ---------------------------------------------------------------------------
+# Color-coded 3D Viewport GPU Overlay (Purple = Soft Cages, Cyan = Proxy)
+# Works across Solid, Material Preview, and Wireframe without touching materials.
+# ---------------------------------------------------------------------------
+
+_HELPER_OVERLAY_HANDLE: object | None = None
+_HELPER_OVERLAY_SUSPENDED: bool = False
+_HELPER_OVERLAY_CACHE: dict[int, tuple[tuple[object, ...], object, object | None]] = {}
+_HELPER_OVERLAY_HANDLERS_INSTALLED: bool = False
+_EDIT_SUSPENDED_HELPER_NAMES: set[str] = set()
+
+_SOFT_CAGE_FILL_RGBA = (0.60, 0.20, 1.00, 0.16)
+_SOFT_CAGE_WIRE_RGBA = (0.76, 0.42, 1.00, 0.94)
+_SOFT_CAGE_WIRE_OCCLUDED_RGBA = (0.76, 0.42, 1.00, 0.16)
+_PROXY_FILL_RGBA = (0.04, 0.82, 1.0, 0.14)
+_PROXY_WIRE_RGBA = (0.04, 0.92, 1.0, 0.96)
+_PROXY_WIRE_OCCLUDED_RGBA = (0.06, 0.88, 1.0, 0.35)
+
+
+def invalidate_helper_overlay_cache(*_args: object) -> None:
+    """Clear cached GPU batches for the helper overlay (safe in headless mode)."""
+    _HELPER_OVERLAY_CACHE.clear()
+
+
+def _on_helper_overlay_load_pre(*_args: object) -> None:
+    _HELPER_OVERLAY_CACHE.clear()
+    _EDIT_SUSPENDED_HELPER_NAMES.clear()
+
+
+def _on_helper_overlay_render_pre(*_args: object) -> None:
+    global _HELPER_OVERLAY_SUSPENDED
+    _HELPER_OVERLAY_SUSPENDED = True
+
+
+def _on_helper_overlay_render_done(*_args: object) -> None:
+    global _HELPER_OVERLAY_SUSPENDED
+    _HELPER_OVERLAY_SUSPENDED = False
+
+
+def _build_overlay_batches(
+    obj: bpy.types.Object,
+    dg: bpy.types.Depsgraph,
+    shader,
+    *,
+    with_tris: bool,
+) -> tuple[object, object | None]:
+    from gpu_extras.batch import batch_for_shader  # noqa: PLC0415
+
+    eo = obj.evaluated_get(dg)
+    me = eo.to_mesh()
+    try:
+        n_v = len(me.vertices)
+        if n_v == 0:
+            return None, None
+        co = np.empty(n_v * 3, dtype=np.float32)
+        me.vertices.foreach_get("co", co)
+        pts = co.reshape((n_v, 3))
+        mw = np.array(eo.matrix_world, dtype=np.float32)
+        world_pts = (pts @ mw[:3, :3].T + mw[:3, 3]).astype(np.float32, copy=False)
+
+        n_e = len(me.edges)
+        line_batch = None
+        if n_e > 0:
+            e_flat = np.empty(n_e * 2, dtype=np.int32)
+            me.edges.foreach_get("vertices", e_flat)
+            line_batch = batch_for_shader(
+                shader,
+                "LINES",
+                {"pos": world_pts},
+                indices=e_flat.reshape((n_e, 2)),
+            )
+
+        tri_batch = None
+        if with_tris:
+            me.calc_loop_triangles()
+            n_t = len(me.loop_triangles)
+            if n_t > 0:
+                t_flat = np.empty(n_t * 3, dtype=np.int32)
+                me.loop_triangles.foreach_get("vertices", t_flat)
+                tri_batch = batch_for_shader(
+                    shader,
+                    "TRIS",
+                    {"pos": world_pts},
+                    indices=t_flat.reshape((n_t, 3)),
+                )
+        return line_batch, tri_batch
+    finally:
+        eo.to_mesh_clear()
+
+
+def _draw_helper_overlay() -> None:
+    if _HELPER_OVERLAY_SUSPENDED or bpy.app.background:
+        return
+    ctx = bpy.context
+    scene = getattr(ctx, "scene", None)
+    if scene is None:
+        return
+    settings = getattr(scene, "nedo_settings", None)
+    if settings is None:
+        return
+
+    body_obj = getattr(settings, "body_object", None)
+    if body_obj is not None:
+        try:
+            if getattr(body_obj, "mode", None) == "EDIT":
+                return
+        except ReferenceError:
+            pass
+
+    space = getattr(ctx, "space_data", None)
+    overlay = getattr(space, "overlay", None)
+    if overlay is not None and not getattr(overlay, "show_overlays", True):
+        return
+
+    visible_cages: list[bpy.types.Object] = []
+    for s_item in getattr(settings, "soft_items", ()):
+        cage = getattr(s_item, "cage_obj", None)
+        if cage is not None and cage.type == "MESH" and is_helper_visible(ctx, cage):
+            if cage not in visible_cages:
+                visible_cages.append(cage)
+
+    proxy = getattr(settings, "proxy_collider", None)
+    show_proxy = (
+        proxy is not None
+        and proxy.type == "MESH"
+        and is_helper_visible(ctx, proxy)
+        and proxy not in visible_cages
+    )
+
+    if not visible_cages and not show_proxy:
+        return
+
+    try:
+        import gpu  # noqa: PLC0415
+
+        shader = gpu.shader.from_builtin("UNIFORM_COLOR")
+        dg = ctx.evaluated_depsgraph_get()
+        cur_frame = int(scene.frame_current)
+        live_ptrs: set[int] = set()
+
+        def _get_cached_batches(obj: bpy.types.Object, with_tris: bool):
+            ptr = int(obj.as_pointer())
+            live_ptrs.add(ptr)
+            mw_key = tuple(round(float(v), 4) for row in obj.matrix_world for v in row)
+            n_v = len(obj.data.vertices) if obj.data is not None else 0
+            key = (ptr, int(obj.data.as_pointer()) if obj.data else 0, n_v, cur_frame, with_tris, mw_key)
+            entry = _HELPER_OVERLAY_CACHE.get(ptr)
+            if entry is not None and entry[0] == key:
+                return entry[1], entry[2]
+            lb, tb = _build_overlay_batches(obj, dg, shader, with_tris=with_tris)
+            _HELPER_OVERLAY_CACHE[ptr] = (key, lb, tb)
+            return lb, tb
+
+        gpu.state.blend_set("ALPHA")
+        gpu.state.depth_mask_set(False)
+        shader.bind()
+
+        def _draw_mesh(obj, fill, wire, occluded, width):
+            lines, tris = _get_cached_batches(obj, with_tris=True)
+            if lines is not None:
+                gpu.state.depth_test_set("GREATER")
+                gpu.state.line_width_set(1.2)
+                shader.uniform_float("color", occluded)
+                lines.draw(shader)
+            gpu.state.depth_test_set("LESS_EQUAL")
+            if tris is not None:
+                shader.uniform_float("color", fill)
+                tris.draw(shader)
+            if lines is not None:
+                gpu.state.line_width_set(width)
+                shader.uniform_float("color", wire)
+                lines.draw(shader)
+
+        if show_proxy and proxy is not None:
+            _draw_mesh(proxy, _PROXY_FILL_RGBA, _PROXY_WIRE_RGBA, _PROXY_WIRE_OCCLUDED_RGBA, 1.8)
+        for cage in visible_cages:
+            _draw_mesh(cage, _SOFT_CAGE_FILL_RGBA, _SOFT_CAGE_WIRE_RGBA, _SOFT_CAGE_WIRE_OCCLUDED_RGBA, 2.0)
+
+        # Evict stale entries for hidden/deleted helpers
+        if len(_HELPER_OVERLAY_CACHE) > len(live_ptrs) + 8:
+            for k in list(_HELPER_OVERLAY_CACHE.keys()):
+                if k not in live_ptrs:
+                    _HELPER_OVERLAY_CACHE.pop(k, None)
+    except Exception:
+        pass
+    finally:
+        try:
+            import gpu  # noqa: PLC0415
+
+            gpu.state.line_width_set(1.0)
+            gpu.state.depth_mask_set(True)
+            gpu.state.depth_test_set("NONE")
+            gpu.state.blend_set("NONE")
+        except Exception:
+            pass
+
+
+def register_helper_overlay() -> None:
+    """Install viewport-only GPU overlay & lifecycle hooks for color-coded helper visualization."""
+    global _HELPER_OVERLAY_HANDLE, _HELPER_OVERLAY_HANDLERS_INSTALLED
+    if not _HELPER_OVERLAY_HANDLERS_INSTALLED:
+        for hlist, fn in (
+            (bpy.app.handlers.render_pre, _on_helper_overlay_render_pre),
+            (bpy.app.handlers.render_complete, _on_helper_overlay_render_done),
+            (bpy.app.handlers.render_cancel, _on_helper_overlay_render_done),
+            (bpy.app.handlers.load_pre, _on_helper_overlay_load_pre),
+            (bpy.app.handlers.undo_post, invalidate_helper_overlay_cache),
+        ):
+            if fn not in hlist:
+                hlist.append(fn)
+        _HELPER_OVERLAY_HANDLERS_INSTALLED = True
+
+    if _HELPER_OVERLAY_HANDLE is None and not bpy.app.background:
+        try:
+            _HELPER_OVERLAY_HANDLE = bpy.types.SpaceView3D.draw_handler_add(
+                _draw_helper_overlay, (), "WINDOW", "POST_VIEW"
+            )
+        except Exception:
+            _HELPER_OVERLAY_HANDLE = None
+
+
+def unregister_helper_overlay() -> None:
+    """Remove viewport-only GPU overlay & lifecycle hooks cleanly on add-on unload."""
+    global _HELPER_OVERLAY_HANDLE, _HELPER_OVERLAY_HANDLERS_INSTALLED, _HELPER_OVERLAY_SUSPENDED
+    if _HELPER_OVERLAY_HANDLE is not None:
+        try:
+            bpy.types.SpaceView3D.draw_handler_remove(_HELPER_OVERLAY_HANDLE, "WINDOW")
+        except Exception:
+            pass
+        _HELPER_OVERLAY_HANDLE = None
+    for hlist, fn in (
+        (bpy.app.handlers.render_pre, _on_helper_overlay_render_pre),
+        (bpy.app.handlers.render_complete, _on_helper_overlay_render_done),
+        (bpy.app.handlers.render_cancel, _on_helper_overlay_render_done),
+        (bpy.app.handlers.load_pre, _on_helper_overlay_load_pre),
+        (bpy.app.handlers.undo_post, invalidate_helper_overlay_cache),
+    ):
+        while fn in hlist:
+            hlist.remove(fn)
+    _HELPER_OVERLAY_HANDLERS_INSTALLED = False
+    _HELPER_OVERLAY_SUSPENDED = False
+    _HELPER_OVERLAY_CACHE.clear()
+    _EDIT_SUSPENDED_HELPER_NAMES.clear()
 
 
 def _eval_world_mesh_tris(
@@ -1406,21 +1765,106 @@ def _motion_target(body_obj: bpy.types.Object) -> bpy.types.Object:
     return rig
 
 
-def _motion_sample(preset: str, t: float) -> tuple[float, float, float, float]:
+def _smoothstep5(s: float) -> float:
+    """C2-continuous quintic smoothstep (zero 1st & 2nd derivatives at s=0 and s=1)."""
+    s = max(0.0, min(1.0, float(s)))
+    return s * s * s * (10.0 + s * (-15.0 + 6.0 * s))
+
+
+def _cos_ease(s: float) -> float:
+    """C1-continuous raised-cosine ease (zero 1st derivative at s=0 and s=1)."""
+    s = max(0.0, min(1.0, float(s)))
+    return 0.5 * (1.0 - math.cos(math.pi * s))
+
+
+def _motion_sample(preset: str, t: float, duration_s: float = 5.0) -> tuple[float, float, float, float]:
+    t = max(0.0, min(1.0, float(t)))
+    if t <= 0.0 or t >= 1.0:
+        return 0.0, 0.0, 0.0, 0.0
+    dur = max(1.0e-9, float(duration_s))
+
     if preset == "BOUNCE":
-        u = (t * 2.0) % 1.0 if t < 1.0 else 1.0
-        if u < 0.2:
-            dz = -0.025 * math.sin(math.pi * u / 0.2)
-        elif u < 0.75:
-            dz = 0.075 * math.sin(math.pi * (u - 0.2) / 0.55)
+        # Duration-aware ballistic hop-land-settle cycles (ref: 3 cycles / 5.0 s -> T_cyc_ref = 5/3 s):
+        # rest lead-in -> quick crouch (-0.026 m) -> 0.11 m hop -> ~1g parabolic free-fall ->
+        # sharp ~1.3g C1-matched landing cushion (-0.028 m) -> smooth recovery -> stationary settle hold.
+        # Scale amplitude by min(1, (T_cyc/T_cyc_ref)^2) when compressed so peak accel stays <= 1.5 g.
+        t_cyc_ref = 5.0 / 3.0
+        n_cycles = max(1, int(round(dur / t_cyc_ref)))
+        scale_t = (dur / n_cycles) / t_cyc_ref
+        amp_scale = min(1.0, scale_t * scale_t)
+        u = (t * n_cycles) % 1.0
+        u_c0, u_c1 = 0.03, 0.12
+        u_apex = 0.28
+        du_fall = 0.078
+        u_touch = u_apex + du_fall  # 0.358
+        du_land = du_fall * (0.058 / 0.080)  # 0.05655 -> exact C1 velocity match at u_touch
+        u_bot = u_touch + du_land  # 0.41455
+        u_rec = 0.56
+        if u < u_c0:
+            dz = 0.0
+        elif u < u_c1:
+            dz = -0.026 * _smoothstep5((u - u_c0) / (u_c1 - u_c0))
+        elif u < u_apex:
+            dz = -0.026 + 0.136 * _cos_ease((u - u_c1) / (u_apex - u_c1))
+        elif u < u_touch:
+            s = (u - u_apex) / du_fall
+            dz = 0.110 - 0.080 * (s * s)
+        elif u < u_bot:
+            s = 1.0 - (u - u_touch) / du_land
+            dz = -0.028 + 0.058 * (s * s)
+        elif u < u_rec:
+            dz = -0.028 * (1.0 - _smoothstep5((u - u_bot) / (u_rec - u_bot)))
         else:
-            dz = -0.008 * math.sin(math.pi * (u - 0.75) / 0.25)
-        return 0.0, dz, 0.0, 0.0
+            dz = 0.0
+        return 0.0, dz * amp_scale, 0.0, 0.0
+
     if preset == "TWIST":
-        s = math.sin(2.0 * math.pi * t)
-        return 0.012 * s, 0.0, math.radians(1.5) * s, math.radians(28.0) * s
-    ph = 2.0 * math.pi * 4.0 * t
-    return 0.018 * math.sin(ph / 2.0), 0.032 * math.sin(ph), math.radians(4.0) * math.sin(ph / 2.0), 0.0
+        # Duration-aware snappy C2 quintic torso twists (ref: 3 cycles / 5.0 s -> T_cyc_ref = 5/3 s):
+        # snap to +36 deg + settle hold -> snap whip to -36 deg + settle hold -> smooth return to 0.
+        # Produces ~0.85 g peak tangential chest accel (r=0.12 m) at 5.0 s and stays <= 0.9 g across fps/ranges.
+        t_cyc_ref = 5.0 / 3.0
+        n_cycles = max(1, int(round(dur / t_cyc_ref)))
+        scale_t = (dur / n_cycles) / t_cyc_ref
+        amp_scale = min(1.0, scale_t * scale_t)
+        u = (t * n_cycles) % 1.0
+        if u < 0.03:
+            p = 0.0
+        elif u < 0.17:
+            p = _smoothstep5((u - 0.03) / 0.14)
+        elif u < 0.35:
+            p = 1.0
+        elif u < 0.54:
+            p = 1.0 - 2.0 * _smoothstep5((u - 0.35) / 0.19)
+        elif u < 0.72:
+            p = -1.0
+        elif u < 0.87:
+            p = -1.0 + _smoothstep5((u - 0.72) / 0.15)
+        else:
+            p = 0.0
+        p *= amp_scale
+        return 0.024 * p, 0.0, math.radians(3.0) * p, math.radians(36.0) * p
+
+    # JOG: duration-aware rhythmic steps (ref: 12 steps / 5.0 s = 2.4 Hz; always even so 1.2 Hz sway
+    # completes an integer number of left-right cycles), C2-windowed over 1 step at both boundaries.
+    t_cyc_ref = 5.0 / 12.0
+    n_steps = max(2, 2 * int(round(dur * 1.2)))
+    scale_t = (dur / n_steps) / t_cyc_ref
+    amp_scale = min(1.0, scale_t * scale_t)
+    fade = 1.0 / float(n_steps)
+    if t < fade:
+        w = _smoothstep5(t / fade)
+    elif t > 1.0 - fade:
+        w = _smoothstep5((1.0 - t) / fade)
+    else:
+        w = 1.0
+    ph = 2.0 * math.pi * n_steps * t
+    ph_sway = math.pi * n_steps * t
+    alpha = 0.10
+    w_scaled = w * amp_scale
+    dz = w_scaled * 0.043 * (math.sin(ph) + alpha * (math.cos(2.0 * ph) - 1.0))
+    dx = w_scaled * 0.020 * math.sin(ph_sway)
+    roll = w_scaled * math.radians(4.5) * math.sin(ph_sway)
+    return dx, dz, roll, 0.0
 
 
 def _iter_fcurves(action: bpy.types.Action):
@@ -1592,9 +2036,33 @@ def apply_test_motion(
         target.animation_data.action = action
         target.rotation_mode = "XYZ"
 
-        span, steps = fe - fs, max(8, min(fe - fs, 96))
-        for f in sorted({fs + int(round(span * i / steps)) for i in range(steps + 1)}):
-            dx, dz, roll, yaw = _motion_sample(preset_u, (f - fs) / span)
+        span = fe - fs
+        render_cfg = getattr(scene, "render", None)
+        fps_num = float(getattr(render_cfg, "fps", 24) or 24)
+        fps_base = float(getattr(render_cfg, "fps_base", 1.0) or 1.0)
+        fps = fps_num / (fps_base if fps_base > 0.0 else 1.0)
+        duration_s = span / max(fps, 1.0e-6)
+        sample_fn = _motion_sample
+        try:
+            _sig_params = inspect.signature(sample_fn).parameters
+            _dur_param = _sig_params.get("duration_s")
+            _accepts_duration = (
+                _dur_param is not None
+                and _dur_param.kind
+                in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            ) or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in _sig_params.values()
+            )
+        except (TypeError, ValueError):
+            _accepts_duration = False
+
+        for f in range(fs, fe + 1):
+            t_norm = (f - fs) / span
+            if _accepts_duration:
+                dx, dz, roll, yaw = sample_fn(preset_u, t_norm, duration_s=duration_s)
+            else:
+                dx, dz, roll, yaw = sample_fn(preset_u, t_norm)
             target.location = loc0 + Vector((dx, 0.0, dz))
             target.rotation_euler = (rot0[0], rot0[1] + roll, rot0[2] + yaw)
             if not target.keyframe_insert("location", frame=f) or not target.keyframe_insert("rotation_euler", frame=f):
@@ -1603,6 +2071,8 @@ def apply_test_motion(
         for fc in _iter_fcurves(action):
             for kp in fc.keyframe_points:
                 kp.interpolation = "BEZIER"
+                kp.handle_left_type = "AUTO_CLAMPED"
+                kp.handle_right_type = "AUTO_CLAMPED"
             fc.update()
 
         # Commit backup metadata & pointers ONLY after Action + keyframes succeeded!
@@ -2079,13 +2549,25 @@ def apply_preflight_fix(context: bpy.types.Context, settings, code: str, target:
             settings.normalization_mode = "PER_CAGE"
             res = {"normalization_mode": "PER_CAGE"}
         elif code_u == "PROXY_DIVERGENCE":
+            was_vp_hidden = bool(
+                settings.proxy_collider is not None and getattr(settings.proxy_collider, "hide_viewport", False)
+            )
             if settings.proxy_collider is not None:
                 hide_helper_keep_depsgraph(context, settings.proxy_collider)
             for st in getattr(settings, "soft_items", ()):
                 if st.cage_obj is not None:
                     hide_helper_keep_depsgraph(context, st.cage_obj)
             context.view_layer.update()
-            res = {"proxy_visibility_migrated": True}
+            if was_vp_hidden or body is None or body.type != "MESH":
+                res = {"proxy_visibility_migrated": True}
+            else:
+                if str(getattr(settings, "recess_mode", "")) == "MONOTONIC_REMESH":
+                    settings.recess_mode = "FOOTPRINT_REMESH"
+                rebuilt = _rebuild_proxy_only(context, settings, body)
+                if settings.proxy_collider is not None:
+                    hide_helper_keep_depsgraph(context, settings.proxy_collider)
+                context.view_layer.update()
+                res = {"proxy_visibility_migrated": True, "rebuilt_proxy": rebuilt["proxy"]}
         elif code_u == "CLOTH_SELF_INTERSECT":
             n_cleared = len(settings.cloth_items)
             settings.cloth_items.clear()

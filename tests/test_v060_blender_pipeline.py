@@ -423,6 +423,56 @@ def test_proxy_body_divergence_pass_warn_fail():
         dp.audit_proxy_body_divergence(*_divergence_case()[:3], np.ones(5, bool))
 
 
+def test_proxy_body_divergence_interior_cavities_and_motion_drift():
+    # Real-character mode: interior cavities (mouth/tongue/inner pelvis >6mm inside closed proxy)
+    # and slender far extremities (20mm outside proxy, zero motion drift) downgrade to warn, while
+    # near-soft spillover (>15mm), animation drift (>15mm), and global shift still fail as error.
+    body_f, proxy_f, pf, mask = _divergence_case()
+    pts = body_f[0].copy()
+    # 1. Push a small interior cavity cluster 30 mm inward (inside proxy) + a far fingertip 20 mm outward
+    cavity = (pts[:, 2] > 0.085) & (pts[:, 0] > 0.0)
+    tip = (pts[:, 2] < -0.092) & (pts[:, 0] < 0.0)
+    pts[cavity] *= 0.70  # 30 mm inside sphere of radius 0.10 m
+    pts[tip] *= 1.20     # 20 mm outside sphere (thin extremity far from soft region)
+    b_static = np.repeat(pts[None], 3, axis=0)
+    rest_inside = np.linalg.norm(pts, axis=1) < 0.10
+    near_soft = (pts[:, 2] > -0.03) & (pts[:, 2] < 0.03)  # equator = near torso/soft region
+
+    res_ok_warn = dp.audit_proxy_body_divergence(
+        b_static, proxy_f, pf, mask, rest_inside_mask=rest_inside, near_soft_mask=near_soft
+    )
+    assert res_ok_warn["ok"] is True and res_ok_warn["level"] in {"ok", "warn"}, res_ok_warn
+    assert res_ok_warn["interior_excluded_count"] >= int(cavity.sum())
+    assert res_ok_warn["motion_drift_max_mm"] < 1e-6
+
+    # 2. Near-soft recess spillover (22 mm dent at equator) MUST still fail as error
+    pts_spill = pts.copy()
+    spill = near_soft & (pts[:, 0] > 0.08)
+    pts_spill[spill] *= 1.22  # body 22 mm outside dented proxy
+    res_spill = dp.audit_proxy_body_divergence(
+        np.repeat(pts_spill[None], 3, axis=0), proxy_f, pf, mask,
+        rest_inside_mask=(np.linalg.norm(pts_spill, axis=1) < 0.10), near_soft_mask=near_soft,
+    )
+    assert res_spill["ok"] is False and res_spill["level"] == "error" and res_spill["near_soft_max_mm"] > 15.0
+
+    # 3. Dynamic animation drift (proxy frozen on frame 1 while body moves 25 mm) MUST still fail as error
+    b_moved = b_static.copy()
+    b_moved[1:, :, 2] += 0.025
+    res_drift = dp.audit_proxy_body_divergence(
+        b_moved, proxy_f, pf, mask, rest_inside_mask=rest_inside, near_soft_mask=near_soft
+    )
+    assert res_drift["ok"] is False and res_drift["level"] == "error" and res_drift["motion_drift_max_mm"] > 15.0
+
+    # 4. Whole-body shift (median > 6 mm) MUST NOT mask interior vertices and MUST fail as error
+    b_shift = body_f.copy()
+    b_shift[:, :, 0] += 0.030
+    res_shift = dp.audit_proxy_body_divergence(
+        b_shift, proxy_f, pf, mask,
+        rest_inside_mask=np.ones(len(pts), dtype=bool), near_soft_mask=near_soft,
+    )
+    assert res_shift["ok"] is False and res_shift["level"] == "error" and res_shift["interior_excluded_count"] == 0
+
+
 def _patch_frames(T=4):
     s = 0.01
     g = np.array([[i * s, j * s, 0.0] for j in range(3) for i in range(3)])

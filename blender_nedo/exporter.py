@@ -174,6 +174,202 @@ def export_v060_soft_fields(item) -> dict[str, object]:
     }
 
 
+VALID_TISSUE_PRESETS = ("UNIFORM", "NATURAL_SOFT", "ANATOMICAL_LAYERED", "ATHLETIC_FIRM")
+_DEFAULT_TISSUE_SURFACE_SOFTNESS = 0.60
+_DEFAULT_TISSUE_CORE_FIRMNESS = 0.55
+_DEFAULT_TISSUE_UPPER_SUPPORT = 0.35
+_SPINE_UP_BONE_PRIORITY = (
+    "spine_03",
+    "def-spine.003",
+    "spine.003",
+    "cf_j_spine03",
+    "cf_s_spine03",
+    "j_bip_c_upperchest",
+    "mixamorig:spine2",
+    "upper_chest",
+    "upperchest",
+    "chest",
+    "j_bip_c_chest",
+    "上半身2",
+    "上半身",
+    "spine_02",
+    "def-spine.002",
+    "spine.002",
+    "cf_j_spine02",
+    "mixamorig:spine1",
+    "spine2",
+    "spine_01",
+    "def-spine.001",
+    "spine.001",
+    "cf_j_spine01",
+    "j_bip_c_spine",
+    "mixamorig:spine",
+    "def-spine",
+    "spine",
+    "torso",
+)
+_SPINE_EXCLUDE_TOKENS = ("breast", "bust", "nipple", "twist", "helper", "ik", "ctrl", "pelvis", "hip")
+
+
+def normalize_tissue_preset(raw: object) -> str:
+    """Validate and upper-case a soft-item ``tissue_preset`` enum value."""
+    preset = str(raw if raw is not None else "UNIFORM").strip().upper() or "UNIFORM"
+    if preset not in VALID_TISSUE_PRESETS:
+        raise ValueError(
+            f"Unsupported tissue_preset {raw!r}; expected one of {VALID_TISSUE_PRESETS}."
+        )
+    return preset
+
+
+def _clamped_unit_float(value: object, name: str, default: float) -> float:
+    if value is None:
+        return float(default)
+    out = float(value)  # type: ignore[arg-type]
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be finite, got {value!r}.")
+    return max(0.0, min(1.0, out))
+
+
+def _derive_spine_up_axis_nedo(body_obj, depsgraph=None) -> list[float]:
+    """Derive a unit up-axis in NeDO Y-up space from ``body_obj``'s armature spine direction.
+
+    Prefers evaluated ``pose.bones`` (``head`` -> ``tail``) at the current/start frame via
+    ``depsgraph`` so posed or tilted start frames align with evaluated ``cage_v0``, falling
+    back to rest ``data.bones`` (``head_local`` -> ``tail_local``) and finally ``[0, 1, 0]``.
+    """
+    if body_obj is None:
+        return [0.0, 1.0, 0.0]
+
+    arm_obj = None
+    for mod in getattr(body_obj, "modifiers", ()) or ():
+        if getattr(mod, "type", None) == "ARMATURE":
+            cand = getattr(mod, "object", None)
+            if cand is not None and getattr(cand, "type", None) == "ARMATURE":
+                arm_obj = cand
+                break
+    if arm_obj is None:
+        parent = getattr(body_obj, "parent", None)
+        if parent is not None and getattr(parent, "type", None) == "ARMATURE":
+            arm_obj = parent
+
+    arm_data = getattr(arm_obj, "data", None) if arm_obj is not None else None
+    bones = getattr(arm_data, "bones", None) if arm_data is not None else None
+    if not bones:
+        return [0.0, 1.0, 0.0]
+
+    arm_eval = arm_obj
+    if depsgraph is not None and hasattr(arm_obj, "evaluated_get"):
+        try:
+            ev = arm_obj.evaluated_get(depsgraph)
+            if ev is not None:
+                arm_eval = ev
+        except Exception:
+            arm_eval = arm_obj
+
+    bones_by_lower: dict[str, object] = {}
+    ordered_bones: list[object] = []
+    for bone in bones:
+        bname = str(getattr(bone, "name", "") or "")
+        if bname:
+            bones_by_lower.setdefault(bname.lower(), bone)
+            ordered_bones.append(bone)
+
+    candidates: list[object] = []
+    seen_ids: set[int] = set()
+    for key in _SPINE_UP_BONE_PRIORITY:
+        bone = bones_by_lower.get(key)
+        if bone is not None and id(bone) not in seen_ids:
+            seen_ids.add(id(bone))
+            candidates.append(bone)
+
+    for bone in ordered_bones:
+        if id(bone) in seen_ids:
+            continue
+        low = str(getattr(bone, "name", "")).lower()
+        if any(tok in low for tok in _SPINE_EXCLUDE_TOKENS):
+            continue
+        if any(tok in low for tok in ("chest", "spine", "上半身", "torso")):
+            seen_ids.add(id(bone))
+            candidates.append(bone)
+
+    mw_eval = getattr(arm_eval, "matrix_world", None)
+    mw_rest = getattr(arm_obj, "matrix_world", None)
+    mw = mw_eval if mw_eval is not None else mw_rest
+    if mw is None:
+        return [0.0, 1.0, 0.0]
+
+    pose_bones = getattr(getattr(arm_eval, "pose", None), "bones", None)
+    if not pose_bones:
+        pose_bones = getattr(getattr(arm_obj, "pose", None), "bones", None)
+
+    def _world_pair_to_nedo_unit(head_l, tail_l, mat_world) -> list[float] | None:
+        if head_l is None or tail_l is None or mat_world is None:
+            return None
+        try:
+            head_w = mat_world @ head_l
+            tail_w = mat_world @ tail_l
+            vec_bl = np.array(
+                [float(tail_w.x - head_w.x), float(tail_w.y - head_w.y), float(tail_w.z - head_w.z)],
+                dtype=np.float32,
+            )
+            vec_nedo = bl_to_nedo(vec_bl).astype(np.float64)
+            norm = float(np.linalg.norm(vec_nedo))
+            if math.isfinite(norm) and norm > 1e-6:
+                unit = vec_nedo / norm
+                return [float(unit[0]), float(unit[1]), float(unit[2])]
+        except Exception:
+            return None
+        return None
+
+    for bone in candidates:
+        bname = str(getattr(bone, "name", "") or "")
+        if pose_bones is not None and bname:
+            try:
+                pbone = pose_bones.get(bname)
+            except Exception:
+                pbone = None
+            if pbone is not None:
+                unit = _world_pair_to_nedo_unit(
+                    getattr(pbone, "head", None),
+                    getattr(pbone, "tail", None),
+                    mw,
+                )
+                if unit is not None:
+                    return unit
+        unit = _world_pair_to_nedo_unit(
+            getattr(bone, "head_local", None),
+            getattr(bone, "tail_local", None),
+            mw_rest if mw_rest is not None else mw,
+        )
+        if unit is not None:
+            return unit
+
+    return [0.0, 1.0, 0.0]
+
+
+def export_v070_soft_fields(item, body_obj=None, *, depsgraph=None) -> dict[str, object]:
+    """Per-soft v0.7.0 anatomical tissue fields (100% UNIFORM default for legacy scenes)."""
+    return {
+        "tissue_preset": normalize_tissue_preset(getattr(item, "tissue_preset", "UNIFORM")),
+        "tissue_surface_softness": _clamped_unit_float(
+            getattr(item, "tissue_surface_softness", _DEFAULT_TISSUE_SURFACE_SOFTNESS),
+            "tissue_surface_softness",
+            _DEFAULT_TISSUE_SURFACE_SOFTNESS,
+        ),
+        "tissue_core_firmness": _clamped_unit_float(
+            getattr(item, "tissue_core_firmness", _DEFAULT_TISSUE_CORE_FIRMNESS),
+            "tissue_core_firmness",
+            _DEFAULT_TISSUE_CORE_FIRMNESS,
+        ),
+        "tissue_upper_support": _clamped_unit_float(
+            getattr(item, "tissue_upper_support", _DEFAULT_TISSUE_UPPER_SUPPORT),
+            "tissue_upper_support",
+            _DEFAULT_TISSUE_UPPER_SUPPORT,
+        ),
+        "tissue_up_axis": _derive_spine_up_axis_nedo(body_obj, depsgraph=depsgraph),
+    }
+
+
 def export_v060_cloth_fields(item) -> dict[str, object]:
     """Per-cloth additions: ``pin_stiffness`` (default 0.0) and ``pin_axes`` (default 'XYZ')."""
     return {
@@ -1107,6 +1303,10 @@ def _check_v060_settings(settings, errors: list[str], warnings: list[str]) -> No
         gs = getattr(item, "gravity_scale", 1.0)
         if not (math.isfinite(float(gs)) and 0.0 <= float(gs) <= 1.0):
             errors.append(f"Soft item #{idx + 1} gravity_scale must be finite and in [0, 1], got {gs!r}.")
+        try:
+            export_v070_soft_fields(item)
+        except ValueError as exc:
+            errors.append(f"Soft item #{idx + 1}: {exc}")
     for idx, item in enumerate(settings.cloth_items):
         try:
             export_v060_cloth_fields(item)
@@ -1351,6 +1551,7 @@ def export_job_bundle(
                 "num_target_vertices": int(nt),
             }
             s_cfg_entry.update(export_v060_soft_fields(item))
+            s_cfg_entry.update(export_v070_soft_fields(item, body_obj=tgt_obj, depsgraph=depsgraph))
             if ref_j != j:
                 s_cfg_entry["target_frames_ref"] = int(ref_j)
             soft_configs.append(s_cfg_entry)

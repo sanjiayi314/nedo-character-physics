@@ -25,7 +25,7 @@ CLI usage:
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import math
@@ -54,6 +54,12 @@ from .tet_builder import (
     apply_barycentric_skinning,
     build_soft_body_tets,
     evaluate_attachment_targets,
+)
+from .tissue_field import (
+    TissueConfig,
+    TissueFieldResult,
+    compute_tissue_field,
+    parse_tissue_config,
 )
 
 _SAFE_PC2_BASENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.pc2$")
@@ -389,6 +395,8 @@ class _PreparedSoft:
     target_inv_world: np.ndarray  # (T, 4, 4) float32 Blender inv world
     vert_slice: slice  # slice inside tet domain [0, Nt)
     gravity_scale: float = 1.0
+    tissue_config: TissueConfig = field(default_factory=TissueConfig)
+    tissue_field: TissueFieldResult | None = None
 
 
 def _kabsch_rigid(src: np.ndarray, dst: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -624,14 +632,29 @@ def _prepare_job_meshes(
                 min_normal_offset=min_normal_offset,
             )
         n_tet_v = len(tet_res.vertices)
+        young_modulus = float(item.get("young_modulus", 6000.0))
+        density = float(item.get("density", 950.0))
+        tissue_cfg = parse_tissue_config(item)
+        tissue_res = (
+            None
+            if tissue_cfg.is_uniform
+            else compute_tissue_field(
+                tet_res.vertices,
+                tet_res.tets,
+                tet_res.pin_mask,
+                base_young_pa=young_modulus,
+                base_density=density,
+                config=tissue_cfg,
+            )
+        )
         prepared_softs.append(
             _PreparedSoft(
                 index=idx,
                 cage_name=str(item.get("cage_name", f"soft_{idx}")),
                 target_body_name=str(item.get("target_body_name", f"soft_{idx}_body")),
                 output_pc2=output_pc2,
-                young_modulus=float(item.get("young_modulus", 6000.0)),
-                density=float(item.get("density", 950.0)),
+                young_modulus=young_modulus,
+                density=density,
                 min_normal_offset=min_normal_offset,
                 tet_result=tet_res,
                 target_frames=tgt_frames,
@@ -639,6 +662,8 @@ def _prepare_job_meshes(
                 target_inv_world=tgt_inv_world,
                 vert_slice=slice(tet_cursor, tet_cursor + n_tet_v),
                 gravity_scale=gravity_scales[k],
+                tissue_config=tissue_cfg,
+                tissue_field=tissue_res,
             )
         )
         tet_cursor += n_tet_v
@@ -654,6 +679,23 @@ def _prepare_job_meshes(
                 frozen.record(mesh_cache_path.name)
 
     return prepared_cloths, prepared_softs, cloth_cursor, tet_cursor
+
+
+def _build_tissue_ckpt_meta(softs: list[_PreparedSoft]) -> dict[str, Any]:
+    """Return checkpoint metadata fingerprint for non-UNIFORM tissue fields (empty for UNIFORM)."""
+    non_uniform = [
+        {
+            "index": int(s.index),
+            "config": s.tissue_config.to_metadata_dict(),
+            "scale_sha256": _array_sha256(s.tissue_field.tet_stiffness_scale),
+            "density_sha256": _array_sha256(s.tissue_field.tet_density),
+        }
+        for s in softs
+        if getattr(s, "tissue_field", None) is not None and s.tissue_field.preset != "UNIFORM"
+    ]
+    if not non_uniform:
+        return {}
+    return {"tissue_fields": non_uniform, "lame_shift": True}
 
 
 def _build_hybrid_bundle_torch(
@@ -714,8 +756,30 @@ def _build_hybrid_bundle_torch(
         for s in softs:
             ntets = len(s.tet_result.tets)
             tets_parts.append(s.tet_result.tets.astype(np.int64) + s.vert_slice.start)
-            tet_density_parts.append(np.full(ntets, s.density, dtype=np.float32))
-            tet_scale_parts.append(np.full(ntets, s.young_modulus / max(base_young, 1e-6), dtype=np.float32))
+            cage_scale = s.young_modulus / max(base_young, 1e-6)
+            tf = getattr(s, "tissue_field", None)
+            if tf is None:
+                tcfg = getattr(s, "tissue_config", None)
+                if tcfg is not None and not tcfg.is_uniform:
+                    tf = compute_tissue_field(
+                        s.tet_result.vertices,
+                        s.tet_result.tets,
+                        s.tet_result.pin_mask,
+                        base_young_pa=s.young_modulus,
+                        base_density=s.density,
+                        config=tcfg,
+                    )
+            if tf is not None and tf.preset != "UNIFORM":
+                tet_density_parts.append(np.ascontiguousarray(tf.tet_density, dtype=np.float32))
+                tet_scale_parts.append(
+                    np.ascontiguousarray(
+                        tf.tet_stiffness_scale.astype(np.float64) * cage_scale,
+                        dtype=np.float32,
+                    )
+                )
+            else:
+                tet_density_parts.append(np.full(ntets, s.density, dtype=np.float32))
+                tet_scale_parts.append(np.full(ntets, cage_scale, dtype=np.float32))
         tets_np = np.concatenate(tets_parts, axis=0)
         tet_density_np = np.concatenate(tet_density_parts, axis=0)
         tet_scale_np = np.concatenate(tet_scale_parts, axis=0)
@@ -1328,6 +1392,13 @@ def _run_mock_solve(
                            post_release_friction_applied=frame is not None and frame < num_frames)
     if release_schedule:
         metrics["pin_release_frames"] = {cloths[pos].name: int(f_rel) for pos, f_rel in release_schedule.items()}
+    tissue_summary = {
+        str(s.index): s.tissue_field.summary_dict()
+        for s in softs
+        if getattr(s, "tissue_field", None) is not None and s.tissue_field.preset != "UNIFORM"
+    }
+    if tissue_summary:
+        metrics["tissue_fields"] = tissue_summary
     return out_frames, metrics
 
 
@@ -1441,7 +1512,12 @@ def _run_neural_solve(
         poisson_ratio=global_poisson,
         friction=global_friction,
     )
-    model, domain_info = HybridModelBuilder(bundle).build_with_info(
+    model_builder = HybridModelBuilder(bundle)
+    eff_tet_self_rings: int | None = None
+    eff_query_radius: float | None = None
+    amd_broadphase_meta: dict[str, Any] | None = None
+
+    model, domain_info = model_builder.build_with_info(
         cloth_material=cloth_mat,
         tet_material=tet_mat,
         config=phys_cfg,
@@ -1449,6 +1525,91 @@ def _run_neural_solve(
         short_tet_contact_filter=solver_cfg_dict.get("short_tet_contact_filter", False),
         global_friction=global_friction,
     )
+
+    if resident_backend is not None:
+        from .broadphase_budget import (
+            AMD_PAIR_CAPACITY,
+            count_broadphase_candidates,
+            estimate_amd_broadphase_margin,
+        )
+
+        dat_gamma = 0.85
+        explicit_amd_r = solver_cfg_dict.get("amd_query_radius")
+        if explicit_amd_r is not None:
+            cand_r0 = float(explicit_amd_r)
+            if not math.isfinite(cand_r0) or cand_r0 <= 0.0:
+                raise ValueError(f"Invalid amd_query_radius: {explicit_amd_r!r}")
+            eff_query_radius = cand_r0
+        else:
+            cand_r0 = 0.02
+
+        bp_margin = estimate_amd_broadphase_margin(cand_r0, dat_gamma, cloth_contact_radius)
+        bp_report = count_broadphase_candidates(
+            bundle.initial_positions,
+            model.faces,
+            model.edges,
+            model.vertex_triangle_filter,
+            model.edge_edge_filter,
+            bp_margin,
+            domain_info=domain_info,
+        )
+
+        # Policy A (collision-preserving): expand strictly same-cage tet surface filter rings
+        # (leaves 100% of cloth-cloth, cloth-cage, inter-cage pairs & 20mm DAT envelope untouched).
+        if not bp_report.fits_target and domain_info.num_tet_boundary_edges > 0:
+            for cand_rings in (4, 6):
+                cand_model, cand_info = model_builder.build_with_info(
+                    cloth_material=cloth_mat,
+                    tet_material=tet_mat,
+                    config=phys_cfg,
+                    filter_rings=2,
+                    short_tet_contact_filter=solver_cfg_dict.get("short_tet_contact_filter", False),
+                    tet_self_filter_rings=cand_rings,
+                    global_friction=global_friction,
+                )
+                cand_bp = count_broadphase_candidates(
+                    bundle.initial_positions,
+                    cand_model.faces,
+                    cand_model.edges,
+                    cand_model.vertex_triangle_filter,
+                    cand_model.edge_edge_filter,
+                    bp_margin,
+                    domain_info=cand_info,
+                )
+                model, domain_info, bp_report = cand_model, cand_info, cand_bp
+                eff_tet_self_rings = cand_rings
+                if bp_report.fits_target:
+                    break
+
+        # Policy B (fallback ONLY if still exceeding 80% target after Policy A and radius not pinned):
+        if not bp_report.fits_target and explicit_amd_r is None:
+            for cand_r in (0.014, 0.012, 0.010):
+                m_try = estimate_amd_broadphase_margin(cand_r, dat_gamma, cloth_contact_radius)
+                cand_bp = count_broadphase_candidates(
+                    bundle.initial_positions,
+                    model.faces,
+                    model.edges,
+                    model.vertex_triangle_filter,
+                    model.edge_edge_filter,
+                    m_try,
+                    domain_info=domain_info,
+                )
+                bp_report = cand_bp
+                eff_query_radius = cand_r
+                if bp_report.fits_target:
+                    break
+
+        if not bp_report.fits_capacity:
+            raise ValueError(
+                f"{bp_report.format_diagnostic()} — exceeds locked {AMD_PAIR_CAPACITY:,} pair capacity. "
+                "Rebuild soft cages with Cage Voxel Size >= 0.010 m (recommended) or reduce cloth triangles."
+            )
+
+        amd_broadphase_meta = {
+            **bp_report.to_dict(),
+            "tet_self_filter_rings": eff_tet_self_rings,
+            "query_radius": float(eff_query_radius if eff_query_radius is not None else cand_r0),
+        }
 
     # Pre-DAT fail-fast checks: zero rest cloth<->tet / cloth<->cloth intersections and zero body penetration.
     ncf = domain_info.num_cloth_faces
@@ -1473,8 +1634,15 @@ def _run_neural_solve(
 
     def new_solver():
         if cpu_checkout is not None:
-            cfg = default_hybrid_solver_config(iterations=iterations, allow_draft=draft,
-                                               cuda_graph=False, reuse_contacts=False)
+            cfg_overrides: dict[str, Any] = {
+                "iterations": iterations,
+                "allow_draft": draft,
+                "cuda_graph": False,
+                "reuse_contacts": False,
+            }
+            if resident_backend is not None and eff_query_radius is not None:
+                cfg_overrides["query_radius"] = float(eff_query_radius)
+            cfg = default_hybrid_solver_config(**cfg_overrides)
             created = CpuReferenceSolver(
                 runtime, model, body_faces_t, config=cfg, resident_backend=resident_backend,
                 normalization_mode=norm_mode,
@@ -1593,6 +1761,11 @@ def _run_neural_solve(
         expected_ckpt_meta["damping_rate"] = round(damping_rate, 6)
     if soft_damping > 0.0:
         expected_ckpt_meta["soft_damping"] = round(soft_damping, 6)
+    if eff_tet_self_rings is not None:
+        expected_ckpt_meta["tet_self_filter_rings"] = int(eff_tet_self_rings)
+    if eff_query_radius is not None:
+        expected_ckpt_meta["amd_query_radius"] = round(float(eff_query_radius), 6)
+    expected_ckpt_meta.update(_build_tissue_ckpt_meta(softs))
 
     state = None
     start_frame = 0
@@ -1754,6 +1927,7 @@ def _run_neural_solve(
                         config=phys_cfg,
                         filter_rings=2,
                         short_tet_contact_filter=solver_cfg_dict.get("short_tet_contact_filter", False),
+                        tet_self_filter_rings=eff_tet_self_rings,
                         global_friction=global_friction,
                     )
                     solver = new_solver()
@@ -1951,6 +2125,15 @@ def _run_neural_solve(
         metrics["draft_mode"] = True
     if all_releases := _pin_release_schedule(cloths):
         metrics["pin_release_frames"] = {cloths[pos].name: f_rel for pos, f_rel in all_releases.items()}
+    tissue_summary = {
+        str(s.index): s.tissue_field.summary_dict()
+        for s in softs
+        if getattr(s, "tissue_field", None) is not None and s.tissue_field.preset != "UNIFORM"
+    }
+    if tissue_summary:
+        metrics["tissue_fields"] = tissue_summary
+    if amd_broadphase_meta is not None:
+        metrics["amd_broadphase"] = amd_broadphase_meta
     return out_frames, metrics
 
 

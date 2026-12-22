@@ -203,8 +203,8 @@ def _test_sliders_presets_mirror_and_env(
     assert "soft_cache_influence" in scene_props
     assert "young_modulus_kpa" in soft_props
     assert abs(float(settings.recess_depth) - 0.024) < 1e-6, f"Expected recess_depth=0.024, got {settings.recess_depth}"
-    assert abs(float(settings.auto_cage_voxel_size) - 0.0065) < 1e-6, (
-        f"Expected auto_cage_voxel_size=0.0065, got {settings.auto_cage_voxel_size}"
+    assert abs(float(settings.auto_cage_voxel_size) - 0.010) < 1e-6, (
+        f"Expected auto_cage_voxel_size=0.010, got {settings.auto_cage_voxel_size}"
     )
     assert abs(float(settings.cloth_clearance_gap_mm) - 2.5) < 1e-4, (
         f"Expected cloth_clearance_gap_mm=2.5, got {settings.cloth_clearance_gap_mm}"

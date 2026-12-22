@@ -321,7 +321,8 @@ def main() -> None:
         assert settings.ui_mode == "EXPRESS"
         assert settings.recess_mode == "MONOTONIC_REMESH"
         assert settings.auto_cage_region == "BUST_AUTO"
-        assert settings.auto_cage_preset == "FIRM_13KPA"
+        assert settings.auto_cage_preset == "MEDIUM_8KPA"
+        assert settings.auto_cage_young_kpa == 8.0
         assert settings.show_advanced_setup is False
         assert settings.show_advanced_solver is False
         # Verify real-time ZH / EN UI language toggle & bilingual enum items
