@@ -1,8 +1,8 @@
-# 新手教程：从零跑通第一次解算（`v0.8.0`）
+# 新手教程：从零跑通第一次解算（`v0.8.1`）
 
 [English](GETTING_STARTED.md) | **简体中文**
 
-这篇教程带你从安装 `blender_nedo-0.8.0.zip` 开始，到在 Blender 里看到角色的软体组织和衣服自然晃动与贴合互动。默认使用 **简易模式（Express Mode）** 与 **本地 GPU 解算（`LOCAL_SOLVE`）**；如果本机没有可用的 NVIDIA 显卡，第 5 步中也提供了可选的 **Google Colab 云端算力** 方案。
+这篇教程带你从安装 `blender_nedo-0.8.1.zip` 开始，到在 Blender 里看到角色的软体组织和衣服自然晃动与贴合互动。默认使用 **简易模式（Express Mode）** 与 **本地 GPU 解算（`LOCAL_SOLVE`）**；如果本机没有可用的 NVIDIA 显卡，第 5 步中也提供了可选的 **Google Colab 云端算力** 方案。
 
 ---
 
@@ -11,7 +11,7 @@
 | 项目 | 说明 |
 | --- | --- |
 | **Blender 4.2 – 5.x** | 从 [blender.org](https://www.blender.org/download/) 下载 |
-| **插件压缩包** | 从 [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases) 下载 `blender_nedo-0.8.0.zip` |
+| **插件压缩包** | 从 [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases) 下载 `blender_nedo-0.8.1.zip` |
 | **解算显卡（默认：本地 NVIDIA CUDA）** | 本机 NVIDIA CUDA 独显 + 本地解算 Python 环境（`pip install -e ".[solver,meshing]"`、上游 `nedo` 与 `.pt` 权重）。**本机没有 N 卡？** 可在第 5 步改用可选的 **Google Colab** 云端 GPU |
 | **实时预览环境 *（可选，强烈推荐）*** | **任意现代显卡通用**（NVIDIA / AMD / Apple Silicon，走 WebGPU）：新建独立轻量虚拟环境执行 `pip install wgpu numpy scipy` 即可 |
 | **一个角色** | 带骨架（Armature）的身体网格（外加可选的独立服装网格）。手头没有角色？第 2 步可一键生成内置零版权演示角色 |
@@ -24,7 +24,7 @@
 
 1. 打开 Blender，进入 **`编辑 > 偏好设置 > 获取扩展（Edit > Preferences > Get Extensions）`**。
 2. 点击右上角下拉菜单，选择 **`从磁盘安装...（Install from Disk...）`**。
-3. 选中下载好的 `blender_nedo-0.8.0.zip`。
+3. 选中下载好的 `blender_nedo-0.8.1.zip`。
 4. 关闭偏好设置，在 3D 视口按 **`N`** 打开右侧边栏。
 5. 切换到 **`NeDO Physics`** 标签页；顶部可随时切换 **`[ 简易 | 专业 ]`** 与 **`[ 中文 | English ]`**。
 

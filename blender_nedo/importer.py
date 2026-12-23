@@ -490,6 +490,12 @@ def _resolve_exported_frame_start(
     return float(settings.frame_start)
 
 
+def _owned_sim_target(obj):
+    getter = getattr(obj, "get", None)
+    value = getter("nedo_cloth_proxy_owner") if callable(getter) else None
+    return isinstance(value, str) and len(value) == 32
+
+
 def import_job_result(
     context: bpy.types.Context,
     settings,
@@ -499,6 +505,9 @@ def import_job_result(
     expected_cache_root: Path | None = None,
 ) -> list[str]:
     """Verify and bind caches. A live AMD import uses only its sealed paths and manifest."""
+    owned = [it.obj for it in getattr(settings, "cloth_items", ()) if _owned_sim_target(it.obj)]
+    from .cloth_proxy import assert_owned_solver_receipts
+    assert_owned_solver_receipts(context, settings)
     locked_amd = expected_cache_root is not None
     if locked_amd:
         if expected_manifest_sha256 is None:
@@ -507,6 +516,10 @@ def import_job_result(
     else:
         outbox_dir = Path(outbox_job_dir).resolve()
         cache_root = _resolve_local_cache_root(settings, outbox_dir)
+        # An ordinary re-import must not overwrite the previous visual session's source PC2.
+        # Never change the sealed destination for a verified AMD job.
+        if owned:
+            cache_root = cache_root / "proxy_imports" / uuid.uuid4().hex
 
     manifest, _local_job_cache, copied_paths, pc2_headers = _copy_and_verify_outbox_locally(
         outbox_dir, cache_root, settings,
@@ -577,58 +590,81 @@ def import_job_result(
     # previously stacked caches (e.g. NeDO_SoftBody_1_Cache) never linger.
     target_objs = [p[1] for p in cloth_plan] + [p[1] for p in soft_plan]
     ensure_object_mode(context, target_objs)
-    seen_cleared: set[int] = set()
-    for obj in target_objs:
-        ptr = obj.as_pointer()
-        if ptr in seen_cleared:
-            continue
-        seen_cleared.add(ptr)
-        stale = [m for m in obj.modifiers if m.type == "MESH_CACHE" and m.name.startswith("NeDO_")]
-        for mod in stale:
-            obj.modifiers.remove(mod)
+    # Leave old visual-session modifiers alive until the entire group is installed.
+    # Keeping the original RNA objects also preserves persistent IDs on rollback.
+    old = []
+    before = {obj.as_pointer(): {m.as_pointer() for m in obj.modifiers} for obj in target_objs} if owned else {}
+    try:
+        seen_cleared: set[int] = set()
+        for obj in target_objs:
+            ptr = obj.as_pointer()
+            if ptr in seen_cleared:
+                continue
+            seen_cleared.add(ptr)
+            stale = [m for m in obj.modifiers if m.type == "MESH_CACHE" and m.name.startswith("NeDO_")]
+            for mod in stale:
+                if not owned:
+                    obj.modifiers.remove(mod)
+                else:
+                    old.append((obj, mod, mod.name, mod.show_viewport, mod.show_render))
+                    mod.name = "_NeDO_previous_" + uuid.uuid4().hex
+                    mod.show_viewport = False
+                    mod.show_render = False
 
-    if not locked_amd:
-        job_id = str(manifest.get("job_id", "") or outbox_dir.name)
-        frame_start = _resolve_exported_frame_start(outbox_dir, copied_paths, job_id, settings)
-    attached: list[str] = []
+        if not locked_amd:
+            job_id = str(manifest.get("job_id", "") or outbox_dir.name)
+            frame_start = _resolve_exported_frame_start(outbox_dir, copied_paths, job_id, settings)
+        attached: list[str] = []
 
-    # Attach NeDO_Cloth_Cache on each cloth item
-    for _k, c_obj, pc2_name, pc2_path in cloth_plan:
-        mod = _configure_mesh_cache_modifier(
-            context,
-            c_obj,
-            "NeDO_Cloth_Cache",
-            pc2_path,
-            frame_start=frame_start,
-            vertex_group="",
-            factor=1.0,
-            place_after_armature=False,
-        )
-        attached.append(f"{c_obj.name}:{mod.name} ({pc2_name})")
+        # Attach NeDO_Cloth_Cache on each cloth item
+        for _k, c_obj, pc2_name, pc2_path in cloth_plan:
+            mod = _configure_mesh_cache_modifier(
+                context,
+                c_obj,
+                "NeDO_Cloth_Cache",
+                pc2_path,
+                frame_start=frame_start,
+                vertex_group="",
+                factor=1.0,
+                place_after_armature=False,
+            )
+            attached.append(f"{c_obj.name}:{mod.name} ({pc2_name})")
 
-    # Attach NeDO_SoftBody_Cache on each soft-body target body (AFTER ARMATURE, with vertex_group)
-    soft_influence = max(0.0, min(1.0, float(getattr(settings, "soft_cache_influence", 1.0))))
-    soft_slots_per_target: dict[int, int] = {}
-    for j, tgt_obj, target_vgroup, pc2_name, pc2_path in soft_plan:
-        ptr = tgt_obj.as_pointer()
-        slot = soft_slots_per_target.get(ptr, 0)
-        soft_slots_per_target[ptr] = slot + 1
-        mod_name = "NeDO_SoftBody_Cache" if slot == 0 else f"NeDO_SoftBody_{j}_Cache"
+        # Attach NeDO_SoftBody_Cache on each soft-body target body (AFTER ARMATURE, with vertex_group)
+        soft_influence = max(0.0, min(1.0, float(getattr(settings, "soft_cache_influence", 1.0))))
+        soft_slots_per_target: dict[int, int] = {}
+        for j, tgt_obj, target_vgroup, pc2_name, pc2_path in soft_plan:
+            ptr = tgt_obj.as_pointer()
+            slot = soft_slots_per_target.get(ptr, 0)
+            soft_slots_per_target[ptr] = slot + 1
+            mod_name = "NeDO_SoftBody_Cache" if slot == 0 else f"NeDO_SoftBody_{j}_Cache"
 
-        mod = _configure_mesh_cache_modifier(
-            context,
-            tgt_obj,
-            mod_name,
-            pc2_path,
-            frame_start=frame_start,
-            vertex_group=target_vgroup,
-            factor=soft_influence,
-            place_after_armature=True,
-            soft_slot_offset=slot,
-        )
-        attached.append(f"{tgt_obj.name}:{mod.name} ({pc2_name}, vg={target_vgroup})")
+            mod = _configure_mesh_cache_modifier(
+                context,
+                tgt_obj,
+                mod_name,
+                pc2_path,
+                frame_start=frame_start,
+                vertex_group=target_vgroup,
+                factor=soft_influence,
+                place_after_armature=True,
+                soft_slot_offset=slot,
+            )
+            attached.append(f"{tgt_obj.name}:{mod.name} ({pc2_name}, vg={target_vgroup})")
 
-    context.view_layer.update()
+        context.view_layer.update()
+    except Exception:
+        if owned:
+            for obj in target_objs:
+                for mod in list(obj.modifiers):
+                    if mod.type == "MESH_CACHE" and mod.name.startswith("NeDO_") and mod.as_pointer() not in before[obj.as_pointer()]:
+                        obj.modifiers.remove(mod)
+            for obj, mod, name, viewport, render in old:
+                mod.name = name; mod.show_viewport = viewport; mod.show_render = render
+            context.view_layer.update()
+        raise
+    for obj, mod, name, viewport, render in old:
+        obj.modifiers.remove(mod)
     return attached
 
 
@@ -720,8 +756,21 @@ def rebind_verified_amd_caches(context, settings, proof) -> list[str]:
     return attached
 
 
+def refresh_visual_followers(context, settings):
+    """Refresh only owned visual outputs, never mutate a verified solver binding."""
+    if not any(_owned_sim_target(it.obj) for it in getattr(settings, "cloth_items", ())):
+        return []
+    from .cloth_proxy import refresh_bound_followers
+    try:
+        return list(refresh_bound_followers(context, settings))
+    except Exception as exc:
+        return [f"Visual follower refresh incomplete: {exc}"]
+
+
 def clear_nedo_caches(context: bpy.types.Context, settings) -> list[str]:
     """Remove all NeDO_* MESH_CACHE modifiers from objects referenced in settings."""
+    if getattr(settings, "is_running", False):
+        raise ValueError("Finish or cancel the active solver before clearing caches.")
     removed: list[str] = []
     targets: list[bpy.types.Object] = []
     if settings.body_object is not None:
@@ -733,6 +782,13 @@ def clear_nedo_caches(context: bpy.types.Context, settings) -> list[str]:
         if item.target_body_obj is not None:
             targets.append(item.target_body_obj)
 
+    # Plan and validate the *whole* operation before mutating a single shared
+    # data block. The owned restoration may refuse, even if its slot disappeared.
+    from .cloth_proxy import owned_proxy_state, precheck_owned_restore, clear_owned_cloth_followers
+    recover_owned = owned_proxy_state(context.scene)
+    if recover_owned:
+        precheck_owned_restore(context, settings)
+    plan = []
     seen: set[int] = set()
     for obj in targets:
         ptr = obj.as_pointer()
@@ -742,9 +798,21 @@ def clear_nedo_caches(context: bpy.types.Context, settings) -> list[str]:
         to_remove = [
             m for m in obj.modifiers if m.type == "MESH_CACHE" and m.name.startswith("NeDO_")
         ]
+        if not to_remove:
+            continue
+        if any(sc != context.scene for sc in getattr(obj, "users_scene", ())):
+            raise ValueError(f"Cache cleanup refused: {obj.name} is shared with another scene. "
+                             "Make a single-scene copy first; no caches were removed.")
+        if (not getattr(obj, "is_editable", True) or getattr(obj, "library", None)
+                or getattr(obj, "override_library", None)):
+            raise ValueError(f"Cache cleanup refused: {obj.name} is linked or not locally editable.")
+        plan.append((obj, to_remove))
+
+    for obj, to_remove in plan:
         for mod in to_remove:
             removed.append(f"{obj.name}:{mod.name}")
             obj.modifiers.remove(mod)
-
+    if recover_owned:
+        removed.extend(clear_owned_cloth_followers(context, settings))
     context.view_layer.update()
     return removed

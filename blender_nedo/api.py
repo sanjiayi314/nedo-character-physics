@@ -48,6 +48,7 @@ from .soft_cage_builder import (
 __all__ = [
     "describe_capabilities",
     "inspect_scene",
+    "smart_detect_scene", "build_cloth_sim_proxy", "bind_cloth_followers", "restore_cloth_sources",
     "set_collider_range",
     "build_soft_region",
     "setup_soft_region",
@@ -158,7 +159,7 @@ _BUILD_SOFT_REGION_MODES = (
 
 
 def _addon_version() -> str:
-    """Read plugin version from sibling blender_manifest.toml (fallback '0.8.0')."""
+    """Read plugin version from sibling blender_manifest.toml (fallback '0.8.1')."""
     manifest_path = Path(__file__).resolve().parent / "blender_manifest.toml"
     try:
         raw = manifest_path.read_text(encoding="utf-8")
@@ -174,7 +175,7 @@ def _addon_version() -> str:
                 return m.group(1).strip()
     except OSError:
         pass
-    return "0.8.0"
+    return "0.8.1"
 
 
 def _validated_enum(value: object, name: str, choices: Sequence[str]) -> str:
@@ -844,6 +845,10 @@ _API_FUNCTION_CATALOG: dict[str, dict[str, object]] = {
         "purpose": "Return plugin version, all public API functions, valid enums, numeric bounds, and 4-step workflow.",
         "key_args": ["context"],
     },
+    "smart_detect_scene": {"category": "scene", "purpose": "Classify garments and optionally add only SIM_CLOTH candidates.", "key_args": ["assign_clothes", "context"]},
+    "build_cloth_sim_proxy": {"category": "cloth", "purpose": "Build a single-layer simulation proxy preserving pin identities; swap slots before submitting.", "key_args": ["cloth_name", "target_tris", "context"]},
+    "bind_cloth_followers": {"category": "cloth", "purpose": "Bind the visual high garment, named ring trims or explicit body followers, without changing solver targets.", "key_args": ["proxy_or_cloth_name", "follower_names", "body_name", "anti_poke_through_mm", "anti_poke_group", "local_smooth_iterations", "trim_method", "soft_tie_names", "soft_tie_anchors", "allow_visual_self_intersection", "context"]},
+    "restore_cloth_sources": {"category": "cloth", "purpose": "Restore source garments and remove owned visual bindings.", "key_args": ["context"]},
     "inspect_scene": {
         "category": "discovery",
         "purpose": "Inventory candidate bodies, garments, anatomical soft regions, proxy collider, and active items.",
@@ -962,7 +967,7 @@ _API_FUNCTION_CATALOG: dict[str, dict[str, object]] = {
     "fix_all_preflight_issues": {
         "category": "validation",
         "purpose": "Iteratively apply automated fixes to all fixable preflight issues with strict cycle/retry protection.",
-        "key_args": ["max_fixes", "context"],
+        "key_args": ["max_fixes", "context", "deep", "allow_destructive"],
     },
     "inspect_soft_cage_diagnostics": {
         "category": "validation",
@@ -1259,7 +1264,8 @@ def _detect_rig_convention(obj: bpy.types.Object) -> str:
 def _is_helper_mesh(obj: bpy.types.Object) -> bool:
     name = obj.name
     return (
-        name.startswith(("NeDO_", "_NeDO_LivePreview_", "Studio_", "Showcase_Cyclorama"))
+        isinstance(getattr(obj, "get", lambda k: None)("nedo_cloth_proxy_owner"), str)
+        or name.startswith(("NeDO_", "_NeDO_LivePreview_", "Studio_", "Showcase_Cyclorama"))
         or name.endswith(("_NeDO_Proxy", "_Watertight"))
     )
 
@@ -1535,15 +1541,77 @@ def inspect_scene(context: bpy.types.Context | None = None) -> dict[str, object]
         raise
 
 
+def smart_detect_scene(*, assign_clothes=False, context=None):
+    """Run the same smart detection/assignment as the UI and return its JSON report."""
+    ctx = _resolve_context(context)
+    with ctx.temp_override(scene=ctx.scene):
+        outcome = bpy.ops.nedo.smart_detect_scene(assign_clothes=_validated_bool(assign_clothes, "assign_clothes"))
+    result = get_last_report(context=ctx)
+    if "FINISHED" not in outcome:
+        raise ValueError(result.get("error", "Smart garment detection failed."))
+    return result
+
+
+def build_cloth_sim_proxy(cloth_name, *, target_tris=4500, context=None):
+    from . import cloth_proxy
+    ctx = _resolve_context(context)
+    settings = ctx.scene.nedo_settings
+    try:
+        result = cloth_proxy.build_cloth_sim_proxy(ctx, settings, cloth_name, target_tris=target_tris)
+        return _store_last_report(settings, {"op": "api.build_cloth_sim_proxy", "ok": True, **result})
+    except Exception as exc:
+        _store_last_report(settings, {"op": "api.build_cloth_sim_proxy", "ok": False, "error": str(exc)})
+        raise
+
+
+def bind_cloth_followers(proxy_or_cloth_name, follower_names=(), *, body_name=None,
+                         anti_poke_through_mm=1.5, anti_poke_group=None, trim_method="RING_PC2",
+                         soft_tie_names=(), soft_tie_anchors=None, allow_visual_self_intersection=False,
+                         local_smooth_iterations=0, context=None):
+    """Bind visuals with optional tie anchors and local corrective smoothing.
+
+    soft_tie_anchors maps tie names to [{object, vertex_group?}]. A positive
+    local_smooth_iterations relaxes pin creases inside anti_poke_group before
+    clearance and thickness. The original simulation pins remain unchanged.
+    """
+    from . import cloth_proxy
+    ctx = _resolve_context(context)
+    settings = ctx.scene.nedo_settings
+    try:
+        result = cloth_proxy.bind_cloth_followers(
+            ctx, settings, proxy_or_cloth_name, follower_names, body_name=body_name,
+            anti_poke_through_mm=anti_poke_through_mm, anti_poke_group=anti_poke_group,
+            trim_method=trim_method, soft_tie_names=soft_tie_names, soft_tie_anchors=soft_tie_anchors,
+            local_smooth_iterations=local_smooth_iterations,
+            allow_visual_self_intersection=allow_visual_self_intersection)
+        return _store_last_report(settings, {"op": "api.bind_cloth_followers", "ok": True, **result})
+    except Exception as exc:
+        _store_last_report(settings, {"op": "api.bind_cloth_followers", "ok": False, "error": str(exc)})
+        raise
+
+
+def restore_cloth_sources(*, context=None):
+    from .cloth_proxy import clear_owned_cloth_followers
+    ctx = _resolve_context(context)
+    settings = ctx.scene.nedo_settings
+    try:
+        result = clear_owned_cloth_followers(ctx, settings)
+        return _store_last_report(settings, {"op": "api.restore_cloth_sources", "ok": True, "result": result})
+    except Exception as exc:
+        _store_last_report(settings, {"op": "api.restore_cloth_sources", "ok": False, "error": str(exc)})
+        raise
+
+
 def _inspect_scene_impl(ctx: bpy.types.Context, scene, settings) -> dict[str, object]:
 
+    from .garment_roles import classify_scene_rows, garment_name_head
     raw_items: list[tuple[bpy.types.Object, dict[str, object], bool, bool, bool]] = []
     for obj in scene.objects:
         if obj.type != "MESH" or _is_helper_mesh(obj) or obj.data is None:
             continue
         nv = len(obj.data.vertices)
         nf = len(obj.data.polygons)
-        if nv < 24 or nf == 0:
+        if (nv < 24 and not garment_name_head(obj.name)) or nf == 0:
             continue
         b_edges, nm_edges, _ = inspect_mesh_manifold(obj.data)
         has_arm = any(m.type == "ARMATURE" and m.object is not None for m in obj.modifiers)
@@ -1551,7 +1619,8 @@ def _inspect_scene_impl(ctx: bpy.types.Context, scene, settings) -> dict[str, ob
         tokens = _name_tokens(obj.name)
         low_name = obj.name.lower()
         is_cloth_name = (
-            bool(tokens & _CLOTH_WORDS)
+            garment_name_head(obj.name) == "main"
+            or bool(tokens & _CLOTH_WORDS)
             or any(sub in low_name for sub in _CLOTH_SUBSTRINGS)
             or any(cjk in obj.name for cjk in _CLOTH_CJK)
         )
@@ -1720,6 +1789,7 @@ def _inspect_scene_impl(ctx: bpy.types.Context, scene, settings) -> dict[str, ob
         "cloth_items": cloth_items,
         "candidate_bodies": candidate_bodies,
         "candidate_clothes": candidate_clothes,
+        **classify_scene_rows(raw_items, primary_body, candidate_clothes, context=ctx, settings=settings),
     }
     return _store_last_report(settings, {"op": "api.inspect_scene", "ok": True, **result})
 
@@ -4346,6 +4416,12 @@ def soft_body_only(*, context: bpy.types.Context | None = None) -> dict[str, obj
     settings = ctx.scene.nedo_settings
     try:
         cleared_count = len(settings.cloth_items)
+        from .cloth_proxy import clear_owned_cloth_followers, owned_proxy_state
+        if getattr(settings, "is_running", False):
+            raise ValueError("Stop the active solve before switching to soft-only.")
+        restored = clear_owned_cloth_followers(ctx, settings) if owned_proxy_state(ctx.scene) else []
+        if owned_proxy_state(ctx.scene):
+            raise ValueError("Cloth proxy restoration requires attention; original registrations retained.")
         settings.cloth_items.clear()
         if hasattr(settings, "cross_stitch_items"):
             settings.cross_stitch_items.clear()
@@ -4361,6 +4437,7 @@ def soft_body_only(*, context: bpy.types.Context | None = None) -> dict[str, obj
                 "ok": True,
                 "cleared_count": int(cleared_count),
                 "soft_count": int(soft_count),
+                "restored_proxies": restored,
             },
         )
     except Exception as exc:
@@ -4595,6 +4672,9 @@ def setup_character(
                     seen_cloth_ptrs.add(ptr)
                     resolved_cloth_objs.append(c_obj)
 
+        from .cloth_proxy import owned_proxy_state
+        if owned_proxy_state(ctx.scene):
+            raise ValueError("Restore Cloth Sources (api.restore_cloth_sources) before rebuilding character setup.")
         settings.body_object = resolved_body
         body_obj = settings.body_object
         ensure_object_mode(ctx, [body_obj])
@@ -4862,6 +4942,8 @@ def run_preflight(
                 "op": "api.run_preflight",
                 "ok": bool(ok),
                 "deep": deep_v,
+                "metrics": getattr(issues, "metrics", {}),
+                "pair_summary": getattr(issues, "metrics", {}).get("pair_summary", {}),
                 "summary": summary,
                 "errors": errors,
                 "warnings": warnings,
@@ -4903,24 +4985,57 @@ def fix_preflight_issue(
         raise
 
 
+_DESTRUCTIVE_FIX_CODES = frozenset({"CLOTH_SELF_INTERSECT"})
+
+
+def _batch_preflight_depth(settings, deep: bool | None) -> bool:
+    """Resolve depth before the first new run overwrites the previous issue snapshot."""
+    if deep is not None:
+        return _validated_bool(deep, "deep")
+    if getattr(settings, "deep_preflight", False):
+        return True
+    from .express_tools import DEEP_PREFLIGHT_ISSUE_CODES
+
+    raw = getattr(settings, "last_preflight_issues_json", "")
+    if not raw:
+        return False
+    try:
+        rows = json.loads(raw)
+    except (TypeError, ValueError):
+        return True  # A damaged non-empty snapshot cannot establish this was a shallow run.
+    if not isinstance(rows, list):
+        return True
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("code"), str):
+            return True
+        code = row["code"]
+        if code in DEEP_PREFLIGHT_ISSUE_CODES or code.startswith("DEEP_PREFLIGHT_") or code == "DEEP_SKIPPED":
+            return True
+    return False
+
+
 def fix_all_preflight_issues(
     *,
     max_fixes: int = 12,
+    deep: bool | None = None,
+    allow_destructive: bool = False,
     context: bpy.types.Context | None = None,
 ) -> dict[str, object]:
-    """Iteratively fix all auto-fixable pre-flight issues without ever retrying a (code, target) pair."""
+    """Fix each (code, target) at most once; preserve prior deep checks and skip soft-only conversion by default."""
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
         limit = _validated_int(max_fixes, "max_fixes", min_val=1)
-        deep_flag = bool(getattr(settings, "deep_preflight", False))
+        deep_flag = _batch_preflight_depth(settings, deep)
+        destructive_ok = _validated_bool(allow_destructive, "allow_destructive")
         current_issues = [it.to_dict() for it in run_preflight_structured(ctx, settings, deep=deep_flag)]
 
         fixed: list[dict[str, object]] = []
         failed: list[dict[str, object]] = []
+        skipped: dict[tuple[str, str], dict[str, str]] = {}
         attempted_pairs: set[tuple[str, str]] = set()
 
-        while len(attempted_pairs) < limit:
+        while True:
             ordered = sorted(
                 current_issues,
                 key=lambda it: 0 if str(it.get("severity", "")) == "error" else 1,
@@ -4932,16 +5047,29 @@ def fix_all_preflight_issues(
                 if not (bool(it.get("can_auto_fix", False)) and code):
                     continue
                 pair = (code, target)
-                if pair not in attempted_pairs:
+                if not destructive_ok and (code in _DESTRUCTIVE_FIX_CODES or it.get("fix_label_key") == "fix_soft_only"):
+                    skipped.setdefault(pair, {"code": code, "target": target,
+                                              "reason": "destructive_fix_requires_opt_in"})
+                    continue
+                if next_pair is None and pair not in attempted_pairs:
                     next_pair = pair
-                    break
-            if next_pair is None:
+            if next_pair is None or len(attempted_pairs) >= limit:
                 break
 
             code, target = next_pair
             attempted_pairs.add(next_pair)
             try:
-                res = fix_preflight_issue(code, target=target, context=ctx)
+                # The explicit one-click fixer also rechecks. Use the same depth there
+                # without changing the user's persistent preference.
+                has_pref = hasattr(settings, "deep_preflight")
+                old_pref = getattr(settings, "deep_preflight", False)
+                try:
+                    if has_pref and old_pref != deep_flag:
+                        settings.deep_preflight = deep_flag
+                    res = fix_preflight_issue(code, target=target, context=ctx)
+                finally:
+                    if has_pref and old_pref != deep_flag:
+                        settings.deep_preflight = old_pref
             except Exception as exc:
                 failed.append({"code": code, "target": target, "error": str(exc)})
                 current_issues = [it.to_dict() for it in run_preflight_structured(ctx, settings, deep=deep_flag)]
@@ -4999,6 +5127,8 @@ def fix_all_preflight_issues(
                 "ok": overall_ok,
                 "preflight_ok": preflight_ok,
                 "summary": summary,
+                "effective_deep": deep_flag,
+                "skipped": list(skipped.values()),
                 "fixed": fixed,
                 "failed": failed,
                 "remaining_issues": remaining_issues,

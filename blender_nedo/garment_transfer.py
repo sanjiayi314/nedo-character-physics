@@ -640,6 +640,7 @@ def attach_thin_follower_pc2(
     mod_name: str = "NeDO_ThinFollower_Cache",
     attach: bool = True,
     midline_x: float | None = None,
+    anchor_refs=(),
 ) -> dict:
     """Bake a thin-layer follower cache for ``garment_obj`` from ``body_obj``'s soft cache.
 
@@ -650,6 +651,8 @@ def attach_thin_follower_pc2(
     :func:`blender_nedo.importer.attach_pc2_mesh_cache`. ``outer_release_frame`` is a Blender
     (1-based) frame number. ``outer_ribbon_obj`` keeps its own ``NeDO_*`` MESH_CACHE enabled (only its
     post-armature topology modifiers are muted) so the groove follows the simulated ribbon.
+    Nonempty ``anchor_refs`` selects swept-tube material endpoint transport instead, rejecting
+    incompatible legacy groove options. Without explicit anchors this function is unchanged.
     ``midline_x=None`` auto-centres the left/right split on the rest body. Returns the
     ``compute_thin_follower_frames`` info dict plus the path.
     """
@@ -670,6 +673,13 @@ def attach_thin_follower_pc2(
     if not body_caches:
         raise ValueError(f"Body '{body_obj.name}' has no NeDO_* soft cache to follow; import a solve first.")
 
+    if anchor_refs:
+        if (outer_ribbon_obj is not None or outer_release_frame is not None or z_min is not None or
+                midline_x is not None or k!=8 or side_split is not True or z_fade!=.07 or outer_clearance_m!=.0022):
+            raise ValueError("Explicit tube endpoints cannot be combined with legacy ribbon/groove or KNN settings.")
+        from .soft_tie_transport import bake_anchored
+        return bake_anchored(scene,body_obj,garment_obj,out_pc2_path,anchor_refs,context=ctx,
+                             frame_start=f0,frame_end=f1,mod_name=mod_name,attach=attach)
     n_frames = f1 - f0 + 1
     orig_frame = scene.frame_current
     saved_garment = disable_export_modifiers([garment_obj])

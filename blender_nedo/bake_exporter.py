@@ -23,7 +23,8 @@ _USD_VALID_EXTS = (".usd", ".usda", ".usdc", ".usdz")
 
 def _is_helper_mesh_object(obj: bpy.types.Object, settings) -> bool:
     """Return True if `obj` is a NeDO proxy collider or soft-body cage helper."""
-    if obj == getattr(settings, "proxy_collider", None):
+    from .importer import _owned_sim_target
+    if _owned_sim_target(obj) or obj == getattr(settings, "proxy_collider", None):
         return True
     for s_item in getattr(settings, "soft_items", ()):
         if obj == getattr(s_item, "cage_obj", None):
@@ -40,6 +41,18 @@ def _has_active_nedo_cache(obj: bpy.types.Object) -> bool:
             and (bool(mod.show_viewport) or bool(mod.show_render))
         ):
             return True
+        if (mod.type == "SURFACE_DEFORM" and mod.name.startswith("NeDO_ClothFollow_")
+                and getattr(mod, "is_bound", False)
+                and (bool(mod.show_viewport) or bool(mod.show_render))):
+            from .importer import _owned_sim_target
+            driver = getattr(mod, "target", None)
+            # A user Surface Deform or an unbaked proxy is not a simulation result.
+            if _owned_sim_target(driver) and any(
+                m.type == "MESH_CACHE" and m.name.startswith("NeDO_")
+                and (bool(m.show_viewport) or bool(m.show_render))
+                for m in getattr(driver, "modifiers", ())
+            ):
+                return True
     return False
 
 

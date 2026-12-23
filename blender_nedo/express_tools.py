@@ -62,6 +62,8 @@ DEEP_PREFLIGHT_ISSUE_CODES = frozenset(
         "CLOTH_PIN_STAB",
         "CLOTH_SELF_INTERSECT",
         "CLOTH_CAGE_INTERSECT",
+        "AMD_BROADPHASE_EXCEEDED", "AMD_BROADPHASE_NEAR_LIMIT",
+        "AMD_BROADPHASE_PENDING", "AMD_BROADPHASE_FAILED",
     }
 )
 
@@ -633,8 +635,15 @@ def inspect_cloth_candidate(
     else:
         suitability = "RECOMMENDED"
 
+    from .garment_roles import classify_blender_garment
+    from .api import _world_z_span
+    scale = float(context.scene.unit_settings.scale_length)
+    role = classify_blender_garment(
+        cloth_obj, boundary_edges=_b_edges, height_m=float(_world_z_span(cloth_obj)[2]) * scale,
+        self_intersections=n_inter,
+    ) or {}
     return {
-        "name": cloth_obj.name,
+        **role, "name": cloth_obj.name,
         "tris": n_tris,
         "loose_islands": int(islands),
         "non_manifold_edges": int(nm_edges),
@@ -2569,12 +2578,12 @@ def apply_preflight_fix(context: bpy.types.Context, settings, code: str, target:
                 context.view_layer.update()
                 res = {"proxy_visibility_migrated": True, "rebuilt_proxy": rebuilt["proxy"]}
         elif code_u == "CLOTH_SELF_INTERSECT":
-            n_cleared = len(settings.cloth_items)
-            settings.cloth_items.clear()
-            settings.cross_stitch_items.clear()
-            settings.cloth_active_index = 0
-            settings.cross_stitch_active_index = 0
-            res = {"soft_only": True, "removed_clothes": n_cleared}
+            # This explicit fix clears every garment. Restore owned objects and
+            # receipts first using precisely the same transaction as the public API.
+            from .api import soft_body_only
+            cleared = soft_body_only(context=context)
+            res = {"soft_only": True, "removed_clothes": cleared["cleared_count"],
+                   "restored_proxies": cleared.get("restored_proxies", [])}
         elif code_u == "CLOTH_CAGE_INTERSECT":
             if not cloths:
                 raise ValueError("No registered cloth objects to push outward.")

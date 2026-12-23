@@ -1,4 +1,4 @@
-# NeDO Character Physics (`nedo-character-physics` v0.8.0)
+# NeDO Character Physics (`nedo-character-physics` v0.8.1)
 
 > **AMD 本地解算预览（`v0.7.0` 起）**：仅针对 [安装指南](docs/amd_opencl_setup.md) 列出的 Windows 10 x64 + RX 6650 XT 配置，默认关闭；支持落地摩擦、Z/XY 弹性钉、逐笼重力、双域/统一归一化、特定缝线附着 CLI、帧边界暂停续算及已验证缓存手动重挂。其他显卡、系统和驱动未验证，NVIDIA CUDA 与 Colab 路线保持独立不受影响。
 
@@ -15,8 +15,9 @@
 一个 Blender 插件：让带骨架角色的柔软部位（胸、臀）能晃动、被挤压、再弹回来；紧身或飘逸的衣服会压进去、滑过去。底层物理求解器来自上游 [`zhojyu/nedo`](https://github.com/zhojyu/nedo)（Apache-2.0）。
 
 - **简易模式（`[简易 | 专业]`）**：一键自动识别角色与服装可用性分诊（自动标记 `需注意` / `不建议模拟` 服装）、一键准备（建笼/代理/清穿模/避笼自动固定/深度体检）、一键切仅模拟软体、无损拆分服装部件、内置测试动作与体检问题一键修复。
-- **解剖级分层软体、无折痕软体笼与视口实时预览（`v0.8.0`）**：新增四场静息态组织分层（`均匀均质` / `自然柔软分层` / `解剖级分层肉感` / `紧致支撑分层`）、自动与纯手动选区全模式贴胸壁无折痕建笼（`0.000 mm` 左右镜像对称、紫色软体笼覆盖与编辑模式加选/橡皮擦画笔工具条），以及基于 WebGPU（`tinyNeDO v2` on D3D12 / Vulkan / Metal）的视口实时预览，支持播放动画、暂停拖骨骼并实时热调 `kPa`/阻尼/组织分布，满意后再离线烘焙。
-- **人类与大语言模型 100% 功能对齐（38 个 `blender_nedo.api` 公开函数）**：面板中人类可执行的全部操作均提供确定性 JSON-first Python 接口（含 `describe_capabilities()` 能力自描述、微调选区、体检一键修复、实时预览启停与笼几何诊断），方便任意 LLM、MCP Server 与无头脚本零猜参数直接调用。
+- **多部件复杂服装代理、滚边与系带跟随（`v0.8.1`）**：自动识别并划分服装部件角色（`SIM_CLOTH` / `FOLLOWER_TRIM` / `RIGID_ACCESSORY` / `FIXED_KINEMATIC`），无损构建保留原始 Pin 顶点与权重的单层模拟代理，一键挂载高模布面（含局部防穿胸保护与随动肩带减皱）、中心线刚性截面滚边（`RING_PC2`）与锚点贴体系带（`SOFT_TIE_PC2`），内置 `< 0.3 s` AMD OpenCL 宽相位预算预检，并支持代理感知 Alembic/USD 导出。
+- **解剖级分层软体、无折痕软体笼与视口实时预览（`v0.8.0` – `v0.8.1`）**：按真实自由表面深度校准的四场组织分层（消除前后刚度断层与胸部中段塌陷）、补全下后方悬垂覆盖并自动修复反法线折痕、离线与实时预览共享带 Kabsch 旋转同步的 `SkinPatch`，搭配 `0.000 mm` 左右镜像紫色软体笼、编辑模式笔刷/橡皮擦与 WebGPU（`tinyNeDO v2`）实时交互预览。
+- **人类与大语言模型 100% 功能对齐（42 个 `blender_nedo.api` 公开函数）**：面板中人类可执行的全部操作均提供确定性 JSON-first Python 接口（含 `describe_capabilities()`、`smart_detect_scene()`、`build_cloth_sim_proxy()`、`bind_cloth_followers()`、`restore_cloth_sources()`、微调选区、体检一键修复、实时预览启停与笼几何诊断），方便任意 LLM、MCP Server 与无头脚本零猜参数直接调用。
 - **简单好调**：`kPa` 软硬滑块、软体阻尼滑块（稳态防乱颤）、左右对称同步，以及回放幅度滑块。
 - **默认本地 GPU + 云端随时切换**：默认本地 GPU 解算（`LOCAL_SOLVE`，支持 NVIDIA CUDA 或实验性 Windows AMD OpenCL 预览），无强力本机显卡时可一键切换 Google Colab 免费/Pro GPU。
 - 支持 Rigify、UE、MMD、VRoid、Mixamo、KKBP、FBX 骨架，Blender 4.2 LTS – 5.x。
@@ -38,7 +39,7 @@
 
 在 3D 视口按 **`N`** 打开 **`NeDO Physics`** 标签页。默认进入 **简易模式（4 张引导卡片）**，顶部支持一键切换 **`[ 简易 | 专业 ]`** 与 **`[ 中文 | English ]`**；界面内直接集成**紫色**软体笼与**青色**代理独立显隐、解剖级组织分布、编辑模式**微调画笔**以及 **`▶ 实时预览`**。
 
-![NeDO Character Physics v0.8.0 中文简易模式面板](docs/images/ui_panel_zh.png)
+![NeDO Character Physics v0.8.1 中文简易模式面板](docs/images/ui_panel_zh.png)
 
 ---
 
@@ -46,21 +47,21 @@
 
 无需克隆仓库，支持 Windows / macOS / Linux 上的 **Blender 4.2 LTS – 5.x**。
 
-1. 前往 [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases) 下载最新版 `blender_nedo-0.8.0.zip`。
-2. 在 Blender 中打开 **`编辑 > 偏好设置 > 获取扩展（Edit > Preferences > Get Extensions）`**，点击右上角下拉菜单选择 **`从磁盘安装...（Install from Disk...）`**，选中 `blender_nedo-0.8.0.zip`。
+1. 前往 [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases) 下载最新版 `blender_nedo-0.8.1.zip`。
+2. 在 Blender 中打开 **`编辑 > 偏好设置 > 获取扩展（Edit > Preferences > Get Extensions）`**，点击右上角下拉菜单选择 **`从磁盘安装...（Install from Disk...）`**，选中 `blender_nedo-0.8.1.zip`。
 3. 或使用命令行一键安装并启用：
 
    - **Windows (PowerShell)**：
      ```powershell
-     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.8.0.zip
+     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.8.1.zip
      ```
    - **macOS**：
      ```bash
-     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.8.0.zip
+     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.8.1.zip
      ```
    - **Linux**：
      ```bash
-     blender --command extension install-file -r user_default --enable blender_nedo-0.8.0.zip
+     blender --command extension install-file -r user_default --enable blender_nedo-0.8.1.zip
      ```
 
 ---
@@ -145,12 +146,12 @@ pip install wgpu numpy scipy
 
 ## AI 代理与无头自动化接口（`blender_nedo.api`）
 
-Blender 面板中人类可执行的所有操作，均已同步封装为 **38 个** 确定性 JSON-first Python 公开函数（`blender_nedo.api`），支持 Claude / Codex / Gemini、Blender MCP Server 与自动化脚本直接调用。完整契约见 [`docs/AI_AGENT_GUIDE.md`](docs/AI_AGENT_GUIDE.md)。
+Blender 面板中人类可执行的所有操作，均已同步封装为 **42 个** 确定性 JSON-first Python 公开函数（`blender_nedo.api`），支持 Claude / Codex / Gemini、Blender MCP Server 与自动化脚本直接调用。完整契约见 [`docs/AI_AGENT_GUIDE.md`](docs/AI_AGENT_GUIDE.md)。
 
 ```python
 import bl_ext.user_default.blender_nedo as nedo
 
-caps = nedo.api.describe_capabilities()  # 自描述能力清单与参数契约（38 个函数）
+caps = nedo.api.describe_capabilities()  # 自描述能力清单与参数契约（42 个函数）
 report = nedo.api.setup_character(soft_mode="BUST_AUTO", young_kpa=4.0, tissue_preset="ANATOMICAL_LAYERED")
 diag = nedo.api.inspect_soft_cage_diagnostics()
 ```
@@ -159,7 +160,7 @@ diag = nedo.api.inspect_soft_cage_diagnostics()
 
 ## 当前能力边界与注意事项
 
-- **视口实时预览（`v0.8.0`）** 当前聚焦**软体 + 动态骨架 Pin + 骨骼胶囊体碰撞**，用于快速定调软硬手感与回弹；完整 **`布料 ↔ 软体` 双向耦合**仍由离线解算管线负责。
+- **视口实时预览（`v0.8.0` 起）** 当前聚焦**软体 + 动态骨架 Pin + 骨骼胶囊体碰撞**，用于快速定调软硬手感与回弹；完整 **`布料 ↔ 软体` 双向耦合**仍由离线解算管线负责。
 - **实验性 Windows AMD OpenCL 离线解算**仅面向 Windows 10 x64 + RX 6650 XT 且默认关闭，不影响 NVIDIA CUDA 或 Colab；在 Blender 5.4 Alpha 下运行长时间重负载 OpenCL 解算时，建议将 Blender 视口后端切为 OpenGL 以避免 Vulkan TDR 触发显卡掉驱动。
 - **上游预训练权重**（`checkpoints/2026-12-05.pt`，仅离线 CUDA/Colab 耦合解算需要）不随插件压缩包分发，按文档直接从 [`zhojyu/nedo`](https://github.com/zhojyu/nedo) 获取。
 
@@ -183,30 +184,24 @@ diag = nedo.api.inspect_soft_cage_diagnostics()
 
 ---
 
-## `v0.8.0` 核心亮点
+## `v0.8.1` 核心亮点
 
-- **解剖级异质软体组织场（`nedo_hybrid/tissue_field.py`、`runner.py`、`blender_nedo/properties.py`、`exporter.py`、`ui.py`、`api.py`）**：
-  - 在严格 SO(3) 旋转不变局部几何坐标中（自动锚定求值脊柱向上轴）合成四组连续静息态空间影响场——胸壁基底过渡场、表层皮下脂肪场、内部核心场与上部悬韧带支撑场，经对数空间混合、共享面邻接平滑（相邻刚度跳变 `<= 1.8×`）、粗网格自动衰减与体积加权归一化（保持 `vol_mean_scale = 1.0` 与总质量守恒，`density ∈ [920, 1060] kg/m³`），在保留 `kPa` 整体软硬语义的同时消除均质“果冻感”。
-  - 提供 4 套预设（**`均匀均质`** 默认 `0`，100% 兼容旧 `.blend` 场景；**`自然柔软分层`**、**`解剖级分层肉感`**、**`紧致支撑分层`**）与 3 个折叠 **`高级组织微调`** 滑块（**`表层柔软度`**、**`核心紧实度`**、**`上部悬韧带支撑`**），支持按 `target_body_obj` 隔离的左右镜像同步。
-  - 在 `lame_shift=True` 下严格解耦真实质量 `vertex_mass` 与有效弹性体积 `V_eff = s_i · V_i`，零修改 `amd_opencl/runtime/`（SHA-256 锁定清单零变更，RX 6650 XT 实测对比精确 FP64 最大相对 L2 误差 `2.769e-05`），在 CUDA、CPU、WebGPU 与 AMD OpenCL 上保持统一物理语义。
-- **视口实时互动预览（`blender_nedo/live_preview.py`、`nedo_hybrid/live_protocol.py`、`nedo_hybrid/live_assets/`、`worker/live_preview_worker.py`）**：
-  - 由独立常驻 WebGPU Worker（基于 Apache-2.0 协议引入 [`wrong-nebula/tinyNeDO`](https://github.com/wrong-nebula/tinyNeDO) 固定提交 `4add69b0a58375a8cace0a77036ca5d99e071dfa` 的 WGSL 计算着色器与 45 KB FP32 权重）驱动，经跨 Python 版本零 pickle 双缓冲共享内存（`NDLP` v1）+ 鉴权本地环回 TCP JSONL 与 Blender 通信，单进程仅持有一个常驻 `GPUDevice` 并支持多笼合批步进与 NaN/翻转自动安全恢复。
-  - 与离线烘焙共享四面体网格制备（`tet_builder.build_soft_body_tets` + 静息几何 SHA-256 热缓存 `.npz`）、`lame_parameters(..., lame_shift=True)`、`compute_tissue_field(...)`、最多 10 根骨骼驱动解剖胶囊碰撞体、Kabsch 胸壁刚性帧 Pin 追踪以及多笼 `relative_damping.wgsl` 相对阻尼；支持时间轴播放、暂停拖骨骼与实时热更新 `kPa`/阻尼/密度/重力比例/组织分布。*（首版实时预览聚焦软体 + 动态骨架 Pin + 胶囊体碰撞；完整软布双向耦合保持在离线烘焙管线中。）*
-  - 非破坏性临时预览网格（`_NeDO_LivePreview_<body_name>`，`hide_render = True`，大纲眼睛 `hide_set(True)` 保持骨架 Depsgraph 实时活跃，Blender 5.4 `attributes["position"]` 高速刷新并兼容 4.2、`depsgraph_update_post` 防递归过滤），确保在 `停止预览`、`Esc`、撤销（`Undo`）、渲染、读档、卸载插件、启动正式烘焙或 Worker 崩溃时 100% 零残留还原。
-  - **RX 6650 XT D3D12 实测一致性与帧率**：对照精确 FP64 SNH 隐式欧拉基准全面通过门禁（`UNIFORM` 静息下垂差 `0.24%`、主频差 `1.12%`、首波回弹差 `0.26%`、动态 RMS `0.101% L`；`ANATOMICAL_LAYERED` 静息下垂差 `0.10%`、主频差 `1.85%`、首波回弹差 `0.15%`、动态 RMS `0.111% L`，`0` 翻转、`0` NaN）。1,024 顶点 / 4,550 四面体 6:1 软体笼 + 8 胶囊体在 D3D12 `2x8` 下 Worker `P50 = 3.06 ms / P95 = 3.49 ms`（比未改动的 OpenCL Resident `39.67 ms` 快 `13.0×`，比 AMD Vulkan FP32 `21.64 ms` 快 `7.1×`）；31,324 顶点角色在 Blender 5.4 `attributes["position"]` 主线程刷新耗时仅 `P50 = 1.13 ms / P95 = 2.14 ms`。
-- **全模式无折痕软体笼、紫色辅助覆盖与手动笔刷/橡皮擦交互（`blender_nedo/soft_cage_builder.py`、`express_tools.py`、`ui.py`、`operators.py`）**：
-  - 镜像对建笼实现 `0.000 mm` 左右对称并消除乳沟漏选；基于局部代理外法线的贴胸壁 Pin 重构彻底禁止前侧/外侧皮肤被误钉（`outer_front_pin_count = 0`，全模式 `pin_y_min` 后移至胸壁，其中 `FOOTPRINT_REMESH` 后移 `+17.8 mm`）；真 3D 边界距离 + `BVHTree` 表面防贴死 + 8 轮受约束拉普拉斯平滑与手动选区 `feather_rings=4` 余弦羽化联合消除自动与纯手动选区的侧面塌陷折痕（`max_skin_outside_mm = 0.0`、`max_1ring_weight_jump <= 0.237`）。
-  - 软体笼永久采用**紫色**显示（与编辑模式橙色选中、青色代理彻底区分），进入身体编辑模式自动暂停叠加；统一提供编辑模式 **`加选画笔 (+)` / `橡皮擦 (-)` / `笔刷大小` / `清空` / `左右镜像补齐`** 工具条及 **`微调：胸部` / `微调：臀部`** 入口；新增 **`极软 2 kPa`** 预设（滑块下限 `1.0 kPa`）、时长自适应测试动作（`<= 1.5 g`）以及体检警告完整自动折行（零 `...` 截断）。
-- **人类与大语言模型 100% 功能对齐（`blender_nedo/api.py`、[`docs/AI_AGENT_GUIDE.md`](docs/AI_AGENT_GUIDE.md)）**：
-  - 显式导出 **38 个** 确定性 JSON-first 公开函数，新增能力自描述 `describe_capabilities()`、`refine_soft_region()`、`enter_manual_selection()`、`exit_manual_selection()`、`set_helper_visibility()`、`run_preflight()`、`fix_all_preflight_issues()`、`soft_body_only()`、`configure_solver()`、`check_environment()`（递归密钥脱敏）、`inspect_soft_cage_diagnostics()` 与全算子结构化 JSON 报告。
-- **单包 `.zip` 独立安装**：直接下载 `blender_nedo-0.8.0.zip` 安装至 Blender 4.2 LTS – 5.x（内置 `_bundled_runtime/` 含 `live_preview_worker.py` 与 Apache-2.0 `tinyNeDO v2` 资产，无需克隆代码仓库）。
+- **多部件复杂服装代理与分层视觉跟随（`blender_nedo/garment_roles.py`、`cloth_proxy.py`、`cloth_proxy_effects.py`、`ring_centerline.py`、`soft_tie_transport.py`、`bake_exporter.py`）**：
+  - 自动将复杂套装饰件划分为 `SIM_CLOTH`、`FOLLOWER_TRIM`、`RIGID_ACCESSORY`、`FIXED_KINEMATIC` 与 `EXCLUDED_DIRTY`，避免封闭滚边、硬质饰扣或高密饰件误入布料解算槽位。
+  - 提供无损单层模拟代理构建（`build_cloth_sim_proxy`，完整保留原始 Pin 顶点位置、权重与 1-ring 拓扑）以及一键分层跟随挂载（`bind_cloth_followers`）：高模布面采用静息 `SURFACE_DEFORM`（保留 `SOLIDIFY`、局部防穿胸保护与随动 `_pin_frame` 减皱），金边/滚边走 4× 中心线刚性截面传输（`RING_PC2`），后背细系带走锚点贴体弧长包裹（`SOFT_TIE_PC2`，零正面浮空圈与穿肤）；支持一键无损还原（`restore_cloth_sources`）、残留回执自愈与代理感知 Alembic/USD 导出。
+- **解剖级组织深度重校准、下后方悬垂补全与共享 `SkinPatch`（`nedo_hybrid/tissue_field.py`、`nedo_hybrid/skin_transfer.py`、`blender_nedo/soft_cage_builder.py`、`exporter.py`、`live_preview.py`）**：
+  - 修复 `ANATOMICAL_LAYERED` 前后 `3.8×` 刚度断层（`base_scale 2.30 -> 1.22`，胸壁基底过渡限缩在首层，表层/核心按真实自由表面深度 `max_ds` 标定），彻底消除大体积软体侧面中段突然下垂塌陷。
+  - 补全下后方悬垂区权重覆盖，新增 `repair_undercut_normals` 自动修复软体区反向自定义法线引起的乳沟竖向夹痕与后侧起皱（同时备份原始法线至 `"NeDO Original Split Normals"`），并让离线烘焙与 WebGPU 实时预览共享带 Kabsch `det=+1` `nedo_outward_dir` 骨架旋转同步的 `SkinPatch`（离线与实时一致性 `0.0000037 mm`）。
+- **深度体检加固、AMD 宽相位预算预检与 42 函数 AI 接口（`blender_nedo/amd_broadphase_preflight.py`、`deep_preflight.py`、`api.py`）**：
+  - 新增 `< 0.3 s` 纯 NumPy AMD OpenCL 524,288 宽相位预算预检（高面数衣服提前告警并引导走模拟代理）；修复 `fix_all_preflight_issues` 复检丢失深度错误的问题，为破坏性 `fix_soft_only` 增加显式授权保护，并拆分对象级自穿插 `intra_cloth` 与跨件穿插 `inter_cloth`；`blender_nedo.api` 扩充至 **42 个** 公开函数（`937` 条 pytest + `12/12` 套 Blender 5.4 无头测试全绿，`amd_opencl/runtime/` `0` 改动）。
 
-### 往期里程碑（`v0.4` – `v0.7`）
+### 往期里程碑（`v0.4` – `v0.8.0`）
 
 各版本完整技术变更与验证记录见 [`CHANGELOG.md`](CHANGELOG.md)：
 
 | 版本 | 核心能力 |
 | --- | --- |
+| **`v0.8.0`** | 四场解剖级分层软体组织、WebGPU（`tinyNeDO v2`）视口实时预览、左右 `0.000 mm` 镜像无折痕紫色软体笼、编辑模式加选/橡皮擦画笔工具条及 38 函数人类与 LLM 接口对齐。 |
 | **`v0.7.0`** | 实验性 Windows AMD OpenCL 功能对齐：布料落地摩擦、分轴弹性钉与脱锚、分笼重力补偿、可选双域/统一归一化、CLI 帧边界断点续算、特定缝线附着输入及已验证缓存手动重挂。 |
 | **`v0.6.2`** | 简易模式（`[简易 \| 专业]`）、服装体检分诊（`需注意`/`不建议模拟`）、避笼自动固定 Auto-Pin、无损拆衣部件、仅模拟软体降级、内置测试动作、快速 MP4 预览、根治 `hide_viewport` 代理冻结，并将默认后端切换为 `LOCAL_SOLVE`。 |
 | **`v0.6.0` – `v0.6.1`** | 局部足迹凹陷（`FOOTPRINT_REMESH`）、Kabsch 刚性帧 Pin、分笼重力补偿、跨布料可断缝合、薄层跟随、五门本地深度预检、Colab 断线续连与首批 RX 6650 XT OpenCL 预览。 |
@@ -231,7 +226,7 @@ diag = nedo.api.inspect_soft_cage_diagnostics()
 
 ## 定位对比与相关项目
 
-GitHub 社区已有多个优秀的 NeDO 或布料模拟项目。**`nedo-character-physics`** 专注于**带骨架角色的解剖级软组织 + 服装双向耦合**，将一键无折痕预处理、跨显卡 WebGPU 视口实时预览、38 函数 LLM API 对齐与灵活的本地/云端离线烘焙整合成完整工作流。
+GitHub 社区已有多个优秀的 NeDO 或布料模拟项目。**`nedo-character-physics`** 专注于**带骨架角色的解剖级软组织 + 多部件服装双向耦合**，将一键无折痕预处理、服装代理与滚边系带跟随、跨显卡 WebGPU 视口实时预览、42 函数 LLM API 对齐与灵活的本地/云端离线烘焙整合成完整工作流。
 
 | 项目 | 核心定位与优势 | 算力后端 | 带骨架角色一键预处理（建笼 / 代理 / 静息清穿模） |
 | --- | --- | --- | --- |
@@ -239,7 +234,7 @@ GitHub 社区已有多个优秀的 NeDO 或布料模拟项目。**`nedo-characte
 | [`Ni-zav/nedo-blender`](https://github.com/Ni-zav/nedo-blender) | 零依赖通用布料与软体求解器，自带原生 C99 多线程 CPU 内核、视口回放与撕裂 | 本机 CPU（C99 / NumPy，免装 PyTorch） | 通用物理引擎，需用户自行准备网格 |
 | [`LUKE-hyungjin/newton-blender`](https://github.com/LUKE-hyungjin/newton-blender) | 对接 NeDO + Newton 双求解器，支持视口 Live 实时拖动碰撞体 | 本机 Apple Metal / NVIDIA WSL2 | 当前侧重布料与碰撞体（软体规划中） |
 | [`tsist/blender-garment-pattern-workflow`](https://github.com/tsist/blender-garment-pattern-workflow) | 2D 毫米服装打板 CAD、AAMA/ASTM DXF 互通、28 款面料、拉链与分步装衣 | 本机 NVIDIA Warp GPU | 服装制版 CAD 工作台 |
-| **`nedo-character-physics`（本项目）** | **带骨架角色解剖级分层软体 + 紧身/飘逸服装双向耦合**，支持 WebGPU 视口实时预览、简易模式与 38 函数 AI 代理接口 | **实时预览：WebGPU（N/A/Apple 全平台）** · **离线烘焙：本地 CUDA、Colab 直连、云盘同步与可选 RX 6650 XT OpenCL** | **全流程一键自动完成**：左右镜像无折痕软体笼（自动 + 手动画笔/橡皮擦）、5 范围无折叠代理、避笼 Auto-Pin 与静息清穿模 |
+| **`nedo-character-physics`（本项目）** | **带骨架角色解剖级分层软体 + 多部件紧身/飘逸服装双向耦合**，支持 WebGPU 视口实时预览、简易模式与 42 函数 AI 代理接口 | **实时预览：WebGPU（N/A/Apple 全平台）** · **离线烘焙：本地 CUDA、Colab 直连、云盘同步与可选 RX 6650 XT OpenCL** | **全流程一键自动完成**：左右镜像无折痕软体笼（自动 + 手动画笔/橡皮擦）、5 范围无折叠代理、服装代理与饰件跟随、避笼 Auto-Pin 与静息清穿模 |
 
 ---
 
@@ -287,7 +282,7 @@ python scripts/build_release.py --output-dir dist
 python scripts/build_release.py --output-dir dist --blender /path/to/blender
 ```
 
-随后通过偏好设置或 `--command extension install-file` 安装 `dist/blender_nedo-0.8.0.zip`。
+随后通过偏好设置或 `--command extension install-file` 安装 `dist/blender_nedo-0.8.1.zip`。
 
 ---
 
@@ -296,28 +291,31 @@ python scripts/build_release.py --output-dir dist --blender /path/to/blender
 ```text
 nedo-character-physics/
 ├── blender_nedo/                  # 零外部依赖 Blender 4.2–5.x 扩展插件（内部扩展 ID: blender_nedo）
-│   ├── blender_manifest.toml      # 扩展清单（v0.8.0, blender_version_min = "4.2.0"）
+│   ├── blender_manifest.toml      # 扩展清单（v0.8.1, blender_version_min = "4.2.0"）
 │   ├── properties.py              # 场景与软体属性（简易/专业、kPa、组织分层与实时预览状态）
 │   ├── ui.py / i18n.py            # 简易模式、编辑模式笔刷工具条与四步专业中英双语 N-Panel
 │   ├── express_tools.py           # 自动识别分诊、紫色辅助覆盖、避笼 Auto-Pin、拆部件、动作与 MP4
+│   ├── garment_roles.py / cloth_proxy.py / cloth_proxy_effects.py  # 服装部件角色分类、模拟代理与高模跟随
+│   ├── ring_centerline.py / soft_tie_transport.py                  # 中心线刚性截面滚边与贴体细系带传输
+│   ├── amd_broadphase_preflight.py / _amd_budget_sanitize.py       # 纯 NumPy <0.3 s AMD OpenCL 宽相位预算预检
 │   ├── live_preview.py            # Blender 4.2–5.x 非破坏性视口实时预览控制器与零残留清理
 │   ├── amd_opencl_client.py / amd_rebind.py  # 可选 AMD OpenCL 硬件探测与已验证缓存手动重挂
-│   ├── operators.py               # 一键准备、实时预览算子、笔刷选区、一键修复、求解与导出
-│   ├── soft_cage_builder.py       # 无折痕镜像对与手动羽化软体笼 + 几何诊断 + 清穿模
+│   ├── operators.py               # 一键准备、实时预览算子、代理/跟随、笔刷选区、修复与导出
+│   ├── soft_cage_builder.py       # 无折痕镜像对与手动羽化软体笼 + 反向自定义法线自动修复
 │   ├── proxy_collider.py          # 5 种范围水密代理碰撞体（重网格前偏置、自动封口与累加凹陷）
-│   ├── bake_exporter.py           # Step 4 一键 Alembic (.abc) / USD (.usd) 烘焙缓存导出
+│   ├── bake_exporter.py           # 代理感知 Alembic (.abc) / USD (.usd) 烘焙缓存导出
 │   ├── cloth_controls.py          # 分件布料收缩、指定帧解缝与地面接触界面/导出控制
-│   ├── deep_preflight.py          # 五门本地深度预检（下垂、偏离、基底拉伸、钉点净空、静息相交）
+│   ├── deep_preflight.py          # 五门本地深度预检（下垂、偏离、基底拉伸、钉点净空、件内/件间相交）
 │   ├── garment_transfer.py        # k-NN IDW 薄层跟随 PC2、外带勒痕凹槽与 C2 双三次升采样
 │   ├── sparse_transport.py        # 活跃软体目标稀疏打包与 .sparse.pc2 无损还原导入
-│   ├── api.py                     # 38 个确定性 JSON-first 公开接口（人类与 LLM 100% 功能对齐）
+│   ├── api.py                     # 42 个确定性 JSON-first 公开接口（人类与 LLM 100% 功能对齐）
 │   ├── gpudock_client.py          # 内置运行时探测 + 本地 CUDA / GPUDock 子进程客户端
 │   ├── exporter.py / importer.py  # 导出前体检、job.npz 打包与 SHA-256 校验 PC2 回灌
 ├── nedo_hybrid/                   # 四面体软体 + 布料混合耦合求解核心库
 │   ├── coords.py / pc2.py         # Z-up <-> Y-up 坐标变换与纯 NumPy .pc2 读写
 │   ├── manifest.py / sanitizer.py # SHA-256 清单、无 pickle NPZ 与无损网格清洗
 │   ├── tet_builder.py             # wildmeshing/pytetwild 四面体化与重心蒙皮
-│   ├── tissue_field.py            # 纯 NumPy 四场解剖级分层刚度与密度场生成器
+│   ├── tissue_field.py / skin_transfer.py  # 深度校准四场解剖组织与离线/实时共享 SkinPatch
 │   ├── broadphase_budget.py       # 常驻 OpenCL 宽相位自适应查询半径安全预算
 │   ├── native_checkpoint.py / native_attachment_input.py  # OpenCL 断点续算与特定缝线附着 CLI 输入
 │   ├── live_protocol.py           # 零 pickle NDLP v1 共享内存 + TCP JSONL 实时预览通信协议
@@ -376,8 +374,8 @@ pip install --index-url https://download.pytorch.org/whl/cpu torch
 # 1. 全量 CPU 单元测试、组织分层一致性、实时预览协议与发布卫生检查（非 Blender 环境自动跳过 bpy 用例）
 pytest -v -W error
 
-# 1b. 专项运行 v0.8.0 解剖组织分层、实时预览与 LLM API 对齐套件（含 wgpu 环境可同时跑真实 GPU 门禁）
-pytest -v -W error tests/test_anatomical_tissue_parity.py tests/test_live_preview_parity.py tests/test_llm_api_parity.py tests/test_v070_fixes.py
+# 1b. 专项运行 v0.8.1 多部件代理、组织分层、实时预览与 LLM API 对齐套件（含 wgpu 环境可同时跑真实 GPU 门禁）
+pytest -v -W error tests/test_v081_*.py tests/test_anatomical_tissue_parity.py tests/test_live_preview_parity.py tests/test_llm_api_parity.py
 
 # 2. 文件夹同步 Watcher 离线端到端冒烟测试
 python -m worker.folder_watcher --sync-dir ./tmp_sync --mock-solve --once

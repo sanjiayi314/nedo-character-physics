@@ -1,6 +1,6 @@
 # AI Agent & Headless Scripting Guide (`blender_nedo.api`)
 
-`nedo-character-physics` (`v0.8.0`) exposes a **38-function**, deterministic, JSON-first Python API (`blender_nedo.api`) with **100% Human <-> LLM feature parity**. External AI agents (Claude, Codex, Gemini, Blender MCP servers, or CI scripts) can call `nedo.api.describe_capabilities()` to discover every supported function, inspect rigged characters, configure anatomical tissue layering and zero-crease soft cages (auto or manual vertices), run Live Preview, apply 1-click Pre-Flight repairs, and submit solves without touching GUI panels.
+`nedo-character-physics` (`v0.8.1`) exposes a **42-function**, deterministic, JSON-first Python API (`blender_nedo.api`) with **100% Human <-> LLM feature parity**. External AI agents (Claude, Codex, Gemini, Blender MCP servers, or CI scripts) can call `nedo.api.describe_capabilities()` to discover every supported function, inspect rigged characters, classify multi-part garments & build simulation proxies/followers, configure anatomical tissue layering and zero-crease soft cages (auto or manual vertices), run Live Preview, apply 1-click Pre-Flight repairs, and submit solves without touching GUI panels.
 
 ---
 
@@ -93,20 +93,21 @@ Returns the parsed JSON dictionary produced by the latest `nedo.api.*` or `bpy.o
 
 ---
 
-## 2b. Full 38-Function Human <-> LLM Parity (`v0.8.0`)
+## 2b. Full 42-Function Human <-> LLM Parity (`v0.8.1`)
 
-Call `nedo.api.describe_capabilities()` first to inspect all 38 exported functions, parameter contracts, presets, and current plugin version:
+Call `nedo.api.describe_capabilities()` first to inspect all 42 exported functions, parameter contracts, presets, and current plugin version:
 
 ```python
 caps = nedo.api.describe_capabilities()
-print(caps["version"], len(caps["functions"]))  # "0.8.0", 38
+print(caps["version"], len(caps["functions"]))  # "0.8.1", 42
 ```
 
 Key additions alongside the core setup workflow:
+- **Multi-Part Garments, Simulation Proxy & Followers (`v0.8.1`)**: `smart_detect_scene(assign_clothes=...)`, `build_cloth_sim_proxy(cloth_name, target_tris=4500)`, `bind_cloth_followers(proxy_or_cloth_name, follower_names=..., body_name=..., anti_poke_through_mm=1.5, anti_poke_group=..., local_smooth_iterations=0, trim_method="RING_PC2", soft_tie_names=..., soft_tie_anchors=...)`, `restore_cloth_sources()`.
 - **Soft-Region Refinement & Diagnostics**: `refine_soft_region(...)`, `enter_manual_selection(...)`, `exit_manual_selection(...)`, `set_helper_visibility(...)`, `inspect_soft_cage_diagnostics(...)`, `configure_soft_item(...)` (supports `young_kpa`, `damping`, `tissue_preset`, `tissue_surface_softness`, `tissue_core_firmness`, `tissue_upper_support`, `gravity_scale`).
-- **Pre-Flight, Solver & Environment**: `run_preflight(...)`, `fix_preflight_issue(...)`, `fix_all_preflight_issues(...)`, `soft_body_only(...)`, `configure_solver(...)`, `check_environment(...)` (secret-redacted JSON), `get_status()`.
+- **Pre-Flight, Solver & Environment**: `run_preflight(...)`, `fix_preflight_issue(...)`, `fix_all_preflight_issues(max_fixes=..., deep=True, allow_destructive=False)`, `soft_body_only(...)`, `configure_solver(...)`, `check_environment(...)` (secret-redacted JSON), `get_status()`.
 - **Real-Time Live Preview**: `check_live_preview_env(...)`, `start_live_preview(...)`, `stop_live_preview(...)`, `reset_live_preview(...)`, `get_live_preview_status()`.
-- **Garments, Motions & Export**: `inspect_cloth_suitability(...)`, `split_cloth_parts(...)`, `auto_pin_cloth(...)`, `apply_test_motion(...)`, `clear_test_motion(...)`, `setup_preview_camera(...)`, `export_preview_mp4(...)`, `export_baked_cache(...)`.
+- **Garments, Motions & Export**: `inspect_cloth_suitability(...)`, `split_cloth_parts(...)`, `auto_pin_cloth(...)`, `apply_test_motion(...)`, `clear_test_motion(...)`, `setup_preview_camera(...)`, `render_preview_mp4(...)`, `export_baked_cache(...)`.
 
 ---
 
@@ -114,7 +115,10 @@ Key additions alongside the core setup workflow:
 
 | Operator | Purpose |
 | --- | --- |
-| `bpy.ops.nedo.smart_detect_scene(assign_clothes=True)` | Auto-pick body/garments and populate `last_report_json` |
+| `bpy.ops.nedo.smart_detect_scene(assign_clothes=True)` | Auto-pick body/garments (role-classified) and populate `last_report_json` |
+| `bpy.ops.nedo.build_cloth_sim_proxy(cloth_name=..., target_tris=4500)` | Build a single-layer simulation proxy preserving exact Pin identities/weights |
+| `bpy.ops.nedo.bind_cloth_followers(...)` | Mount visual high-res garment, `RING_PC2` piping trims, and `SOFT_TIE_PC2` cords |
+| `bpy.ops.nedo.restore_cloth_sources()` | Restore original source garments and remove owned visual follower bindings |
 | `bpy.ops.nedo.toggle_body_edit_mode()` | Toggle Edit Mode on `body_object` for manual range picking |
 | `bpy.ops.nedo.set_collider_from_selection(action='INCLUDE'\|'EXCLUDE'\|'RECESS'\|'CLEAR')` | Turn active Edit-Mode selection into watertight proxy scope |
 | `bpy.ops.nedo.build_soft_from_selection()` | Turn active Edit-Mode selection into feathered soft cage(s) + recessed proxy |

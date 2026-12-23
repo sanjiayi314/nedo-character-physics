@@ -937,6 +937,30 @@ def test_anatomical_layered_spatial_structure_and_slider_monotonicity(
     assert r_ext.max_adj_ratio <= MAX_ADJACENT_STIFFNESS_RATIO + 1e-4
 
 
+@pytest.mark.parametrize("preset", ["NATURAL_SOFT", "ANATOMICAL_LAYERED", "ATHLETIC_FIRM"])
+def test_long_cage_has_radial_core_and_local_pin_transition(preset: str) -> None:
+    """A long cage must still have a core well away from its pinned end."""
+    verts, tets, pins = _make_cuboid_tets(nx=5, ny=5, nz=15, cell=0.006)
+    result = compute_tissue_field(
+        verts, tets, pins, base_young_pa=8000.0, base_density=950.0,
+        config=TissueConfig(preset=preset),
+    )
+    centers = verts[tets].mean(axis=1) / verts.max(axis=0)
+    axial = centers[:, 2]
+    radial = np.abs(centers[:, :2] - 0.5).max(axis=1)
+    middle = (axial > 0.3) & (axial < 0.8)
+    inside = middle & (radial < 0.15)
+    outside = middle & (radial > 0.4)
+    assert result.field_B[axial > 0.2].max() == 0.0
+    assert np.median(result.field_C[inside]) > 0.9
+    assert np.median(result.field_A[outside]) > 0.6
+    scale = result.tet_stiffness_scale
+    assert np.median(scale[inside]) > 1.20 * np.median(scale[outside])
+    bands = [np.median(scale[(axial >= lo) & (axial < lo + 0.2)]) for lo in np.arange(0, 1, 0.2)]
+    assert max(bands) / min(bands) < 1.5
+    assert abs(result.vol_mean_scale - 1.0) < 1e-5
+
+
 def test_coarse_mesh_attenuation_and_rotation_invariance(
     procedural_bust_tets: tuple[np.ndarray, np.ndarray, np.ndarray],
 ) -> None:
