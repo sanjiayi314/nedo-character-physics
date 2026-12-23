@@ -564,30 +564,241 @@ def _is_closed_mesh(faces: np.ndarray) -> bool:
     return bool(np.all(counts == 2))
 
 
-def _query_closest_mesh_numpy(
+def _get_ckdtree() -> Any | None:
+    """Return ``scipy.spatial.cKDTree`` if SciPy is importable, else ``None``."""
+    try:
+        from scipy.spatial import cKDTree  # type: ignore[import-not-found]
+
+        return cKDTree
+    except Exception:
+        return None
+
+
+class _TriangleSpatialIndex:
+    """Reusable exact closest-point triangle index backed by ``scipy.spatial.cKDTree``.
+
+    Splits triangles into regular-radius and oversized-radius buckets using a median-radius
+    threshold so oversized triangles are never missed by bounded ``query_ball_point`` lookups.
+    Combines k-NN centroid upper bounds with exact bounding-sphere and AABB lower-bound pruning,
+    processing queries and candidate pairs in bounded chunks to cap peak temporary memory.
+    """
+
+    def __init__(self, mesh_verts: np.ndarray, mesh_faces: np.ndarray) -> None:
+        verts = np.asarray(mesh_verts, dtype=np.float64)
+        faces = np.asarray(mesh_faces, dtype=np.int64)
+        if faces.ndim != 2 or faces.shape[1] != 3 or len(faces) == 0:
+            raise ValueError(f"mesh_faces must be non-empty (F, 3), got {faces.shape}")
+
+        self.a = verts[faces[:, 0]]
+        self.b = verts[faces[:, 1]]
+        self.c = verts[faces[:, 2]]
+        self.centroids = (self.a + self.b + self.c) / 3.0
+        self.tri_min = np.minimum(np.minimum(self.a, self.b), self.c)
+        self.tri_max = np.maximum(np.maximum(self.a, self.b), self.c)
+
+        r_a = np.linalg.norm(self.a - self.centroids, axis=1)
+        r_b = np.linalg.norm(self.b - self.centroids, axis=1)
+        r_c = np.linalg.norm(self.c - self.centroids, axis=1)
+        self.radii = np.maximum(np.maximum(r_a, r_b), r_c)
+
+        ckdtree_cls = _get_ckdtree()
+        if ckdtree_cls is not None:
+            r_cut = max(4.0 * float(np.median(self.radii)), 1e-12)
+            self.r_cut = r_cut
+            self.small_idx = np.flatnonzero(self.radii <= r_cut)
+            self.large_idx = np.flatnonzero(self.radii > r_cut)
+            self.small_max_radius = (
+                float(self.radii[self.small_idx].max())
+                if len(self.small_idx) > 0
+                else 0.0
+            )
+            self._small_tree = (
+                ckdtree_cls(self.centroids[self.small_idx])
+                if len(self.small_idx) > 0
+                else None
+            )
+        else:
+            self.r_cut = 0.0
+            self.small_max_radius = 0.0
+            self.small_idx = np.empty(0, dtype=np.int64)
+            self.large_idx = np.arange(len(faces), dtype=np.int64)
+            self._small_tree = None
+
+    def _prune_and_reduce(
+        self,
+        q_pts: np.ndarray,
+        pi: np.ndarray,
+        ti: np.ndarray,
+        best_pts: np.ndarray,
+        best_tri: np.ndarray,
+        best_bary: np.ndarray,
+        best_d2: np.ndarray,
+        pair_chunk: int = 262_144,
+    ) -> None:
+        """Prune ``(pi, ti)`` pairs with exact bounding-sphere + AABB bounds and reduce."""
+        if len(pi) == 0:
+            return
+        for start in range(0, len(pi), pair_chunk):
+            pc = pi[start : start + pair_chunk]
+            tc = ti[start : start + pair_chunk]
+
+            # Exact bounding-sphere lower bound: ||p - centroid|| - radius <= best_d.
+            b_d2 = best_d2[pc]
+            b_d = np.sqrt(np.maximum(b_d2, 0.0))
+            dc = np.linalg.norm(q_pts[pc] - self.centroids[tc], axis=1)
+            slack = 1e-9 * (b_d + self.radii[tc]) + 1e-12
+            keep_sphere = (dc - self.radii[tc]) <= (b_d + slack)
+            if not np.any(keep_sphere):
+                continue
+            pc = pc[keep_sphere]
+            tc = tc[keep_sphere]
+            b_d2 = b_d2[keep_sphere]
+
+            # Exact AABB lower bound: box_d2 <= best_d2 * (1 + 1e-12) + 1e-24.
+            p_sub = q_pts[pc]
+            d_box = np.maximum(
+                0.0, np.maximum(self.tri_min[tc] - p_sub, p_sub - self.tri_max[tc])
+            )
+            box_d2 = np.einsum("ij,ij->i", d_box, d_box)
+            keep_box = box_d2 <= b_d2 * (1.0 + 1e-12) + 1e-24
+            if not np.any(keep_box):
+                continue
+            pc = pc[keep_box]
+            tc = tc[keep_box]
+
+            c_pts, c_bary, c_d2 = _closest_point_on_triangles_single(
+                q_pts[pc], self.a[tc], self.b[tc], self.c[tc]
+            )
+            starts = np.flatnonzero(np.concatenate(([True], pc[1:] != pc[:-1])))
+            counts = np.diff(np.append(starts, len(pc)))
+            grp_min = np.minimum.reduceat(c_d2, starts)
+            g = pc[starts]
+            better = grp_min < best_d2[g]
+            if not np.any(better):
+                continue
+
+            hit = np.flatnonzero(c_d2 <= np.repeat(grp_min, counts))
+            gid = np.repeat(np.arange(len(starts)), counts)[hit]
+            first = hit[np.unique(gid, return_index=True)[1]]
+            sel = first[better]
+            gb = g[better]
+            best_d2[gb] = c_d2[sel]
+            best_pts[gb] = c_pts[sel]
+            best_tri[gb] = tc[sel]
+            best_bary[gb] = c_bary[sel]
+
+    def query(
+        self, query_pts: np.ndarray, *, k_init: int = 8
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Exact closest point on indexed mesh for ``query_pts`` ``(Q, 3)``."""
+        q_pts = np.asarray(query_pts, dtype=np.float64)
+        n_q = len(q_pts)
+        if n_q == 0:
+            return (
+                np.empty((0, 3), dtype=np.float64),
+                np.empty(0, dtype=np.int64),
+                np.empty((0, 3), dtype=np.float64),
+                np.empty(0, dtype=np.float64),
+            )
+
+        best_pts = np.empty((n_q, 3), dtype=np.float64)
+        best_tri = np.zeros(n_q, dtype=np.int64)
+        best_bary = np.empty((n_q, 3), dtype=np.float64)
+        best_d2 = np.full(n_q, np.inf, dtype=np.float64)
+
+        # 1. Tight initial upper bound from k nearest regular-bucket centroids.
+        if self._small_tree is not None and len(self.small_idx) > 0:
+            kk = int(min(max(k_init, 1), len(self.small_idx)))
+            _, nn_local = self._small_tree.query(q_pts, k=kk)
+            nn_local = np.asarray(nn_local, dtype=np.int64).reshape(n_q, kk)
+            for j in range(kk):
+                t_idx = self.small_idx[nn_local[:, j]]
+                c_pts, c_bary, c_d2 = _closest_point_on_triangles_single(
+                    q_pts, self.a[t_idx], self.b[t_idx], self.c[t_idx]
+                )
+                better = c_d2 < best_d2
+                if np.any(better):
+                    best_d2[better] = c_d2[better]
+                    best_pts[better] = c_pts[better]
+                    best_tri[better] = t_idx[better]
+                    best_bary[better] = c_bary[better]
+
+        # 2. Check oversized-radius bucket first to tighten upper bounds for points near large tris.
+        n_large = len(self.large_idx)
+        if n_large > 0:
+            step = max(1, min(n_q, 262_144 // n_large))
+            for start in range(0, n_q, step):
+                stop = min(n_q, start + step)
+                idx = np.arange(start, stop, dtype=np.int64)
+                pi = np.repeat(idx, n_large)
+                ti = np.tile(self.large_idx, len(idx))
+                self._prune_and_reduce(
+                    q_pts, pi, ti, best_pts, best_tri, best_bary, best_d2
+                )
+
+        # 3. Exactness pass over regular-radius bucket using bounded query_ball_point chunks.
+        if self._small_tree is not None and len(self.small_idx) > 0:
+            q_block = max(1, min(1024, 2_000_000 // max(len(self.small_idx), 1)))
+            for start in range(0, n_q, q_block):
+                stop = min(n_q, start + q_block)
+                sl = slice(start, stop)
+                b_d = np.sqrt(np.maximum(best_d2[sl], 0.0))
+                r_max = self.small_max_radius
+                radii_q = b_d + r_max + (1e-9 * (b_d + r_max) + 1e-12)
+                lists = self._small_tree.query_ball_point(q_pts[sl], radii_q)
+                lens = np.fromiter(
+                    (len(x) for x in lists), dtype=np.int64, count=len(lists)
+                )
+                total = int(lens.sum())
+                if total == 0:
+                    continue
+                flat = np.fromiter(
+                    (item for x in lists for item in x), dtype=np.int64, count=total
+                )
+                pi = np.repeat(np.arange(start, stop, dtype=np.int64), lens)
+                ti = self.small_idx[flat]
+                self._prune_and_reduce(
+                    q_pts, pi, ti, best_pts, best_tri, best_bary, best_d2
+                )
+
+        dists = np.sqrt(np.maximum(best_d2, 0.0))
+        return best_pts, best_tri, best_bary, dists
+
+
+def _query_closest_mesh_numpy_bruteforce(
     query_pts: np.ndarray,
     mesh_verts: np.ndarray,
     mesh_faces: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Pure-NumPy exact closest point on triangle mesh with AABB pruning.
+    """Pure-NumPy exact closest point on triangle mesh with AABB pruning."""
+    q_pts = np.asarray(query_pts, dtype=np.float64)
+    verts = np.asarray(mesh_verts, dtype=np.float64)
+    faces = np.asarray(mesh_faces, dtype=np.int64)
+    n_q = len(q_pts)
+    if n_q == 0:
+        return (
+            np.empty((0, 3), dtype=np.float64),
+            np.empty(0, dtype=np.int64),
+            np.empty((0, 3), dtype=np.float64),
+            np.empty(0, dtype=np.float64),
+        )
+    if faces.ndim != 2 or faces.shape[1] != 3 or len(faces) == 0:
+        raise ValueError(f"mesh_faces must be non-empty (F, 3), got {faces.shape}")
 
-    Returns ``(closest_pts, tri_indices, barycentric, unsigned_dist)``.
-    """
-    a = mesh_verts[mesh_faces[:, 0]]
-    b = mesh_verts[mesh_faces[:, 1]]
-    c = mesh_verts[mesh_faces[:, 2]]
+    a = verts[faces[:, 0]]
+    b = verts[faces[:, 1]]
+    c = verts[faces[:, 2]]
     centroids = (a + b + c) / 3.0
     tri_min = np.minimum(np.minimum(a, b), c)
     tri_max = np.maximum(np.maximum(a, b), c)
 
-    n_q = len(query_pts)
     closest_pts = np.empty((n_q, 3), dtype=np.float64)
     tri_indices = np.empty(n_q, dtype=np.int64)
     bary_out = np.empty((n_q, 3), dtype=np.float64)
     dists = np.empty(n_q, dtype=np.float64)
 
     for i in range(n_q):
-        p = query_pts[i]
+        p = q_pts[i]
         # Exact upper bound from nearest triangle centroid (centroid lies on triangle).
         c_diff = centroids - p
         upper_d2 = float(np.min(np.einsum("ij,ij->i", c_diff, c_diff)))
@@ -596,7 +807,7 @@ def _query_closest_mesh_numpy(
         box_d2 = np.einsum("ij,ij->i", d_box, d_box)
         cand = np.flatnonzero(box_d2 <= upper_d2 * (1.0 + 1e-12) + 1e-24)
         if len(cand) == 0:
-            cand = np.arange(len(mesh_faces))
+            cand = np.arange(len(faces))
 
         c_pts, c_bary, c_d2 = _closest_point_on_triangles_single(
             p, a[cand], b[cand], c[cand]
@@ -608,6 +819,28 @@ def _query_closest_mesh_numpy(
         dists[i] = float(np.sqrt(max(c_d2[best_local], 0.0)))
 
     return closest_pts, tri_indices, bary_out, dists
+
+
+def _query_closest_mesh_numpy(
+    query_pts: np.ndarray,
+    mesh_verts: np.ndarray,
+    mesh_faces: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Exact closest point on triangle mesh using ``cKDTree`` when available, else pure NumPy.
+
+    Returns ``(closest_pts, tri_indices, barycentric, unsigned_dist)``.
+    """
+    q_pts = np.asarray(query_pts, dtype=np.float64)
+    if len(q_pts) == 0:
+        return (
+            np.empty((0, 3), dtype=np.float64),
+            np.empty(0, dtype=np.int64),
+            np.empty((0, 3), dtype=np.float64),
+            np.empty(0, dtype=np.float64),
+        )
+    if _get_ckdtree() is not None:
+        return _TriangleSpatialIndex(mesh_verts, mesh_faces).query(q_pts)
+    return _query_closest_mesh_numpy_bruteforce(q_pts, mesh_verts, mesh_faces)
 
 
 def check_cloth_body_clearance(
