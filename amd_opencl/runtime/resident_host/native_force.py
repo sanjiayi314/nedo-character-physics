@@ -167,8 +167,8 @@ class NativeForce:
         self.ar.write(b,raw or bytes(4));return b
     def qi(self,k):return self.S(C.c_int32,int(k))
     def qf(self,k):return self.S(C.c_float,float(k))
-    def begin(self,body,changed_metric=None,*,pin_boundary=None,attachment_targets=None):
-        a=self.ar;a.write(self.sticky,bytes(4))
+    def begin_inputs(self,body,changed_metric=None,*,pin_boundary=None,attachment_targets=None):
+        a=self.ar
         if self.stitch_stage is not None:
             self.stitch_stage.begin(attachment_targets)
         elif attachment_targets is not None:
@@ -184,6 +184,10 @@ class NativeForce:
             for b,c in zip(self.body,body):
                 a.write(b,expected(c,(self.n,self.bc,3),F,"body input",True).tobytes())
         elif len(body):raise ValueError("Declared no body planes for epoch")
+    def begin(self,body,changed_metric=None,*,pin_boundary=None,attachment_targets=None):
+        self.ar.write(self.sticky,bytes(4))
+        self.begin_inputs(body,changed_metric=changed_metric,pin_boundary=pin_boundary,
+                          attachment_targets=attachment_targets)
     def evaluate(self,position,inertia,previous,cat,*,body_stiffness=None,cloth_stiffness=None):
         s=self.s;n=self.n;a=self.ar
         bk=float(s.body_stiffness if body_stiffness is None else body_stiffness)
@@ -219,8 +223,10 @@ class NativeForce:
             elif stage=="compliant":
                 self.amendments.compliant(position,out)
         return out
-    def check(self):
-        if int.from_bytes(self.ar.read(self.sticky),"little"):
+    def check_status(self,sticky_word):
+        if int(sticky_word):
             raise FloatingPointError("Invalid ordered contact or force-amendment computation")
         if self.stitch_stage is not None:
             self.stitch_stage.end()
+    def check(self):
+        self.check_status(int.from_bytes(self.ar.read(self.sticky),"little"))

@@ -108,7 +108,10 @@ class GroundStage:
         self._xyz(accepted)
         self.a.dispatch(KERNELS[3],self.n,accepted,self.mask,self.nc_arg,self.minimum_arg,self.fault)
 
-    def check(self):
-        status=int.from_bytes(self.a.read(self.fault),"little")
+    def check_status(self,status):
+        status=int(status)
         if status:
             raise FloatingPointError(f"Invalid resident GroundDAT state (status 0x{status:x}; proposal, friction, KKT, accepted)")
+
+    def check(self):
+        self.check_status(int.from_bytes(self.a.read(self.fault),"little"))

@@ -381,15 +381,22 @@ class BroadStage:
             raise ValueError("refresh must not alias the current positions")
         self._queue(current_xyz, refresh)
 
+    def check_boundary_status(self, flags: int, peak_vt: int, peak_ee: int) -> BroadStatus:
+        """Validate boundary fault words already read back in a packed status transfer."""
+        self._at_boundary()
+        if not self._trusted:
+            raise RuntimeError("Broad-phase enqueue or rebinding failed; discard the substep")
+        status = BroadStatus(int(flags), int(peak_vt), int(peak_ee))
+        if status.flags or status.peak_vt < 0 or status.peak_ee < 0:
+            raise BroadFault(status)
+        return status
+
     def check_boundary(self) -> BroadStatus:
         """Mandatory after the device substep, before any result/cache is committed."""
         self._at_boundary()
         if not self._trusted:
             raise RuntimeError("Broad-phase enqueue or rebinding failed; discard the substep")
-        status = BroadStatus(*struct.unpack("<3i", self.arena.read(self._buffers["fault"])))
-        if status.flags or status.peak_vt < 0 or status.peak_ee < 0:
-            raise BroadFault(status)
-        return status
+        return self.check_boundary_status(*struct.unpack("<3i", self.arena.read(self._buffers["fault"])))
 
     def rebind(self, spec: BroadSpec):
         """Rebuild epoch tables in the same allocation when geometry limits fit.

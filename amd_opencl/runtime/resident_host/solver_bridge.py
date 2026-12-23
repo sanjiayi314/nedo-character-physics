@@ -10,6 +10,7 @@ import json
 import math
 import sys
 import time
+import weakref
 import numpy as np
 
 H=Path(__file__).resolve().parent
@@ -60,6 +61,50 @@ def fileback(root):
     angle=np.array([int(v,16) for v in json.loads(raw)["uint64hex"]],dtype="<u8").view("<f8")
     sqrt=verify("Sqrt221R01.bin")
     return angle,load_legacy_tables(root),sqrt
+
+class _LazyResidentHistory:
+    """Device-resident optimizer history proxy; flushes to CPU only when inspected."""
+    __slots__=("_history_cls","_epoch","_substep_id","_resident_log_scale_shape",
+               "_cached","_versions","_invalidated","__weakref__")
+    def __init__(self,history_cls,epoch,substep_id,log_scale_shape):
+        self._history_cls=history_cls
+        self._epoch=epoch
+        self._substep_id=int(substep_id)
+        self._resident_log_scale_shape=tuple(log_scale_shape)
+        self._cached=None
+        self._versions=None
+        self._invalidated=False
+    def _materialize(self):
+        if self._cached is not None:
+            return self._cached
+        ep=self._epoch
+        if (self._invalidated or ep is None or not ep.clean or ep.a.closed
+                or getattr(ep.opt,"substeps",None)!=self._substep_id):
+            raise RuntimeError("Resident OpenCL optimizer history is no longer available")
+        g,u,s=ep.read_history()
+        import torch
+        tensors=(torch.from_numpy(g[None]),torch.from_numpy(u[None]),torch.from_numpy(s[None]))
+        self._cached=tensors
+        self._versions=tuple(t._version for t in tensors)
+        return tensors
+    def _matches_resident(self,epoch):
+        if (self._invalidated or self._epoch is not epoch or not epoch.clean
+                or not getattr(epoch.opt,"history_resident",False)
+                or getattr(epoch.opt,"substeps",None)!=self._substep_id):
+            return False
+        if self._cached is not None:
+            return tuple(t._version for t in self._cached)==self._versions
+        return True
+    @property
+    def last_gradient(self): return self._materialize()[0]
+    @property
+    def last_update(self): return self._materialize()[1]
+    @property
+    def log_scale(self): return self._materialize()[2]
+    def clone(self):
+        return self._history_cls(*(t.clone() for t in self._materialize()))
+    def detach(self):
+        return self._history_cls(*(t.detach() for t in self._materialize()))
 
 class OpenCLBridge:
     backend_name="opencl_rx6650xt"
@@ -302,17 +347,36 @@ class OpenCLBridge:
             if stitch.targets is None or str(stitch.targets.dtype)!="torch.float32":
                 raise ValueError("A finite FP32 attachment target is required each substep")
             boundary["attachment_targets"]=cpu(stitch.targets,F)
+        history_cls=history._history_cls if isinstance(history,_LazyResidentHistory) else type(history)
+        reuse_history=isinstance(history,_LazyResidentHistory) and history._matches_resident(epoch)
+        if reuse_history:
+            hgrad=hupdate=hscale=None
+        else:
+            hgrad=cpu(history.last_gradient,F,(-1,3))
+            hupdate=cpu(history.last_update,F,(-1,3))
+            hscale=cpu(history.log_scale,F,(-1,3))
+        prev_ref=info.get("pending_history")
+        prev_pending=None if prev_ref is None else prev_ref()
+        can_lazy=bool(getattr(epoch,"_packed_io",False) and hasattr(epoch.opt,"substeps") and hasattr(epoch.opt,"d"))
         value=epoch.substep(cpu(x,F),cpu(inertia,F),cpu(target,F),
-             cpu(history.last_gradient,F,(-1,3)),cpu(history.last_update,F,(-1,3)),cpu(history.log_scale,F,(-1,3)),clean,
+             hgrad,hupdate,hscale,clean,
              dm=cpu(dm,F,(-1,2,2)) if changed else None,body_stiffness=body_stiffness,
-             cloth_stiffness=cloth_stiffness,want_reference=need_snapshot,**boundary)
+             cloth_stiffness=cloth_stiffness,want_reference=need_snapshot,
+             read_history=not can_lazy,**boundary)
+        if prev_pending is not None and prev_pending._cached is None:
+            prev_pending._invalidated=True
         info["dm_epoch"]=dm._version
         info["dm_refreshes"]+=int(changed)
         if self.cancel_check is not None:self.cancel_check()
         import torch
         solver.dat._fractions.copy_(torch.from_numpy(value.fraction))
-        h=type(history)(torch.from_numpy(value.last_gradient[None]),
-             torch.from_numpy(value.last_update[None]),torch.from_numpy(value.log_scale[None]))
+        if can_lazy and value.last_gradient is None:
+            h=_LazyResidentHistory(history_cls,epoch,epoch.opt.substeps,(1,epoch.opt.d,3))
+            info["pending_history"]=weakref.ref(h)
+        else:
+            info["pending_history"]=None
+            h=history_cls(torch.from_numpy(value.last_gradient[None]),
+                 torch.from_numpy(value.last_update[None]),torch.from_numpy(value.log_scale[None]))
         snapshot=None
         if need_snapshot:
             snapshot=solver.detect(torch.from_numpy(value.reference))
@@ -321,12 +385,25 @@ class OpenCLBridge:
                 raise RuntimeError("CPU boundary diagnostics disagreed with the actual OpenCL catalogue")
         self.substeps+=1
         return torch.from_numpy(value.position),h,snapshot
+    def flush_history(self,state):
+        h=getattr(state,"history",None)
+        if isinstance(h,_LazyResidentHistory):
+            g,u,s=h._materialize()
+            state.history=h._history_cls(g,u,s)
+        return getattr(state,"history",None)
     def _retire(self):
         info=self.last
         if info is None:return
         self.last=None
         try:
             e=info["epoch"]
+            ref=info.get("pending_history")
+            pending=None if ref is None else ref()
+            if pending is not None:
+                if e.clean and not e.a.closed:
+                    pending._materialize()
+                else:
+                    pending._invalidated=True
             if e.clean:self.saved.append({**e.metrics(),**info["optimizer_layout"],"dm_refreshes":info["dm_refreshes"]})
         finally:
             info["epoch"].close()
