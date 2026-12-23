@@ -123,6 +123,12 @@
 }
 
 @layer components {
+  .studio-shell {
+    position: relative;
+    inline-size: 100%;
+    block-size: 100dvh;
+  }
+
   .stage-root {
     position: relative;
     inline-size: 100%;
@@ -1161,7 +1167,7 @@
 
   /* Responsive desktop hint positioning so it clears open rail */
   @media (min-width: 1120px) {
-    .stage-root:has(.studio-rail[data-collapsed='false']) .hint-pill {
+    .studio-shell:has(.studio-rail[data-collapsed='false']) .hint-pill {
       inset-inline-start: calc((100vw - var(--rail-width) - 1rem) / 2);
       max-inline-size: min(44rem, calc(100vw - var(--rail-width) - 4rem));
     }
@@ -1197,6 +1203,19 @@
 @layer utilities {
   .tabular-num {
     font-variant-numeric: tabular-nums;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
   }
 }
 

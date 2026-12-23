@@ -10,6 +10,7 @@ export const DICTIONARY = {
     loadingMeta: '读取骨骼与碰撞配置…',
     loadingModel: '加载角色网格与贴图…',
     loadingPhysics: '初始化逆向动力学与布料解算器…',
+    loadingReady: '交互舞台已就绪',
     errorTitle: '未能加载角色演示资源',
     errorMissing:
       '未找到 /assets/character_demo.glb 或 /assets/rig_meta.json。请先运行 export_demo_glb.py 导出资源后再重试。',
@@ -34,6 +35,7 @@ export const DICTIONARY = {
     softImpulseLift: '上托回弹',
     softImpulseAsym: '非对称脉冲',
     resetPose: '复位姿态与视角',
+    resetPoseDone: '已复位姿态与视角',
     resetShortcut: 'R',
     sectionDragMode: '拖拽模式',
     dragSpring: '松手回弹',
@@ -103,6 +105,7 @@ export const DICTIONARY = {
     loadingMeta: 'Reading rig and collider metadata...',
     loadingModel: 'Loading character mesh and materials...',
     loadingPhysics: 'Initializing IK solver and coupled physics...',
+    loadingReady: 'Interactive stage ready',
     errorTitle: 'Unable to load studio assets',
     errorMissing:
       'Could not find /assets/character_demo.glb or /assets/rig_meta.json. Run export_demo_glb.py to generate the demo assets, then retry.',
@@ -127,6 +130,7 @@ export const DICTIONARY = {
     softImpulseLift: 'Lift & Drop',
     softImpulseAsym: 'Asymmetric',
     resetPose: 'Reset pose and camera',
+    resetPoseDone: 'Pose and camera reset',
     resetShortcut: 'R',
     sectionDragMode: 'Drag behavior',
     dragSpring: 'Spring back',
