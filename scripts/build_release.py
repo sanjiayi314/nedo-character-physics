@@ -34,13 +34,13 @@ __init__.py amd_opencl_client.py amd_rebind.py api.py bake_exporter.py blender_m
 cloth_controls.py deep_preflight.py exporter.py express_tools.py garment_transfer.py
 _amd_budget_sanitize.py amd_broadphase_preflight.py garment_roles.py cloth_proxy.py cloth_proxy_effects.py ring_centerline.py soft_tie_transport.py
 gpudock_client.py i18n.py importer.py live_preview.py operators.py properties.py
-proxy_collider.py proxy_motion.py soft_cage_builder.py sparse_transport.py ui.py
+proxy_collider.py proxy_motion.py safe_npz.py soft_cage_builder.py sparse_transport.py ui.py
 """.split()
 _HYBRID = """
 __init__.py baseline.py broadphase_budget.py cloth_controls.py coords.py cpu_reference.py dynamic_pins.py
 hybrid_model.py hybrid_solver.py lab_frame_state.py live_protocol.py manifest.py
 native_attachment_input.py native_checkpoint.py pc2.py relative_damping.py runner.py
-sanitizer.py skin_transfer.py soft_gravity.py sparse_transport.py stability.py tet_builder.py tissue_field.py
+safe_npz.py sanitizer.py skin_transfer.py soft_gravity.py sparse_transport.py stability.py tet_builder.py tissue_field.py
 live_assets/NOTICE live_assets/physics_grad.wgsl live_assets/planar_dat.wgsl
 live_assets/relative_damping.wgsl live_assets/tet_grad.wgsl live_assets/tiny_nedo_v2.wgsl
 live_assets/volume_guard.wgsl
