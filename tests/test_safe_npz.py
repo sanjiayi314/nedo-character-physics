@@ -545,3 +545,41 @@ def test_blender_nedo_safe_npz_standalone_fallback(tmp_path: Path) -> None:
     finally:
         sys.meta_path.remove(blocker)
         sys.modules.update(saved_modules)
+
+
+def test_deep_preflight_standalone_import_without_package_or_nedo_hybrid(tmp_path: Path) -> None:
+    """deep_preflight.py can be loaded standalone via spec_from_file_location without nedo_hybrid."""
+    _make_deflate_bomb_npz(
+        tmp_path / "job.npz",
+        member_name=f"{CONFIG_JSON_KEY}.npy",
+        uncompressed_mib=140,
+    )
+
+    class _BlockNedoHybrid:
+        def find_spec(self, fullname: str, path=None, target=None):
+            if fullname == "nedo_hybrid" or fullname.startswith("nedo_hybrid."):
+                raise ImportError("blocked for standalone deep_preflight test")
+            return None
+
+    blocker = _BlockNedoHybrid()
+    saved_modules = {
+        k: v for k, v in sys.modules.items() if k == "nedo_hybrid" or k.startswith("nedo_hybrid.")
+    }
+    for k in saved_modules:
+        sys.modules.pop(k, None)
+    sys.meta_path.insert(0, blocker)
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "_standalone_deep_preflight_test",
+            REPO_ROOT / "blender_nedo" / "deep_preflight.py",
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with pytest.raises(ValueError):
+            mod._load_job(tmp_path)
+    finally:
+        sys.meta_path.remove(blocker)
+        sys.modules.update(saved_modules)
+
