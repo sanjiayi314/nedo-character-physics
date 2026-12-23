@@ -302,12 +302,14 @@ class StudioApp {
       telemetryClothRow: document.getElementById('telemetry-cloth-row'),
       telemetryClothVerts: document.getElementById('telemetry-cloth-verts'),
       loadingOverlay: document.getElementById('loading-overlay'),
+      loadingPanel: document.querySelector('#loading-overlay .overlay-panel'),
       loadingStatus: document.getElementById('loading-status'),
       loadingProgress: document.getElementById('loading-progress'),
       loadingPercent: document.getElementById('loading-percent'),
       errorOverlay: document.getElementById('error-overlay'),
       errorMessage: document.getElementById('error-message'),
     };
+    this.previousFocusTarget = null;
 
     this.state = {
       mode: 'idle',
@@ -596,6 +598,13 @@ class StudioApp {
     this.dom.btnRetryLoad.addEventListener('click', () => {
       this.loadAssets();
     });
+
+    // Block Escape dismissal on blocking loading & error modal dialogs
+    for (const dialog of [this.dom.loadingOverlay, this.dom.errorOverlay]) {
+      dialog?.addEventListener('cancel', (e) => {
+        e.preventDefault();
+      });
+    }
   }
 
   syncLanguageUI() {
@@ -622,11 +631,65 @@ class StudioApp {
   }
 
   setDrawerCollapsed(collapsed) {
+    if (collapsed && this.dom.rail.contains(document.activeElement)) {
+      this.dom.btnToggleDrawer.focus();
+    }
     this.state.drawerCollapsed = collapsed;
     this.dom.rail.dataset.collapsed = String(collapsed);
+    this.dom.rail.inert = collapsed;
     this.dom.btnToggleDrawer.setAttribute('aria-expanded', String(!collapsed));
     const toggleKey = collapsed ? 'expandPanel' : 'collapsePanel';
     this.dom.btnToggleDrawer.setAttribute('aria-label', this.i18n.t(toggleKey));
+  }
+
+  isAnyOverlayOpen() {
+    return Boolean(this.dom.loadingOverlay?.open || this.dom.errorOverlay?.open);
+  }
+
+  isElementFocusable(el) {
+    if (!el || !el.isConnected || el === document.body || el === document.documentElement) {
+      return false;
+    }
+    if (el.disabled || el.hidden || el.closest('[hidden], [inert]')) {
+      return false;
+    }
+    if (this.dom.rail?.contains(el) && this.state.drawerCollapsed) {
+      return false;
+    }
+    const style = window.getComputedStyle(el);
+    return style.display !== 'none' && style.visibility !== 'hidden';
+  }
+
+  openModalOverlay(dialog, focusTarget = null) {
+    if (!dialog) return;
+    if (!this.isAnyOverlayOpen()) {
+      const active = document.activeElement;
+      const inOverlay =
+        this.dom.loadingOverlay?.contains(active) || this.dom.errorOverlay?.contains(active);
+      this.previousFocusTarget = !inOverlay && this.isElementFocusable(active) ? active : null;
+    }
+    if (!dialog.open) {
+      dialog.showModal();
+    }
+    if (focusTarget && typeof focusTarget.focus === 'function') {
+      focusTarget.focus();
+    }
+  }
+
+  closeModalOverlay(dialog, { restoreFocus = true } = {}) {
+    if (!dialog) return;
+    if (dialog.open) {
+      dialog.close();
+    }
+    if (restoreFocus && !this.isAnyOverlayOpen()) {
+      const target = this.isElementFocusable(this.previousFocusTarget)
+        ? this.previousFocusTarget
+        : this.dom.btnToggleDrawer;
+      this.previousFocusTarget = null;
+      if (target && typeof target.focus === 'function') {
+        target.focus();
+      }
+    }
   }
 
   setLoadingProgress(percent, statusKey) {
@@ -639,9 +702,9 @@ class StudioApp {
   }
 
   showError(message) {
-    this.dom.loadingOverlay.hidden = true;
     this.dom.errorMessage.textContent = message;
-    this.dom.errorOverlay.hidden = false;
+    this.closeModalOverlay(this.dom.loadingOverlay, { restoreFocus: false });
+    this.openModalOverlay(this.dom.errorOverlay, this.dom.btnRetryLoad);
   }
 
   disposeCurrentModel() {
@@ -704,8 +767,8 @@ class StudioApp {
 
   async loadAssets() {
     this.disposeCurrentModel();
-    this.dom.errorOverlay.hidden = true;
-    this.dom.loadingOverlay.hidden = false;
+    this.closeModalOverlay(this.dom.errorOverlay, { restoreFocus: false });
+    this.openModalOverlay(this.dom.loadingOverlay, this.dom.loadingPanel);
     this.setLoadingProgress(5, 'loadingMeta');
 
     const metaUrl = new URL('assets/rig_meta.json', document.baseURI).href;
@@ -790,7 +853,7 @@ class StudioApp {
 
       this.posePlayer.play(this.state.mode);
       this.setLoadingProgress(100, 'loadingPhysics');
-      this.dom.loadingOverlay.hidden = true;
+      this.closeModalOverlay(this.dom.loadingOverlay, { restoreFocus: true });
     } catch (err) {
       const msg = String(err?.message || err || '');
       const isMissing =
@@ -1388,6 +1451,7 @@ class StudioApp {
 
     // Keyboard shortcuts: I / Space for soft impulse, R to reset, Escape to cancel drag
     window.addEventListener('keydown', (e) => {
+      if (this.isAnyOverlayOpen()) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const activeEl = document.activeElement;
       const tag = activeEl?.tagName;

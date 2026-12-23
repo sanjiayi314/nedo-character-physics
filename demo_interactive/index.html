@@ -339,33 +339,44 @@
       </div>
 
       <!-- Initial Loading Overlay -->
-      <div id="loading-overlay" class="studio-overlay">
-        <div class="overlay-panel">
-          <h2 class="overlay-title" data-i18n="loadingTitle">正在准备交互舞台</h2>
+      <dialog
+        id="loading-overlay"
+        class="studio-overlay"
+        aria-labelledby="loading-title"
+        aria-describedby="loading-status"
+      >
+        <div class="overlay-panel" tabindex="-1">
+          <h2 id="loading-title" class="overlay-title" data-i18n="loadingTitle">正在准备交互舞台</h2>
           <p id="loading-status" class="overlay-desc" data-i18n="loadingMeta">读取骨骼与碰撞配置…</p>
           <div class="progress-wrap">
             <progress id="loading-progress" class="studio-progress" value="0" max="100"></progress>
             <span id="loading-percent" class="progress-percent tabular-num">0%</span>
           </div>
         </div>
-      </div>
+      </dialog>
 
       <!-- Error Banner Overlay -->
-      <div id="error-overlay" class="studio-overlay" hidden>
-        <div class="overlay-panel error-panel" role="alert">
+      <dialog
+        id="error-overlay"
+        class="studio-overlay"
+        role="alertdialog"
+        aria-labelledby="error-title"
+        aria-describedby="error-message"
+      >
+        <div class="overlay-panel error-panel">
           <div class="error-header">
             <svg aria-hidden="true" viewBox="0 0 20 20" width="20" height="20" fill="none">
               <circle cx="10" cy="10" r="8" stroke="currentColor" stroke-width="1.6" />
               <path d="M10 6.2v4.6M10 13.7h.01" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
             </svg>
-            <h2 class="overlay-title" data-i18n="errorTitle">未能加载角色演示资源</h2>
+            <h2 id="error-title" class="overlay-title" data-i18n="errorTitle">未能加载角色演示资源</h2>
           </div>
           <p id="error-message" class="overlay-desc" data-i18n="errorMissing">
             未找到 /assets/character_demo.glb 或 /assets/rig_meta.json。请先运行 export_demo_glb.py 导出资源后再重试。
           </p>
           <button id="btn-retry-load" type="button" class="primary-reset-btn" data-i18n="retry">重新加载</button>
         </div>
-      </div>
+      </dialog>
     </main>
 
     <script type="module" src="/src/main.js"></script>
