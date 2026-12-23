@@ -1004,14 +1004,31 @@ if runtime_root not in sys.path:
 
 from nedo_hybrid.tet_builder import build_soft_body_tets
 from nedo_hybrid.live_protocol import (
+    MAX_LIVE_MODEL_NPZ_BYTES,
     CapsuleRestDef,
     PreparedLiveCage,
     build_prepared_live_model,
     save_live_model_npz,
 )
+from nedo_hybrid.safe_npz import (
+    DEFAULT_LIVE_MODEL_MAX_MEMBERS,
+    DEFAULT_MAX_META_JSON_BYTES,
+    open_safe_npz,
+)
 
-with np.load(raw_npz_path, allow_pickle=False) as data:
-    meta = json.loads(bytes(data["meta_json"]).decode("utf-8"))
+with open_safe_npz(
+    raw_npz_path,
+    max_compressed_bytes=MAX_LIVE_MODEL_NPZ_BYTES,
+    max_uncompressed_bytes=MAX_LIVE_MODEL_NPZ_BYTES,
+    max_members=DEFAULT_LIVE_MODEL_MAX_MEMBERS,
+    max_member_bytes={"meta_json": DEFAULT_MAX_META_JSON_BYTES},
+) as data:
+    meta_arr = np.asarray(data["meta_json"])
+    if meta_arr.dtype != np.uint8 or meta_arr.ndim != 1:
+        raise ValueError(
+            f"'meta_json' must be a 1-D uint8 array, got dtype={meta_arr.dtype}, shape={meta_arr.shape}"
+        )
+    meta = json.loads(meta_arr.tobytes().decode("utf-8"))
     collider_verts = np.ascontiguousarray(data["collider_verts"], dtype=np.float32)
     collider_faces = np.ascontiguousarray(data["collider_faces"], dtype=np.int64)
     target_verts = np.ascontiguousarray(data["target_verts"], dtype=np.float32)

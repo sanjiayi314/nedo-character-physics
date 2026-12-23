@@ -27,6 +27,13 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from .safe_npz import (
+    DEFAULT_JOB_MAX_BYTES,
+    DEFAULT_JOB_MAX_MEMBERS,
+    DEFAULT_MAX_META_JSON_BYTES,
+    open_safe_npz,
+)
+
 try:
     from scipy.spatial import cKDTree as _cKDTree
 except Exception:  # pragma: no cover - Blender's bundled Python has no SciPy
@@ -1093,8 +1100,22 @@ def _load_job(inbox_dir: Path) -> tuple[dict, dict[str, np.ndarray]]:
     npz_path = inbox_dir / "job.npz"
     if not npz_path.is_file():
         raise FileNotFoundError(f"job.npz not found in {inbox_dir}")
-    with np.load(npz_path, allow_pickle=False) as z:
-        cfg = json.loads(bytes(z["config_json"].tolist()).decode("utf-8"))
+    with open_safe_npz(
+        npz_path,
+        max_compressed_bytes=DEFAULT_JOB_MAX_BYTES,
+        max_uncompressed_bytes=DEFAULT_JOB_MAX_BYTES,
+        max_members=DEFAULT_JOB_MAX_MEMBERS,
+        max_member_bytes={"config_json": DEFAULT_MAX_META_JSON_BYTES},
+    ) as z:
+        if "config_json" not in z:
+            raise ValueError("job.npz missing required 'config_json' array.")
+        cfg_arr = np.asarray(z["config_json"])
+        if cfg_arr.dtype != np.uint8 or cfg_arr.ndim != 1:
+            raise ValueError(
+                f"'config_json' must be a 1-D uint8 array, "
+                f"got dtype={cfg_arr.dtype}, shape={cfg_arr.shape}"
+            )
+        cfg = json.loads(cfg_arr.tobytes().decode("utf-8"))
         arrays = {n: z[n] for n in z.files if n != "config_json"}
     if not isinstance(cfg, dict):
         raise ValueError("config_json must be a JSON object.")
