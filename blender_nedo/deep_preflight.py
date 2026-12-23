@@ -27,12 +27,36 @@ from typing import Any, Sequence
 
 import numpy as np
 
-from .safe_npz import (
-    DEFAULT_JOB_MAX_BYTES,
-    DEFAULT_JOB_MAX_MEMBERS,
-    DEFAULT_MAX_META_JSON_BYTES,
-    open_safe_npz,
-)
+if __package__:
+    from .safe_npz import (
+        DEFAULT_JOB_MAX_BYTES,
+        DEFAULT_JOB_MAX_MEMBERS,
+        DEFAULT_MAX_META_JSON_BYTES,
+        open_safe_npz,
+    )
+else:
+    try:
+        from nedo_hybrid.safe_npz import (
+            DEFAULT_JOB_MAX_BYTES,
+            DEFAULT_JOB_MAX_MEMBERS,
+            DEFAULT_MAX_META_JSON_BYTES,
+            open_safe_npz,
+        )
+    except ImportError:
+        import importlib.util as _importlib_util
+
+        _safe_npz_path = Path(__file__).resolve().with_name("safe_npz.py")
+        _safe_npz_spec = _importlib_util.spec_from_file_location(
+            "_blender_nedo_safe_npz_standalone", _safe_npz_path
+        )
+        if _safe_npz_spec is None or _safe_npz_spec.loader is None:  # pragma: no cover
+            raise ImportError(f"Unable to load sibling safe_npz module from {_safe_npz_path}")
+        _safe_npz_mod = _importlib_util.module_from_spec(_safe_npz_spec)
+        _safe_npz_spec.loader.exec_module(_safe_npz_mod)
+        DEFAULT_JOB_MAX_BYTES = _safe_npz_mod.DEFAULT_JOB_MAX_BYTES
+        DEFAULT_JOB_MAX_MEMBERS = _safe_npz_mod.DEFAULT_JOB_MAX_MEMBERS
+        DEFAULT_MAX_META_JSON_BYTES = _safe_npz_mod.DEFAULT_MAX_META_JSON_BYTES
+        open_safe_npz = _safe_npz_mod.open_safe_npz
 
 try:
     from scipy.spatial import cKDTree as _cKDTree
