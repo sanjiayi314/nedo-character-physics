@@ -461,6 +461,35 @@ def _peek_checkpoint_frame_index(ckpt_path: Path | None) -> int | None:
         return None
 
 
+def _skin_target(soft, tet_frames, arrays):
+    """Generate the unweighted PC2 samples for one cage's active target."""
+    skinned = apply_barycentric_skinning(
+        tet_frames, soft.tet_result.skin_tets, soft.tet_result.skin_weights
+    )
+    key = f"soft_{soft.index}_skin_"
+    if key + "triangles" not in arrays:
+        return skinned
+
+    from .skin_transfer import SkinPatch
+
+    active = soft.target_weights > 0
+    weights = soft.target_weights[active, None].astype(np.float64)
+    rim = arrays[key + "rim"]
+    if rim.ndim != 3 or rim.shape[::2] != (len(skinned), 3) or not np.isfinite(rim).all():
+        raise ValueError("Invalid animated skin patch rim")
+    patch = None
+    for frame, samples in enumerate(skinned):
+        base = soft.target_frames[frame, active].astype(np.float64)
+        pose = np.concatenate([base, rim[frame]])
+        if patch is None:
+            patch = SkinPatch(arrays[key + "triangles"], weights[:, 0], pose, arrays[key + "axis"])
+        delta = patch.transfer(pose, (samples - base) * weights)
+        # Blender's MESH_CACHE (or the combined-target compositor below)
+        # applies the original artist group exactly once.
+        skinned[frame] = base + delta / weights
+    return skinned
+
+
 def _prepare_job_meshes(
     config: dict[str, Any],
     arrays: dict[str, np.ndarray],
@@ -2457,11 +2486,7 @@ def run_job_dir(
                     tet_frames_j = sim_frames[:, tet_slice, :]
                     vg_mask = s.target_weights > 0.0
                     if np.any(vg_mask):
-                        skinned = apply_barycentric_skinning(
-                            tet_frames_j,
-                            s.tet_result.skin_tets,
-                            s.tet_result.skin_weights,
-                        )
+                        skinned = _skin_target(s, tet_frames_j, arrays)
                         w_sub = np.clip(s.target_weights[vg_mask], 0.0, 1.0).astype(np.float32)
                         delta = (skinned - first_s.target_frames[:, vg_mask, :]) * w_sub[None, :, None]
                         disp_accum[:, vg_mask, :] += delta
@@ -2481,11 +2506,7 @@ def run_job_dir(
                     out_target_nedo = s.target_frames.copy()
                     vg_mask = s.target_weights > 0.0
                     if np.any(vg_mask):
-                        skinned = apply_barycentric_skinning(
-                            tet_frames_j,
-                            s.tet_result.skin_tets,
-                            s.tet_result.skin_weights,
-                        )
+                        skinned = _skin_target(s, tet_frames_j, arrays)
                         out_target_nedo[:, vg_mask, :] = skinned
                     local_bl_j = nedo_world_to_bl_local_frames(out_target_nedo, s.target_inv_world)
                     write_pc2(outbox_dir / s.output_pc2, local_bl_j, start_frame=0.0, sample_rate=1.0)

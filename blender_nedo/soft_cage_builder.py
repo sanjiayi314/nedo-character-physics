@@ -7,7 +7,7 @@ Promotes the battle-tested M3 geometry pipeline directly into the Blender 5.4 ex
 2. Evaluates `body_obj` in bind pose WITH active Shape Keys (Armature & post-topo disabled).
 3. Builds plump, blunt-rim watertight soft-body cages (`min_interior_dihedral_deg >= 25 deg`,
    `sharp_edges_lt25 == 0`, zero sliver flaps for `wildmeshing 2.0.0`) with `Pin` back cap.
-4. Computes zero-cliff BFS + depth-inside-cage + masked Laplacian smooth `NeDO_Soft_*` target
+4. Computes compact metric attachment bands and a full-strength free-surface plateau for `NeDO_Soft_*` target
    vertex groups on `body_obj` (`max_skin_outside_mm == 0.0`).
 5. Enforces rest-pose cloth penetration clearance against `proxy_collider` and all soft cages
    using vertex + triangle-centroid + edge-midpoint BVH signed distance + anti-fold relaxation.
@@ -385,6 +385,65 @@ def get_vgroup_weights(obj: bpy.types.Object, vg_name: str) -> np.ndarray:
                 w[i] = float(g.weight)
                 break
     return w
+
+
+def repair_undercut_normals(body_obj, target_groups: Iterable[str]) -> int:
+    """Use Blender's dynamic split normals on soft patches with backwards shading.
+
+    PC2 carries positions only. A baked custom loop normal can face into the
+    surface even before the first simulation sample. Reset complete smooth
+    fans (including the fixed rim), never just one corner of a fan. The live
+    preview mesh inherits the same normal data when it copies the body.
+    """
+    mesh = body_obj.data
+    if not mesh.has_custom_normals or mesh.users != 1 or not mesh.is_editable:
+        return 0
+    custom = mesh.attributes.get("custom_normal")
+    if custom is None or custom.domain != "CORNER" or custom.data_type != "INT16_2D":
+        return 0
+    active = np.zeros(len(mesh.vertices), dtype=bool)
+    for name in target_groups:
+        active |= get_vgroup_weights(body_obj, name) > 0
+    if not active.any():
+        return 0
+    n = len(mesh.loops)
+    vertices = np.empty(n, dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", vertices)
+    sizes = np.empty(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("loop_total", sizes)
+    faces = np.repeat(np.arange(len(sizes)), sizes)
+    face_normals = np.empty((len(sizes), 3), dtype=np.float32)
+    corner_normals = np.empty((n, 3), dtype=np.float32)
+    mesh.polygons.foreach_get("normal", face_normals.ravel())
+    mesh.corner_normals.foreach_get("vector", corner_normals.ravel())
+    encoded = np.empty((n, 2), dtype=np.int16)
+    custom.data.foreach_get("value", encoded.ravel())
+    # Require a population of inverted custom normals, not an isolated
+    # obtuse triangle or an ordinary artist-authored hard edge.
+    dots = np.einsum("ij,ij->i", face_normals[faces], corner_normals)
+    owned = active[vertices]
+    custom_fan = encoded[:, 0] != 0
+    if np.count_nonzero(owned & custom_fan & (dots < 0)) < max(3, .01 * owned.sum()):
+        return 0
+    adjacent = np.zeros(len(sizes), dtype=bool)
+    adjacent[faces[owned]] = True
+    active[vertices[adjacent[faces]]] = True
+    reset = active[vertices] & np.any(encoded != 0, axis=1)
+    # Keep an exact, mesh-local copy for recovery. Adding an attribute can
+    # invalidate Blender RNA handles, so reacquire the layer before writing.
+    backup = mesh.attributes.new("NeDO Original Split Normals", "INT16_2D", "CORNER")
+    try:
+        backup.data.foreach_set("value", encoded.ravel())
+        updated = encoded.copy()
+        updated[reset] = 0
+        mesh.attributes["custom_normal"].data.foreach_set("value", updated.ravel())
+        mesh.update()
+    except Exception:
+        mesh.attributes["custom_normal"].data.foreach_set("value", encoded.ravel())
+        mesh.attributes.remove(backup)
+        mesh.update()
+        raise
+    return int(reset.sum())
 
 
 def set_vgroup_weights(
@@ -1698,6 +1757,141 @@ def _detect_symmetric_lr_pair(
     if mean_m > 0.0025 or p95_m > 0.0050:
         return None
     return mirror_axis, mirror_mid
+
+
+def _lower_overhang_allowance(points_m, normals, seed, outward, up, voxel_m):
+    """Extra clearance below an undercut dome, in metres.
+
+    A downward-facing surface returning towards the torso needs room behind
+    its lowest point for the rounded back cap. Ignore nearly vertical rib
+    surfaces and sparse outliers. The proxy still enforces its thickness floor.
+    """
+    height = points_m @ up
+    front = points_m @ outward
+    owned = seed >= 0.5
+    if np.count_nonzero(owned) < 16:
+        return 0.0
+    span = np.ptp(height[owned])
+    bottom = np.min(height[owned])
+    low = owned & (height <= bottom + 0.35 * span)
+    underside = low & (normals @ up < -0.25)
+    returning = underside & (normals @ outward < -0.25)
+    sole = underside & (height <= bottom + 0.06 * span)
+    if np.count_nonzero(returning) < 6 or np.count_nonzero(sole) < 3:
+        return 0.0
+    run = np.median(front[sole]) - np.percentile(front[returning], 20)
+    # Leave a shoulder for the beveled rim and limit extra travel on small cages.
+    return float(np.clip(2.0 * run / 3.0, 0.0, min(2.5 * voxel_m, 0.20 * span)))
+
+
+def _compact_target_weights(points_m, edges, eligible, pin_distance_m):
+    """Static 8 mm root/perimeter bands; no attenuation on the outer free dome.
+
+    A boundary lies halfway across an edge joining an eligible and an exterior
+    sample. Geodesic distances follow the body topology, never a nearby fold.
+    The two-hop coarse-sampling shoulder prevents an isolated full-scale jump.
+    All distances are in metres; artist membership and pin exclusion are hard.
+    """
+    X=np.asarray(points_m,dtype=float); E=np.asarray(edges,dtype=np.intp).reshape(-1,2)
+    valid=np.asarray(eligible,dtype=bool).copy(); pin=np.asarray(pin_distance_m,dtype=float)
+    if (X.ndim!=2 or X.shape[1]!=3 or valid.shape!=(len(X),) or pin.shape!=(len(X),)
+            or not np.isfinite(X).all() or np.any(np.isnan(pin)) or np.any(pin<0)
+            or np.any(E<0) or np.any(E>=len(X))):
+        raise ValueError("Invalid rest skin or pin distances.")
+    valid &= pin>.002
+    if not np.any(valid): return np.zeros(len(X),dtype=np.float32)
+    a,b=E.T; length=np.linalg.norm(X[a]-X[b],axis=1)
+    # Only the narrow band needs graph propagation.
+    width=.008
+    boundary=np.flatnonzero(valid[a]!=valid[b]); dist=np.full(len(X),np.inf)
+    for j in boundary:
+        v=a[j] if valid[a[j]] else b[j]
+        dist[v]=min(dist[v],.5*length[j])
+    todo=[(d,int(i)) for i,d in enumerate(dist) if d<width]
+    heapq.heapify(todo)
+    nbr={}
+    for j in np.flatnonzero(valid[a]&valid[b]):
+        x=int(a[j]); y=int(b[j]); h=length[j]
+        nbr.setdefault(x,[]).append((y,h)); nbr.setdefault(y,[]).append((x,h))
+    while todo:
+        d,i=heapq.heappop(todo)
+        if d!=dist[i]: continue
+        for j,h in nbr.get(i,()):
+            nd=d+h
+            if nd<min(dist[j],width):
+                dist[j]=nd; heapq.heappush(todo,(nd,j))
+    w=np.minimum(np.clip(dist/width,0.,1.),np.clip((pin-.002)/width,0.,1.))
+    w[~valid]=0.
+    # On coarse surface sampling only, bridge zero to one in three edges or less.
+    # This local envelope cannot diffuse into or erode a plateau.
+    for _ in range(3):
+        old=w.copy()
+        np.minimum.at(w,a,old[b]+.4); np.minimum.at(w,b,old[a]+.4)
+    return w.astype(np.float32)
+
+
+def _metric_points(points, matrix_world, scene):
+    m=np.asarray(matrix_world,dtype=float)
+    scale=float(getattr(getattr(scene,"unit_settings",None),"scale_length",1.))
+    if not math.isfinite(scale) or scale<=0.: raise ValueError("Invalid scene unit scale.")
+    return (np.asarray(points,dtype=float)@m[:3,:3].T+m[:3,3])*scale
+
+
+def _pin_distances(points, cage_vertices, polygons, pinned, active):
+    """Metric distance to the actual curved pinned patch, not an axial plane."""
+    result=np.full(len(points),np.inf)
+    if not np.any(pinned): return result
+    faces=[p for p in polygons if np.all(pinned[list(p)])]
+    if not faces: faces=[p for p in polygons if np.count_nonzero(pinned[list(p)])>=2]
+    ids=np.flatnonzero(active)
+    if faces:
+        tree=BVHTree.FromPolygons(cage_vertices.tolist(),faces)
+        for i in ids:
+            loc,_,_,d=tree.find_nearest(Vector(points[i]))
+            if loc is None or not math.isfinite(float(d)):
+                raise ValueError("Pinned cage patch could not be sampled.")
+            result[i]=d
+    else:
+        p=cage_vertices[pinned]
+        for start in range(0,len(ids),256):
+            ix=ids[start:start+256]
+            result[ix]=np.sqrt(np.sum((points[ix,None]-p[None])**2,axis=2).min(1))
+    return result
+
+
+def fitted_target_weights(context, body_obj, cage_obj, target_vgroup, *, rest_frame=None):
+    """Calculate a replacement field for an existing fitted cage, without editing it.
+
+    The original positive target set is an explicit ownership mask, not the new
+    blend strength. A previously owned sample no longer inside the fitted cage,
+    or inside its 2 mm backing exclusion, is never kept by this operation.
+    The caller chooses whether to apply the array to that same target group.
+    """
+    if body_obj.type!="MESH" or cage_obj.type!="MESH" or target_vgroup not in body_obj.vertex_groups:
+        raise ValueError("Expected an existing body, fitted cage and target group.")
+    owned=get_vgroup_weights(body_obj,target_vgroup)>0.
+    if not np.any(owned): raise ValueError("The fitted target group has no owned vertices.")
+    pin=get_vgroup_weights(cage_obj,"Pin")>.5
+    if not np.any(pin): raise ValueError("Fitted cage is missing its pinned backing.")
+    scene=context.scene
+    old,sub=scene.frame_current,scene.frame_subframe
+    frame=int(rest_frame if rest_frame is not None else getattr(scene.nedo_settings,"frame_start",scene.frame_start))
+    try:
+        scene.frame_set(frame); context.view_layer.update()
+        local,mesh=eval_bind_mesh_with_shapekeys(context,body_obj)
+        try:
+            edges=np.array([(e.verts[0].index,e.verts[1].index) for e in mesh.edges],dtype=np.intp)
+            pts=_metric_points(local,body_obj.matrix_world,scene)
+        finally: mesh.free()
+        verts=_metric_points([v.co[:] for v in cage_obj.data.vertices],cage_obj.matrix_world,scene)
+        faces=[tuple(p.vertices) for p in cage_obj.data.polygons]
+        cage=BVHTree.FromPolygons(verts.tolist(),faces)
+        for i in np.flatnonzero(owned):
+            owned[i]=bvh_signed_dist(cage,Vector(pts[i]))[0]<0.
+        dist=_pin_distances(pts,verts,faces,pin,owned)
+        return _compact_target_weights(pts,edges,owned,dist)
+    finally:
+        scene.frame_set(old,subframe=sub); context.view_layer.update()
 
 
 def build_soft_cage_from_weights(
@@ -3373,186 +3567,19 @@ def build_soft_cage_from_weights(
             sd, _, _ = bvh_signed_dist(cage_bvh, Vector(sk_coords[ci]))
             depth_inside[ci] = float(-sd)
 
-        interior_zero_margin = 0.0013 / world_scale
-        interior_full_depth = 0.0023 / world_scale
-        safe_interior = depth_inside > interior_zero_margin
-        if int(np.sum(safe_interior)) < 8:
-            interior_zero_margin = 0.0006 / world_scale
-            interior_full_depth = 0.0016 / world_scale
-            safe_interior = depth_inside > interior_zero_margin
-
-        hop_dist = np.full(len(sk_coords), 0, dtype=np.int32)
-        hop_dist[safe_interior] = 9999
-        q_bfs: deque[int] = deque()
-        active_cand = [int(ci) for ci in cand_ids if safe_interior[ci]]
-        for ci in active_cand:
-            if any(not safe_interior[nb] for nb in body_neighbors[ci]):
-                hop_dist[ci] = 1
-                q_bfs.append(ci)
-        while q_bfs:
-            cur = q_bfs.popleft()
-            nd = hop_dist[cur] + 1
-            for nb in body_neighbors[cur]:
-                if safe_interior[nb] and hop_dist[nb] > nd:
-                    hop_dist[nb] = nd
-                    q_bfs.append(nb)
-        hop_dist[hop_dist >= 9999] = 10
-
-        max_obs_hop = int(hop_dist[active_cand].max()) if active_cand else 5
-        hop_ramp = float(min(5, max(2, max_obs_hop)))
-
-        w_hop = _smoothstep_arr(0.0, hop_ramp, hop_dist.astype(np.float32))
-        w_hop_cap = np.clip(hop_dist.astype(np.float32) / max(hop_ramp, 1.0), 0.0, 1.0)
-        # Physical-distance-aware perimeter ramp so dense meshes (2-3 mm edges) taper smoothly over
-        # ~12-22 mm instead of forming a narrow hop-only cliff, while coarse meshes keep hop feathering.
-        w_edge = np.ones(len(sk_coords), dtype=np.float32)
-        w_edge_cap = np.ones(len(sk_coords), dtype=np.float32)
-        if active_cand:
-            act_arr_edge = np.asarray(active_cand, dtype=np.int64)
-            boundary_ref_set: set[int] = set()
-            for ci in active_cand:
-                for nb in body_neighbors[ci]:
-                    if not safe_interior[nb]:
-                        boundary_ref_set.add(int(nb))
-            if not boundary_ref_set:
-                boundary_ref_set = {int(ci) for ci in active_cand if hop_dist[ci] == 1}
-            if boundary_ref_set:
-                b_pts = sk_coords[np.asarray(sorted(boundary_ref_set), dtype=np.int64)].astype(np.float64)
-                d_boundary = np.empty(len(act_arr_edge), dtype=np.float64)
-                chunk_b = 512
-                for s0 in range(0, len(act_arr_edge), chunk_b):
-                    pts_c = sk_coords[act_arr_edge[s0 : s0 + chunk_b]].astype(np.float64)
-                    diff_c = pts_c[:, None, :] - b_pts[None, :, :]
-                    d_boundary[s0 : s0 + chunk_b] = np.sqrt(
-                        np.min(np.sum(diff_c * diff_c, axis=2), axis=1)
-                    )
-                max_d_boundary = float(np.max(d_boundary)) if len(d_boundary) > 0 else 0.0
-                if max_d_boundary > 1.0e-9:
-                    edge_ramp_local = min(
-                        0.022 / world_scale,
-                        max(0.012 / world_scale, 0.30 * max_d_boundary),
-                    )
-                    edge_ramp_local = min(edge_ramp_local, max(1.0e-6, 0.80 * max_d_boundary))
-                    w_edge[act_arr_edge] = _smoothstep_arr(
-                        0.0, float(edge_ramp_local), d_boundary.astype(np.float32)
-                    )
-                    w_edge_cap[act_arr_edge] = np.clip(
-                        d_boundary.astype(np.float32) / float(edge_ramp_local), 0.0, 1.0
-                    )
-        w_edge[~safe_interior] = 0.0
-        w_edge_cap[~safe_interior] = 0.0
-        w_perim = np.minimum(w_hop, w_edge)
-        w_perim_cap = np.minimum(w_hop_cap, w_edge_cap)
-
-        w_depth = _smoothstep_arr(interior_zero_margin, interior_full_depth, depth_inside)
-        w_anat = _smoothstep_arr(0.18, 0.72, w_raw)
-
-        body_fp = sk_coords @ np.array([fdir.x, fdir.y, fdir.z], dtype=np.float32)
-        # True point-to-pinned-surface BVH distance + thickness-adaptive smoothstep (2 mm -> 12 mm
-        # on normal cages, continuous taper on paper-thin synthetic domes), replacing the flat Y-plane
-        # guillotine so curved side flanks feather smoothly with zero crease or scalloping.
-        w_pin_clear = np.ones(len(sk_coords), dtype=np.float32)
-        pin_bool = pin_weights > 0.5
-        if np.any(pin_bool) and active_cand:
-            act_arr = np.asarray(active_cand, dtype=np.int64)
-            pin_polys = [
-                tuple(p.vertices)
-                for p in final_mesh.polygons
-                if all(pin_bool[vi] for vi in p.vertices)
-            ]
-            if not pin_polys:
-                pin_polys = [
-                    tuple(p.vertices)
-                    for p in final_mesh.polygons
-                    if sum(1 for vi in p.vertices if pin_bool[vi]) >= 2
-                ]
-
-            d_to_pin = np.empty(len(act_arr), dtype=np.float64)
-            if pin_polys:
-                pin_bvh = BVHTree.FromPolygons(
-                    [Vector(v.co) for v in final_mesh.vertices], pin_polys
-                )
-                for idx_k, ci in enumerate(active_cand):
-                    loc_p, _nrm_p, _fi_p, dist_p = pin_bvh.find_nearest(Vector(sk_coords[ci]))
-                    d_to_pin[idx_k] = (
-                        float(dist_p)
-                        if (loc_p is not None and math.isfinite(float(dist_p)))
-                        else 1.0e6
-                    )
-            else:
-                pin_pts = c_verts_np[pin_bool]
-                chunk = 512
-                for s0 in range(0, len(act_arr), chunk):
-                    pts_c = sk_coords[act_arr[s0 : s0 + chunk]].astype(np.float64)
-                    diff_c = pts_c[:, None, :] - pin_pts[None, :, :]
-                    d_to_pin[s0 : s0 + chunk] = np.sqrt(
-                        np.min(np.sum(diff_c * diff_c, axis=2), axis=1)
-                    )
-
-            pin_excl_local = 0.002 / world_scale
-            max_d = float(np.max(d_to_pin)) if len(d_to_pin) > 0 else 0.0
-            if max_d > pin_excl_local + 1.0e-9:
-                pin_lo = pin_excl_local
-                pin_hi = min(
-                    0.026 / world_scale,
-                    max(pin_lo + 0.001 / world_scale, 0.85 * max_d),
-                )
-                t_pin = np.clip(
-                    (d_to_pin.astype(np.float32) - float(pin_lo))
-                    / max(float(pin_hi) - float(pin_lo), 1.0e-9),
-                    0.0,
-                    1.0,
-                )
-                # Blend smoothstep & linear ramp so <=2mm stays strictly 0 while avoiding the steep
-                # mid-slope spike of pure cubic smoothstep on coarse torso edges.
-                w_pin_clear[act_arr] = 0.5 * (t_pin * t_pin * (3.0 - 2.0 * t_pin) + t_pin)
-            else:
-                w_pin_clear[act_arr] = 0.0
-            # Unconditionally zero the <= 2 mm pin-exclusion zone regardless of cage thickness.
-            w_pin_clear[act_arr[d_to_pin <= pin_excl_local]] = 0.0
-
-        w_upper = np.minimum(w_pin_clear, w_perim_cap)
-        w_upper[~safe_interior] = 0.0
-        # Monotone downward 1-ring Lipschitz envelope (<= 0.20 per mesh edge) on w_upper so
-        # coarse boundary/pin edges never form a >0.20 step cliff, while strictly preserving
-        # w_upper <= w_pin_clear and w_upper[~safe_interior] == 0.0.
-        max_env_step = 0.20
-        if active_cand:
-            for _ in range(6):
-                changed_u = False
-                u_next = w_upper.copy()
-                for ci in active_cand:
-                    nbs = body_neighbors[ci]
-                    if not nbs:
-                        continue
-                    cap_nb = min(float(w_upper[nb]) for nb in nbs) + max_env_step
-                    if cap_nb < u_next[ci] - 1.0e-6:
-                        u_next[ci] = cap_nb
-                        changed_u = True
-                w_upper = u_next
-                if not changed_u:
-                    break
-
-        w_smooth = np.minimum(
-            (w_perim * w_anat * w_depth * w_pin_clear).astype(np.float32),
-            w_upper,
-        )
-        w_smooth[~safe_interior] = 0.0
-
-        for _ in range(8):
-            w_next = w_smooth.copy()
-            for ci in active_cand:
-                nbs = body_neighbors[ci]
-                if not nbs:
-                    continue
-                nb_mean = float(np.mean([w_smooth[nb] for nb in nbs]))
-                blend = 0.45 if w_smooth[ci] < 0.90 else 0.12
-                w_next[ci] = (1.0 - blend) * w_smooth[ci] + blend * nb_mean
-            w_next = np.minimum(w_next, w_upper)
-            w_next[~safe_interior] = 0.0
-            w_smooth = w_next
-
-        w_smooth[w_smooth < 1.0e-3] = 0.0
+        # The free outer skin naturally lies close to the enclosing dome. Depth
+        # therefore selects INSIDE, but is not a blend factor over the whole breast.
+        # Artist seed ownership and true <=2 mm pinned-backing exclusion stay hard.
+        eligible=(depth_inside>0.) & (w_raw>.18)
+        body_points=_metric_points(sk_coords,body_obj.matrix_world,scene)
+        cage_points=_metric_points(c_verts_np,body_obj.matrix_world,scene)
+        pin_bool=pin_weights>.5
+        faces=[tuple(face.vertices) for face in final_mesh.polygons]
+        pin_dist=_pin_distances(body_points,cage_points,faces,pin_bool,eligible)
+        body_edges=np.asarray([(i,j) for i,nb in enumerate(body_neighbors) for j in nb if i<j],dtype=np.intp)
+        w_smooth=_compact_target_weights(body_points,body_edges,eligible,pin_dist)
+        active_cand=np.flatnonzero(w_smooth>0.).tolist()
+        body_fp=sk_coords @ np.array([fdir.x,fdir.y,fdir.z],dtype=np.float32)
 
         if defer_commit and deferred_target_out is not None:
             deferred_target_out["target_vgroup_name"] = region.target_vgroup_name
@@ -3957,6 +3984,11 @@ class _CageBuildTransaction:
         if focus_idx is not None:
             settings.soft_active_index = focus_idx
 
+        undercuts = [str(entry["target_vgroup_name"]) for entry in self._staged_entries
+                     if entry["cage_obj"].get("nedo_undercut")]
+        if undercuts:
+            repair_undercut_normals(body_obj, undercuts)
+
         # Remove replaced backup proxy ONLY after all cages & slots committed cleanly
         if self._backup_proxy is not None and self._created_proxies:
             try:
@@ -4133,6 +4165,16 @@ def auto_build_soft_cages(
             shared_outward = _infer_region_outward_dir(
                 bm_bind, combined_seed, region_preset, body_obj=body_obj
             )
+            lower_allowance = 0.0
+            if preset_u == "BUST_AUTO":
+                scale, up = _world_scale_and_up_local(body_obj)
+                bm_bind.normal_update()
+                lower_allowance = _lower_overhang_allowance(
+                    sk_coords.astype(np.float64) * scale,
+                    np.asarray([v.normal[:] for v in bm_bind.verts]),
+                    combined_seed, np.asarray(shared_outward), np.asarray(up),
+                    float(settings.auto_cage_voxel_size),
+                )
             use_per_region_geometry = preset_u not in {"BUST_AUTO", "GLUTES_AUTO"}
             per_region_outward: list[Vector] = []
             for reg in regions:
@@ -4235,6 +4277,7 @@ def auto_build_soft_cages(
                     "region_key": region_key,
                     "recess_vgroup": region_recess_vg,
                     "recess_depth": eff_recess_depth,
+                    "lower_allowance_m": lower_allowance,
                     "outward_dir": outward_dir,
                     "strip_bone_vgroups": combined_strip,
                     "anchor_bone": anchor_bone,
@@ -4302,6 +4345,7 @@ def auto_build_soft_cages(
                     "region_key": rk,
                     "recess_vgroup": pvg,
                     "recess_depth": float(rmeta.get("recess_depth", settings.recess_depth)),
+                    "lower_allowance_m": float(rmeta.get("lower_allowance_m", 0.0)),
                     "outward_dir": rmeta.get("outward_dir"),
                     "strip_bone_vgroups": list(rmeta.get("strip_bone_vgroups") or []),
                     "anchor_bone": str(rmeta.get("anchor_bone", "") or ""),
@@ -4451,6 +4495,8 @@ def auto_build_soft_cages(
                     deferred_target_out=deferred_meta,
                 )
                 stats["voxel_fallback_m"] = 0.010
+            if lower_allowance > 0.0:
+                cage_obj["nedo_undercut"] = True
             if reg_idx == 0:
                 first_built_cage = cage_obj
             tx.stage_cage(

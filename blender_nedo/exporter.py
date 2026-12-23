@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import time
 import uuid
 import zipfile
 
@@ -716,6 +717,7 @@ class PreflightIssue:
     target: str = ""
     fix_op: str = ""
     fix_label_key: str = ""
+    details: dict | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -726,7 +728,44 @@ class PreflightIssue:
             "fix_op": self.fix_op,
             "fix_label_key": self.fix_label_key,
             "can_auto_fix": bool(self.fix_op),
+            **({"details": self.details} if self.details else {}),
+            **({"destructive": True, "batch_fix_by_default": False}
+               if self.fix_label_key == "fix_soft_only" else {}),
         }
+
+
+class PreflightIssues(list):
+    """Legacy list of issues plus diagnostics that are not themselves problems."""
+    def __init__(self):
+        super().__init__()
+        self.metrics = {}
+
+
+def _finish_preflight_issues(settings,issues):
+    if hasattr(settings, "last_preflight_issues_json"):
+        try:
+            settings.last_preflight_issues_json = json.dumps(
+                [it.to_dict() for it in issues], ensure_ascii=False, separators=(",", ":")
+            )
+        except Exception:
+            pass
+
+    return issues
+
+
+def cloth_proxy_receipt_issue(context, settings):
+    """Same actionable identity diagnostic in preflight and before any launch side effects."""
+    from .cloth_proxy import assert_owned_solver_receipts
+    try:
+        assert_owned_solver_receipts(context, settings)
+    except (ValueError, KeyError, TypeError, ReferenceError, RuntimeError) as exc:
+        reason = str(exc).strip().rstrip(".")
+        message = reason if "restore" in reason.casefold() else (
+            f"Garment proxy no longer matches its registered solver slot: {reason}. "
+            "Use Restore garment sources, then recheck before submitting")
+        return PreflightIssue("CLOTH_PROXY_RECEIPT_MISMATCH", "error", message + ".",
+                              details={"recovery_op": "nedo.restore_cloth_sources"})
+    return None
 
 
 def run_preflight_structured(
@@ -736,7 +775,10 @@ def run_preflight_structured(
     deep: bool = False,
 ) -> list[PreflightIssue]:
     """Validate scene configuration and return structured ``PreflightIssue`` items."""
-    issues: list[PreflightIssue] = []
+    # Include preliminary checks in the foreground budget; a timeout is never a pass.
+    budget_started = time.monotonic()
+    budget_deadline = budget_started + .23
+    issues = PreflightIssues()
     scene = context.scene
 
     def _err(
@@ -746,6 +788,7 @@ def run_preflight_structured(
         target: str = "",
         fix_op: str = "",
         fix_label_key: str = "",
+        details: dict | None = None,
     ) -> None:
         issues.append(
             PreflightIssue(
@@ -754,7 +797,7 @@ def run_preflight_structured(
                 message=message,
                 target=target,
                 fix_op=fix_op,
-                fix_label_key=fix_label_key,
+                fix_label_key=fix_label_key, details=details,
             )
         )
 
@@ -765,6 +808,7 @@ def run_preflight_structured(
         target: str = "",
         fix_op: str = "",
         fix_label_key: str = "",
+        details: dict | None = None,
     ) -> None:
         issues.append(
             PreflightIssue(
@@ -773,9 +817,16 @@ def run_preflight_structured(
                 message=message,
                 target=target,
                 fix_op=fix_op,
-                fix_label_key=fix_label_key,
+                fix_label_key=fix_label_key, details=details,
             )
         )
+
+    # Receipt/identity drift must fail before geometry budgets (including the
+    # fast AMD rejection) and before a deleted slot is mistaken for soft-only.
+    ownership_issue = cloth_proxy_receipt_issue(context, settings)
+    if ownership_issue is not None:
+        issues.append(ownership_issue)
+        return _finish_preflight_issues(settings, issues)
 
     # 1. Frame range & solver sanity
     frame_start = int(settings.frame_start)
@@ -815,6 +866,29 @@ def run_preflight_structured(
             "NO_SIM_ITEMS",
             "Add at least one cloth object or soft-body cage before solving.",
         )
+
+    # Optional negative-only check. A dense garment can prove the total cannot
+    # fit before we read target, body, or cage arrays. Non-AMD and shallow
+    # callers do not touch this path. A miss/timeout never admits the job.
+    cloth_probe = None
+    if (deep and str(getattr(settings,"execution_mode",""))=="LOCAL_SOLVE"
+            and len(settings.soft_items) and not any(i.severity=="error" for i in issues)):
+        from .amd_opencl_client import DEVICE, selected_local_device
+        from .properties import get_addon_preferences
+        if selected_local_device(get_addon_preferences(context))==DEVICE:
+            from .amd_broadphase_preflight import prime_cloth_rejection, confirmed_cloth_rejection
+            try:
+                cloth_probe = prime_cloth_rejection(context,settings)
+                hard = confirmed_cloth_rejection(cloth_probe,deadline=min(budget_deadline,time.monotonic()+.075))
+            except Exception:
+                hard = None  # ordinary preflight below reports any malformed input
+            if hard is not None:
+                hard["checks_deferred"] = True
+                hard["call_s"] = time.monotonic()-budget_started
+                issues.metrics["amd_broadphase"] = hard
+                _err("AMD_BROADPHASE_EXCEEDED",hard["message"],target=hard["target"],details=hard)
+                _warn("DEEP_SKIPPED","Remaining preflight checks deferred: the cloth alone exceeds the AMD capacity.")
+                return _finish_preflight_issues(settings,issues)
 
     # 2. Proxy collider & height check (catches mmd_tools 1.0 vs 0.08 scale error)
     proxy_obj = settings.proxy_collider
@@ -1129,6 +1203,26 @@ def run_preflight_structured(
         )
 
     has_errors = any(it.severity == "error" for it in issues)
+    if deep and not has_errors and str(getattr(settings, "execution_mode", "")) == "LOCAL_SOLVE":
+        from .amd_opencl_client import DEVICE, selected_local_device
+        from .properties import get_addon_preferences
+        if selected_local_device(get_addon_preferences(context)) == DEVICE:
+            from .amd_broadphase_preflight import assess_scene_budget
+            try:
+                budget = assess_scene_budget(context, settings, deadline=budget_deadline, cloth_probe=cloth_probe)
+            except Exception as exc:
+                budget = {"state":"FAILED", "message": f"AMD budget check failed: {exc}"}
+            issues.metrics["amd_broadphase"] = budget
+            state = budget["state"]
+            msg = str(budget.get("message") or state)
+            kw = {"target":str(budget.get("target") or ""), "details":budget}
+            if state == "EXCEEDED":
+                _err("AMD_BROADPHASE_EXCEEDED", msg, **kw)
+            elif state != "COMPLETE":
+                _err("AMD_BROADPHASE_PENDING" if state=="PENDING" else "AMD_BROADPHASE_FAILED", msg, **kw)
+            elif budget.get("near_limit"):
+                _warn("AMD_BROADPHASE_NEAR_LIMIT", msg, **kw)
+            has_errors = any(it.severity == "error" for it in issues)
     if deep:
         if has_errors:
             _warn("DEEP_SKIPPED", "Deep pre-flight skipped: fix the errors above first.")
@@ -1150,6 +1244,8 @@ def run_preflight_structured(
                         raise
                     d_errors, d_warnings, _metrics = run_deep_preflight_scene(context, settings)
                     d_warnings = [m for m in d_warnings if m not in existing_warn_msgs]
+                if isinstance(_metrics, dict) and isinstance(_metrics.get("rest_intersections"), dict):
+                    issues.metrics["pair_summary"] = _metrics["rest_intersections"].get("pair_summary", {})
                 import re as _re
 
                 active_cloths = [
@@ -1204,6 +1300,7 @@ def run_preflight_structured(
                             f"[deep] {m}",
                             fix_op="nedo.fix_preflight_issue",
                             fix_label_key="fix_soft_only",
+                            details={"pair_summary": (_metrics.get("rest_intersections") or {}).get("pair_summary", {})},
                         )
                     elif "intersect soft cage" in m:
                         _err(
@@ -1231,15 +1328,7 @@ def run_preflight_structured(
                 if (scene.frame_current, scene.frame_subframe) != (orig_frame, orig_subframe):
                     scene.frame_set(orig_frame, subframe=orig_subframe)
 
-    if hasattr(settings, "last_preflight_issues_json"):
-        try:
-            settings.last_preflight_issues_json = json.dumps(
-                [it.to_dict() for it in issues], ensure_ascii=False, separators=(",", ":")
-            )
-        except Exception:
-            pass
-
-    return issues
+    return _finish_preflight_issues(settings,issues)
 
 
 def run_preflight_checks(
@@ -1383,6 +1472,96 @@ def _job_normalization_mode(settings, frozen_normalization_mode: str | None = No
     return mode
 
 
+def _skin_patch_topology(triangles, active):
+    """Compact the triangles touching a soft group, keeping the fixed one-ring."""
+    faces = triangles[active[triangles].any(axis=1)]
+    owned = np.flatnonzero(active)
+    rim = np.unique(faces[~active[faces]])
+    indices = np.empty(len(active), dtype=np.int32)
+    indices[owned] = np.arange(len(owned))
+    indices[rim] = len(owned) + np.arange(len(rim))
+    return indices[faces], rim
+
+
+def _read_mesh_local_coords(mesh: bpy.types.Mesh) -> np.ndarray:
+    """Read bind-pose local vertex coordinates ``(N, 3)`` from a Blender mesh."""
+    nv = len(mesh.vertices)
+    flat = np.empty(nv * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("co", flat)
+    return flat.reshape((nv, 3))
+
+
+def _kabsch_rotation(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
+    """Compute proper orthogonal rotation ``R`` (``det=+1``) with ``dst_c ~= src_c @ R.T``.
+
+    Falls back to identity when input is degenerate (<3 verts, non-finite, zero-scale, or collinear).
+    """
+    eye = np.eye(3, dtype=np.float64)
+    src_arr = np.asarray(src, dtype=np.float64)
+    dst_arr = np.asarray(dst, dtype=np.float64)
+    if (
+        src_arr.ndim != 2
+        or dst_arr.ndim != 2
+        or src_arr.shape != dst_arr.shape
+        or src_arr.shape[1] != 3
+        or src_arr.shape[0] < 3
+        or not np.isfinite(src_arr).all()
+        or not np.isfinite(dst_arr).all()
+    ):
+        return eye
+    src_c = src_arr - src_arr.mean(axis=0)
+    dst_c = dst_arr - dst_arr.mean(axis=0)
+    if np.allclose(src_c, dst_c, rtol=0.0, atol=1e-12):
+        return eye
+    src_scale = float(np.linalg.norm(src_c))
+    dst_scale = float(np.linalg.norm(dst_c))
+    if src_scale <= 1e-12 or dst_scale <= 1e-12:
+        return eye
+    src_n = src_c / src_scale
+    dst_n = dst_c / dst_scale
+    _, s_src, _ = np.linalg.svd(src_n, full_matrices=False)
+    _, s_dst, _ = np.linalg.svd(dst_n, full_matrices=False)
+    if s_src[0] <= 1e-12 or s_src[1] <= 1e-6 * s_src[0]:
+        return eye
+    if s_dst[0] <= 1e-12 or s_dst[1] <= 1e-6 * s_dst[0]:
+        return eye
+    u, s_cov, vt = np.linalg.svd(src_n.T @ dst_n)
+    if s_cov[0] <= 1e-12 or s_cov[1] <= 1e-6 * s_cov[0]:
+        return eye
+    rot = vt.T @ u.T
+    if np.linalg.det(rot) < 0.0:
+        u[:, -1] = -u[:, -1]
+        rot = vt.T @ u.T
+    if not np.isfinite(rot).all():
+        return eye
+    return rot
+
+
+def _skin_patch_outward_axis_bl(
+    bind_axis_local: np.ndarray,
+    bind_local_active: np.ndarray,
+    eval_world_nedo_active: np.ndarray,
+    inv_world_bl: np.ndarray,
+) -> np.ndarray:
+    """Rotate bind-pose body-local outward axis to evaluated pose and return Blender world vector."""
+    axis_local = np.asarray(bind_axis_local, dtype=np.float64)
+    inv_m3 = np.asarray(inv_world_bl[:3, :3], dtype=np.float64)
+    if axis_local.shape != (3,) or not np.isfinite(axis_local).all():
+        return np.linalg.solve(inv_m3, axis_local)
+    eval_world_bl = nedo_to_bl(eval_world_nedo_active).astype(np.float64)
+    if (
+        eval_world_bl.ndim == 2
+        and eval_world_bl.shape[1] == 3
+        and eval_world_bl.shape[0] >= 3
+        and np.isfinite(eval_world_bl).all()
+    ):
+        eval_local_c = (eval_world_bl - eval_world_bl.mean(axis=0)) @ inv_m3.T
+        rot_local = _kabsch_rotation(bind_local_active, eval_local_c)
+        if not np.array_equal(rot_local, np.eye(3, dtype=np.float64)):
+            axis_local = rot_local @ axis_local
+    return np.linalg.solve(inv_m3, axis_local)
+
+
 def export_job_bundle(
     context: bpy.types.Context,
     settings,
@@ -1391,6 +1570,8 @@ def export_job_bundle(
     frozen_normalization_mode: str | None = None,
 ) -> tuple[str, Path]:
     """Export animated proxy collider, cloth garments, and soft cages to inbox/<job_id>/."""
+    from .cloth_proxy import assert_owned_solver_receipts
+    assert_owned_solver_receipts(context, settings)  # also protects direct API export
     scene = context.scene
     frame_start = int(settings.frame_start)
     frame_end = int(settings.frame_end)
@@ -1504,6 +1685,7 @@ def export_job_bundle(
         # Gather all regions before allocating per-target animation buffers.
         unique_target_buffers: list[tuple[int, bpy.types.Object, np.ndarray, np.ndarray]] = []
         target_slots: dict[int, list[int]] = {}
+        skin_rims: dict[int, list[tuple[np.ndarray, np.ndarray]]] = {}
         min_normal_offset = float(settings.body_contact_radius) + 0.0015
         for j, item in enumerate(soft_items):
             cage_obj = item.cage_obj
@@ -1559,9 +1741,32 @@ def export_job_bundle(
         for slots in target_slots.values():
             ref_j = slots[0]
             tgt_obj = soft_items[ref_j].target_body_obj
-            tgt_v0, tgt_inv0, _ = _eval_object_world_nedo(
-                tgt_obj, depsgraph, require_orig_vert_count=True
+            undercuts = [j for j in slots if soft_items[j].cage_obj.get("nedo_undercut")]
+            tgt_v0, tgt_inv0, triangles = _eval_object_world_nedo(
+                tgt_obj, depsgraph, require_orig_vert_count=True, extract_tris=bool(undercuts)
             )
+            # Carry just the adjacent fixed samples. Sparse transfers have no
+            # other representation of these boundary conditions.
+            bind_local_bl = _read_mesh_local_coords(tgt_obj.data) if undercuts else None
+            for j in undercuts:
+                key = f"soft_{j}_skin_"
+                active = arrays[f"soft_{j}_target_weights"] > 0
+                faces, rim = _skin_patch_topology(triangles, active)
+                if not len(faces):
+                    continue
+                assert bind_local_bl is not None
+                axis_bl = _skin_patch_outward_axis_bl(
+                    soft_items[j].cage_obj["nedo_outward_dir"],
+                    bind_local_bl[active],
+                    tgt_v0[active],
+                    tgt_inv0,
+                )
+                arrays[key + "axis"] = bl_to_nedo(axis_bl)
+                arrays[key + "triangles"] = faces
+                fixed = np.empty((num_frames, len(rim), 3), dtype=np.float32)
+                fixed[0] = tgt_v0[rim]
+                arrays[key + "rim"] = fixed
+                skin_rims.setdefault(ref_j, []).append((rim, fixed))
             nt = len(tgt_v0)
             if sparse is not None:
                 nt = sparse.add_target(ref_j, tgt_obj, slots, soft_configs, arrays)
@@ -1602,6 +1807,8 @@ def export_job_bundle(
                 )
                 tgt_frames[t] = sparse.append(_ref_j, tv, tinv) if sparse is not None else tv
                 tgt_invs[t] = tinv
+                for rim, fixed in skin_rims.get(_ref_j, ()):
+                    fixed[t] = tv[rim]
 
         arrays["body_frames"] = body_frames
         for k, (c_frames, c_invs) in enumerate(cloth_frame_buffers):

@@ -990,6 +990,8 @@ def audit_rest_intersections(
     proxy: Any = None,
     *,
     sewn_pairs: Sequence[tuple[int, int, Any]] = (),
+    cloth_names: Sequence[str] | None = None,
+    cloth_indices: Sequence[int] | None = None,
     eps: float = 1.0e-9,
     max_report: int = 8,
 ) -> dict:
@@ -997,6 +999,9 @@ def audit_rest_intersections(
 
     * ``cloth_cloth``: all cloths merged, self-intersections (triangles sharing a vertex or joined by
       a stitch are excluded). ``sewn_pairs`` is ``[(cloth_a, cloth_b, (K, 2) vertex pairs), ...]``.
+    * ``intra_cloth`` and ``inter_cloth`` partition that count. ``pair_summary`` records all
+      affected object pairs, their names/indices and one global/local triangle witness each.
+      Optional metadata is ordered like ``cloth_rests``; indices default to input positions.
     * ``cloth_cage``: cloth triangles vs every soft cage surface ``(verts, faces)``.
     * ``cloth_proxy``: cloth triangles vs the proxy/body collider ``(verts, faces)``.
 
@@ -1008,7 +1013,13 @@ def audit_rest_intersections(
     faces = [np.asarray(f, dtype=np.int64).reshape(-1, 3) for f in cloth_faces]
     offsets = np.concatenate(([0], np.cumsum([len(r) for r in rests])))[: len(rests)].astype(np.int64)
     errors: list[str] = []
-    report: dict[str, Any] = {"cloth_cloth": 0, "cloth_cage": 0, "cloth_proxy": 0, "pairs": {}}
+    n = len(rests)
+    if cloth_names is not None and len(cloth_names) != n or cloth_indices is not None and len(cloth_indices) != n:
+        raise ValueError("Cloth metadata must have one entry per cloth.")
+    ids = list(range(n)) if cloth_indices is None else [int(i) for i in cloth_indices]
+    names = [f"cloth_{i}" for i in ids] if cloth_names is None else [str(name) for name in cloth_names]
+    report: dict[str, Any] = {"cloth_cloth": 0, "cloth_cage": 0, "cloth_proxy": 0, "pairs": {},
+                              "intra_cloth": 0, "inter_cloth": 0, "pair_summary": {"intra_cloth": [], "inter_cloth": []}}
     if not rests or sum(len(f) for f in faces) == 0:
         return {"ok": True, "skipped": True, "errors": errors, **report}
     pos = np.concatenate(rests)
@@ -1023,8 +1034,35 @@ def audit_rest_intersections(
     report["cloth_cloth"] = int(len(cc))
     report["pairs"]["cloth_cloth"] = cc[:max_report].tolist()
     if len(cc):
+        # Classify the same exact, stitch-filtered hits, not the capped sample in report["pairs"].
+        ends = np.cumsum([len(f) for f in faces], dtype=np.int64)
+        starts = np.r_[0, ends[:-1]]
+        owners = np.searchsorted(ends, cc, side="right")  # also handles zero-face slots
+        groups, first, counts = np.unique(owners, axis=0, return_index=True, return_counts=True)
+        for (a, b), h, count in zip(groups, first, counts):
+            kind = "intra_cloth" if a == b else "inter_cloth"
+            report[kind] += int(count)
+            report["pair_summary"][kind].append({
+                "indices": [ids[a], ids[b]], "names": [names[a], names[b]], "count": int(count),
+                "first_global": cc[h].tolist(), "first_local": (cc[h] - starts[[a, b]]).tolist(),
+            })
+        parts = []
+        for kind, rows in report["pair_summary"].items():
+            if not rows:
+                continue
+            shown = rows[:max(1, int(max_report))]
+            labels = []
+            for row in shown:
+                a, b = row["indices"]
+                na, nb = row["names"]
+                label = f"[{a}] {na!r}" if kind == "intra_cloth" else f"[{a}] {na!r} vs [{b}] {nb!r}"
+                labels.append(f"{label} ({row['count']})")
+            if len(shown) < len(rows):
+                labels.append(f"+{len(rows) - len(shown)} other object pair(s)")
+            parts.append(f"{kind}: " + ", ".join(labels))
+        summary = "; ".join(parts)
         errors.append(f"Rest pose: {len(cc)} cloth triangle pair(s) intersect each other (first: {cc[0].tolist()}); "
-                      "the solver rejects this job. Separate or re-fit the garments.")
+                      f"{summary}. The solver rejects this job. Separate or re-fit the garments.")
     for label, targets in (("cloth_cage", [_cage_entry(c)[:2] for c in cages]),
                            ("cloth_proxy", [] if proxy is None else [_cage_entry(proxy)[:2]])):
         total = 0
@@ -1343,7 +1381,8 @@ def audit_exported_job_bundle(
         proxy_ent = (body_frames[0], body_faces) if body_frames is not None and body_faces is not None else None
         inter = audit_rest_intersections(
             c_rests, c_faces, [(c["verts"], c["faces"]) for c in cages if c["faces"] is not None], proxy_ent,
-            sewn_pairs=sewn)
+            sewn_pairs=sewn, cloth_indices=c_ids,
+            cloth_names=[cloths[k].get("name") or f"cloth_{k}" for k in c_ids])
         metrics["rest_intersections"] = inter
         errors.extend(inter["errors"])
     else:
@@ -1401,7 +1440,8 @@ def run_deep_preflight_scene(
     frames = f0 + _sample_indices(f1 - f0 + 1, max_samples)
     proxy, body = settings.proxy_collider, settings.body_object
     softs = list(settings.soft_items)
-    clothes = [c for c in settings.cloth_items if c.obj is not None]
+    cloth_slots = [(i, c) for i, c in enumerate(settings.cloth_items) if c.obj is not None]
+    clothes = [c for _, c in cloth_slots]
     objs = [o for o in [proxy, body, *[c.obj for c in clothes], *[s.cage_obj for s in softs],
                         *[s.target_body_obj for s in softs]] if o is not None]
     saved = disable_export_modifiers(objs)
@@ -1560,7 +1600,7 @@ def run_deep_preflight_scene(
             warnings.append(f"Rest intersection check ignored cross-stitch exclusions: {exc}")
         inter = audit_rest_intersections(
             rests, cloth_tris, [(cv, tr) for cv, _i, tr in cage_rest if tr is not None], (proxy_a[0], faces),
-            sewn_pairs=sewn)
+            sewn_pairs=sewn, cloth_indices=[i for i, _ in cloth_slots], cloth_names=[c.obj.name for c in clothes])
         metrics["rest_intersections"] = inter
         errors.extend(inter["errors"])
     return errors, warnings, metrics

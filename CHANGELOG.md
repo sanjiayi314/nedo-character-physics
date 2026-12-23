@@ -4,6 +4,39 @@ All notable changes to `nedo-character-physics` (Blender extension `blender_nedo
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] - 2026-12-23
+
+Built on top of `v0.8.0` with **zero edits under `amd_opencl/runtime/`** (`source_manifest.json` unchanged). Focuses on real multi-part garment coupling (simulation proxy + high-res bodice + gold piping + back cords), eliminating mid-breast collapse & undercut normal artifacts across offline baking and WebGPU live preview, and hardening Pre-Flight + AMD OpenCL budget safety.
+
+### Added
+- **Multi-Part Garment Role Classification & Non-Destructive Simulation Proxy Workflow (`blender_nedo/garment_roles.py`, `cloth_proxy.py`, `cloth_proxy_effects.py`, `ring_centerline.py`, `soft_tie_transport.py`, `bake_exporter.py`, `operators.py`, `ui.py`, `i18n.py`, `api.py`)**:
+  - Classifies scene garment parts into `SIM_CLOTH`, `FOLLOWER_TRIM`, `RIGID_ACCESSORY`, `FIXED_KINEMATIC`, and `EXCLUDED_DIRTY`, protecting standalone closed-shell garments while keeping trims, piping, and hardware out of raw cloth solve slots during `smart_detect_scene`.
+  - Added `nedo.build_cloth_sim_proxy` / `api.build_cloth_sim_proxy(cloth_name, target_tris=4500)` to build a clean single-layer simulation proxy preserving exact Pin vertex positions, weights, IDs, and native Pin 1-rings before swapping slots cleanly for solving.
+  - Added `nedo.bind_cloth_followers` / `api.bind_cloth_followers(...)` to mount all visual garment layers from solved proxy/body caches in one call: rest-state `SURFACE_DEFORM` high-res visual bodice (preserving `SOLIDIFY`) with local chest/neck poke-through guard and co-rotating `_pin_frame` strain relief, 4× subsampled centerline rigid-section `RING_PC2` trim transport (piping/edges), and anchored smooth body-wrapping `SOFT_TIE_PC2` cords (`soft_tie_anchors`, zero floating cord loops).
+  - Added `nedo.restore_cloth_sources` / `api.restore_cloth_sources()`, dangling/broken proxy slot recovery guards (`allow_broken_proxy_slot_removal`), `is_running` UI locking, and Alembic/USD proxy-aware export in `bake_exporter.py`.
+- **Pure-NumPy AMD OpenCL Broadphase Budget Pre-Flight (`blender_nedo/amd_broadphase_preflight.py`, `_amd_budget_sanitize.py`, `exporter.py`)**:
+  - Adds `< 0.3 s` local preflight estimation against AMD OpenCL's 524,288 broadphase pair budget (with Policy A cage surface estimation and pool-starvation guards), flagging over-budget high-poly garments early and steering users to `build_cloth_sim_proxy`.
+- **42-Function Human <-> LLM API Parity (`blender_nedo/api.py`, `docs/AI_AGENT_GUIDE.md`)**:
+  - Expanded `blender_nedo.api.__all__` from 38 to **42** deterministic JSON-first functions by adding `smart_detect_scene`, `build_cloth_sim_proxy`, `bind_cloth_followers`, and `restore_cloth_sources`, plus `deep` and `allow_destructive` parameters on `fix_all_preflight_issues`.
+
+### Changed
+- **Re-Balanced Anatomical Layered Soft Tissue (`nedo_hybrid/tissue_field.py`)**:
+  - Eliminated the `3.8×` front-to-back stiffness cliff that caused mid-breast collapse under `ANATOMICAL_LAYERED` by tightening `base_scale` (`2.30 -> 1.22`), confining chest-wall base transition `b0/b1` to the first layer (`0.015–0.18 * char_len`), and measuring radial subcutaneous/core bands (`a0/a1`, `c0/c1`) against actual free-surface depth (`max_ds`) rather than attachment axis length (`NATURAL_SOFT` `base_scale 1.60 -> 1.10`, `ATHLETIC_FIRM` `2.80 -> 1.26`).
+- **Shared Rotation-Invariant Skin Transfer (`nedo_hybrid/skin_transfer.py`, `runner.py`, `blender_nedo/live_preview.py`, `exporter.py`)**:
+  - Unified offline baking and WebGPU live preview on a shared strain-limited `SkinPatch` with smooth transition ramps and Kabsch `det = +1` `nedo_outward_dir` bind-to-`frame_start` Armature rotation sync (`0.0000037 mm` offline/live parity).
+
+### Fixed
+- **Lower-Rear Breast Overhang Coverage & Undercut Shading Normals (`blender_nedo/soft_cage_builder.py`)**:
+  - Extended soft-cage weight coverage across the lower-rear breast belly (`37/37` previously unsimulated overhang vertices included) and compacted the boundary weight ramp.
+  - Added `repair_undercut_normals` to restore dynamic smooth shading normals on soft patches affected by inverted custom split normals (preserving original normal bytes in `"NeDO Original Split Normals"`), eliminating cleavage vertical pinch wrinkles and rear-lateral puckering.
+- **Pre-Flight Deep Preservation & Safe Auto-Fix (`blender_nedo/api.py`, `deep_preflight.py`, `express_tools.py`)**:
+  - Fixed `api.fix_all_preflight_issues` silently dropping deep preflight errors when re-checking (`deep=True` preserved) and guarded destructive `fix_soft_only` behind explicit opt-in (`allow_destructive=True`).
+  - Split `audit_rest_intersections` into object-level `intra_cloth` vs `inter_cloth` diagnostics so self-overlapping trims are separated cleanly from garment-to-garment intersections.
+
+### Verification
+- **Full Automated Matrix**: `python -m pytest -q` passed **`937 passed, 107 skipped, 36 subtests passed, 0 failed`**; **12/12** headless Blender 5.4 Alpha integration/proxy/recovery/live-preview suites passed; `scripts/build_release.py --verify-archive` and isolated Blender 5.4 install/enable/disable passed (`version == "0.8.1"`, `amd_opencl/runtime/` 0 diff).
+- **RX 6650 XT 28-Frame Multi-Part Coupled Visual Acceptance**: Real GPU solve (`gpu_verified=true`, `fallback=false`, `8 kPa ANATOMICAL_LAYERED` + 4-layer garment mount via single `api.bind_cloth_followers`) passed **217/217** playback instants: continuous teardrop side contour (`0` Y-reversed edges, `0` `>90°` flipped faces, `0` skin poke), eyelet piping outer turn `68.6° -> 22.0°` (hairpin kink resolved), cleavage/rear normal deviation `140.5°/89.4° -> 0.0012°/0.0017°`, and back cord `cap_error = 0.0000006 mm` (`0` floating front cord loops, `0` skin penetration).
+
 ## [0.8.0] - 2026-12-23
 
 Built on top of `v0.7.0` (preserving all `v0.7.0` experimental Windows AMD OpenCL parity workflows and zero edits under `amd_opencl/runtime/`).

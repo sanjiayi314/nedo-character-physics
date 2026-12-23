@@ -52,6 +52,9 @@ from .exporter import (
     _derive_spine_up_axis_nedo,
     _eval_object_world_nedo,
     _extract_vgroup_weights,
+    _read_mesh_local_coords,
+    _skin_patch_outward_axis_bl,
+    _skin_patch_topology,
     bl_to_nedo,
     export_v070_soft_fields,
     nedo_to_bl,
@@ -175,48 +178,65 @@ def _build_sanitized_subprocess_env() -> dict[str, str]:
     return env
 
 
-def _import_live_protocol(context: bpy.types.Context | None = None):
-    """Lazily import pure-NumPy ``nedo_hybrid.live_protocol`` without mutating ``sys.path`` permanently."""
-    root = resolve_live_runtime_root(context)
-    expected_file = (root / "nedo_hybrid" / "live_protocol.py").resolve()
+def _import_runtime_module(root: Path, module_name: str, rel_path: str | Path):
+    """Lazily import a runtime module under ``root`` without mutating ``sys.path`` permanently."""
+    resolved_root = Path(root).resolve()
+    expected_file = (resolved_root / rel_path).resolve()
 
-    existing = sys.modules.get("nedo_hybrid.live_protocol")
+    existing = sys.modules.get(module_name)
     if existing is not None:
         existing_file = getattr(existing, "__file__", None)
         if existing_file:
             try:
                 if Path(existing_file).resolve() == expected_file:
-                    _verify_live_protocol_compat(existing)
-                    return existing, root
+                    return existing
             except OSError:
                 pass
         # A different runtime root was already imported in this process; fail loudly instead of mixing installations.
         raise RuntimeError(
-            "Loaded nedo_hybrid.live_protocol does not match the active NeDO runtime root "
+            f"Loaded {module_name} does not match the active NeDO runtime root "
             f"({existing_file!r} vs {str(expected_file)!r}). Restart Blender to reload the runtime cleanly."
         )
 
+    if not expected_file.is_file():
+        raise FileNotFoundError(
+            f"NeDO runtime module '{module_name}' not found at {expected_file}."
+        )
+
     orig_sys_path = list(sys.path)
-    root_str = str(root)
+    root_str = str(resolved_root)
     try:
         sys.path.insert(0, root_str)
-        lp = importlib.import_module("nedo_hybrid.live_protocol")
+        mod = importlib.import_module(module_name)
     finally:
         sys.path[:] = orig_sys_path
 
-    loaded_file = getattr(lp, "__file__", None)
+    loaded_file = getattr(mod, "__file__", None)
     if not loaded_file:
-        raise RuntimeError("Imported nedo_hybrid.live_protocol has no __file__ attribute.")
+        raise RuntimeError(f"Imported {module_name} has no __file__ attribute.")
     try:
         resolved_loaded = Path(loaded_file).resolve()
     except OSError as exc:
-        raise RuntimeError(f"Failed to resolve loaded live_protocol path: {exc}") from exc
+        raise RuntimeError(f"Failed to resolve loaded {module_name} path: {exc}") from exc
     if resolved_loaded != expected_file:
         raise RuntimeError(
-            f"Imported nedo_hybrid.live_protocol resolved outside active runtime ({resolved_loaded} != {expected_file})."
+            f"Imported {module_name} resolved outside active runtime ({resolved_loaded} != {expected_file})."
         )
+    return mod
+
+
+def _import_live_protocol(context: bpy.types.Context | None = None):
+    """Lazily import pure-NumPy ``nedo_hybrid.live_protocol`` without mutating ``sys.path`` permanently."""
+    root = resolve_live_runtime_root(context)
+    lp = _import_runtime_module(root, "nedo_hybrid.live_protocol", Path("nedo_hybrid") / "live_protocol.py")
     _verify_live_protocol_compat(lp)
     return lp, root
+
+
+def _import_skin_patch(runtime_root: Path):
+    """Lazily import ``SkinPatch`` from ``runtime_root`` without relying on global ``sys.path`` state."""
+    mod = _import_runtime_module(runtime_root, "nedo_hybrid.skin_transfer", Path("nedo_hybrid") / "skin_transfer.py")
+    return mod.SkinPatch
 
 
 def _verify_live_protocol_compat(lp: Any) -> None:
@@ -1305,6 +1325,7 @@ class _SceneLiveBindings:
     body_conn_hash: str
     collider_topo_fp: tuple[int, int, int, int]
     collider_conn_hash: str
+    skin_patches: tuple = ()
 
 
 def _collect_valid_soft_items(settings) -> tuple[bpy.types.Object, list[tuple[int, Any]]]:
@@ -1636,9 +1657,12 @@ def _prepare_scene_live_model(
             collider_obj, depsgraph, require_orig_vert_count=False, extract_tris=True
         )
         assert collider_faces is not None
+        undercuts = {i for i, item in soft_entries if item.cage_obj.get("nedo_undercut")}
+        skin_patches = []
         target_v0_nedo, _t_inv, _t_faces = _eval_object_world_nedo(
-            body_obj, depsgraph, require_orig_vert_count=True, extract_tris=False
+            body_obj, depsgraph, require_orig_vert_count=True, extract_tris=bool(undercuts)
         )
+        body_bind_local_bl = _read_mesh_local_coords(body_obj.data) if undercuts else None
         up_axis_list = _derive_spine_up_axis_nedo(body_obj, depsgraph=depsgraph)
         up_axis_nedo = (float(up_axis_list[0]), float(up_axis_list[1]), float(up_axis_list[2]))
 
@@ -1675,6 +1699,23 @@ def _prepare_scene_live_model(
                 )
 
             v070 = export_v070_soft_fields(item, body_obj=body_obj, depsgraph=depsgraph)
+            if s_idx in undercuts:
+                # The preview interpolates in Blender coordinates. Use the
+                # same rest-world patch and animated rim as the offline path.
+                active = tgt_weights > 0
+                faces, rim = _skin_patch_topology(_t_faces, active)
+                if len(faces):
+                    assert body_bind_local_bl is not None
+                    SkinPatch = _import_skin_patch(runtime_root)
+                    ids = np.concatenate([np.flatnonzero(active), rim])
+                    axis = _skin_patch_outward_axis_bl(
+                        cage_obj["nedo_outward_dir"],
+                        body_bind_local_bl[active],
+                        target_v0_nedo[active],
+                        _t_inv,
+                    )
+                    patch = SkinPatch(faces, tgt_weights[active], nedo_to_bl(target_v0_nedo[ids]), axis)
+                    skin_patches.append((ci, ids, patch))
             cage_arrays[f"cage_{ci}_verts"] = cage_v0_nedo.astype(np.float32)
             cage_arrays[f"cage_{ci}_faces"] = cage_faces.astype(np.int64)
             cage_arrays[f"cage_{ci}_pin_mask"] = pin_mask.astype(bool)
@@ -1955,6 +1996,7 @@ def _prepare_scene_live_model(
         body_conn_hash=body_conn_hash,
         collider_topo_fp=collider_topo_fp,
         collider_conn_hash=collider_conn_hash,
+        skin_patches=tuple(skin_patches),
     )
 
 
@@ -2625,6 +2667,7 @@ class LivePreviewSession:
         self._packed_skin_tet_ids: np.ndarray = np.empty((0, 4), dtype=np.int64)
         self._packed_skin_weights: np.ndarray = np.empty((0, 4), dtype=np.float32)
         self._packed_skin_blend: np.ndarray = np.empty(0, dtype=np.float32)
+        self._skin_patches = []
         self._skin_has_overlap: bool = False
 
         # Preallocated flat buffers for zero-churn main-thread updates
@@ -3024,6 +3067,7 @@ class LivePreviewSession:
         self._packed_skin_tet_ids = np.empty((0, 4), dtype=np.int64)
         self._packed_skin_weights = np.empty((0, 4), dtype=np.float32)
         self._packed_skin_blend = np.empty(0, dtype=np.float32)
+        self._skin_patches = []
         self._skin_has_overlap = False
         self._body_buf_flat = np.empty(0, dtype=np.float32)
         self._collider_buf_flat = np.empty(0, dtype=np.float32)
@@ -3211,6 +3255,18 @@ class LivePreviewSession:
             self._last_cage_delta_bl = None
             self._last_frame = None
             self._pack_skinning_maps()
+            offset = 0
+            patches = {ci: (ids, patch) for ci, ids, patch in getattr(bindings, "skin_patches", ())}
+            for ci, cage in enumerate(self.model.cages):
+                if cage.skin_body_vert_indices is None or cage.skin_tet_ids is None or cage.skin_weights is None:
+                    continue
+                end = offset + len(cage.skin_body_vert_indices)
+                if ci in patches:
+                    ids, patch = patches[ci]
+                    if not np.array_equal(ids[:len(patch.weights)], self._packed_skin_body_ids[offset:end]):
+                        raise ValueError("Skin patch does not match prepared live model")
+                    self._skin_patches.append((slice(offset, end), ids, patch))
+                offset = end
 
             # Spawn resident external GPU (or mock) worker via LivePreviewClient (assign BEFORE start() for rollback!)
             worker_script = runtime_root / "worker" / "live_preview_worker.py"
@@ -3738,10 +3794,12 @@ class LivePreviewSession:
         if self._last_cage_delta_bl is not None and len(self._packed_skin_body_ids) > 0:
             delta_world = self._last_cage_delta_bl
             m3 = np.array(body_mw.to_3x3(), dtype=np.float64)
+            inv_m3_f64: np.ndarray | None = None
             if np.allclose(m3, np.eye(3), atol=1e-6):
                 delta_local = delta_world
             else:
-                inv_m3 = np.linalg.inv(m3).astype(np.float32)
+                inv_m3_f64 = np.linalg.inv(m3)
+                inv_m3 = inv_m3_f64.astype(np.float32)
                 delta_local = (delta_world @ inv_m3.T).astype(np.float32, copy=False)
 
             skinned_delta = np.einsum(
@@ -3751,6 +3809,13 @@ class LivePreviewSession:
                 optimize=False,
             )
             skinned_delta *= self._packed_skin_blend[:, None]
+            for rows, ids, patch in self._skin_patches:
+                if inv_m3_f64 is None:
+                    skinned_delta[rows] = patch.transfer(local_anim_bl[ids], skinned_delta[rows])
+                else:
+                    world = local_anim_bl[ids] @ m3.T
+                    limited = patch.transfer(world, skinned_delta[rows] @ m3.T)
+                    skinned_delta[rows] = limited @ inv_m3_f64.T
             if self._skin_has_overlap:
                 np.add.at(self._out_coords, self._packed_skin_body_ids, skinned_delta)
             else:

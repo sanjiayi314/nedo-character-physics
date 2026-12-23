@@ -1,4 +1,4 @@
-# NeDO Character Physics (`nedo-character-physics` v0.8.0)
+# NeDO Character Physics (`nedo-character-physics` v0.8.1)
 
 **English** | [简体中文](README_CN.md)
 
@@ -13,8 +13,9 @@
 A Blender add-on that makes the soft parts of a rigged character (bust, glutes) jiggle, squash and bounce back, while tight or flowing clothes press into them and slide over them. It is built on the upstream [`zhojyu/nedo`](https://github.com/zhojyu/nedo) physics solver (Apache-2.0).
 
 - **Express Easy Mode (`[Easy | Pro]`)**: one-click scene auto-detect with cloth suitability triage (`Caution` / `Unsuitable` alerts), one-click Prepare (cages, proxy, clearance, cage-aware Auto-Pin & deep Pre-Flight), Soft-Body Only fallback, non-destructive Split Cloth Parts, built-in test motions, and 1-click Pre-Flight auto-fixes.
-- **Anatomical Layered Soft Tissue, Zero-Crease Cages & Live Viewport Preview (`v0.8.0`)**: four-field rest-pose tissue layering (`Uniform` / `Natural Soft` / `Anatomical Layered` / `Athletic Firm`), zero-crease deep chest-wall pinning & mirror-symmetric (`0.000 mm`) soft cages across both auto and pure manual Edit-Mode brush/eraser selections, plus an interactive WebGPU (`tinyNeDO v2` on D3D12 / Vulkan / Metal) viewport preview for scrubbing animations, dragging bones, and hot-tuning `kPa`, damping, and tissue distribution before offline baking.
-- **Full Human <-> AI Agent Parity (`38` public `blender_nedo.api` functions)**: every UI panel action is exposed as deterministic JSON-first Python calls (`describe_capabilities()`, `refine_soft_region()`, `configure_solver()`, `run_preflight()`, `fix_all_preflight_issues()`, Live Preview controls, and cage diagnostics) for LLMs, MCP servers, and headless pipelines.
+- **Multi-Part Garment Proxy, Piping & Cord Followers (`v0.8.1`)**: automatic garment role classification (`SIM_CLOTH` / `FOLLOWER_TRIM` / `RIGID_ACCESSORY` / `FIXED_KINEMATIC`), non-destructive single-layer simulation proxy preserving exact Pin identities/weights, 1-call visual follower binding (high-res `SURFACE_DEFORM` bodice + poke-through guard, rigid-section centerline `RING_PC2` piping, smooth body-wrapping `SOFT_TIE_PC2` back cords), `< 0.3 s` AMD OpenCL broadphase budget preflight, and proxy-aware Alembic/USD export.
+- **Anatomical Layered Soft Tissue, Zero-Crease Cages & Live Viewport Preview (`v0.8.0` – `v0.8.1`)**: depth-calibrated four-field rest-pose tissue layering (`Uniform` / `Natural Soft` / `Anatomical Layered` / `Athletic Firm`) without front-to-back stiffness cliffs, full lower-rear overhang coverage + automatic undercut split-normal repair, shared offline/live strain-limited `SkinPatch` with Kabsch rotation sync, mirror-symmetric (`0.000 mm`) soft cages across auto & Edit-Mode brush/eraser selections, and interactive WebGPU (`tinyNeDO v2` on D3D12 / Vulkan / Metal) viewport preview.
+- **Full Human <-> AI Agent Parity (`42` public `blender_nedo.api` functions)**: every UI panel action is exposed as deterministic JSON-first Python calls (`describe_capabilities()`, `smart_detect_scene()`, `build_cloth_sim_proxy()`, `bind_cloth_followers()`, `restore_cloth_sources()`, `refine_soft_region()`, `configure_solver()`, `run_preflight()`, `fix_all_preflight_issues()`, Live Preview controls, and cage diagnostics) for LLMs, MCP servers, and headless pipelines.
 - **Plain controls**: a softness slider in `kPa`, a soft-tissue damping slider (zero jitter), left/right mirror, and a playback strength slider.
 - **Local GPU default + Cloud GPU ready**: defaults to local GPU solving (`LOCAL_SOLVE`, NVIDIA CUDA or experimental Windows AMD OpenCL preview), or switch to free/Pro Google Colab GPU (`GPUDOCK_DIRECT` / `FOLDER_SYNC`) straight from Blender.
 - Works with Rigify, UE, MMD, VRoid, Mixamo, KKBP and FBX rigs on Blender 4.2 LTS – 5.x.
@@ -36,7 +37,7 @@ All demos are real physics solves on Google Colab NVIDIA GPUs (A100 / L4 / T4), 
 
 Press **`N`** in the 3D Viewport and open the **`NeDO Physics`** tab. It opens in **Express Mode** (4 guided cards) with one-click **`[ Easy | Pro ]`** and **`[ English | 中文 ]`** toggles, **Purple** soft cages, **Cyan** proxy collider, anatomical tissue layering, **Refine** brush tools, and **▶ Live Preview** right inside the panel.
 
-![NeDO Character Physics v0.8.0 Express panel in Blender (English)](docs/images/ui_panel_en.png)
+![NeDO Character Physics v0.8.1 Express panel in Blender (English)](docs/images/ui_panel_en.png)
 
 ---
 
@@ -44,21 +45,21 @@ Press **`N`** in the 3D Viewport and open the **`NeDO Physics`** tab. It opens i
 
 No Git checkout is needed. Works on **Blender 4.2 LTS – 5.x** across Windows, macOS, and Linux.
 
-1. Download `blender_nedo-0.8.0.zip` from [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases).
-2. In Blender, open **`Edit > Preferences > Get Extensions`**, click the top-right dropdown menu, select **`Install from Disk...`**, and choose `blender_nedo-0.8.0.zip`.
+1. Download `blender_nedo-0.8.1.zip` from [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases).
+2. In Blender, open **`Edit > Preferences > Get Extensions`**, click the top-right dropdown menu, select **`Install from Disk...`**, and choose `blender_nedo-0.8.1.zip`.
 3. Alternatively, install from the command line:
 
    - **Linux**:
      ```bash
-     blender --command extension install-file -r user_default --enable blender_nedo-0.8.0.zip
+     blender --command extension install-file -r user_default --enable blender_nedo-0.8.1.zip
      ```
    - **macOS**:
      ```bash
-     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.8.0.zip
+     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.8.1.zip
      ```
    - **Windows (PowerShell)**:
      ```powershell
-     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.8.0.zip
+     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.8.1.zip
      ```
 
 ---
@@ -151,12 +152,12 @@ In Blender (`Edit > Preferences > Add-ons > NeDO Character Physics > Live Viewpo
 
 ## AI Agent & Headless Automation (`blender_nedo.api`)
 
-Every workflow in the Blender panel is also exposed as a deterministic, JSON-first Python API (**38** public functions in `blender_nedo.api`), designed for LLMs, MCP servers, and automated render pipelines. See [`docs/AI_AGENT_GUIDE.md`](docs/AI_AGENT_GUIDE.md) for the full contract.
+Every workflow in the Blender panel is also exposed as a deterministic, JSON-first Python API (**42** public functions in `blender_nedo.api`), designed for LLMs, MCP servers, and automated render pipelines. See [`docs/AI_AGENT_GUIDE.md`](docs/AI_AGENT_GUIDE.md) for the full contract.
 
 ```python
 import bl_ext.user_default.blender_nedo as nedo
 
-caps = nedo.api.describe_capabilities()  # self-describing schema (38 functions)
+caps = nedo.api.describe_capabilities()  # self-describing schema (42 functions)
 report = nedo.api.setup_character(soft_mode="BUST_AUTO", young_kpa=4.0, tissue_preset="ANATOMICAL_LAYERED")
 diag = nedo.api.inspect_soft_cage_diagnostics()
 ```
@@ -165,7 +166,7 @@ diag = nedo.api.inspect_soft_cage_diagnostics()
 
 ## Known Scope & Limitations
 
-- **Live Viewport Preview (`v0.8.0`)** simulates soft bodies, dynamic skeleton pins, and bone-driven body capsule colliders for instant lookdev; full two-way `Cloth ↔ Soft-Body` contact runs in **Offline Solve**.
+- **Live Viewport Preview (`v0.8.0`+)** simulates soft bodies, dynamic skeleton pins, and bone-driven body capsule colliders for instant lookdev; full two-way `Cloth ↔ Soft-Body` contact runs in **Offline Solve**.
 - **Experimental Windows AMD OpenCL** offline baking is scoped strictly to Windows 10 x64 + RX 6650 XT and disabled by default (NVIDIA CUDA and Colab routes are unaffected; on Blender 5.4 Alpha, switching the Blender viewport backend to OpenGL avoids Vulkan TDR driver resets during long heavy OpenCL bakes).
 - **Upstream Pretrained Weights** (`checkpoints/2026-12-05.pt`) for full offline CUDA/Colab NeDO solves are downloaded from [`zhojyu/nedo`](https://github.com/zhojyu/nedo) and are not bundled inside the extension zip.
 
@@ -189,30 +190,24 @@ Everything below is for readers who want the measured numbers, the internals, or
 
 ---
 
-## Highlights in `v0.8.0`
+## Highlights in `v0.8.1`
 
-- **Anatomical Layered Soft Tissue (`nedo_hybrid/tissue_field.py`, `runner.py`, `blender_nedo/properties.py`, `exporter.py`, `ui.py`, `api.py`)**:
-  - Replaces uniform single-`kPa` "jelly" deformation with four continuous rest-pose spatial influence fields—chest-wall base transition, subcutaneous surface fat, inner core, and upper suspension ligament support—computed in strictly SO(3) rotation-invariant local geometry coordinates (anchored to the evaluated spine up-axis) with shared-face adjacency smoothing (`<= 1.8×` jump cap), coarse-mesh contrast attenuation, and bounded volume-weighted normalization preserving `vol_mean_scale = 1.0` and total cage mass (`density ∈ [920, 1060] kg/m³`).
-  - Exposes 4 presets (**`Uniform`** default `0` for 100% legacy `.blend` compatibility, **`Natural Soft`**, **`Anatomical Layered`**, **`Athletic Firm`**) and 3 collapsible **`Advanced Tissue`** sliders (**`Surface Softness`**, **`Core Firmness`**, **`Upper Support`**) with `target_body_obj`-scoped L/R mirror sync.
-  - Decouples real `vertex_mass` from effective elastic volume `V_eff = s_i · V_i` under `lame_shift=True`, running identically across CUDA, CPU, WebGPU, and the unmodified SHA-256-locked AMD OpenCL runtime (`0` lines edited under `amd_opencl/runtime/`, max relative L2 error `2.769e-05` on RX 6650 XT vs exact FP64 reference).
-- **Real-Time Live Viewport Preview (`blender_nedo/live_preview.py`, `nedo_hybrid/live_protocol.py`, `nedo_hybrid/live_assets/`, `worker/live_preview_worker.py`)**:
-  - Launches an isolated resident WebGPU worker (`tinyNeDO v2` WGSL compute shaders + 45 KB FP32 weights, Apache-2.0 vendored from [`wrong-nebula/tinyNeDO`](https://github.com/wrong-nebula/tinyNeDO) commit `4add69b0a58375a8cace0a77036ca5d99e071dfa`) communicating over cross-version zero-pickle double-buffered `SharedMemory` (`NDLP` v1) + authenticated loopback TCP JSONL.
-  - Shares tetrahedral preparation (`tet_builder.build_soft_body_tets` + rest-geometry SHA-256 warm `.npz` cache), `lame_parameters(..., lame_shift=True)`, `compute_tissue_field(...)`, bone-driven analytical body capsule colliders (up to 10 capsules), rigid Kabsch chest-wall pin tracking, and multi-cage `relative_damping.wgsl` with offline baking. Supports timeline playback, paused interactive bone dragging, timeline jump reset, and non-blocking hot updates of `kPa`, damping, density, gravity scale, and tissue presets without recreating the GPU device. *(First-release live preview focuses on soft bodies + dynamic skeleton pins + body capsule collisions; full two-way cloth-soft coupling stays in offline baking.)*
-  - Non-destructive viewport display (`_NeDO_LivePreview_<body_name>`, `hide_render = True`, Outliner Eye-icon `hide_set(True)` keeping Armature Depsgraph live, fast Blender 5.4 `attributes["position"]` upload with 4.2 fallback, zero-recursion `depsgraph_update_post` filtering, and 100% zero-pollution cleanup on `STOP`, `Esc`, `Undo`, `Render`, file load, `unregister()`, Bake start, or worker crash).
-  - **Verified RX 6650 XT D3D12 Parity & Speed**: Matches exact FP64 SNH implicit Euler reference well inside parity gates (`UNIFORM`: sag `0.24%`, freq `1.12%`, rebound `0.26%`, RMS `0.101% L`; `ANATOMICAL_LAYERED`: sag `0.10%`, freq `1.85%`, rebound `0.15%`, RMS `0.111% L`; `0` inverted tets, `0` NaNs). Standalone 1,024-vert / 4,550-tet 6:1 cage + 8 capsules steps at `P50 = 3.06 ms / P95 = 3.49 ms` on D3D12 (`13.0×` faster than OpenCL Resident `39.67 ms` at `2x8`, `7.1×` faster than AMD Vulkan FP32 `21.64 ms`), and Blender 5.4 `attributes["position"]` display overhead measures `P50 = 1.13 ms / P95 = 2.14 ms` on a 31,324-vert character.
-- **Zero-Crease Soft Cages, Purple Overlays & Edit-Mode Brush/Eraser UX (`blender_nedo/soft_cage_builder.py`, `express_tools.py`, `ui.py`, `operators.py`)**:
-  - Mirror-pair L/R cage generation (`0.000 mm` symmetry, zero cleavage gap), curved chest-wall Pin classification (`outer_front_pin_count = 0`, pulling `pin_y_min` up to `+17.8 mm` deeper across auto & manual modes), and 3D Euclidean boundary + `BVHTree` pin-clearance weight blending with 8-pass constrained smoothing (`max_skin_outside_mm = 0.0`, `max_1ring_weight_jump <= 0.237`) and `feather_rings=4` cosine feathering for pure manual selections.
-  - Permanently renders soft cages in **Purple** (auto-hidden during body Edit Mode), adds a unified Edit-Mode **`Add Brush (+)` / `Eraser (-)` / `Mirror L/R`** toolbar with direct per-region **`Refine: Bust` / `Refine: Glutes`** entrypoints, adds **`Very Soft (2 kPa)`** preset (`1.0 kPa` slider min) + duration-aware test motions (`<= 1.5 g`), and wraps all Pre-Flight warnings cleanly without truncation.
-- **100% Human <-> LLM API Parity (`blender_nedo/api.py`, [`docs/AI_AGENT_GUIDE.md`](docs/AI_AGENT_GUIDE.md))**:
-  - Exposes **38** deterministic JSON-first functions including self-describing `describe_capabilities()`, `refine_soft_region()`, `enter_manual_selection()`, `exit_manual_selection()`, `set_helper_visibility()`, `run_preflight()`, `fix_all_preflight_issues()`, `soft_body_only()`, `configure_solver()`, `check_environment()` (recursive secret redaction), `inspect_soft_cage_diagnostics()`, and uniform operator JSON reporting.
-- **Single-Zip Standalone Install**: Download `blender_nedo-0.8.0.zip` from GitHub Releases and install directly into Blender 4.2+ / 5.x—`_bundled_runtime/` (including `live_preview_worker.py` and Apache-2.0 `tinyNeDO v2` assets) is embedded, requiring zero repository clone.
+- **Multi-Part Garment Simulation Proxy & Unified Visual Followers (`blender_nedo/garment_roles.py`, `cloth_proxy.py`, `cloth_proxy_effects.py`, `ring_centerline.py`, `soft_tie_transport.py`, `bake_exporter.py`)**:
+  - Automatically classifies complex outfits into `SIM_CLOTH`, `FOLLOWER_TRIM`, `RIGID_ACCESSORY`, `FIXED_KINEMATIC`, and `EXCLUDED_DIRTY` so closed-shell piping, cuffs, and rigid accessories do not corrupt raw cloth solving.
+  - Non-destructively builds a clean single-layer simulation proxy (`build_cloth_sim_proxy`) preserving exact Pin positions/weights/1-rings, then mounts all visual layers in one call (`bind_cloth_followers`): high-res `SURFACE_DEFORM` bodice (retaining `SOLIDIFY`, local poke-through protection & co-rotating `_pin_frame` strain relief), rigid-section centerline `RING_PC2` gold piping, and anchored smooth body-wrapping `SOFT_TIE_PC2` cords—plus `restore_cloth_sources`, dangling receipt recovery, and proxy-aware Alembic/USD export.
+- **Depth-Calibrated Anatomical Tissue, Lower-Rear Overhang Coverage & Shared `SkinPatch` (`nedo_hybrid/tissue_field.py`, `nedo_hybrid/skin_transfer.py`, `blender_nedo/soft_cage_builder.py`, `exporter.py`, `live_preview.py`)**:
+  - Eliminated the `3.8×` front-to-back stiffness cliff in `ANATOMICAL_LAYERED` (`base_scale 2.30 -> 1.22`, shallow base band, real free-surface depth scaling `a0/a1/c0/c1`) so large soft domes deform as a smooth teardrop without mid-breast collapse.
+  - Extended soft-cage weight coverage across the lower-rear overhang, added `repair_undercut_normals` (restoring dynamic shading normals while backing up original custom split normals), and unified offline baking + WebGPU Live Preview on a shared strain-limited `SkinPatch` with Kabsch `det=+1` `nedo_outward_dir` Armature rotation sync (`0.0000037 mm` offline/live parity).
+- **Pre-Flight Hardening, AMD Broadphase Budget & 42-Function LLM API (`blender_nedo/amd_broadphase_preflight.py`, `deep_preflight.py`, `api.py`)**:
+  - Added `< 0.3 s` pure-NumPy AMD OpenCL 524,288 broadphase pair preflight estimation, fixed `fix_all_preflight_issues` deep-error preservation and destructive `fix_soft_only` opt-in guards, split `intra_cloth` vs `inter_cloth` rest-intersection checks, and expanded `blender_nedo.api` to **42** public functions (`937` pytest + `12/12` headless Blender 5.4 suites green; `amd_opencl/runtime/` `0` diff).
 
-### Prior Milestones (`v0.4` – `v0.7`)
+### Prior Milestones (`v0.4` – `v0.8.0`)
 
 Full technical release notes for every version live in [`CHANGELOG.md`](CHANGELOG.md):
 
 | Version | Core Milestones |
 | --- | --- |
+| **`v0.8.0`** | Four-field anatomical layered tissue (`Uniform`/`Natural Soft`/`Anatomical Layered`/`Athletic Firm`), real-time WebGPU (`tinyNeDO v2`) viewport preview, mirror-symmetric zero-crease cages, purple overlays, Edit-Mode brush/eraser toolbar, and 38-function Human <-> LLM API parity. |
 | **`v0.7.0`** | Experimental Windows AMD OpenCL parity: cloth ground friction, axis-locked compliant pins, per-cage gravity, opt-in dual/unified normalization, frame-boundary CLI checkpoints, curated stitch CLI input, and verified manual AMD cache rebinding. |
 | **`v0.6.2`** | Express Easy Mode (`[Easy \| Pro]`), cloth suitability triage (`Caution`/`Unsuitable`), cage-aware Auto-Pin, non-destructive Split Cloth Parts, Soft-Body Only fallback, test motions, fast MP4 preview, P0 `hide_viewport` Depsgraph fix, and `LOCAL_SOLVE` default. |
 | **`v0.6.0` – `v0.6.1`** | Local footprint proxy recess (`FOOTPRINT_REMESH`), rigid-frame Kabsch pins, per-cage gravity compensation, cross-cloth breakable stitches, thin-layer follower, 5-gate deep Pre-Flight, resilient Colab detach/reconnect, and initial RX 6650 XT OpenCL preview. |
@@ -237,7 +232,7 @@ Full technical release notes for every version live in [`CHANGELOG.md`](CHANGELO
 
 ## Positioning & Related Projects
 
-Several excellent open-source projects bring NeDO or garment simulation into Blender. **`nedo-character-physics`** focuses on **rigged-character anatomical soft-tissue + garment coupling**, combining 1-click zero-crease preprocessing, interactive WebGPU Live Preview on any modern GPU, full 38-function LLM API parity, and flexible local/Colab offline baking.
+Several excellent open-source projects bring NeDO or garment simulation into Blender. **`nedo-character-physics`** focuses on **rigged-character anatomical soft-tissue + garment coupling**, combining 1-click zero-crease preprocessing, multi-part garment proxy & trim followers, interactive WebGPU Live Preview on any modern GPU, full 42-function LLM API parity, and flexible local/Colab offline baking.
 
 | Project | Focus & Strength | Compute Backend | Automated Rigged-Character Prep (Auto Cages / Proxy / Rest Clearance) |
 | --- | --- | --- | --- |
@@ -245,7 +240,7 @@ Several excellent open-source projects bring NeDO or garment simulation into Ble
 | [`Ni-zav/nedo-blender`](https://github.com/Ni-zav/nedo-blender) | Zero-dependency general cloth & soft-body simulator with native C99 multi-threaded CPU kernels, viewport playback & tearing | Local CPU (C99 / NumPy, zero PyTorch) | General solver; expects user-prepared meshes |
 | [`LUKE-hyungjin/newton-blender`](https://github.com/LUKE-hyungjin/newton-blender) | Dual NeDO + Newton cloth solver with live interactive collider dragging | Local Apple Metal / NVIDIA WSL2 | Cloth + collider focused (soft bodies planned) |
 | [`tsist/blender-garment-pattern-workflow`](https://github.com/tsist/blender-garment-pattern-workflow) | 2D millimeter sewing pattern CAD, AAMA/ASTM DXF I/O, 28 fabrics, zippers & staged dressing | Local NVIDIA Warp GPU | Garment CAD & tailoring workflow |
-| **`nedo-character-physics` (This Repo)** | **Rigged-character anatomical layered soft-tissue + tight/flowing garment coupling**, real-time WebGPU Live Preview, Express Easy Mode & 38-function LLM API | **Live Preview: WebGPU (NVIDIA/AMD/Apple Silicon)** · **Offline Bake: Local CUDA, Colab Direct, Drive Sync & opt-in RX 6650 XT OpenCL** | **Full 1-click automation**: mirror-symmetric zero-crease cages (auto + manual brush/eraser), 5-scope fold-free proxy, Auto-Pin & rest clearance |
+| **`nedo-character-physics` (This Repo)** | **Rigged-character anatomical layered soft-tissue + multi-part tight/flowing garment coupling**, real-time WebGPU Live Preview, Express Easy Mode & 42-function LLM API | **Live Preview: WebGPU (NVIDIA/AMD/Apple Silicon)** · **Offline Bake: Local CUDA, Colab Direct, Drive Sync & opt-in RX 6650 XT OpenCL** | **Full 1-click automation**: mirror-symmetric zero-crease cages (auto + manual brush/eraser), 5-scope fold-free proxy, garment proxy/follower binding, Auto-Pin & rest clearance |
 
 ---
 
@@ -293,7 +288,7 @@ python scripts/build_release.py --output-dir dist
 python scripts/build_release.py --output-dir dist --blender /path/to/blender
 ```
 
-Then install `dist/blender_nedo-0.8.0.zip` via Preferences or `--command extension install-file`.
+Then install `dist/blender_nedo-0.8.1.zip` via Preferences or `--command extension install-file`.
 
 ---
 
@@ -302,28 +297,31 @@ Then install `dist/blender_nedo-0.8.0.zip` via Preferences or `--command extensi
 ```text
 nedo-character-physics/
 ├── blender_nedo/                  # Zero-dependency Blender 4.2–5.x extension (internal id: blender_nedo)
-│   ├── blender_manifest.toml      # Extension metadata (v0.8.0, blender_version_min = "4.2.0")
+│   ├── blender_manifest.toml      # Extension metadata (v0.8.1, blender_version_min = "4.2.0")
 │   ├── properties.py              # Scene/item properties (Easy/Pro, kPa, tissue layering, Live Preview state)
 │   ├── ui.py / i18n.py            # Express Easy Mode, Edit-Mode brush toolbar & 4-step Pro bilingual N-Panel
 │   ├── express_tools.py           # Auto-detect triage, purple helper overlay, Auto-Pin, split islands, motions, MP4
+│   ├── garment_roles.py / cloth_proxy.py / cloth_proxy_effects.py  # Multi-part garment roles, sim proxy & visual followers
+│   ├── ring_centerline.py / soft_tie_transport.py                  # Rigid-section centerline piping & smooth body-wrapping cords
+│   ├── amd_broadphase_preflight.py / _amd_budget_sanitize.py       # Pure-NumPy <0.3 s AMD OpenCL broadphase budget preflight
 │   ├── live_preview.py            # Non-destructive Blender 4.2–5.x live viewport preview controller & teardown
 │   ├── amd_opencl_client.py / amd_rebind.py  # Opt-in AMD OpenCL probe & verified cache rebinding
-│   ├── operators.py               # Express prepare, live preview ops, brush selection, 1-click fixes, solve & export
-│   ├── soft_cage_builder.py       # Zero-crease mirror-pair & manual feathered cages + diagnostics + clearance
+│   ├── operators.py               # Express prepare, live preview ops, proxy/followers, brush selection, fixes & export
+│   ├── soft_cage_builder.py       # Zero-crease mirror-pair & manual feathered cages + undercut normal repair
 │   ├── proxy_collider.py          # Watertight proxy collider (5 scopes, pre-remesh offset, cumulative recess)
-│   ├── bake_exporter.py           # One-click Alembic (.abc) & USD (.usd) export for baked caches
+│   ├── bake_exporter.py           # Proxy-aware Alembic (.abc) & USD (.usd) export for baked caches
 │   ├── cloth_controls.py          # Per-cloth shrink_ratio, seam_open_frame & ground plane UI/export
-│   ├── deep_preflight.py          # 5-gate local pre-flight (sag, divergence, stretch, pins, intersections)
+│   ├── deep_preflight.py          # 5-gate local pre-flight (sag, divergence, stretch, pins, intra/inter intersections)
 │   ├── garment_transfer.py        # k-NN IDW thin-layer PC2 follower, ribbon groove & bicubic upsampler
 │   ├── sparse_transport.py        # Sparse active-target vertex export & lossless .sparse.pc2 import
-│   ├── api.py                     # 38-function deterministic JSON-first API (100% Human <-> LLM parity)
+│   ├── api.py                     # 42-function deterministic JSON-first API (100% Human <-> LLM parity)
 │   ├── gpudock_client.py          # Bundled runtime discovery + Local CUDA / GPUDock subprocess client
 │   ├── exporter.py / importer.py  # Pre-flight check, job.npz export, SHA-256 verified PC2 import
 ├── nedo_hybrid/                   # Coupled tetrahedral soft-body + cloth solver library
 │   ├── coords.py / pc2.py         # Z-up <-> Y-up transforms & pure-NumPy .pc2 I/O
 │   ├── manifest.py / sanitizer.py # SHA-256 manifests, pickle-free NPZ, lossless mesh sanitizer
 │   ├── tet_builder.py             # wildmeshing/pytetwild tetrahedralization & barycentric skinning
-│   ├── tissue_field.py            # Pure-NumPy 4-field anatomical layered stiffness & density generator
+│   ├── tissue_field.py / skin_transfer.py  # Depth-calibrated 4-field anatomical tissue & shared offline/live SkinPatch
 │   ├── broadphase_budget.py       # Adaptive broadphase query-radius budget for resident OpenCL jobs
 │   ├── native_checkpoint.py / native_attachment_input.py  # OpenCL checkpoints & curated stitch CLI input
 │   ├── live_protocol.py           # Zero-pickle NDLP v1 SharedMemory + TCP JSONL live preview protocol
@@ -382,8 +380,8 @@ pip install --index-url https://download.pytorch.org/whl/cpu torch
 # 1. Full CPU unit, tissue parity, live preview protocol & release hygiene tests (skips bpy tests outside Blender)
 pytest -v -W error
 
-# 1b. Focused v0.8.0 anatomical tissue, live preview & LLM API parity suites (use wgpu venv for GPU parity gate)
-pytest -v -W error tests/test_anatomical_tissue_parity.py tests/test_live_preview_parity.py tests/test_llm_api_parity.py tests/test_v070_fixes.py
+# 1b. Focused v0.8.1 garment proxy, tissue parity, live preview & LLM API parity suites (use wgpu venv for GPU parity gate)
+pytest -v -W error tests/test_v081_*.py tests/test_anatomical_tissue_parity.py tests/test_live_preview_parity.py tests/test_llm_api_parity.py
 
 # 2. Offline folder-watcher mock-solve smoke test
 python -m worker.folder_watcher --sync-dir ./tmp_sync --mock-solve --once

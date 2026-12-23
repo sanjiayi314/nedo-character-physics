@@ -1,8 +1,8 @@
-# Beginner Guide: Your First Solve, Step by Step (`v0.8.0`)
+# Beginner Guide: Your First Solve, Step by Step (`v0.8.1`)
 
 **English** | [简体中文](GETTING_STARTED_CN.md)
 
-This guide walks you from installing `blender_nedo-0.8.0.zip` to watching your character's soft tissue and clothes move naturally in Blender. It uses **Express Mode** and **Local GPU (`Local Solve`)** by default; **Google Colab / Cloud GPU** is included below as an optional route if your PC does not have a supported local NVIDIA GPU.
+This guide walks you from installing `blender_nedo-0.8.1.zip` to watching your character's soft tissue and clothes move naturally in Blender. It uses **Express Mode** and **Local GPU (`Local Solve`)** by default; **Google Colab / Cloud GPU** is included below as an optional route if your PC does not have a supported local NVIDIA GPU.
 
 ---
 
@@ -11,7 +11,7 @@ This guide walks you from installing `blender_nedo-0.8.0.zip` to watching your c
 | Item | Notes |
 | --- | --- |
 | **Blender 4.2 – 5.x** | Download from [blender.org](https://www.blender.org/download/) |
-| **Add-on `.zip`** | Download `blender_nedo-0.8.0.zip` from [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases) |
+| **Add-on `.zip`** | Download `blender_nedo-0.8.1.zip` from [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases) |
 | **Compute GPU (Default: Local NVIDIA CUDA)** | Local NVIDIA CUDA GPU with the local Python solver env (`pip install -e ".[solver,meshing]"` + upstream `nedo` & `.pt` weights). **No local NVIDIA GPU?** Use the optional **Google Colab** cloud GPU route in Step 5 |
 | **Live Preview GPU *(Optional, Recommended)*** | Works on **any modern GPU** (NVIDIA, AMD, Apple Silicon) via WebGPU: create a tiny venv and run `pip install wgpu numpy scipy` |
 | **A character** | A rigged body mesh (plus optional separate garment mesh). No character yet? Step 2 generates a built-in demo figure |
@@ -24,7 +24,7 @@ This guide walks you from installing `blender_nedo-0.8.0.zip` to watching your c
 
 1. Open Blender and go to **`Edit > Preferences > Get Extensions`**.
 2. Click the top-right dropdown menu and choose **`Install from Disk...`**.
-3. Select `blender_nedo-0.8.0.zip`.
+3. Select `blender_nedo-0.8.1.zip`.
 4. Close Preferences and press **`N`** in the 3D Viewport to open the right sidebar.
 5. Click the **`NeDO Physics`** tab. At the top you can switch **`[ Easy | Pro ]`** and **`[ English | 中文 ]`** any time.
 

@@ -16,7 +16,7 @@ import threading
 import time
 
 import bpy
-from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 
 from .amd_opencl_client import (
     BACKEND as AMD_OPENCL_BACKEND,
@@ -1244,6 +1244,15 @@ def _poll_watcher_timer() -> float | None:
                     })
                 else:
                     settings.status_text = f"Done: imported {len(attached)} cache(s)"
+                # This is strictly downstream of all solver import / completion checks.
+                from .importer import refresh_visual_followers
+                visual = refresh_visual_followers(bpy.context, settings)
+                if visual:
+                    try:
+                        rep = json.loads(settings.last_report_json or "{}")
+                        _store_report_json(settings, {**rep, "visual_followers": visual})
+                    except (TypeError, ValueError, AttributeError):
+                        pass
             except Exception as exc:
                 settings.status_text = f"Import failed: {exc}"
                 if opencl_job is not None:
@@ -1627,6 +1636,34 @@ class NEDO_OT_cloth_add(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _cloth_layout_guard(context, settings, first_removed=None):
+    """Return a recovery message instead of silently invalidating original slot indexes."""
+    from .cloth_proxy import (
+        allow_broken_proxy_slot_removal,
+        assert_owned_solver_receipts,
+        owned_proxy_state,
+    )
+    from .importer import _owned_sim_target
+    if getattr(settings, "is_running", False):
+        return "Finish or cancel the active solver before editing cloth slots."
+    if not owned_proxy_state(context.scene):
+        return ""
+    recovery = "Use Restore garment sources before removing or reordering owned cloth slots."
+    allowed, override = allow_broken_proxy_slot_removal(context.scene, settings, first_removed)
+    if allowed:
+        return ""
+    if override:
+        return override
+    try:
+        assert_owned_solver_receipts(context, settings)
+    except (ValueError, TypeError, KeyError, RuntimeError, ReferenceError) as exc:
+        return f"{recovery} {exc}"
+    if first_removed is None or any(_owned_sim_target(slot.obj)
+                                    for idx, slot in enumerate(settings.cloth_items) if idx >= first_removed):
+        return recovery
+    return ""
+
+
 class NEDO_OT_cloth_remove(bpy.types.Operator):
     bl_idname = "nedo.cloth_remove"
     bl_label = "Remove Cloth Item"
@@ -1638,6 +1675,13 @@ class NEDO_OT_cloth_remove(bpy.types.Operator):
         idx = settings.cloth_active_index
         removed = False
         if 0 <= idx < len(settings.cloth_items):
+            refusal = _cloth_layout_guard(context, settings, first_removed=idx)
+            if refusal:
+                settings.status_text = refusal
+                _store_report_json(settings, {"op": self.bl_idname, "ok": False,
+                                              "error": refusal, "recovery_op": "nedo.restore_cloth_sources"})
+                self.report({"ERROR"}, refusal)
+                return {"CANCELLED"}
             settings.cloth_items.remove(idx)
             settings.cloth_active_index = max(0, min(idx, len(settings.cloth_items) - 1))
             stitches = settings.cross_stitch_items
@@ -2058,6 +2102,90 @@ class NEDO_OT_release_gpudock(bpy.types.Operator):
 # ---------------------------------------------------------------------------
 
 
+def _active_cloth_name(context, explicit):
+    if explicit:
+        return explicit
+    st = context.scene.nedo_settings
+    if 0 <= st.cloth_active_index < len(st.cloth_items):
+        ob = st.cloth_items[st.cloth_active_index].obj
+        if ob is not None:
+            return ob.name
+    raise ValueError("Select an active garment slot.")
+
+
+class NEDO_OT_build_cloth_sim_proxy(bpy.types.Operator):
+    bl_idname = "nedo.build_cloth_sim_proxy"
+    bl_label = "Build cloth simulation proxy"
+    bl_options = {"REGISTER", "UNDO"}
+    cloth_name: StringProperty(name="Source garment")
+    target_tris: IntProperty(name="Target triangles", default=4500, min=4)
+
+    def execute(self, context):
+        from .api import build_cloth_sim_proxy
+        try:
+            res = build_cloth_sim_proxy(_active_cloth_name(context, self.cloth_name), target_tris=self.target_tris, context=context)
+            if not res.get("ok"): raise ValueError(res.get("error", "Proxy build failed."))
+            for warning in res.get("warnings", ()):
+                self.report({"WARNING"}, str(warning))
+            return {"FINISHED"}
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc)); return {"CANCELLED"}
+
+
+class NEDO_OT_bind_cloth_followers(bpy.types.Operator):
+    bl_idname = "nedo.bind_cloth_followers"
+    bl_label = "Bind garment followers"
+    bl_options = {"REGISTER", "UNDO"}
+    cloth_name: StringProperty(name="Source or simulation proxy")
+    followers: StringProperty(name="Ring trims (one name per semicolon)")
+    soft_ties: StringProperty(name="Body-following ties (one name per semicolon)")
+    poke_group: StringProperty(name="Local chest/neck protection group")
+    clearance_mm: FloatProperty(name="Local clearance (mm)", default=1.5, min=0, max=5)
+    allow_visual_self_intersection: BoolProperty(name="Allow reviewed visual self-intersections", default=False)
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self)
+
+    def execute(self, context):
+        from .api import bind_cloth_followers
+        names = lambda val: tuple(x.strip() for x in val.split(";") if x.strip())
+        try:
+            res = bind_cloth_followers(_active_cloth_name(context,self.cloth_name), names(self.followers), context=context,
+                anti_poke_group=self.poke_group or None, anti_poke_through_mm=self.clearance_mm,
+                soft_tie_names=names(self.soft_ties), allow_visual_self_intersection=self.allow_visual_self_intersection)
+            if not res.get("ok"): raise ValueError(res.get("error", "Binding failed."))
+            return {"FINISHED"}
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc)); return {"CANCELLED"}
+
+
+class NEDO_OT_restore_cloth_sources(bpy.types.Operator):
+    bl_idname = "nedo.restore_cloth_sources"
+    bl_label = "Restore garment sources"
+    bl_options = {"REGISTER", "UNDO"}
+    def execute(self, context):
+        from .api import restore_cloth_sources
+        try:
+            restore_cloth_sources(context=context)
+            return {"FINISHED"}
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc)); return {"CANCELLED"}
+
+
+def _classified_with_triage(row, measured):
+    """Keep group-aware nominal classification while adding measured intersections."""
+    result = dict(row)
+    diag = dict(row.get("diagnostics") or {})
+    count = measured.get("self_intersections")
+    diag["self_intersections"] = count
+    result["diagnostics"] = diag
+    if count and "rest_self_intersection" not in result.get("role_reasons", ()):
+        result["role_reasons"] = [*result.get("role_reasons", ()), "rest_self_intersection"]
+    if count and result["garment_role"] != "FIXED_KINEMATIC" and result["nominal_role"] in ("FOLLOWER_TRIM","RIGID_ACCESSORY"):
+        result["garment_role"] = "EXCLUDED_DIRTY"
+    return result
+
+
 class NEDO_OT_smart_detect_scene(bpy.types.Operator):
     bl_idname = "nedo.smart_detect_scene"
     bl_label = "Auto-Detect Character"
@@ -2085,49 +2213,43 @@ class NEDO_OT_smart_detect_scene(bpy.types.Operator):
             if best_obj is not None:
                 settings.body_object = best_obj
                 info = inspect_scene(context)
-        triage_list: list[dict[str, object]] = []
+        from .garment_roles import partition_garments
+        triage_list = []
         skipped_dirty = 0
         if self.assign_clothes:
-            existing_ptrs = {
-                it.obj.as_pointer() for it in settings.cloth_items if it.obj is not None
-            }
-            added_any = False
-            for c_meta in info.get("candidate_clothes") or []:
-                c_obj = bpy.data.objects.get(str(c_meta["name"]))
-                if c_obj is None or c_obj == settings.body_object:
+            existing_ptrs = {it.obj.as_pointer() for it in settings.cloth_items if it.obj is not None}
+            for slot in settings.cloth_items:
+                proxy = slot.obj
+                if proxy is not None and proxy.get("nedo_cloth_proxy_owner"):
+                    source = proxy.get("nedo_cloth_proxy_source_ref")
+                    if source is not None:
+                        existing_ptrs.add(source.as_pointer())
+            classified = []
+            for row in info.get("classified_garments", ()):
+                obj = context.scene.objects.get(row["name"])
+                if obj is None or obj == settings.body_object:
                     continue
                 try:
-                    triage = inspect_cloth_candidate(context, c_obj, max_pairs=100)
+                    measured = inspect_cloth_candidate(context, obj, max_pairs=100)
+                    updated = _classified_with_triage(row, measured)
+                    triage_list.append({**measured, **updated})
                 except Exception as exc:
-                    triage = {
-                        "name": c_obj.name,
-                        "tris": 0,
-                        "loose_islands": 0,
-                        "non_manifold_edges": 0,
-                        "self_intersections": 0,
-                        "self_intersections_capped": False,
-                        "suitability": "UNSUITABLE",
-                        "error": str(exc),
-                    }
-                triage_list.append(triage)
-                if triage["suitability"] == "UNSUITABLE":
+                    measured = {"suitability": "UNSUITABLE", "error": str(exc)}
+                    updated = {**row, "garment_role":"EXCLUDED_DIRTY", "error":str(exc)}
+                    triage_list.append({**measured, **updated})
+                classified.append(updated)
+                if updated["garment_role"] != "SIM_CLOTH" or measured["suitability"] == "UNSUITABLE":
                     skipped_dirty += 1
                     continue
-                ptr = c_obj.as_pointer()
-                if ptr in existing_ptrs:
+                if obj.as_pointer() in existing_ptrs:
                     continue
-                existing_ptrs.add(ptr)
                 slot = settings.cloth_items.add()
-                slot.obj = c_obj
-                if "Pin" in c_obj.vertex_groups:
-                    slot.pin_vgroup = "Pin"
-                added_any = True
+                slot.obj = obj
+                if "Pin" in obj.vertex_groups: slot.pin_vgroup = "Pin"
+                existing_ptrs.add(obj.as_pointer())
             if hasattr(settings, "last_cloth_triage_json"):
-                settings.last_cloth_triage_json = json.dumps(
-                    triage_list, ensure_ascii=False, separators=(",", ":")
-                )
-            if added_any:
-                info = inspect_scene(context)
+                settings.last_cloth_triage_json=json.dumps(triage_list,ensure_ascii=False,separators=(",",":"))
+            info = {**inspect_scene(context), **partition_garments(classified)}
 
         _store_report_json(
             settings,
@@ -2139,7 +2261,7 @@ class NEDO_OT_smart_detect_scene(bpy.types.Operator):
         if skipped_dirty > 0:
             self.report(
                 {"WARNING"},
-                f"Smart Detect: body={body_name}, skipped {skipped_dirty} self-intersecting/heavy garment(s) (see suitability card).",
+                f"Smart Detect: body={body_name}, excluded {skipped_dirty} reviewed, fixed, or non-sim garment part(s); see role diagnostics.",
             )
         else:
             self.report({"INFO"}, f"Smart Detect: body={body_name}, soft_regions={detected}")
@@ -3665,10 +3787,12 @@ class NEDO_OT_preflight_check(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
-        issues = run_preflight_structured(context, settings, deep=bool(settings.deep_preflight))
-        errors = [it.message for it in issues if it.severity == "error"]
-        warnings = [it.message for it in issues if it.severity == "warning"]
-        ok = len(errors) == 0
+        ok, errors, warnings = run_preflight_checks(context, settings, deep=bool(settings.deep_preflight))
+        # The check already saved the structured rows. Never rerun an expensive deep check just for UI.
+        try:
+            issue_rows = json.loads(settings.last_preflight_issues_json or "[]")
+        except (AttributeError, TypeError, ValueError):
+            issue_rows = []
         settings.last_preflight_ok = ok
         _store_report_json(
             settings,
@@ -3678,7 +3802,7 @@ class NEDO_OT_preflight_check(bpy.types.Operator):
                 "deep": bool(settings.deep_preflight),
                 "errors": list(errors),
                 "warnings": list(warnings),
-                "issues": [it.to_dict() for it in issues],
+                "issues": issue_rows,
             },
         )
         if ok:
@@ -3725,6 +3849,18 @@ class NEDO_OT_submit_solve(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
+        from .exporter import cloth_proxy_receipt_issue
+        ownership_issue = cloth_proxy_receipt_issue(context, settings)
+        if ownership_issue is not None:
+            # Refuse before stopping Live Preview, resolving backends or starting any worker.
+            payload = [ownership_issue.to_dict()]
+            settings.last_preflight_ok = False
+            settings.last_preflight_summary = settings.status_text = ownership_issue.message
+            settings.last_preflight_issues_json = json.dumps(payload, ensure_ascii=False)
+            _store_report_json(settings, {"op": self.bl_idname, "ok": False,
+                                          "error": ownership_issue.message, "issues": payload})
+            self.report({"ERROR"}, ownership_issue.message)
+            return {"CANCELLED"}
         lp_session = get_live_preview_session()
         if is_live_preview_active() or lp_session._pending_cleanup:
             lp_stop = stop_live_preview_session(reason="submit_solve")
@@ -3813,7 +3949,7 @@ class NEDO_OT_submit_solve(bpy.types.Operator):
         )
 
         ok, errors, warnings = run_preflight_checks(
-            context, settings, deep=bool(getattr(settings, "deep_preflight", False))
+            context, settings, deep=is_amd or bool(getattr(settings, "deep_preflight", False))
         )
         settings.last_preflight_ok = ok
         for w in warnings:
@@ -4082,6 +4218,10 @@ class NEDO_OT_import_result(bpy.types.Operator):
                                               "manual_amd_rebind": True, "error": detail, "bound_caches": 0})
                 self.report({"ERROR"}, detail)
                 return {"CANCELLED"}
+            # Visual refresh is strictly downstream of the original verified rebind.
+            # Never promote a display failure into a solver or evidence claim.
+            from .importer import refresh_visual_followers
+            visual = refresh_visual_followers(context, settings)
             settings.progress = 1.0
             settings.status_text = (f"Rebound {len(restored)} verified AMD cache(s)" if restored
                                     else "Verified AMD caches are already bound.")
@@ -4089,7 +4229,7 @@ class NEDO_OT_import_result(bpy.types.Operator):
                                           "backend": proof.backend, "manual_amd_rebind": True,
                                           "normalization_mode": proof.mode, "newly_bound_caches": len(restored),
                                           "verified_cache_count": len(proof.rows), "attached": list(restored),
-                                          "worker_started": False})
+                                          "visual_followers": visual, "worker_started": False})
             self.report({"INFO"}, settings.status_text)
             return {"FINISHED"}
         if explicit:
@@ -4113,6 +4253,8 @@ class NEDO_OT_import_result(bpy.types.Operator):
         try:
             _require_ordinary_outbox(outbox_dir, context.scene, outbox_dir.name)
             attached = import_job_result(context, settings, outbox_dir)
+            from .importer import refresh_visual_followers
+            visual = refresh_visual_followers(context, settings)
         except Exception as exc:
             settings.status_text = f"Import failed: {exc}"
             _store_report_json(
@@ -4134,7 +4276,7 @@ class NEDO_OT_import_result(bpy.types.Operator):
             settings,
             {
                 "op": self.bl_idname,
-                "ok": True,
+                "ok": True, "visual_followers": visual,
                 "outbox_dir": str(outbox_dir),
                 "attached": list(attached),
             },
@@ -4151,10 +4293,18 @@ class NEDO_OT_clear_caches(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
-        removed = clear_nedo_caches(context, settings)
-        settings.status_text = f"Cleared {len(removed)} cache(s)"
+        try:
+            removed = clear_nedo_caches(context, settings)
+        except Exception as exc:
+            settings.status_text = f"Cache cleanup failed: {exc}"
+            _store_report_json(settings, {"op": self.bl_idname, "ok": False, "error": str(exc)})
+            self.report({"ERROR"}, settings.status_text)
+            return {"CANCELLED"}
+        settings.status_text = "Cache cleanup completed."
         _store_report_json(settings, {"op": self.bl_idname, "ok": True, "removed": list(removed)})
-        self.report({"INFO"}, f"Removed {len(removed)} NeDO cache modifier(s).")
+        # The list can include an owned proxy restoration or a retained user's reference,
+        # not just deleted cache modifiers. Do not report that count as deleted caches.
+        self.report({"INFO"}, settings.status_text)
         return {"FINISHED"}
 
 
@@ -4295,6 +4445,11 @@ class NEDO_OT_fix_preflight_issue(bpy.types.Operator):
 
     code: StringProperty(name="Issue Code", default="")
     target: StringProperty(name="Target Object", default="")
+
+    def invoke(self, context, event):
+        if self.code == "CLOTH_SELF_INTERSECT":
+            return context.window_manager.invoke_confirm(self, event)
+        return self.execute(context)
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         from .express_tools import run_preflight_fix_and_recheck  # noqa: PLC0415
@@ -4508,24 +4663,16 @@ class NEDO_OT_express_prepare(bpy.types.Operator):
                 self.report({"ERROR"}, "No character body mesh detected in the scene.")
                 return {"CANCELLED"}
             settings.body_object = bpy.data.objects.get(str(cands[0]["name"]))
-            if len(settings.cloth_items) == 0:
-                info = inspect_scene(context)
-                init_triage: list[dict[str, object]] = []
-                for c_meta in info.get("candidate_clothes") or []:
-                    c_obj = bpy.data.objects.get(str(c_meta["name"]))
-                    if c_obj is None or c_obj == settings.body_object:
-                        continue
-                    triage = inspect_cloth_candidate(context, c_obj, max_pairs=100)
-                    init_triage.append(triage)
-                    if triage["suitability"] != "UNSUITABLE":
-                        slot = settings.cloth_items.add()
-                        slot.obj = c_obj
-                        if "Pin" in c_obj.vertex_groups:
-                            slot.pin_vgroup = "Pin"
-                if hasattr(settings, "last_cloth_triage_json") and init_triage:
-                    settings.last_cloth_triage_json = json.dumps(
-                        init_triage, ensure_ascii=False, separators=(",", ":")
-                    )
+        # A preconfigured or restricted context may not expose a scene inventory.
+        # In that case prepare only its existing slots and do not invent candidates.
+        can_inspect = getattr(context.scene, "objects", None) is not None
+        detected = inspect_scene(context) if can_inspect else {}
+        if can_inspect and len(settings.cloth_items) == 0:
+            result = bpy.ops.nedo.smart_detect_scene(assign_clothes=True)
+            if "FINISHED" not in result:
+                self.report({"ERROR"}, "Garment classification failed.")
+                return {"CANCELLED"}
+            detected = json.loads(getattr(settings, "last_report_json", "") or "{}")
 
         body_obj = settings.body_object
         if body_obj is None or body_obj.type != "MESH":
@@ -4727,6 +4874,7 @@ class NEDO_OT_express_prepare(bpy.types.Operator):
                 "soft_fallback_reason": soft_fallback_reason,
                 "clothes": len(cloth_objs),
                 "unsuitable_clothes": unsuitable_names,
+                **{k:detected.get(k, []) for k in ("classified_garments","follower_candidates","follow_review_candidates")},
                 "cloth_triage": triage_results,
                 "per_cloth_errors": per_cloth_errors,
                 "issues": [it.to_dict() for it in issues],
@@ -4759,6 +4907,13 @@ class NEDO_OT_express_soft_only(bpy.types.Operator):
     def execute(self, context: bpy.types.Context) -> set[str]:
         op_id = getattr(self, "bl_idname", "nedo.express_soft_only")
         settings = context.scene.nedo_settings
+        refusal = _cloth_layout_guard(context, settings)
+        if refusal:
+            settings.status_text = refusal
+            _store_report_json(settings, {"op": op_id, "ok": False, "error": refusal,
+                                          "recovery_op": "nedo.restore_cloth_sources"})
+            self.report({"ERROR"}, refusal)
+            return {"CANCELLED"}
         cloth_snaps = _snapshot_collection_items(settings.cloth_items, _CLOTH_ITEM_PROPS)
         stitch_snaps = _snapshot_collection_items(settings.cross_stitch_items, _CROSS_STITCH_ITEM_PROPS)
         prev_cloth_idx = int(getattr(settings, "cloth_active_index", 0))
@@ -5388,6 +5543,7 @@ _CLASSES = (
     NEDO_OT_toggle_helpers,
     NEDO_OT_check_gpudock,
     NEDO_OT_release_gpudock,
+    NEDO_OT_build_cloth_sim_proxy, NEDO_OT_bind_cloth_followers, NEDO_OT_restore_cloth_sources,
     NEDO_OT_smart_detect_scene,
     NEDO_OT_set_selection_brush,
     NEDO_OT_mirror_body_selection,

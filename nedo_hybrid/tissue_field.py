@@ -107,30 +107,30 @@ TISSUE_PRESETS: dict[str, TissuePresetSpec] = {
     ),
     "NATURAL_SOFT": TissuePresetSpec(
         name="NATURAL_SOFT",
-        base_scale=1.60,
-        fat_scale=0.70,
-        core_scale=1.25,
-        upper_scale=1.10,
+        base_scale=1.10,
+        fat_scale=0.84,
+        core_scale=1.20,
+        upper_scale=1.06,
         s_min=0.60,
         s_max=2.00,
     ),
     "ANATOMICAL_LAYERED": TissuePresetSpec(
         name="ANATOMICAL_LAYERED",
-        base_scale=2.30,
-        fat_scale=0.55,
-        core_scale=1.65,
-        upper_scale=1.30,
-        s_min=0.45,
-        s_max=3.00,
+        base_scale=1.22,
+        fat_scale=0.71,
+        core_scale=1.45,
+        upper_scale=1.13,
+        s_min=0.60,
+        s_max=2.25,
     ),
     "ATHLETIC_FIRM": TissuePresetSpec(
         name="ATHLETIC_FIRM",
-        base_scale=2.80,
-        fat_scale=0.75,
-        core_scale=2.00,
-        upper_scale=1.50,
+        base_scale=1.26,
+        fat_scale=0.82,
+        core_scale=1.62,
+        upper_scale=1.20,
         s_min=0.60,
-        s_max=3.50,
+        s_max=2.50,
     ),
 }
 
@@ -964,14 +964,15 @@ def compute_tissue_field(
     interior_layers = max_ds / h_alt
     coarse_attenuation = float(_smoothstep(0.5, 2.0, interior_layers))
 
-    # Adaptive transition widths so transitions span >= ~1.5-2 tet layers on medium meshes
-    # while converging to analytic smoothstep bands on fine meshes.
-    b0 = 0.05 * char_len
-    b1 = min(0.65 * char_len, max(0.30 * char_len, b0 + 1.5 * h_tet))
-    a0 = 0.04 * char_len
-    a1 = min(0.55 * char_len, max(0.22 * char_len, a0 + 1.2 * h_tet))
-    c0 = 0.10 * char_len
-    c1 = min(0.60 * char_len, max(0.30 * char_len, c0 + 1.2 * h_tet))
+    # The kinematic cap already provides support. Confine its material transition
+    # to the first layer, even on a sparse mesh. Measure the radial layers in
+    # units of actual depth below the free surface. A long, shallow dome can
+    # have a much smaller inradius than its length along the attachment axis.
+    b0 = 0.015 * char_len
+    b1 = min(0.18 * char_len, max(0.10 * char_len, h_alt))
+    depth = max(max_ds, 1e-12)
+    a0, a1 = 0.025 * depth, 0.42 * depth
+    c0, c1 = 0.12 * depth, 0.72 * depth
 
     # Normalized height h_i in [0, 1] along orthonormalized u_dir.
     vert_u = (verts - c_v[None, :]) @ u_dir

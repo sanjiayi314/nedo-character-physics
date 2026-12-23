@@ -177,6 +177,8 @@ def _draw_preflight_issues(
         if short_title == code_key or not short_title:
             short_title = msg
         display_text = f"{short_title} ({target})" if target else short_title
+        if code.startswith("AMD_BROADPHASE_") or code == "CLOTH_SELF_INTERSECT":
+            display_text = f"{short_title}: {msg}" if short_title != msg else msg
         issue_icon = "ERROR" if sev == "error" else "INFO"
 
         if can_fix and code:
@@ -189,6 +191,17 @@ def _draw_preflight_issues(
             op.target = target
         else:
             _draw_wrapped_label(box, display_text, width=34, icon=issue_icon)
+            if code == "CLOTH_PROXY_RECEIPT_MISMATCH":
+                recovery = box.row(align=True)
+                recovery.enabled = not settings.is_running
+                recovery.operator("nedo.restore_cloth_sources", text=tr(context, "btn_restore_cloth_source"))
+            if code == "AMD_BROADPHASE_EXCEEDED" and target and any(
+                slot.obj is not None and slot.obj.name == target for slot in settings.cloth_items
+            ):
+                proxy_row = box.row(align=True)
+                proxy_row.enabled = not settings.is_running
+                op = proxy_row.operator("nedo.build_cloth_sim_proxy", text=tr(context, "btn_build_cloth_proxy"))
+                op.cloth_name = target
     if len(deduped) > 6:
         box.label(text=f"+{len(deduped) - 6} ...", icon="INFO")
 
@@ -659,6 +672,7 @@ def _draw_express_panel(
     # Card 2: Softness & Clothes
     card2 = layout.box()
     card2.label(text=tr(context, "exp_sec_2"), icon="MOD_CLOTH")
+    _draw_cloth_proxy_tools(card2, context, settings)
     body_obj = getattr(settings, "body_object", None)
     in_body_edit = bool(body_obj is not None and body_obj.mode == "EDIT")
     soft_col = card2.column(align=True)
@@ -848,7 +862,22 @@ def _draw_express_panel(
     util_row.operator("nedo.export_usd", text="USD", icon="EXPORT")
     rebind = scene_claim(context.scene, settings.active_job_id)
     util_row.operator("nedo.import_result", text=tr(context, "btn_rebind_amd" if rebind else "btn_import"), icon="IMPORT")
-    util_row.operator("nedo.clear_caches", text="", icon="TRASH")
+    clr = util_row.row(align=True)
+    clr.enabled = not settings.is_running
+    clr.operator("nedo.clear_caches", text="", icon="TRASH")
+
+
+def _draw_cloth_proxy_tools(parent, context, settings):
+    from .cloth_proxy import owned_proxy_state
+    row = parent.row(align=True)
+    row.enabled = not settings.is_running
+    build = row.row(align=True)
+    build.enabled = bool(len(settings.cloth_items))
+    build.operator("nedo.build_cloth_sim_proxy", text=tr(context, "btn_build_cloth_proxy"))
+    build.operator("nedo.bind_cloth_followers", text=tr(context, "btn_bind_cloth_followers"))
+    undo = parent.row(align=True)
+    undo.enabled = not settings.is_running and owned_proxy_state(context.scene)
+    undo.operator("nedo.restore_cloth_sources", text=tr(context, "btn_restore_cloth_source"))
 
 
 class NEDO_UL_cloth_list(bpy.types.UIList):
@@ -955,6 +984,11 @@ class NEDO_PT_main(bpy.types.Panel):
 
         if settings.ui_mode == "EXPRESS":
             _draw_express_panel(layout, context, settings, prefs)
+            if settings.show_advanced_solver and settings.execution_mode == "GPUDOCK_DIRECT":
+                remote = layout.box()
+                remote.label(text=tr(context, "colab_resilience_label"))
+                for field in ("max_reconnects", "keep_remote_runtime", "reuse_remote_runtime"):
+                    remote.prop(settings, field, text=tr(context, field))
             return
 
         # ------------------------------------------------------------------
@@ -1270,6 +1304,7 @@ class NEDO_PT_main(bpy.types.Panel):
         # ------------------------------------------------------------------
         box2 = layout.box()
         box2.label(text=tr(context, "sec_2_title"), icon="MOD_CLOTH")
+        _draw_cloth_proxy_tools(box2, context, settings)
         row_c = box2.row()
         row_c.template_list(
             "NEDO_UL_cloth_list",
@@ -1541,7 +1576,9 @@ class NEDO_PT_main(bpy.types.Panel):
             row_util.operator("nedo.import_result", text=tr(context, "btn_rebind_amd" if rebind else "btn_import"), icon="IMPORT")
         else:
             box4.label(text=tr(context, "amd_opencl_autobind"), icon="INFO")
-        row_util.operator("nedo.clear_caches", text=tr(context, "btn_clear_cache"), icon="TRASH")
+        clr = row_util.row(align=True)
+        clr.enabled = not settings.is_running
+        clr.operator("nedo.clear_caches", text=tr(context, "btn_clear_cache"), icon="TRASH")
 
         row_exp = box4.row(align=True)
         row_exp.operator("nedo.export_alembic", text=tr(context, "btn_export_abc"), icon="EXPORT")
