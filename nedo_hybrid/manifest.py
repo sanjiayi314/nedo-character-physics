@@ -22,6 +22,13 @@ from typing import Any
 
 import numpy as np
 
+from .safe_npz import (
+    DEFAULT_JOB_MAX_BYTES,
+    DEFAULT_JOB_MAX_MEMBERS,
+    DEFAULT_MAX_META_JSON_BYTES,
+    open_safe_npz,
+)
+
 MANIFEST_FILENAME: str = "manifest.json"
 CONFIG_JSON_KEY: str = "config_json"
 _HASH_CHUNK_BYTES: int = 1024 * 1024
@@ -257,7 +264,7 @@ def save_job_npz(
 
 def load_job_npz(
     path: str | os.PathLike[str],
-    max_bytes: int = 2_000_000_000,
+    max_bytes: int = DEFAULT_JOB_MAX_BYTES,
 ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
     """Load job ``(config, arrays)`` strictly with ``allow_pickle=False`` and size limits."""
     in_path = Path(path)
@@ -266,33 +273,17 @@ def load_job_npz(
     if not in_path.is_file():
         raise FileNotFoundError(f"Job NPZ file not found: {in_path}")
 
-    file_size = int(in_path.stat().st_size)
-    if file_size > max_bytes:
-        raise ValueError(
-            f"Job NPZ size {file_size} bytes exceeds max_bytes={max_bytes}: {in_path}"
-        )
-
-    # Pre-screen ZIP entries for zip-bomb uncompressed size & unsafe member names.
-    try:
-        with zipfile.ZipFile(in_path, "r") as zf:
-            total_uncompressed = 0
-            for info in zf.infolist():
-                _validate_relative_filename(info.filename)
-                if not info.filename.endswith(".npy"):
-                    raise ValueError(f"Unexpected non-.npy archive member: {info.filename!r}")
-                total_uncompressed += int(info.file_size)
-                if total_uncompressed > max_bytes:
-                    raise ValueError(
-                        f"Uncompressed NPZ payload exceeds max_bytes={max_bytes}: {in_path}"
-                    )
-    except zipfile.BadZipFile as exc:
-        raise ValueError(f"Invalid NPZ/ZIP archive {in_path}: {exc}") from exc
-
     arrays: dict[str, np.ndarray] = {}
     config: dict[str, Any] | None = None
     total_nbytes = 0
 
-    with np.load(in_path, allow_pickle=False) as data:
+    with open_safe_npz(
+        in_path,
+        max_compressed_bytes=max_bytes,
+        max_uncompressed_bytes=max_bytes,
+        max_members=DEFAULT_JOB_MAX_MEMBERS,
+        max_member_bytes={CONFIG_JSON_KEY: min(max_bytes, DEFAULT_MAX_META_JSON_BYTES)},
+    ) as data:
         if CONFIG_JSON_KEY not in data.files:
             raise ValueError(f"Job NPZ missing required {CONFIG_JSON_KEY!r} array")
 

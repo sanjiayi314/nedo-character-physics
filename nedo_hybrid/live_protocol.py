@@ -45,6 +45,11 @@ import zlib
 import numpy as np
 
 from .coords import bl_to_nedo, nedo_to_bl
+from .safe_npz import (
+    DEFAULT_LIVE_MODEL_MAX_MEMBERS,
+    DEFAULT_MAX_META_JSON_BYTES,
+    open_safe_npz,
+)
 from .tissue_field import (
     DEFAULT_CORE_FIRMNESS,
     DEFAULT_SURFACE_SOFTNESS,
@@ -2066,125 +2071,144 @@ def load_live_model_npz(path: str | Path) -> PreparedLiveModel:
         raise LiveProtocolValidationError(
             f"Live model NPZ size {st.st_size} outside valid bounds (0, {MAX_LIVE_MODEL_NPZ_BYTES}]"
         )
-    with np.load(in_path, allow_pickle=False) as npz:
-        meta = json.loads(bytes(npz["meta_json"]).decode("utf-8"))
-        if not isinstance(meta, dict):
-            raise LiveProtocolValidationError("Live model metadata must be a JSON object")
-        if type(meta.get("schema_version")) is not int or meta.get("schema_version") != LIVE_MODEL_SCHEMA_VERSION:
-            raise LiveProtocolValidationError(
-                f"Unsupported live model schema_version: {meta.get('schema_version')!r}"
-            )
-        if meta.get("lame_shift") is not True:
-            raise LiveProtocolValidationError(
-                f"PreparedLiveModel requires boolean lame_shift=True, got {meta.get('lame_shift')!r}"
-            )
-        stored_hash = meta.get("topology_hash")
-        if not isinstance(stored_hash, str) or len(stored_hash) != 64:
-            raise LiveProtocolValidationError("Live model missing valid SHA-256 topology_hash")
-
-        rest_positions = np.ascontiguousarray(npz["rest_positions"], dtype=np.float32)
-        tets = np.ascontiguousarray(npz["tets"], dtype=np.int64)
-        tet_volume = np.ascontiguousarray(npz["tet_volume"], dtype=np.float64)
-        tet_dm_inv = np.ascontiguousarray(npz["tet_dm_inv"], dtype=np.float32)
-        tet_stiffness_scale = np.ascontiguousarray(npz["tet_stiffness_scale"], dtype=np.float32)
-        tet_density = np.ascontiguousarray(npz["tet_density"], dtype=np.float32)
-        tet_cage_ids = np.ascontiguousarray(npz["tet_cage_ids"], dtype=np.int32)
-        vertex_cage_ids = np.ascontiguousarray(npz["vertex_cage_ids"], dtype=np.int32)
-        vertex_mass = np.ascontiguousarray(npz["vertex_mass"], dtype=np.float32)
-        pin_mask = np.ascontiguousarray(npz["pin_mask"], dtype=bool)
-        pin_indices = np.ascontiguousarray(npz["pin_indices"], dtype=np.int64)
-        pin_weights = np.ascontiguousarray(npz["pin_weights"], dtype=np.float32)
-
-        vert_slices = [(int(a), int(b)) for a, b in meta["cage_vert_slices"]]
-        tet_slices = [(int(a), int(b)) for a, b in meta["cage_tet_slices"]]
-        pin_slices = [(int(a), int(b)) for a, b in meta["cage_pin_slices"]]
-        cages_meta = meta.get("cages")
-        if not isinstance(cages_meta, list) or not (1 <= len(cages_meta) <= MAX_CAGES):
-            raise LiveProtocolValidationError("Live model metadata 'cages' must be a list of 1..32 entries")
-        if not (len(vert_slices) == len(tet_slices) == len(pin_slices) == len(cages_meta)):
-            raise LiveProtocolValidationError("Live model slice counts do not match cage count")
-
-        cages: list[PreparedLiveCage] = []
-        for ci, c_meta in enumerate(cages_meta):
-            v0, v1 = vert_slices[ci]
-            t0, t1 = tet_slices[ci]
-            p0, p1 = pin_slices[ci]
-            if not (0 <= v0 < v1 <= len(rest_positions)) or not (0 <= t0 < t1 <= len(tets)):
-                raise LiveProtocolValidationError(f"Out-of-range slices for cage {ci}")
-            if not (0 <= p0 <= p1 <= len(pin_weights)):
-                raise LiveProtocolValidationError(f"Out-of-range pin slice for cage {ci}")
-            up_seq = tuple(float(c) for c in c_meta.get("tissue_up_axis", DEFAULT_UP_AXIS))
-            if len(up_seq) != 3:
-                raise LiveProtocolValidationError(f"Cage {ci} tissue_up_axis must have length 3")
-            opt_loaded: dict[str, np.ndarray | None] = {}
-            for fname in (
-                "boundary_faces",
-                "skin_tet_ids",
-                "skin_weights",
-                "skin_body_vert_indices",
-                "skin_blend_weights",
-                "attachment_body_ids",
-                "attachment_barycentric",
-                "attachment_offsets",
-            ):
-                key = f"cage_{ci}_{fname}"
-                opt_loaded[fname] = np.array(npz[key], copy=True) if key in npz.files else None
-
-            cages.append(
-                PreparedLiveCage(
-                    name=str(c_meta.get("name", f"cage_{ci}")),
-                    vertices=rest_positions[v0:v1].copy(),
-                    tets=(tets[t0:t1] - v0).copy(),
-                    pin_mask=pin_mask[v0:v1].copy(),
-                    young_modulus_pa=float(c_meta["young_modulus_pa"]),
-                    poisson_ratio=float(c_meta["poisson_ratio"]),
-                    density=float(c_meta["density"]),
-                    soft_damping=float(c_meta["soft_damping"]),
-                    gravity_scale=float(c_meta.get("gravity_scale", 1.0)),
-                    tissue_preset=str(c_meta.get("tissue_preset", "UNIFORM")),
-                    tissue_surface_softness=float(
-                        c_meta.get("tissue_surface_softness", DEFAULT_SURFACE_SOFTNESS)
-                    ),
-                    tissue_core_firmness=float(c_meta.get("tissue_core_firmness", DEFAULT_CORE_FIRMNESS)),
-                    tissue_upper_support=float(c_meta.get("tissue_upper_support", DEFAULT_UPPER_SUPPORT)),
-                    tissue_up_axis=(up_seq[0], up_seq[1], up_seq[2]),
-                    tet_volume=tet_volume[t0:t1].copy(),
-                    tet_dm_inv=tet_dm_inv[t0:t1].copy(),
-                    tet_stiffness_scale=tet_stiffness_scale[t0:t1].copy(),
-                    tet_density=tet_density[t0:t1].copy(),
-                    pin_weights=pin_weights[p0:p1].copy(),
-                    **opt_loaded,
+    try:
+        with open_safe_npz(
+            in_path,
+            max_compressed_bytes=MAX_LIVE_MODEL_NPZ_BYTES,
+            max_uncompressed_bytes=MAX_LIVE_MODEL_NPZ_BYTES,
+            max_members=DEFAULT_LIVE_MODEL_MAX_MEMBERS,
+            max_member_bytes={"meta_json": DEFAULT_MAX_META_JSON_BYTES},
+        ) as npz:
+            if "meta_json" not in npz:
+                raise LiveProtocolValidationError("Live model NPZ missing required 'meta_json' array")
+            meta_arr = np.asarray(npz["meta_json"])
+            if meta_arr.dtype != np.uint8 or meta_arr.ndim != 1:
+                raise LiveProtocolValidationError(
+                    f"Live model 'meta_json' must be a 1-D uint8 array, "
+                    f"got dtype={meta_arr.dtype}, shape={meta_arr.shape}"
                 )
-            )
+            meta = json.loads(meta_arr.tobytes().decode("utf-8"))
+            if not isinstance(meta, dict):
+                raise LiveProtocolValidationError("Live model metadata must be a JSON object")
+            if type(meta.get("schema_version")) is not int or meta.get("schema_version") != LIVE_MODEL_SCHEMA_VERSION:
+                raise LiveProtocolValidationError(
+                    f"Unsupported live model schema_version: {meta.get('schema_version')!r}"
+                )
+            if meta.get("lame_shift") is not True:
+                raise LiveProtocolValidationError(
+                    f"PreparedLiveModel requires boolean lame_shift=True, got {meta.get('lame_shift')!r}"
+                )
+            stored_hash = meta.get("topology_hash")
+            if not isinstance(stored_hash, str) or len(stored_hash) != 64:
+                raise LiveProtocolValidationError("Live model missing valid SHA-256 topology_hash")
 
-        capsules_rest = [CapsuleRestDef.from_dict(c) for c in meta.get("capsules_rest", [])]
-        model = PreparedLiveModel(
-            cages=cages,
-            rest_positions=rest_positions,
-            tets=tets,
-            tet_volume=tet_volume,
-            tet_dm_inv=tet_dm_inv,
-            tet_stiffness_scale=tet_stiffness_scale,
-            tet_density=tet_density,
-            tet_cage_ids=tet_cage_ids,
-            vertex_cage_ids=vertex_cage_ids,
-            vertex_mass=vertex_mass,
-            pin_mask=pin_mask,
-            pin_indices=pin_indices,
-            pin_weights=pin_weights,
-            cage_vert_slices=vert_slices,
-            cage_tet_slices=tet_slices,
-            cage_pin_slices=pin_slices,
-            capsules_rest=capsules_rest,
-            physics_dt=float(meta.get("physics_dt", 1.0 / 120.0)),
-            substeps_per_frame=int(meta.get("substeps_per_frame", 2)),
-            iterations=int(meta.get("iterations", 10)),
-            max_capsules=int(meta.get("max_capsules", DEFAULT_MAX_CAPSULES)),
-            lame_shift=True,
-            topology_hash=stored_hash,
-        )
-        validate_prepared_live_model(model)
-        return model
+            rest_positions = np.ascontiguousarray(npz["rest_positions"], dtype=np.float32)
+            tets = np.ascontiguousarray(npz["tets"], dtype=np.int64)
+            tet_volume = np.ascontiguousarray(npz["tet_volume"], dtype=np.float64)
+            tet_dm_inv = np.ascontiguousarray(npz["tet_dm_inv"], dtype=np.float32)
+            tet_stiffness_scale = np.ascontiguousarray(npz["tet_stiffness_scale"], dtype=np.float32)
+            tet_density = np.ascontiguousarray(npz["tet_density"], dtype=np.float32)
+            tet_cage_ids = np.ascontiguousarray(npz["tet_cage_ids"], dtype=np.int32)
+            vertex_cage_ids = np.ascontiguousarray(npz["vertex_cage_ids"], dtype=np.int32)
+            vertex_mass = np.ascontiguousarray(npz["vertex_mass"], dtype=np.float32)
+            pin_mask = np.ascontiguousarray(npz["pin_mask"], dtype=bool)
+            pin_indices = np.ascontiguousarray(npz["pin_indices"], dtype=np.int64)
+            pin_weights = np.ascontiguousarray(npz["pin_weights"], dtype=np.float32)
+
+            vert_slices = [(int(a), int(b)) for a, b in meta["cage_vert_slices"]]
+            tet_slices = [(int(a), int(b)) for a, b in meta["cage_tet_slices"]]
+            pin_slices = [(int(a), int(b)) for a, b in meta["cage_pin_slices"]]
+            cages_meta = meta.get("cages")
+            if not isinstance(cages_meta, list) or not (1 <= len(cages_meta) <= MAX_CAGES):
+                raise LiveProtocolValidationError("Live model metadata 'cages' must be a list of 1..32 entries")
+            if not (len(vert_slices) == len(tet_slices) == len(pin_slices) == len(cages_meta)):
+                raise LiveProtocolValidationError("Live model slice counts do not match cage count")
+
+            cages: list[PreparedLiveCage] = []
+            for ci, c_meta in enumerate(cages_meta):
+                v0, v1 = vert_slices[ci]
+                t0, t1 = tet_slices[ci]
+                p0, p1 = pin_slices[ci]
+                if not (0 <= v0 < v1 <= len(rest_positions)) or not (0 <= t0 < t1 <= len(tets)):
+                    raise LiveProtocolValidationError(f"Out-of-range slices for cage {ci}")
+                if not (0 <= p0 <= p1 <= len(pin_weights)):
+                    raise LiveProtocolValidationError(f"Out-of-range pin slice for cage {ci}")
+                up_seq = tuple(float(c) for c in c_meta.get("tissue_up_axis", DEFAULT_UP_AXIS))
+                if len(up_seq) != 3:
+                    raise LiveProtocolValidationError(f"Cage {ci} tissue_up_axis must have length 3")
+                opt_loaded: dict[str, np.ndarray | None] = {}
+                for fname in (
+                    "boundary_faces",
+                    "skin_tet_ids",
+                    "skin_weights",
+                    "skin_body_vert_indices",
+                    "skin_blend_weights",
+                    "attachment_body_ids",
+                    "attachment_barycentric",
+                    "attachment_offsets",
+                ):
+                    key = f"cage_{ci}_{fname}"
+                    opt_loaded[fname] = np.array(npz[key], copy=True) if key in npz.files else None
+
+                cages.append(
+                    PreparedLiveCage(
+                        name=str(c_meta.get("name", f"cage_{ci}")),
+                        vertices=rest_positions[v0:v1].copy(),
+                        tets=(tets[t0:t1] - v0).copy(),
+                        pin_mask=pin_mask[v0:v1].copy(),
+                        young_modulus_pa=float(c_meta["young_modulus_pa"]),
+                        poisson_ratio=float(c_meta["poisson_ratio"]),
+                        density=float(c_meta["density"]),
+                        soft_damping=float(c_meta["soft_damping"]),
+                        gravity_scale=float(c_meta.get("gravity_scale", 1.0)),
+                        tissue_preset=str(c_meta.get("tissue_preset", "UNIFORM")),
+                        tissue_surface_softness=float(
+                            c_meta.get("tissue_surface_softness", DEFAULT_SURFACE_SOFTNESS)
+                        ),
+                        tissue_core_firmness=float(c_meta.get("tissue_core_firmness", DEFAULT_CORE_FIRMNESS)),
+                        tissue_upper_support=float(c_meta.get("tissue_upper_support", DEFAULT_UPPER_SUPPORT)),
+                        tissue_up_axis=(up_seq[0], up_seq[1], up_seq[2]),
+                        tet_volume=tet_volume[t0:t1].copy(),
+                        tet_dm_inv=tet_dm_inv[t0:t1].copy(),
+                        tet_stiffness_scale=tet_stiffness_scale[t0:t1].copy(),
+                        tet_density=tet_density[t0:t1].copy(),
+                        pin_weights=pin_weights[p0:p1].copy(),
+                        **opt_loaded,
+                    )
+                )
+
+            capsules_rest = [CapsuleRestDef.from_dict(c) for c in meta.get("capsules_rest", [])]
+            model = PreparedLiveModel(
+                cages=cages,
+                rest_positions=rest_positions,
+                tets=tets,
+                tet_volume=tet_volume,
+                tet_dm_inv=tet_dm_inv,
+                tet_stiffness_scale=tet_stiffness_scale,
+                tet_density=tet_density,
+                tet_cage_ids=tet_cage_ids,
+                vertex_cage_ids=vertex_cage_ids,
+                vertex_mass=vertex_mass,
+                pin_mask=pin_mask,
+                pin_indices=pin_indices,
+                pin_weights=pin_weights,
+                cage_vert_slices=vert_slices,
+                cage_tet_slices=tet_slices,
+                cage_pin_slices=pin_slices,
+                capsules_rest=capsules_rest,
+                physics_dt=float(meta.get("physics_dt", 1.0 / 120.0)),
+                substeps_per_frame=int(meta.get("substeps_per_frame", 2)),
+                iterations=int(meta.get("iterations", 10)),
+                max_capsules=int(meta.get("max_capsules", DEFAULT_MAX_CAPSULES)),
+                lame_shift=True,
+                topology_hash=stored_hash,
+            )
+            validate_prepared_live_model(model)
+            return model
+    except LiveProtocolValidationError:
+        raise
+    except (ValueError, KeyError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise LiveProtocolValidationError(f"Invalid live model NPZ {in_path}: {exc}") from exc
 
 
 # ---------------------------------------------------------------------------
