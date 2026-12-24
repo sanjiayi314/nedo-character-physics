@@ -1029,8 +1029,12 @@
     border: 1px solid var(--border-accent);
     backdrop-filter: blur(10px);
     box-shadow: var(--shadow-float);
-    pointer-events: none;
+    pointer-events: auto;
     will-change: transform;
+  }
+
+  .hover-pill[data-dragging='true'] {
+    pointer-events: none;
   }
 
   .hover-pill[hidden] {
@@ -1160,10 +1164,16 @@
   }
 
   /* Responsive desktop hint positioning so it clears open rail */
-  @media (min-width: 1120px) {
-    .stage-root:has(.studio-rail[data-collapsed='false']) .hint-pill {
+  @media (min-width: 721px) {
+    .studio-rail[data-collapsed='false'] ~ .hint-pill {
       inset-inline-start: calc((100vw - var(--rail-width) - 1rem) / 2);
       max-inline-size: min(44rem, calc(100vw - var(--rail-width) - 4rem));
+    }
+  }
+
+  @media (min-width: 721px) and (max-width: 960px) {
+    .studio-rail[data-collapsed='false'] ~ .hint-pill {
+      border-radius: var(--radius-lg);
     }
   }
 
