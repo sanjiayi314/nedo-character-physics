@@ -346,6 +346,10 @@ class StudioApp {
     this.activePointerId = null;
     this.dragHandleId = null;
     this.hoveredHandleId = null;
+    this.hoverPillDismissedHandleId = null;
+    this.hoverPillAnchorHandleId = null;
+    this.hoverPillHovered = false;
+    this.hoverPillHideTimer = null;
     this.lastPointerX = 0;
     this.lastPointerY = 0;
     this.dragPlane = new THREE.Plane();
@@ -589,7 +593,11 @@ class StudioApp {
 
     // Dismiss hint pill
     this.dom.btnDismissHint.addEventListener('click', () => {
+      const focusInsideHint = this.dom.hintPill.contains(document.activeElement);
       this.dom.hintPill.hidden = true;
+      if (focusInsideHint) {
+        this.focusTopbarFallback();
+      }
     });
 
     // Retry asset load
@@ -612,12 +620,37 @@ class StudioApp {
     this.lastPartKey = '';
     this.lastTetCount = -1;
 
-    const activeId = this.dragHandleId || this.hoveredHandleId;
-    if (activeId) {
+    const activeId = this.dragHandleId || this.hoveredHandleId || this.hoverPillAnchorHandleId;
+    if (activeId && !this.dom.hoverPill.hidden) {
       this.updateHoverPillContent(activeId, Boolean(this.dragHandleId));
     }
     if (this.lastSoftImpulseKey && this.dom.softImpulseTag) {
       this.dom.softImpulseTag.textContent = this.i18n.t(this.lastSoftImpulseKey);
+    }
+  }
+
+  focusTopbarFallback() {
+    const isFocusableVisible = (el) => {
+      if (!el || el.disabled || el.hidden) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+    };
+
+    if (isFocusableVisible(this.dom.btnToggleDrawer)) {
+      this.dom.btnToggleDrawer.focus();
+      return;
+    }
+
+    const topbar = document.querySelector('.studio-topbar');
+    if (!topbar) return;
+    const candidates = topbar.querySelectorAll(
+      'button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])'
+    );
+    for (const el of candidates) {
+      if (isFocusableVisible(el)) {
+        el.focus();
+        return;
+      }
     }
   }
 
@@ -1193,13 +1226,34 @@ class StudioApp {
     }
   }
 
-  positionHoverPill(clientX, clientY) {
+  cancelHoverPillHideTimer() {
+    if (this.hoverPillHideTimer !== null) {
+      clearTimeout(this.hoverPillHideTimer);
+      this.hoverPillHideTimer = null;
+    }
+  }
+
+  scheduleHoverPillHide(delayMs = 180) {
+    if (this.hoverPillHideTimer !== null) return;
+    this.hoverPillHideTimer = window.setTimeout(() => {
+      this.hoverPillHideTimer = null;
+      if (!this.hoverPillHovered && this.activePointerId === null) {
+        this.hoveredHandleId = null;
+        this.dom.canvas.dataset.cursor = '';
+        this.hideHoverPill();
+      }
+    }, delayMs);
+  }
+
+  positionHoverPill(clientX, clientY, isDragging = false) {
+    this.cancelHoverPillHideTimer();
     const pill = this.dom.hoverPill;
+    pill.dataset.dragging = String(Boolean(isDragging));
     pill.hidden = false;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     const rect = pill.getBoundingClientRect();
-    const offsetX = 18;
+    const offsetX = isDragging ? 18 : 14;
     const offsetY = -16;
 
     let x = clientX + offsetX;
@@ -1218,7 +1272,11 @@ class StudioApp {
   }
 
   hideHoverPill() {
+    this.cancelHoverPillHideTimer();
+    this.hoverPillHovered = false;
+    this.hoverPillAnchorHandleId = null;
     this.dom.hoverPill.hidden = true;
+    this.dom.hoverPill.dataset.dragging = 'false';
   }
 
   clearPresetRadios() {
@@ -1239,6 +1297,19 @@ class StudioApp {
 
   bindPointerAndKeyboard() {
     const canvas = this.dom.canvas;
+    const hoverPill = this.dom.hoverPill;
+
+    hoverPill.addEventListener('pointerenter', () => {
+      this.hoverPillHovered = true;
+      this.cancelHoverPillHideTimer();
+    });
+
+    hoverPill.addEventListener('pointerleave', () => {
+      this.hoverPillHovered = false;
+      if (this.activePointerId === null) {
+        this.scheduleHoverPillHide(180);
+      }
+    });
 
     // Capture phase ensures character/handle hit intercepts BEFORE OrbitControls starts rotating
     canvas.addEventListener(
@@ -1248,7 +1319,11 @@ class StudioApp {
         this.cameraResetAlpha = 1;
 
         const hit = this.findHitAtClient(e.clientX, e.clientY, e.pointerType, true);
-        if (!hit) return;
+        if (!hit) {
+          this.hoverPillDismissedHandleId = null;
+          this.hideHoverPill();
+          return;
+        }
 
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -1262,6 +1337,9 @@ class StudioApp {
         this.activePointerId = e.pointerId;
         this.dragHandleId = hit.handleId;
         this.hoveredHandleId = hit.handleId;
+        this.hoverPillDismissedHandleId = null;
+        this.hoverPillHovered = false;
+        this.hoverPillAnchorHandleId = null;
         this.lastPointerX = e.clientX;
         this.lastPointerY = e.clientY;
 
@@ -1288,7 +1366,7 @@ class StudioApp {
         }
         canvas.dataset.cursor = 'grabbing';
         this.updateHoverPillContent(hit.handleId, true);
-        this.positionHoverPill(e.clientX, e.clientY);
+        this.positionHoverPill(e.clientX, e.clientY, true);
       },
       { capture: true }
     );
@@ -1316,26 +1394,44 @@ class StudioApp {
         }
 
         this.ikRig.updateDrag(this.dragLastTarget);
-        this.positionHoverPill(e.clientX, e.clientY);
+        this.positionHoverPill(e.clientX, e.clientY, true);
         return;
       }
 
       // Hover detection only when not dragging or orbiting
       if (e.buttons !== 0) {
+        this.hoverPillDismissedHandleId = null;
         this.hideHoverPill();
         return;
       }
 
       const hit = this.findHitAtClient(e.clientX, e.clientY, e.pointerType);
       if (hit) {
+        this.cancelHoverPillHideTimer();
         this.hoveredHandleId = hit.handleId;
         canvas.dataset.cursor = 'grab';
-        this.updateHoverPillContent(hit.handleId, false);
-        this.positionHoverPill(e.clientX, e.clientY);
+
+        if (this.hoverPillDismissedHandleId === hit.handleId) {
+          return;
+        }
+        this.hoverPillDismissedHandleId = null;
+
+        const needsReposition =
+          hoverPill.hidden ||
+          this.hoverPillAnchorHandleId !== hit.handleId ||
+          hoverPill.dataset.dragging === 'true';
+        if (needsReposition) {
+          this.hoverPillAnchorHandleId = hit.handleId;
+          this.updateHoverPillContent(hit.handleId, false);
+          this.positionHoverPill(e.clientX, e.clientY, false);
+        }
       } else {
         this.hoveredHandleId = null;
+        this.hoverPillDismissedHandleId = null;
         canvas.dataset.cursor = '';
-        this.hideHoverPill();
+        if (!hoverPill.hidden && !this.hoverPillHovered) {
+          this.scheduleHoverPillHide(180);
+        }
       }
     });
 
@@ -1358,11 +1454,14 @@ class StudioApp {
       const hoverHit = this.findHitAtClient(e.clientX, e.clientY, e.pointerType);
       if (hoverHit) {
         this.hoveredHandleId = hoverHit.handleId;
+        this.hoverPillDismissedHandleId = null;
+        this.hoverPillAnchorHandleId = hoverHit.handleId;
         canvas.dataset.cursor = 'grab';
         this.updateHoverPillContent(hoverHit.handleId, false);
-        this.positionHoverPill(e.clientX, e.clientY);
+        this.positionHoverPill(e.clientX, e.clientY, false);
       } else {
         this.hoveredHandleId = null;
+        this.hoverPillDismissedHandleId = null;
         canvas.dataset.cursor = '';
         this.hideHoverPill();
       }
@@ -1370,11 +1469,17 @@ class StudioApp {
 
     canvas.addEventListener('pointerup', endDragPointer);
     canvas.addEventListener('pointercancel', endDragPointer);
-    canvas.addEventListener('pointerleave', () => {
+    canvas.addEventListener('pointerleave', (e) => {
       if (this.activePointerId === null) {
+        if (e.relatedTarget && (e.relatedTarget === hoverPill || hoverPill.contains(e.relatedTarget))) {
+          return;
+        }
         this.hoveredHandleId = null;
+        this.hoverPillDismissedHandleId = null;
         canvas.dataset.cursor = '';
-        this.hideHoverPill();
+        if (!hoverPill.hidden && !this.hoverPillHovered) {
+          this.scheduleHoverPillHide(180);
+        }
       }
     });
 
@@ -1386,7 +1491,7 @@ class StudioApp {
       }
     });
 
-    // Keyboard shortcuts: I / Space for soft impulse, R to reset, Escape to cancel drag
+    // Keyboard shortcuts: I / Space for soft impulse, R to reset, Escape to cancel drag or dismiss hover tooltip
     window.addEventListener('keydown', (e) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const activeEl = document.activeElement;
@@ -1407,13 +1512,20 @@ class StudioApp {
       } else if (e.key === 'r' || e.key === 'R') {
         e.preventDefault();
         this.resetAll();
-      } else if (e.key === 'Escape' && this.activePointerId !== null) {
-        this.ikRig?.endDrag();
-        this.activePointerId = null;
-        this.dragHandleId = null;
-        this.controls.enabled = true;
-        canvas.dataset.cursor = '';
-        this.hideHoverPill();
+      } else if (e.key === 'Escape') {
+        if (this.activePointerId !== null) {
+          this.ikRig?.endDrag();
+          this.activePointerId = null;
+          this.dragHandleId = null;
+          this.controls.enabled = true;
+          canvas.dataset.cursor = '';
+          this.hoverPillDismissedHandleId = null;
+          this.hideHoverPill();
+        } else if (!hoverPill.hidden) {
+          e.preventDefault();
+          this.hoverPillDismissedHandleId = this.hoveredHandleId || this.hoverPillAnchorHandleId;
+          this.hideHoverPill();
+        }
       }
     });
   }
