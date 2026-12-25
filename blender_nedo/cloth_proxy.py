@@ -343,6 +343,13 @@ _HISTORY='nedo_cloth_follow_history'
 _SPEC='nedo_cloth_follow_spec'
 _RECEIPT_PREFIX='nedo_cloth_proxy_ref_'
 _RECEIPTS={}  # A path stored by an untrusted .blend never authorizes file deletion.
+RECOVERY_OP_RESTORE_CLOTH_SOURCES='nedo.restore_cloth_sources'
+
+
+def is_owned_cloth_proxy(obj) -> bool:
+    """Whether ``obj`` carries active tool-owned cloth simulation proxy ownership."""
+    getter = getattr(obj, 'get', None)
+    return bool(getter(_OWNER)) if callable(getter) else False
 
 
 def owned_proxy_state(scene):
@@ -350,8 +357,114 @@ def owned_proxy_state(scene):
     keys = getattr(scene, 'keys', lambda: ())()
     if any(str(k).startswith(_RECEIPT_PREFIX) for k in keys):
         return True
-    return any(getattr(ob, 'get', lambda *_: None)(_OWNER)
-               for ob in getattr(scene, 'objects', ()))
+    return any(is_owned_cloth_proxy(ob) for ob in getattr(scene, 'objects', ()))
+
+
+def _tr_guard(context, key: str, fallback: str) -> str:
+    try:
+        from .i18n import tr as _tr  # noqa: PLC0415
+        text = _tr(context, key)
+        if text and text != key:
+            return text
+    except Exception:
+        pass
+    return fallback
+
+
+def guard_owned_cloth_mutation(
+    context,
+    settings,
+    *,
+    targets=None,
+    require_clean_scene: bool = False,
+    check_running: bool = True,
+    block_on_orphan_receipt: bool = True,
+):
+    """Unified read-only guard for cloth mutations while an owned simulation proxy is active.
+
+    Returns ``None`` when mutation is allowed, or a structured refusal dict containing
+    ``blocked``, ``reason``, ``error``, ``recovery_op``, and ``affected_targets``.
+    """
+    if check_running and getattr(settings, 'is_running', False):
+        msg = _tr_guard(
+            context,
+            'err_solver_running_cloth_edit',
+            'Finish or cancel the active solver before modifying cloth.',
+        )
+        return {
+            'blocked': True,
+            'reason': 'solver_running',
+            'error': msg,
+            'recovery_op': '',
+            'affected_targets': [],
+        }
+
+    scene = getattr(context, 'scene', None)
+    if scene is None or not owned_proxy_state(scene):
+        return None
+
+    owned_objs = []
+    owned_sources = []
+    scene_objects = list(getattr(scene, 'objects', ()))
+    for ob in scene_objects:
+        if is_owned_cloth_proxy(ob):
+            owned_objs.append(ob)
+            try:
+                src = ob.get(_SRC)
+            except ReferenceError:
+                src = None
+            if src is not None and src not in owned_sources:
+                owned_sources.append(src)
+
+    has_orphan_receipt = False
+    for key in getattr(scene, 'keys', lambda: ())():
+        if not str(key).startswith(_RECEIPT_PREFIX):
+            continue
+        try:
+            ref = scene.get(key)
+        except Exception:
+            ref = None
+        if ref is not None and is_owned_cloth_proxy(ref) and ref in scene_objects:
+            if ref not in owned_objs:
+                owned_objs.append(ref)
+        else:
+            has_orphan_receipt = True
+
+    affected_objs = []
+    if targets is not None:
+        target_list = [ob for ob in targets if ob is not None]
+        for ob in target_list:
+            if (is_owned_cloth_proxy(ob) or ob in owned_objs or ob in owned_sources) and ob not in affected_objs:
+                affected_objs.append(ob)
+        if not affected_objs and not require_clean_scene and not (block_on_orphan_receipt and has_orphan_receipt):
+            return None
+    else:
+        affected_objs = list(owned_objs)
+
+    affected_names = [str(getattr(ob, 'name', '') or '') for ob in affected_objs if getattr(ob, 'name', '')]
+    if affected_names:
+        tpl = _tr_guard(
+            context,
+            'err_cloth_proxy_readonly_targets',
+            'Owned cloth simulation proxy ({targets}) is active (read-only). '
+            'Run Restore Cloth Sources (nedo.restore_cloth_sources) before modifying.',
+        )
+        msg = tpl.format(targets=', '.join(affected_names))
+    else:
+        msg = _tr_guard(
+            context,
+            'err_cloth_proxy_readonly',
+            'Cloth simulation proxy is active (read-only). '
+            'Run Restore Cloth Sources (nedo.restore_cloth_sources) before modifying cloth.',
+        )
+
+    return {
+        'blocked': True,
+        'reason': 'owned_proxy_receipt_orphan' if (has_orphan_receipt and not affected_objs) else 'owned_proxy_active',
+        'error': msg,
+        'recovery_op': RECOVERY_OP_RESTORE_CLOTH_SOURCES,
+        'affected_targets': affected_names,
+    }
 
 
 def _meta_slot(proxy):

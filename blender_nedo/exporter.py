@@ -1040,20 +1040,32 @@ def run_preflight_structured(
             )
 
     # 4. Cloth checks
+    from .cloth_proxy import RECOVERY_OP_RESTORE_CLOTH_SOURCES, is_owned_cloth_proxy  # noqa: PLC0415
+    from .i18n import tr as _tr  # noqa: PLC0415
+
+    proxy_readonly_hint = _tr(context, "preflight_cloth_proxy_readonly_hint")
+    proxy_readonly_details = {
+        "recovery_op": RECOVERY_OP_RESTORE_CLOTH_SOURCES,
+        "proxy_readonly": True,
+    }
+
     for idx, item in enumerate(settings.cloth_items):
         c_obj = item.obj
         if c_obj is None or c_obj.type != "MESH":
             _err("CLOTH_MISSING", f"Cloth item #{idx + 1} has no valid MESH object assigned.")
             continue
+        is_proxy_cloth = is_owned_cloth_proxy(c_obj)
         pre_topo_cloth = _find_pre_armature_topology_modifiers(c_obj)
         if pre_topo_cloth:
             _err(
                 "PRE_ARMATURE_TOPO_MOD",
                 f"Cloth '{c_obj.name}' has topology-changing modifier(s) {pre_topo_cloth} "
-                "placed BEFORE ARMATURE; move them after ARMATURE or apply them.",
+                "placed BEFORE ARMATURE; move them after ARMATURE or apply them."
+                + (proxy_readonly_hint if is_proxy_cloth else ""),
                 target=c_obj.name,
-                fix_op="nedo.fix_preflight_issue",
-                fix_label_key="fix_move_mod",
+                fix_op="" if is_proxy_cloth else "nedo.fix_preflight_issue",
+                fix_label_key="" if is_proxy_cloth else "fix_move_mod",
+                details=dict(proxy_readonly_details) if is_proxy_cloth else None,
             )
         nm_edges, zero_faces, total_faces = _inspect_cloth_mesh(c_obj.data)
         if total_faces == 0:
@@ -1062,10 +1074,12 @@ def run_preflight_structured(
             _err(
                 "CLOTH_NON_MANIFOLD",
                 f"Cloth '{c_obj.name}' has {nm_edges} non-manifold edge(s) (len(link_faces) > 2). "
-                "Click 'Repair Non-Manifold Seams' in Cloth Garments before solving.",
+                "Click 'Repair Non-Manifold Seams' in Cloth Garments before solving."
+                + (proxy_readonly_hint if is_proxy_cloth else ""),
                 target=c_obj.name,
-                fix_op="nedo.fix_preflight_issue",
-                fix_label_key="fix_repair_cloth",
+                fix_op="" if is_proxy_cloth else "nedo.fix_preflight_issue",
+                fix_label_key="" if is_proxy_cloth else "fix_repair_cloth",
+                details=dict(proxy_readonly_details) if is_proxy_cloth else None,
             )
         if zero_faces > 0:
             if zero_faces == total_faces:
@@ -1104,10 +1118,12 @@ def run_preflight_structured(
                         _warn(
                             "CLOTH_UNRIGGED_PIN",
                             f"Cloth '{c_obj.name}' has pins ('{item.pin_vgroup}') but no ARMATURE modifier; "
-                            "pinned vertices may stay frozen in world space instead of following the character.",
+                            "pinned vertices may stay frozen in world space instead of following the character."
+                            + (proxy_readonly_hint if is_proxy_cloth else ""),
                             target=c_obj.name,
-                            fix_op="nedo.fix_preflight_issue",
-                            fix_label_key="fix_bind_cloth",
+                            fix_op="" if is_proxy_cloth else "nedo.fix_preflight_issue",
+                            fix_label_key="" if is_proxy_cloth else "fix_bind_cloth",
+                            details=dict(proxy_readonly_details) if is_proxy_cloth else None,
                         )
 
         has_auto_disabled = any(
@@ -1278,6 +1294,11 @@ def run_preflight_structured(
                                 return cname
                     return active_cloths[0].name if len(active_cloths) == 1 else ""
 
+                owned_cloth_names = {c_ob.name for c_ob in active_cloths if is_owned_cloth_proxy(c_ob)}
+
+                def _is_proxy_cloth_target(target_name: str) -> bool:
+                    return (target_name in owned_cloth_names) if target_name else bool(owned_cloth_names)
+
                 for m in d_errors:
                     if "Proxy vs non-soft body divergence" in m:
                         _err(
@@ -1287,12 +1308,15 @@ def run_preflight_structured(
                             fix_label_key="fix_proxy_visibility",
                         )
                     elif "pins stab into soft cage" in m:
+                        tgt = _cloth_target_by_idx(m)
+                        proxy_tgt = _is_proxy_cloth_target(tgt)
                         _err(
                             "CLOTH_PIN_STAB",
-                            f"[deep] {m}",
-                            target=_cloth_target_by_idx(m),
-                            fix_op="nedo.fix_preflight_issue",
-                            fix_label_key="fix_repin",
+                            f"[deep] {m}" + (proxy_readonly_hint if proxy_tgt else ""),
+                            target=tgt,
+                            fix_op="" if proxy_tgt else "nedo.fix_preflight_issue",
+                            fix_label_key="" if proxy_tgt else "fix_repin",
+                            details=dict(proxy_readonly_details) if proxy_tgt else None,
                         )
                     elif "cloth triangle pair(s) intersect each other" in m:
                         _err(
@@ -1303,20 +1327,26 @@ def run_preflight_structured(
                             details={"pair_summary": (_metrics.get("rest_intersections") or {}).get("pair_summary", {})},
                         )
                     elif "intersect soft cage" in m:
+                        tgt = _cloth_target_by_face(m)
+                        proxy_tgt = _is_proxy_cloth_target(tgt)
                         _err(
                             "CLOTH_CAGE_INTERSECT",
-                            f"[deep] {m}",
-                            target=_cloth_target_by_face(m),
-                            fix_op="nedo.fix_preflight_issue",
-                            fix_label_key="fix_push_cloth",
+                            f"[deep] {m}" + (proxy_readonly_hint if proxy_tgt else ""),
+                            target=tgt,
+                            fix_op="" if proxy_tgt else "nedo.fix_preflight_issue",
+                            fix_label_key="" if proxy_tgt else "fix_push_cloth",
+                            details=dict(proxy_readonly_details) if proxy_tgt else None,
                         )
                     elif "start inside soft cage" in m:
+                        tgt = _cloth_target_by_idx(m)
+                        proxy_tgt = _is_proxy_cloth_target(tgt)
                         _err(
                             "CLOTH_CAGE_INTERSECT",
-                            f"[deep] {m}",
-                            target=_cloth_target_by_idx(m),
-                            fix_op="nedo.fix_preflight_issue",
-                            fix_label_key="fix_push_cloth",
+                            f"[deep] {m}" + (proxy_readonly_hint if proxy_tgt else ""),
+                            target=tgt,
+                            fix_op="" if proxy_tgt else "nedo.fix_preflight_issue",
+                            fix_label_key="" if proxy_tgt else "fix_push_cloth",
+                            details=dict(proxy_readonly_details) if proxy_tgt else None,
                         )
                     else:
                         _err("DEEP_PREFLIGHT_ERROR", f"[deep] {m}")

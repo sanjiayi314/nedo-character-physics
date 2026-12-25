@@ -1568,6 +1568,18 @@ def run_deep_preflight_scene(
         errors.extend(st["errors"])
         warnings.extend(st["warnings"])
     # Gate 4
+    owned_cloth_proxies: list[str] = []
+    if __package__:
+        try:
+            from .cloth_proxy import RECOVERY_OP_RESTORE_CLOTH_SOURCES, is_owned_cloth_proxy
+            owned_cloth_proxies = [c.obj.name for c in clothes if is_owned_cloth_proxy(c.obj)]
+        except Exception:
+            RECOVERY_OP_RESTORE_CLOTH_SOURCES = "nedo.restore_cloth_sources"
+    else:
+        RECOVERY_OP_RESTORE_CLOTH_SOURCES = "nedo.restore_cloth_sources"
+    if owned_cloth_proxies:
+        metrics["owned_cloth_proxies"] = list(owned_cloth_proxies)
+
     metrics["cloth_pin_cage_clearance"] = {"skipped": True}
     if softs and clothes:
         masks = [(_extract_vgroup_weights(c.obj, c.pin_vgroup) > 0.0) if c.pin_vgroup and c.pin_vgroup in c.obj.vertex_groups
@@ -1576,6 +1588,9 @@ def run_deep_preflight_scene(
         stab = audit_cloth_pin_cage_clearance(
             [np.stack(cf) for cf in cloth_f], masks, rels, proxy_a,
             [(cv, tr) for cv, _i, tr in cage_rest], frame_indices=frames - f0)
+        if owned_cloth_proxies and stab.get("errors"):
+            stab["proxy_readonly"] = True
+            stab["recovery_op"] = RECOVERY_OP_RESTORE_CLOTH_SOURCES
         metrics["cloth_pin_cage_clearance"] = stab
         errors.extend(stab["errors"])
     # Gate 5: local tet quality + exact rest-pose triangle intersections
@@ -1601,6 +1616,9 @@ def run_deep_preflight_scene(
         inter = audit_rest_intersections(
             rests, cloth_tris, [(cv, tr) for cv, _i, tr in cage_rest if tr is not None], (proxy_a[0], faces),
             sewn_pairs=sewn, cloth_indices=[i for i, _ in cloth_slots], cloth_names=[c.obj.name for c in clothes])
+        if owned_cloth_proxies and inter.get("errors"):
+            inter["proxy_readonly"] = True
+            inter["recovery_op"] = RECOVERY_OP_RESTORE_CLOTH_SOURCES
         metrics["rest_intersections"] = inter
         errors.extend(inter["errors"])
     return errors, warnings, metrics
