@@ -1664,6 +1664,42 @@ def _cloth_layout_guard(context, settings, first_removed=None):
     return ""
 
 
+def _reject_if_owned_cloth_mutation(
+    op: bpy.types.Operator,
+    context: bpy.types.Context,
+    settings,
+    *,
+    targets=None,
+    require_clean_scene: bool = False,
+) -> bool:
+    """Cancel operator before mutating cloth if an owned simulation proxy is active."""
+    from .cloth_proxy import guard_owned_cloth_mutation  # noqa: PLC0415
+
+    guard = guard_owned_cloth_mutation(
+        context,
+        settings,
+        targets=targets,
+        require_clean_scene=require_clean_scene,
+    )
+    if not guard:
+        return False
+    err_msg = str(guard["error"])
+    settings.status_text = err_msg
+    report: dict[str, object] = {
+        "op": getattr(op, "bl_idname", ""),
+        "ok": False,
+        "error": err_msg,
+        "reason": guard["reason"],
+    }
+    if guard.get("recovery_op"):
+        report["recovery_op"] = guard["recovery_op"]
+    if guard.get("affected_targets"):
+        report["affected_targets"] = guard["affected_targets"]
+    _store_report_json(settings, report)
+    op.report({"ERROR"}, err_msg)
+    return True
+
+
 class NEDO_OT_cloth_remove(bpy.types.Operator):
     bl_idname = "nedo.cloth_remove"
     bl_label = "Remove Cloth Item"
@@ -3648,6 +3684,9 @@ class NEDO_OT_clear_cloth_penetration(bpy.types.Operator):
             self.report({"ERROR"}, "Add and assign at least one Cloth Object first.")
             return {"CANCELLED"}
 
+        if _reject_if_owned_cloth_mutation(self, context, settings, targets=targets):
+            return {"CANCELLED"}
+
         ensure_object_mode(
             context,
             [
@@ -3722,6 +3761,9 @@ class NEDO_OT_repair_cloth_manifold(bpy.types.Operator):
                 },
             )
             self.report({"ERROR"}, "Add and assign at least one Cloth Object first.")
+            return {"CANCELLED"}
+
+        if _reject_if_owned_cloth_mutation(self, context, settings, targets=targets):
             return {"CANCELLED"}
 
         ensure_object_mode(context, targets)
@@ -4467,9 +4509,18 @@ class NEDO_OT_fix_preflight_issue(bpy.types.Operator):
 
         if not res.get("ok", False):
             err_msg = str(res.get("error", "Auto-fix failed"))
+            if res.get("recovery_op"):
+                settings.status_text = err_msg
             _store_report_json(
                 settings,
-                {"op": self.bl_idname, "ok": False, "code": self.code, "fix": res.get("fix"), "error": err_msg},
+                {
+                    "op": self.bl_idname,
+                    "ok": False,
+                    "code": self.code,
+                    "fix": res.get("fix"),
+                    "error": err_msg,
+                    **({"recovery_op": res["recovery_op"]} if res.get("recovery_op") else {}),
+                },
             )
             self.report({"ERROR"}, f"Auto-fix failed ({self.code}): {err_msg}")
             return {"CANCELLED"}
@@ -4519,6 +4570,9 @@ class NEDO_OT_auto_pin_cloth(bpy.types.Operator):
                 {"op": self.bl_idname, "ok": False, "error": "Active cloth item has no valid mesh assigned."},
             )
             self.report({"WARNING"}, "Active cloth item has no valid mesh assigned.")
+            return {"CANCELLED"}
+
+        if _reject_if_owned_cloth_mutation(self, context, settings, targets=[c_obj]):
             return {"CANCELLED"}
 
         new_expand = max(0, min(6, int(c_item.express_pin_expand) + int(self.expand_delta)))
@@ -4650,6 +4704,8 @@ class NEDO_OT_express_prepare(bpy.types.Operator):
         from .api import inspect_scene  # noqa: PLC0415
 
         settings = context.scene.nedo_settings
+        if _reject_if_owned_cloth_mutation(self, context, settings, require_clean_scene=True):
+            return {"CANCELLED"}
 
         # 1. Auto-detect body & recommended clothes if body is missing
         if settings.body_object is None:

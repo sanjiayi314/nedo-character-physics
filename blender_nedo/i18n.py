@@ -595,6 +595,26 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "btn_build_cloth_proxy": ("建立低模仿真代理", "Build simulation proxy"),
     "btn_bind_cloth_followers": ("绑定服装跟随件", "Bind garment followers"),
     "btn_restore_cloth_source": ("撤销代理和跟随", "Restore garment source"),
+    "err_cloth_proxy_readonly": (
+        "服装模拟代理处于激活状态（只读）。请先执行「撤销代理和跟随 / 还原服装源网格」(nedo.restore_cloth_sources) 再修改布料。",
+        "Cloth simulation proxy is active (read-only). Run Restore Cloth Sources (nedo.restore_cloth_sources) before modifying cloth.",
+    ),
+    "err_cloth_proxy_readonly_targets": (
+        "受管服装代理（{targets}）处于激活状态（只读）。请先执行「撤销代理和跟随 / 还原服装源网格」(nedo.restore_cloth_sources) 再修改。",
+        "Owned cloth simulation proxy ({targets}) is active (read-only). Run Restore Cloth Sources (nedo.restore_cloth_sources) before modifying.",
+    ),
+    "err_solver_running_cloth_edit": (
+        "解算器正在运行，请先完成或取消当前解算再修改布料。",
+        "Finish or cancel the active solver before modifying cloth.",
+    ),
+    "preflight_cloth_proxy_readonly_hint": (
+        "（当前为受管服装代理，禁止原地自动修复；请先执行「撤销代理和跟随」(nedo.restore_cloth_sources) 还原源网格后再修复）",
+        " (owned cloth simulation proxy is read-only; run Restore Cloth Sources (nedo.restore_cloth_sources) before repairing)",
+    ),
+    "hint_restore_proxy_before_fix": (
+        "代理网格处于只读保护态，请先撤销代理和跟随还原源网格后再修复",
+        "Proxy mesh is read-only; restore garment source before repairing",
+    ),
     "fix_soft_only": ("清空布料及缝合，仅保留软体", "Clear cloth and stitches (soft-body only)"),
     "fix_push_cloth": ("推离软体笼", "Push Outward"),
     "fix_repin": ("重新避笼固定", "Re-Pin Away"),
@@ -720,6 +740,18 @@ _ZH_STATUS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^Live Preview Ready:\s*(.+)$"), r"实时预览已就绪：\1"),
     (re.compile(r"^Live Preview unavailable:\s*(.+)$"), r"实时预览不可用：\1"),
     (re.compile(r"^Live Preview check failed:\s*(.+)$"), r"实时预览检测失败：\1"),
+    (
+        re.compile(r"^Cloth simulation proxy is active \(read-only\)\..*$"),
+        "服装模拟代理处于激活状态（只读）。请先执行「撤销代理和跟随 / 还原服装源网格」(nedo.restore_cloth_sources) 再修改布料。",
+    ),
+    (
+        re.compile(r"^Owned cloth simulation proxy \((.+?)\) is active \(read-only\)\..*$"),
+        r"受管服装代理（\1）处于激活状态（只读）。请先执行「撤销代理和跟随 / 还原服装源网格」(nedo.restore_cloth_sources) 再修改。",
+    ),
+    (
+        re.compile(r"^Finish or cancel the active solver before modifying cloth\.$"),
+        "解算器正在运行，请先完成或取消当前解算再修改布料。",
+    ),
     (re.compile(r"^Failed:\s*(.+)$"), r"失败：\1"),
 )
 

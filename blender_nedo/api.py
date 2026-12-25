@@ -4823,15 +4823,25 @@ def auto_pin_cloth(
     context: bpy.types.Context | None = None,
 ) -> dict[str, object]:
     """Automatically generate a garment pin vertex group and optionally bind unrigged cloth."""
+    from .cloth_proxy import guard_owned_cloth_mutation  # noqa: PLC0415
     from .express_tools import auto_pin_garment  # noqa: PLC0415
 
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
+    guard_refusal: dict[str, object] | None = None
     try:
         body_obj = settings.body_object
         c_obj = bpy.data.objects.get(str(cloth_name))
         if c_obj is None or c_obj.type != "MESH":
             raise ValueError(f"Cloth mesh '{cloth_name}' not found.")
+        guard_refusal = guard_owned_cloth_mutation(
+            ctx,
+            settings,
+            targets=[c_obj],
+            require_clean_scene=True,
+        )
+        if guard_refusal:
+            raise ValueError(str(guard_refusal["error"]))
         res = auto_pin_garment(
             ctx,
             body_obj,
@@ -4848,7 +4858,14 @@ def auto_pin_cloth(
                 slot.express_pin_expand = max(0, min(6, int(expand_rings)))
         return _store_last_report(settings, {"op": "api.auto_pin_cloth", **_json_safe(res)})
     except Exception as exc:
-        _store_last_report(settings, {"op": "api.auto_pin_cloth", "ok": False, "error": str(exc)})
+        report: dict[str, object] = {"op": "api.auto_pin_cloth", "ok": False, "error": str(exc)}
+        if guard_refusal:
+            report["reason"] = guard_refusal["reason"]
+            if guard_refusal.get("recovery_op"):
+                report["recovery_op"] = guard_refusal["recovery_op"]
+            if guard_refusal.get("affected_targets"):
+                report["affected_targets"] = guard_refusal["affected_targets"]
+        _store_last_report(settings, report)
         raise
 
 
@@ -4978,6 +4995,7 @@ def fix_preflight_issue(
                 "deep_rechecked": bool(res.get("deep_rechecked", False)),
                 "issues": res.get("issues", []),
                 **({"error": str(res["error"])} if res.get("error") else {}),
+                **({"recovery_op": res["recovery_op"]} if res.get("recovery_op") else {}),
             },
         )
     except Exception as exc:
@@ -5044,9 +5062,24 @@ def fix_all_preflight_issues(
             for it in ordered:
                 code = str(it.get("code", "") or "").strip()
                 target = str(it.get("target", "") or "")
+                details = it.get("details") if isinstance(it.get("details"), dict) else {}
+                pair = (code, target)
+                if code and (
+                    details.get("proxy_readonly")
+                    or details.get("recovery_op") == "nedo.restore_cloth_sources"
+                ):
+                    skipped.setdefault(
+                        pair,
+                        {
+                            "code": code,
+                            "target": target,
+                            "reason": "owned_cloth_proxy_readonly",
+                            "recovery_op": "nedo.restore_cloth_sources",
+                        },
+                    )
+                    continue
                 if not (bool(it.get("can_auto_fix", False)) and code):
                     continue
-                pair = (code, target)
                 if not destructive_ok and (code in _DESTRUCTIVE_FIX_CODES or it.get("fix_label_key") == "fix_soft_only"):
                     skipped.setdefault(pair, {"code": code, "target": target,
                                               "reason": "destructive_fix_requires_opt_in"})
