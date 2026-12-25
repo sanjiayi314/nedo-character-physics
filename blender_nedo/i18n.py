@@ -522,6 +522,10 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "btn_live_reset": ("重置", "Reset"),
     "live_preview_label": ("视口实时预览", "Live Viewport Preview"),
     "live_preview_no_soft_hint": ("请先生成软体笼以启用实时预览", "Build soft-body cages first to enable Live Preview"),
+    "live_preview_auto_stop_hint": (
+        "点击编辑、准备、导入或导出将自动退出实时预览",
+        "Edit, prepare, import, or export actions will auto-stop Live Preview",
+    ),
     "live_sync_lbl": ("热同步", "Sync"),
 
     # v0.6.0: solver

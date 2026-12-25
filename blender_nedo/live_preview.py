@@ -4684,6 +4684,73 @@ def stop_live_preview_session(*, reason: str = "STOP") -> dict[str, Any]:
     return _SESSION.stop(reason=reason)
 
 
+def ensure_live_preview_stopped(
+    context: bpy.types.Context | None = None,
+    reason: str = "workflow_guard",
+    *,
+    require_clean: bool = True,
+) -> dict[str, Any]:
+    """Unified main-thread lifecycle guard that cleanly stops Live Preview if active or pending cleanup.
+
+    Fast-paths with zero side effects when Live Preview is inactive and clean.
+    Returns a structured dict containing ``ok``, ``was_active``, ``cleanup_errors``, and ``reason``
+    (plus ``error`` when ``ok`` is False).
+    """
+    _require_main_thread("ensure_live_preview_stopped")
+    session = get_live_preview_session()
+    ctx = context if context is not None else getattr(bpy, "context", None)
+    scene = getattr(ctx, "scene", None) if ctx is not None else None
+    settings = getattr(scene, "nedo_settings", None) if scene is not None else None
+
+    session_active = bool(is_live_preview_active())
+    flag_active = bool(getattr(settings, "live_preview_active", False)) if settings is not None else False
+    pending_cleanup = bool(getattr(session, "_pending_cleanup", False))
+    was_active = session_active or flag_active or pending_cleanup
+
+    if not was_active:
+        return {
+            "ok": True,
+            "was_active": False,
+            "cleanup_errors": [],
+            "reason": str(reason),
+        }
+
+    stop_res = stop_live_preview_session(reason=reason)
+    cleanup_errors = [str(e) for e in (stop_res.get("cleanup_errors") or ())]
+    stop_ok = bool(stop_res.get("ok", False))
+
+    if stop_ok and settings is not None and bool(getattr(settings, "live_preview_active", False)):
+        try:
+            settings.live_preview_active = False
+        except Exception as exc:
+            cleanup_errors.append(f"clear settings.live_preview_active: {exc}")
+            stop_ok = False
+
+    still_active = bool(is_live_preview_active())
+    still_pending = bool(getattr(session, "_pending_cleanup", False))
+    if stop_ok:
+        if still_active:
+            cleanup_errors.append(f"live preview session remained active (state={getattr(session, 'state', '?')}).")
+        if still_pending and not cleanup_errors:
+            cleanup_errors.append("live preview session still has pending cleanup items.")
+
+    if require_clean:
+        ok = stop_ok and (not cleanup_errors) and (not still_active) and (not still_pending)
+    else:
+        ok = not still_active
+
+    out: dict[str, Any] = {
+        "ok": ok,
+        "was_active": True,
+        "cleanup_errors": cleanup_errors,
+        "reason": str(reason),
+    }
+    if not ok:
+        err_msg = str(stop_res.get("error") or "; ".join(cleanup_errors) or "unknown live preview cleanup error")
+        out["error"] = err_msg
+    return out
+
+
 def reset_live_preview_session(context: bpy.types.Context | None = None, *, wait_ack: bool = False) -> bool:
     _require_main_thread("reset_live_preview_session")
     return _SESSION.reset(context, wait_ack=wait_ack)
