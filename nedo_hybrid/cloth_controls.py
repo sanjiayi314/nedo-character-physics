@@ -76,7 +76,8 @@ def _cross_pairs(group, cloths):
 def _pairs(item, count):
     raw = item.get("seam_pairs")
     if raw is None or len(raw) == 0:
-        if int(item.get("seam_open_frame") or 0) > 0:
+        opening = item.get("seam_open_frame")
+        if opening is not None and not isinstance(opening, bool) and int(opening) >= 0:
             raise ValueError("seam_open_frame requires pre-split seam_pairs")
         return np.empty((0, 2), dtype=np.int64)
     pairs = np.asarray(raw)

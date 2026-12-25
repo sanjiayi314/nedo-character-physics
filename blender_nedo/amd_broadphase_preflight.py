@@ -269,7 +269,7 @@ def _scene_snapshot(context,settings,*,probe_names=None):
             x,_,f=_eval_object_world_nedo(obj,dg,require_orig_vert_count=True,extract_tris=True)
             a,b=getattr(it,"seam_group_a",""),getattr(it,"seam_group_b","")
             spec=()
-            if a or b or int(getattr(it,"seam_open_frame",-1))>0:
+            if a or b or int(getattr(it,"seam_open_frame",-1))>=0:
                 spec=tuple(np.flatnonzero(_weights(obj,g)>0) for g in (a,b))
             parts.append((str(obj.name),x,f,spec))
         if softs and probe_names is None:

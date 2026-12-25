@@ -449,3 +449,247 @@ def test_real_cpu_ground_sliding_and_two_layer_impact(cloth_runtime):
     assert abs(slide) < .01
     assert abs(smooth - .1) < .01
     assert gap > .001
+
+
+def _load_blender_module_headless(name: str):
+    """Import ``blender_nedo.<name>`` headlessly by temporarily stubbing bpy/bmesh/mathutils."""
+    import importlib
+    import sys
+    import types
+    from pathlib import Path
+    from unittest import mock
+
+    pkg_dir = Path(__file__).resolve().parent.parent / "blender_nedo"
+    stub_names = ["bpy", "bmesh", "mathutils", "mathutils.bvhtree"]
+    touched = stub_names + ["blender_nedo"]
+    saved = {n: sys.modules.get(n) for n in touched}
+    saved.update({n: m for n, m in sys.modules.items() if n.startswith("blender_nedo.")})
+    try:
+        for n in stub_names:
+            sys.modules[n] = mock.MagicMock(name=n)
+        pkg = types.ModuleType("blender_nedo")
+        pkg.__path__ = [str(pkg_dir)]
+        sys.modules["blender_nedo"] = pkg
+        return importlib.import_module(f"blender_nedo.{name}")
+    finally:
+        for n in list(sys.modules):
+            if n.startswith("blender_nedo."):
+                del sys.modules[n]
+        for n, m in saved.items():
+            if m is None:
+                sys.modules.pop(n, None)
+            else:
+                sys.modules[n] = m
+
+
+def _mock_seam_cloth_obj():
+    """Minimal Blender-like cloth mesh stub with two disjoint 2-vertex seam groups."""
+    groups = {"A": SimpleNamespace(index=0), "B": SimpleNamespace(index=1)}
+    verts = []
+    for idx in range(18):
+        v_groups = []
+        if idx in (0, 1):
+            v_groups.append(SimpleNamespace(group=0, weight=1.0))
+        if idx in (16, 17):
+            v_groups.append(SimpleNamespace(group=1, weight=1.0))
+        verts.append(SimpleNamespace(groups=v_groups))
+    return SimpleNamespace(name="RingCloth", vertex_groups=groups, data=SimpleNamespace(vertices=verts))
+
+
+def test_export_cloth_controls_frame_zero_seam_semantics():
+    bl_cc = _load_blender_module_headless("cloth_controls")
+    rest, _ = _ring()
+    obj = _mock_seam_cloth_obj()
+    arrays = {"cloth_0_rest": rest}
+
+    # frame_start=0 and seam_open_frame=0 with valid vertex groups exports seam_open_frame=0.
+    item_open_zero = SimpleNamespace(seam_group_a="A", seam_group_b="B", seam_open_frame=0)
+    exported = bl_cc.export_cloth_controls(item_open_zero, obj, 0, arrays, frame_start=0, num_frames=8)
+    assert exported["seam_pairs"] == [[0, 16], [1, 17]]
+    assert exported["seam_open_frame"] == 0
+
+    # frame_start > 0 with seam_open_frame=0 clamps relative open frame to 0.
+    exported_clamped = bl_cc.export_cloth_controls(item_open_zero, obj, 0, arrays, frame_start=5, num_frames=8)
+    assert exported_clamped["seam_open_frame"] == 0
+
+    # seam_open_frame=0 without seam vertex groups must fail instead of silently skipping.
+    item_missing_groups = SimpleNamespace(seam_group_a="", seam_group_b="", seam_open_frame=0)
+    with pytest.raises(ValueError, match="vertex group"):
+        bl_cc.export_cloth_controls(item_missing_groups, obj, 0, arrays, frame_start=0, num_frames=8)
+
+    # seam_open_frame=-1 with valid groups keeps seam closed (None).
+    item_held = SimpleNamespace(seam_group_a="A", seam_group_b="B", seam_open_frame=-1)
+    exported_held = bl_cc.export_cloth_controls(item_held, obj, 0, arrays, frame_start=0, num_frames=8)
+    assert exported_held["seam_pairs"] == [[0, 16], [1, 17]]
+    assert exported_held["seam_open_frame"] is None
+
+    # seam_open_frame=-1 with no groups exports nothing.
+    item_none = SimpleNamespace(seam_group_a="", seam_group_b="", seam_open_frame=-1)
+    assert bl_cc.export_cloth_controls(item_none, obj, 0, arrays, frame_start=0, num_frames=8) == {}
+
+
+def test_pairs_rejects_seam_open_frame_zero_without_seam_pairs():
+    from nedo_hybrid.cloth_controls import _pairs as hybrid_pairs
+
+    bl_sanitize = _load_blender_module_headless("_amd_budget_sanitize")
+    for pairs_fn in (hybrid_pairs, bl_sanitize._pairs):
+        for item in (
+            {"seam_open_frame": 0},
+            {"seam_open_frame": 0, "seam_pairs": []},
+            {"seam_open_frame": 0, "seam_pairs": None},
+            {"seam_open_frame": 3},
+        ):
+            with pytest.raises(ValueError, match="seam_open_frame requires pre-split seam_pairs"):
+                pairs_fn(item, 18)
+
+        for item in (
+            {},
+            {"seam_open_frame": -1},
+            {"seam_open_frame": None},
+            {"seam_open_frame": False},
+            {"seam_open_frame": True},
+        ):
+            out = pairs_fn(item, 18)
+            assert out.shape == (0, 2)
+
+
+def test_export_solver_controls_and_v060_preflight_reject_nonpositive_stitch_stiffness():
+    bl_cc = _load_blender_module_headless("cloth_controls")
+    bl_exporter = _load_blender_module_headless("exporter")
+
+    # No seam configured -> stitch_stiffness is omitted and preflight accepts 0.0.
+    no_seam = SimpleNamespace(
+        cloth_items=[SimpleNamespace(seam_group_a="", seam_group_b="", seam_open_frame=-1)],
+        soft_items=[],
+        cross_stitch_items=[],
+        stitch_stiffness=0.0,
+    )
+    assert bl_cc.export_solver_controls(no_seam) == {}
+    errors, warnings = [], []
+    bl_exporter._check_v060_settings(no_seam, errors, warnings)
+    assert not errors
+
+    # Any seam indicator (group A, group B, or seam_open_frame >= 0 including 0) requires stitch_stiffness > 0.
+    seam_cases = [
+        SimpleNamespace(seam_group_a="A", seam_group_b="", seam_open_frame=-1),
+        SimpleNamespace(seam_group_a="", seam_group_b="B", seam_open_frame=-1),
+        SimpleNamespace(seam_group_a="", seam_group_b="", seam_open_frame=0),
+        SimpleNamespace(seam_group_a="A", seam_group_b="B", seam_open_frame=0),
+    ]
+    for cloth_item in seam_cases:
+        for bad_k in (0.0, -10.0, float("nan"), float("inf")):
+            settings = SimpleNamespace(
+                cloth_items=[cloth_item],
+                soft_items=[],
+                cross_stitch_items=[],
+                stitch_stiffness=bad_k,
+            )
+            with pytest.raises(ValueError, match="Stitch stiffness"):
+                bl_cc.export_solver_controls(settings)
+            errors, warnings = [], []
+            bl_exporter._check_v060_settings(settings, errors, warnings)
+            assert any("stitch_stiffness" in err for err in errors), (cloth_item, bad_k, errors)
+
+        good_settings = SimpleNamespace(
+            cloth_items=[cloth_item],
+            soft_items=[],
+            cross_stitch_items=[],
+            stitch_stiffness=1500.0,
+        )
+        assert bl_cc.export_solver_controls(good_settings) == {"stitch_stiffness": 1500.0}
+        errors, warnings = [], []
+        bl_exporter._check_v060_settings(good_settings, errors, warnings)
+        assert not errors
+
+
+def test_amd_broadphase_preflight_treats_seam_open_frame_zero_as_active():
+    import importlib
+    import sys
+    import types
+    from pathlib import Path
+    from unittest import mock
+
+    pkg_dir = Path(__file__).resolve().parent.parent / "blender_nedo"
+    stub_names = ["bpy", "bmesh", "mathutils", "mathutils.bvhtree"]
+    touched = stub_names + ["blender_nedo"]
+    saved = {n: sys.modules.get(n) for n in touched}
+    saved.update({n: m for n, m in sys.modules.items() if n.startswith("blender_nedo.")})
+    try:
+        for n in stub_names:
+            sys.modules[n] = mock.MagicMock(name=n)
+        pkg = types.ModuleType("blender_nedo")
+        pkg.__path__ = [str(pkg_dir)]
+        sys.modules["blender_nedo"] = pkg
+        preflight = importlib.import_module("blender_nedo.amd_broadphase_preflight")
+        exporter = importlib.import_module("blender_nedo.exporter")
+        proxy_collider = importlib.import_module("blender_nedo.proxy_collider")
+
+        rest, faces = _ring()
+        obj = _mock_seam_cloth_obj()
+        scene = SimpleNamespace(frame_current=0, frame_subframe=0.0, frame_set=lambda *a, **k: None)
+        context = SimpleNamespace(
+            scene=scene,
+            view_layer=SimpleNamespace(update=lambda: None),
+            evaluated_depsgraph_get=lambda: object(),
+        )
+        with (
+            mock.patch.object(exporter, "_eval_object_world_nedo", return_value=(rest, None, faces)),
+            mock.patch.object(proxy_collider, "disable_export_modifiers", return_value=[]),
+            mock.patch.object(proxy_collider, "restore_modifiers", return_value=None),
+        ):
+            # seam_open_frame=0 without vertex groups must raise ValueError instead of skipping.
+            settings_missing = SimpleNamespace(
+                cloth_items=[SimpleNamespace(obj=obj, seam_group_a="", seam_group_b="", seam_open_frame=0)],
+                soft_items=[],
+                proxy_collider=None,
+                body_object=None,
+                frame_start=0,
+            )
+            with pytest.raises(ValueError, match="vertex group"):
+                preflight._scene_snapshot(context, settings_missing)
+
+            # seam_open_frame=0 with valid vertex groups extracts seam sides.
+            settings_valid = SimpleNamespace(
+                cloth_items=[SimpleNamespace(obj=obj, seam_group_a="A", seam_group_b="B", seam_open_frame=0)],
+                soft_items=[],
+                proxy_collider=None,
+                body_object=None,
+                frame_start=0,
+            )
+            parts, _ = preflight._scene_snapshot(context, settings_valid)
+            assert len(parts) == 1
+            _, _, _, spec = parts[0]
+            assert len(spec) == 2
+            assert spec[0].tolist() == [0, 1] and spec[1].tolist() == [16, 17]
+    finally:
+        for n in list(sys.modules):
+            if n.startswith("blender_nedo."):
+                del sys.modules[n]
+        for n, m in saved.items():
+            if m is None:
+                sys.modules.pop(n, None)
+            else:
+                sys.modules[n] = m
+
+
+def test_properties_stitch_stiffness_min_bound_contract():
+    import ast
+    from pathlib import Path
+
+    props_path = Path(__file__).resolve().parent.parent / "blender_nedo" / "properties.py"
+    tree = ast.parse(props_path.read_text(encoding="utf-8"))
+    found = {}
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name in ("NedoSceneSettings", "NedoCrossStitchItem"):
+            for stmt in node.body:
+                if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                    if (node.name, stmt.target.id) in (
+                        ("NedoSceneSettings", "stitch_stiffness"),
+                        ("NedoCrossStitchItem", "stiffness"),
+                    ):
+                        assert isinstance(stmt.annotation, ast.Call)
+                        kw = {k.arg: ast.literal_eval(k.value) for k in stmt.annotation.keywords if k.arg}
+                        found[(node.name, stmt.target.id)] = kw
+    assert found[("NedoSceneSettings", "stitch_stiffness")]["min"] == 1.0
+    assert found[("NedoCrossStitchItem", "stiffness")]["min"] == 1.0
+
