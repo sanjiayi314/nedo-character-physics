@@ -1437,8 +1437,33 @@ def _check_v060_settings(settings, errors: list[str], warnings: list[str]) -> No
             if len(counts) == 2 and counts[0] == counts[1] > 0:
                 stiffnesses.add(stiffness)
 
-    if stiffnesses and any(getattr(c, "seam_group_a", "") and getattr(c, "seam_group_b", "") for c in cloth_items):
-        stiffnesses.add(float(getattr(settings, "stitch_stiffness", 1000.0)))
+    has_seam = any(
+        getattr(c, "seam_group_a", "")
+        or getattr(c, "seam_group_b", "")
+        or (
+            (opening := getattr(c, "seam_open_frame", -1)) is not None
+            and not isinstance(opening, bool)
+            and int(opening) >= 0
+        )
+        for c in cloth_items
+    )
+    seam_stiffness = None
+    if has_seam:
+        try:
+            seam_stiffness = _finite_float(
+                getattr(settings, "stitch_stiffness", 1000.0),
+                "stitch_stiffness",
+                positive=True,
+            )
+        except ValueError as exc:
+            errors.append(str(exc))
+
+    if (
+        stiffnesses
+        and seam_stiffness is not None
+        and any(getattr(c, "seam_group_a", "") and getattr(c, "seam_group_b", "") for c in cloth_items)
+    ):
+        stiffnesses.add(seam_stiffness)
     if len(stiffnesses) > 1:
         warnings.append(
             "Mixed stitch stiffness values are configured. StitchEnergy uses a single stiffness "
