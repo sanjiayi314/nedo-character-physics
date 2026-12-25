@@ -26,6 +26,7 @@ from mathutils.bvhtree import BVHTree
 
 from .bake_exporter import export_baked_cache as _export_baked_cache_impl
 from .exporter import _extract_vgroup_weights, run_preflight_checks, run_preflight_structured
+from .live_preview import ensure_live_preview_stopped
 from .operators import _redact_secret_text, _sanitize_env_payload
 from .properties import SOFT_PRESETS, _SOFT_KPA_MAX, _SOFT_KPA_MIN, _clamp_kpa, _opposite_side_name
 from .proxy_collider import (
@@ -1541,15 +1542,31 @@ def inspect_scene(context: bpy.types.Context | None = None) -> dict[str, object]
         raise
 
 
+def _require_live_preview_stopped_ok(action_label: str, guard: dict[str, object]) -> None:
+    """Raise RuntimeError if ``ensure_live_preview_stopped`` failed cleanup postconditions."""
+    if not guard.get("ok", False):
+        err_detail = guard.get("cleanup_errors") or guard.get("error") or "unknown error"
+        raise RuntimeError(f"{action_label} blocked: failed to clean up Live Preview cleanly ({err_detail}).")
+
+
 def smart_detect_scene(*, assign_clothes=False, context=None):
     """Run the same smart detection/assignment as the UI and return its JSON report."""
     ctx = _resolve_context(context)
-    with ctx.temp_override(scene=ctx.scene):
-        outcome = bpy.ops.nedo.smart_detect_scene(assign_clothes=_validated_bool(assign_clothes, "assign_clothes"))
-    result = get_last_report(context=ctx)
-    if "FINISHED" not in outcome:
-        raise ValueError(result.get("error", "Smart garment detection failed."))
-    return result
+    settings = ctx.scene.nedo_settings
+    try:
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.smart_detect_scene")
+        _require_live_preview_stopped_ok("smart_detect_scene", lp_guard)
+        with ctx.temp_override(scene=ctx.scene):
+            outcome = bpy.ops.nedo.smart_detect_scene(assign_clothes=_validated_bool(assign_clothes, "assign_clothes"))
+        result = get_last_report(context=ctx)
+        if "FINISHED" not in outcome:
+            raise ValueError(result.get("error", "Smart garment detection failed."))
+        if isinstance(result, dict):
+            result["live_preview_stopped"] = bool(lp_guard.get("was_active", False) or result.get("live_preview_stopped", False))
+        return result
+    except Exception as exc:
+        _store_last_report(settings, {"op": "api.smart_detect_scene", "ok": False, "error": str(exc)})
+        raise
 
 
 def build_cloth_sim_proxy(cloth_name, *, target_tris=4500, context=None):
@@ -1557,8 +1574,13 @@ def build_cloth_sim_proxy(cloth_name, *, target_tris=4500, context=None):
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.build_cloth_sim_proxy")
+        _require_live_preview_stopped_ok("build_cloth_sim_proxy", lp_guard)
         result = cloth_proxy.build_cloth_sim_proxy(ctx, settings, cloth_name, target_tris=target_tris)
-        return _store_last_report(settings, {"op": "api.build_cloth_sim_proxy", "ok": True, **result})
+        return _store_last_report(
+            settings,
+            {"op": "api.build_cloth_sim_proxy", "ok": True, "live_preview_stopped": bool(lp_guard.get("was_active", False)), **result},
+        )
     except Exception as exc:
         _store_last_report(settings, {"op": "api.build_cloth_sim_proxy", "ok": False, "error": str(exc)})
         raise
@@ -1578,13 +1600,18 @@ def bind_cloth_followers(proxy_or_cloth_name, follower_names=(), *, body_name=No
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.bind_cloth_followers")
+        _require_live_preview_stopped_ok("bind_cloth_followers", lp_guard)
         result = cloth_proxy.bind_cloth_followers(
             ctx, settings, proxy_or_cloth_name, follower_names, body_name=body_name,
             anti_poke_through_mm=anti_poke_through_mm, anti_poke_group=anti_poke_group,
             trim_method=trim_method, soft_tie_names=soft_tie_names, soft_tie_anchors=soft_tie_anchors,
             local_smooth_iterations=local_smooth_iterations,
             allow_visual_self_intersection=allow_visual_self_intersection)
-        return _store_last_report(settings, {"op": "api.bind_cloth_followers", "ok": True, **result})
+        return _store_last_report(
+            settings,
+            {"op": "api.bind_cloth_followers", "ok": True, "live_preview_stopped": bool(lp_guard.get("was_active", False)), **result},
+        )
     except Exception as exc:
         _store_last_report(settings, {"op": "api.bind_cloth_followers", "ok": False, "error": str(exc)})
         raise
@@ -1595,8 +1622,13 @@ def restore_cloth_sources(*, context=None):
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.restore_cloth_sources")
+        _require_live_preview_stopped_ok("restore_cloth_sources", lp_guard)
         result = clear_owned_cloth_followers(ctx, settings)
-        return _store_last_report(settings, {"op": "api.restore_cloth_sources", "ok": True, "result": result})
+        return _store_last_report(
+            settings,
+            {"op": "api.restore_cloth_sources", "ok": True, "live_preview_stopped": bool(lp_guard.get("was_active", False)), "result": result},
+        )
     except Exception as exc:
         _store_last_report(settings, {"op": "api.restore_cloth_sources", "ok": False, "error": str(exc)})
         raise
@@ -1879,6 +1911,8 @@ def set_collider_range(
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.set_collider_range")
+        _require_live_preview_stopped_ok("set_collider_range", lp_guard)
         body_obj = settings.body_object
         if body_obj is None or body_obj.type != "MESH":
             raise ValueError("Assign settings.body_object (or run setup_character) first.")
@@ -1960,6 +1994,7 @@ def set_collider_range(
                 "offset_mm": round(float(settings.proxy_surface_offset_mm), 2),
                 "proxy": proxy_name,
                 "meta": proxy_meta,
+                "live_preview_stopped": bool(lp_guard.get("was_active", False)),
             },
         )
     except Exception as exc:
@@ -1996,6 +2031,8 @@ def build_soft_region(
     settings = ctx.scene.nedo_settings
     restore_warning: str | None = None
     try:
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.build_soft_region")
+        _require_live_preview_stopped_ok("build_soft_region", lp_guard)
         # 1. Validate EVERY input strictly BEFORE mutating settings or scene mode
         auto_split_v = _validated_bool(auto_split_lr, "auto_split_lr")
         if not isinstance(region_name, str):
@@ -2228,7 +2265,10 @@ def build_soft_region(
         if extra_meta:
             res = {**res, **extra_meta}
 
-        return _store_last_report(settings, {"op": "api.build_soft_region", "ok": True, **res})
+        return _store_last_report(
+            settings,
+            {"op": "api.build_soft_region", "ok": True, "live_preview_stopped": bool(lp_guard.get("was_active", False)), **res},
+        )
     except Exception as exc:
         err_payload: dict[str, object] = {"op": "api.build_soft_region", "ok": False, "error": str(exc)}
         if restore_warning:
@@ -2953,6 +2993,8 @@ def refine_soft_region(
             restore_warnings.append(msg)
 
     try:
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.refine_soft_region")
+        _require_live_preview_stopped_ok("refine_soft_region", lp_guard)
         # 1. Strictly validate ALL inputs BEFORE mutating scene mode or settings
         if not isinstance(region_family, str):
             raise ValueError(f"region_family must be a string, got {region_family!r}.")
@@ -3620,6 +3662,7 @@ def refine_soft_region(
             payload["selected_vert_indices"] = sorted_sel
         if restore_warnings:
             payload["restore_warning"] = "; ".join(restore_warnings)
+        payload["live_preview_stopped"] = bool(lp_guard.get("was_active", False))
         return _store_last_report(settings, payload)
     except Exception as exc:
         err_payload = {"op": "api.refine_soft_region", "ok": False, "error": str(exc)}
@@ -3643,6 +3686,8 @@ def enter_manual_selection(
     settings = ctx.scene.nedo_settings
     restore_warning: str | None = None
     try:
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.enter_manual_selection")
+        _require_live_preview_stopped_ok("enter_manual_selection", lp_guard)
         purpose_u = _validated_enum(purpose, "purpose", _MANUAL_SELECTION_PURPOSES)
         brush_mode_u = _validated_enum(brush_mode, "brush_mode", _BRUSH_MODES)
         clear_v = _validated_bool(clear_selection, "clear_selection")
@@ -3914,6 +3959,7 @@ def enter_manual_selection(
                 "brush_mode": brush_mode_u,
                 "brush_radius": int(getattr(settings, "selection_brush_radius", radius_v)),
                 "selected_verts": sel_count,
+                "live_preview_stopped": bool(lp_guard.get("was_active", False)),
             },
         )
     except Exception as exc:
@@ -3933,6 +3979,8 @@ def exit_manual_selection(
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.exit_manual_selection")
+        _require_live_preview_stopped_ok("exit_manual_selection", lp_guard)
         apply_v = _validated_bool(apply, "apply")
         body_obj = settings.body_object
         prev_purpose = str(getattr(settings, "body_edit_purpose", "NONE") or "NONE")
@@ -3965,6 +4013,7 @@ def exit_manual_selection(
                 "mode": str(getattr(body_obj, "mode", "OBJECT")) if body_obj is not None else "OBJECT",
                 "purpose": str(getattr(settings, "body_edit_purpose", "NONE")),
                 "result": _json_safe(op_report) if apply_v else {},
+                "live_preview_stopped": bool(lp_guard.get("was_active", False)),
             },
         )
     except Exception as exc:
@@ -4315,6 +4364,8 @@ def add_cloth(
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.add_cloth")
+        _require_live_preview_stopped_ok("add_cloth", lp_guard)
         c_obj = bpy.data.objects.get(str(cloth_name))
         if c_obj is None or c_obj.type != "MESH":
             raise ValueError(f"Cloth mesh '{cloth_name}' not found.")
@@ -4357,6 +4408,7 @@ def add_cloth(
                 "pin_release_frame": int(slot.pin_release_frame),
                 "pin_stiffness": float(slot.pin_stiffness),
                 "pin_axes": str(slot.pin_axes),
+                "live_preview_stopped": bool(lp_guard.get("was_active", False)),
             },
         )
     except Exception as exc:
@@ -4377,6 +4429,8 @@ def configure_cloth(
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.configure_cloth")
+        _require_live_preview_stopped_ok("configure_cloth", lp_guard)
         stiffness_v = _validated_pin_stiffness(pin_stiffness) if pin_stiffness is not None else None
         axes_v = _validated_pin_axes(pin_axes) if pin_axes is not None else None
         slot = next(
@@ -4403,6 +4457,7 @@ def configure_cloth(
                 "pin_release_frame": int(slot.pin_release_frame),
                 "pin_stiffness": float(slot.pin_stiffness),
                 "pin_axes": str(slot.pin_axes),
+                "live_preview_stopped": bool(lp_guard.get("was_active", False)),
             },
         )
     except Exception as exc:
@@ -4415,6 +4470,8 @@ def soft_body_only(*, context: bpy.types.Context | None = None) -> dict[str, obj
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.soft_body_only")
+        _require_live_preview_stopped_ok("soft_body_only", lp_guard)
         cleared_count = len(settings.cloth_items)
         from .cloth_proxy import clear_owned_cloth_followers, owned_proxy_state
         if getattr(settings, "is_running", False):
@@ -4438,6 +4495,7 @@ def soft_body_only(*, context: bpy.types.Context | None = None) -> dict[str, obj
                 "cleared_count": int(cleared_count),
                 "soft_count": int(soft_count),
                 "restored_proxies": restored,
+                "live_preview_stopped": bool(lp_guard.get("was_active", False)),
             },
         )
     except Exception as exc:
@@ -4478,6 +4536,8 @@ def add_cross_stitch(
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.add_cross_stitch")
+        _require_live_preview_stopped_ok("add_cross_stitch", lp_guard)
         a = _find_cloth_index(settings, cloth_a)
         b = _find_cloth_index(settings, cloth_b)
         if a == b:
@@ -4520,6 +4580,7 @@ def add_cross_stitch(
                 "vgroup_b": item.vgroup_b,
                 "break_frame": int(item.break_frame),
                 "stiffness": float(item.stiffness),
+                "live_preview_stopped": bool(lp_guard.get("was_active", False)),
             },
         )
     except Exception as exc:
@@ -4537,6 +4598,8 @@ def sync_rigid_cores(
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.sync_rigid_cores")
+        _require_live_preview_stopped_ok("sync_rigid_cores", lp_guard)
         body_obj = settings.body_object
         proxy_obj = settings.proxy_collider
         if body_obj is None or proxy_obj is None:
@@ -4549,7 +4612,10 @@ def sync_rigid_cores(
             margin_m=float(margin_m),
             smooth_iters=int(smooth_iters),
         )
-        return _store_last_report(settings, {"op": "api.sync_rigid_cores", "ok": True, **_json_safe(res)})
+        return _store_last_report(
+            settings,
+            {"op": "api.sync_rigid_cores", "ok": True, "live_preview_stopped": bool(lp_guard.get("was_active", False)), **_json_safe(res)},
+        )
     except Exception as exc:
         _store_last_report(settings, {"op": "api.sync_rigid_cores", "ok": False, "error": str(exc)})
         raise
@@ -4575,6 +4641,8 @@ def sync_thin_garment(
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.sync_thin_garment")
+        _require_live_preview_stopped_ok("sync_thin_garment", lp_guard)
         body_obj = settings.body_object
         if body_obj is None or body_obj.type != "MESH":
             raise ValueError("Assign settings.body_object first.")
@@ -4594,7 +4662,13 @@ def sync_thin_garment(
         )
         return _store_last_report(
             settings,
-            {"op": "api.sync_thin_garment", "ok": True, "garment": g_obj.name, **_json_safe(info)},
+            {
+                "op": "api.sync_thin_garment",
+                "ok": True,
+                "garment": g_obj.name,
+                "live_preview_stopped": bool(lp_guard.get("was_active", False)),
+                **_json_safe(info),
+            },
         )
     except Exception as exc:
         _store_last_report(settings, {"op": "api.sync_thin_garment", "ok": False, "error": str(exc)})
@@ -4627,6 +4701,8 @@ def setup_character(
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.setup_character")
+        _require_live_preview_stopped_ok("setup_character", lp_guard)
         # 1. Validate body, cloth & tissue inputs atomically BEFORE mutating scene state
         tissue_preset_v = _validated_tissue_preset(tissue_preset) if tissue_preset is not None else None
         surf_v = (
@@ -4778,6 +4854,7 @@ def setup_character(
                 "cloth_repair": repair_reports,
                 "cloth_clearance": pen_reports,
                 "preflight": {"ok": bool(ok), "errors": list(errors), "warnings": list(warnings)},
+                "live_preview_stopped": bool(lp_guard.get("was_active", False)),
             },
         )
     except Exception as exc:
@@ -4798,6 +4875,8 @@ def export_baked_cache(
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.export_baked_cache")
+        _require_live_preview_stopped_ok("export_baked_cache", lp_guard)
         res = _export_baked_cache_impl(
             ctx,
             settings,
@@ -4807,7 +4886,10 @@ def export_baked_cache(
             frame_end=frame_end,
             include_uncached=include_uncached,
         )
-        return _store_last_report(settings, {"op": "api.export_baked_cache", **res})
+        return _store_last_report(
+            settings,
+            {"op": "api.export_baked_cache", "live_preview_stopped": bool(lp_guard.get("was_active", False)), **res},
+        )
     except Exception as exc:
         _store_last_report(settings, {"op": "api.export_baked_cache", "ok": False, "error": str(exc)})
         raise
@@ -4828,6 +4910,8 @@ def auto_pin_cloth(
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.auto_pin_cloth")
+        _require_live_preview_stopped_ok("auto_pin_cloth", lp_guard)
         body_obj = settings.body_object
         c_obj = bpy.data.objects.get(str(cloth_name))
         if c_obj is None or c_obj.type != "MESH":
@@ -4846,7 +4930,10 @@ def auto_pin_cloth(
                 slot.pin_vgroup = str(res.get("pin_vgroup", "") or "")
                 slot.express_garment_type = str(res.get("garment_type", garment_type))
                 slot.express_pin_expand = max(0, min(6, int(expand_rings)))
-        return _store_last_report(settings, {"op": "api.auto_pin_cloth", **_json_safe(res)})
+        return _store_last_report(
+            settings,
+            {"op": "api.auto_pin_cloth", "live_preview_stopped": bool(lp_guard.get("was_active", False)), **_json_safe(res)},
+        )
     except Exception as exc:
         _store_last_report(settings, {"op": "api.auto_pin_cloth", "ok": False, "error": str(exc)})
         raise
@@ -4865,6 +4952,8 @@ def apply_test_motion(
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.apply_test_motion")
+        _require_live_preview_stopped_ok("apply_test_motion", lp_guard)
         body_obj = settings.body_object
         if body_obj is None or body_obj.type != "MESH":
             raise ValueError("Assign settings.body_object first.")
@@ -4877,7 +4966,10 @@ def apply_test_motion(
         )
         settings.frame_start = int(frame_start)
         settings.frame_end = int(frame_end)
-        return _store_last_report(settings, {"op": "api.apply_test_motion", **_json_safe(res)})
+        return _store_last_report(
+            settings,
+            {"op": "api.apply_test_motion", "live_preview_stopped": bool(lp_guard.get("was_active", False)), **_json_safe(res)},
+        )
     except Exception as exc:
         _store_last_report(settings, {"op": "api.apply_test_motion", "ok": False, "error": str(exc)})
         raise
@@ -4890,11 +4982,16 @@ def clear_test_motion(*, context: bpy.types.Context | None = None) -> dict[str, 
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.clear_test_motion")
+        _require_live_preview_stopped_ok("clear_test_motion", lp_guard)
         body_obj = settings.body_object
         if body_obj is None or body_obj.type != "MESH":
             raise ValueError("Assign settings.body_object first.")
         res = _clear_test_motion(ctx, body_obj)
-        return _store_last_report(settings, {"op": "api.clear_test_motion", **_json_safe(res)})
+        return _store_last_report(
+            settings,
+            {"op": "api.clear_test_motion", "live_preview_stopped": bool(lp_guard.get("was_active", False)), **_json_safe(res)},
+        )
     except Exception as exc:
         _store_last_report(settings, {"op": "api.clear_test_motion", "ok": False, "error": str(exc)})
         raise
@@ -4967,6 +5064,8 @@ def fix_preflight_issue(
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.fix_preflight_issue")
+        _require_live_preview_stopped_ok("fix_preflight_issue", lp_guard)
         res = run_preflight_fix_and_recheck(ctx, settings, str(code), target=str(target or ""))
         return _store_last_report(
             settings,
@@ -4977,6 +5076,7 @@ def fix_preflight_issue(
                 "preflight_ok": bool(res.get("preflight_ok", False)),
                 "deep_rechecked": bool(res.get("deep_rechecked", False)),
                 "issues": res.get("issues", []),
+                "live_preview_stopped": bool(lp_guard.get("was_active", False)),
                 **({"error": str(res["error"])} if res.get("error") else {}),
             },
         )
@@ -5025,6 +5125,8 @@ def fix_all_preflight_issues(
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.fix_all_preflight_issues")
+        _require_live_preview_stopped_ok("fix_all_preflight_issues", lp_guard)
         limit = _validated_int(max_fixes, "max_fixes", min_val=1)
         deep_flag = _batch_preflight_depth(settings, deep)
         destructive_ok = _validated_bool(allow_destructive, "allow_destructive")
@@ -5132,6 +5234,7 @@ def fix_all_preflight_issues(
                 "fixed": fixed,
                 "failed": failed,
                 "remaining_issues": remaining_issues,
+                "live_preview_stopped": bool(lp_guard.get("was_active", False)),
             },
         )
     except Exception as exc:
@@ -5294,6 +5397,8 @@ def render_preview_mp4(
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.render_preview_mp4")
+        _require_live_preview_stopped_ok("render_preview_mp4", lp_guard)
         res = _render_preview_mp4(
             ctx,
             settings,
@@ -5303,7 +5408,10 @@ def render_preview_mp4(
             frame_start=frame_start,
             frame_end=frame_end,
         )
-        return _store_last_report(settings, {"op": "api.render_preview_mp4", **_json_safe(res)})
+        return _store_last_report(
+            settings,
+            {"op": "api.render_preview_mp4", "live_preview_stopped": bool(lp_guard.get("was_active", False)), **_json_safe(res)},
+        )
     except Exception as exc:
         _store_last_report(settings, {"op": "api.render_preview_mp4", "ok": False, "error": str(exc)})
         raise
@@ -5344,11 +5452,16 @@ def split_cloth_parts(
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.split_cloth_parts")
+        _require_live_preview_stopped_ok("split_cloth_parts", lp_guard)
         c_obj = bpy.data.objects.get(str(cloth_name))
         if c_obj is None or c_obj.type != "MESH":
             raise ValueError(f"Cloth mesh '{cloth_name}' not found.")
         res = split_cloth_loose_islands(ctx, c_obj, max_parts=int(max_parts), min_faces=int(min_faces))
-        return _store_last_report(settings, {"op": "api.split_cloth_parts", **_json_safe(res)})
+        return _store_last_report(
+            settings,
+            {"op": "api.split_cloth_parts", "live_preview_stopped": bool(lp_guard.get("was_active", False)), **_json_safe(res)},
+        )
     except Exception as exc:
         _store_last_report(settings, {"op": "api.split_cloth_parts", "ok": False, "error": str(exc)})
         raise

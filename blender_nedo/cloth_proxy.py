@@ -616,8 +616,13 @@ def build_cloth_sim_proxy(context,settings,cloth_name,*,target_tris=4500):
     ob=_local_obj(context,cloth_name)
     if context.mode!='OBJECT':
         raise ValueError('Object mode required.')
-    if getattr(settings,'is_running',False) or getattr(settings,'live_preview_active',False):
-        raise ValueError('Stop the active job/live preview before preparing a simulation proxy.')
+    if getattr(settings,'is_running',False):
+        raise ValueError('Stop the active job before preparing a simulation proxy.')
+    from .live_preview import ensure_live_preview_stopped
+    lp_guard = ensure_live_preview_stopped(context, reason='build_cloth_sim_proxy')
+    if not lp_guard.get('ok', False):
+        err_detail = lp_guard.get('cleanup_errors') or lp_guard.get('error') or 'unknown error'
+        raise RuntimeError(f'Simulation proxy build blocked: failed to clean up Live Preview cleanly ({err_detail}).')
     if any(it.obj and it.obj.get(_OWNER) and (it.obj==ob or it.obj.get(_SRC)==ob) for it in settings.cloth_items):
         high,proxy=_locate(context,settings,cloth_name)
         meta=_validate(high,proxy)
