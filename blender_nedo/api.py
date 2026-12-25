@@ -27,7 +27,7 @@ from mathutils.bvhtree import BVHTree
 from .bake_exporter import export_baked_cache as _export_baked_cache_impl
 from .exporter import _extract_vgroup_weights, run_preflight_checks, run_preflight_structured
 from .operators import _redact_secret_text, _sanitize_env_payload
-from .properties import SOFT_PRESETS, _SOFT_KPA_MAX, _SOFT_KPA_MIN, _clamp_kpa, _opposite_side_name
+from .properties import CLOTH_PRESETS, SOFT_PRESETS, _SOFT_KPA_MAX, _SOFT_KPA_MIN, _clamp_kpa, _opposite_side_name
 from .proxy_collider import (
     create_watertight_proxy,
     disable_export_modifiers,
@@ -105,6 +105,8 @@ def _store_last_report(settings, payload: dict[str, object]) -> dict[str, object
 
 _PIN_ATTACHMENT_MODES = ("AUTO", "TRIANGLE", "RIGID_KABSCH")
 _PIN_AXES_CHOICES = ("XYZ", "Z", "XY", "X", "Y")
+_PIN_MODES = ("OFF", "AUDIT", "CORRECT", "RIGID_KABSCH")
+_CLOTH_PRESETS = ("COTTON", "SPANDEX", "SILK", "CUSTOM")
 _TISSUE_PRESETS = ("UNIFORM", "NATURAL_SOFT", "ANATOMICAL_LAYERED", "ATHLETIC_FIRM")
 _EXECUTION_MODES = ("GPUDOCK_DIRECT", "FOLDER_SYNC", "LOCAL_SOLVE")
 _NORMALIZATION_MODES = ("DUAL_DOMAIN", "UNIFIED", "PER_CAGE")
@@ -134,8 +136,25 @@ _SOLVER_SUBSTEPS_MIN = 1
 _SOLVER_SUBSTEPS_MAX = 30
 _SOLVER_ITERATIONS_MIN = 30
 _SOLVER_ITERATIONS_MAX = 200
+_PRE_ROLL_MIN = 0.0
+_PRE_ROLL_MAX = 5.0
+_FRICTION_MIN = 0.0
+_FRICTION_MAX = 2.0
+_CLEARANCE_GAP_MM_MIN = 0.5
+_CLEARANCE_GAP_MM_MAX = 25.0
 _CONTACT_RADIUS_MIN = 0.0002
 _CONTACT_RADIUS_MAX = 0.02
+_CLOTH_DENSITY_MIN = 0.01
+_CLOTH_DENSITY_MAX = 5.0
+_CLOTH_STRETCH_SCALE_MIN = 0.05
+_CLOTH_STRETCH_SCALE_MAX = 1000.0
+_CLOTH_BENDING_KE_MIN = 1.0e-7
+_CLOTH_BENDING_KE_MAX = 1.0
+_PIN_STIFFNESS_MIN = 0.0
+_PIN_STIFFNESS_MAX = 1.0e6
+_CLOTH_SHRINK_RATIO_MIN = 0.01
+_CLOTH_SHRINK_RATIO_MAX = 1.0
+_CLOTH_PRESET_RESTORE_ORDER = ("preset", "density", "stretch_scale", "bending_ke")
 _BRUSH_RADIUS_MIN = 5
 _BRUSH_RADIUS_MAX = 200
 _BLENDER_MAXFRAME = 1_048_574
@@ -208,15 +227,33 @@ def _validated_float_range(
     value: object,
     name: str,
     *,
-    min_val: float,
-    max_val: float,
+    min_val: float | None = None,
+    max_val: float | None = None,
 ) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
-        raise ValueError(f"{name} must be a finite number in [{min_val}, {max_val}], got {value!r}.")
+        if min_val is not None and max_val is not None:
+            raise ValueError(f"{name} must be a finite number in [{min_val}, {max_val}], got {value!r}.")
+        raise ValueError(f"{name} must be a finite number, got {value!r}.")
     out = float(value)
-    if not (math.isfinite(out) and min_val <= out <= max_val):
-        raise ValueError(f"{name} must be finite and in [{min_val}, {max_val}], got {value!r}.")
+    if not math.isfinite(out):
+        if min_val is not None and max_val is not None:
+            raise ValueError(f"{name} must be finite and in [{min_val}, {max_val}], got {value!r}.")
+        raise ValueError(f"{name} must be finite, got {value!r}.")
+    if min_val is not None and max_val is not None:
+        if not (min_val <= out <= max_val):
+            raise ValueError(f"{name} must be finite and in [{min_val}, {max_val}], got {value!r}.")
+    else:
+        if min_val is not None and out < min_val:
+            raise ValueError(f"{name} must be finite and >= {min_val}, got {value!r}.")
+        if max_val is not None and out > max_val:
+            raise ValueError(f"{name} must be finite and <= {max_val}, got {value!r}.")
     return out
+
+
+def _validated_str(value: object, name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string, got {value!r}.")
+    return value
 
 
 def _validated_bool(value: object, name: str) -> bool:
@@ -906,8 +943,17 @@ _API_FUNCTION_CATALOG: dict[str, dict[str, object]] = {
     },
     "configure_solver": {
         "category": "solver",
-        "purpose": "Strictly validate and update scene-level solver, frame range, damping, Poisson, recess, and contact settings.",
-        "key_args": ["execution_mode", "frame_start", "frame_end", "global_soft_damping", "global_poisson", "substeps", "iterations", "normalization_mode", "recess_mode", "soft_cache_influence", "draft_mode", "body_contact_radius", "cloth_contact_radius"],
+        "purpose": "Strictly validate and atomically update scene-level solver, frame range, damping, friction, ground, clearance, contact, and advanced solver flags.",
+        "key_args": [
+            "execution_mode", "frame_start", "frame_end", "global_soft_damping", "global_poisson",
+            "substeps", "iterations", "normalization_mode", "recess_mode", "soft_cache_influence",
+            "draft_mode", "body_contact_radius", "cloth_contact_radius", "ground_enabled", "ground_z",
+            "ground_friction", "stitch_stiffness", "pre_roll_seconds", "global_friction",
+            "global_damping_rate", "use_post_release_friction", "post_release_friction",
+            "post_release_frame", "cloth_clearance_gap_mm", "pin_mode", "relative_damping",
+            "short_tet_contact_filter", "cage_diagnostics", "sparse_target_transfer",
+            "fixed_baseline", "fixed_baseline_path",
+        ],
     },
     "add_cloth": {
         "category": "cloth",
@@ -916,8 +962,13 @@ _API_FUNCTION_CATALOG: dict[str, dict[str, object]] = {
     },
     "configure_cloth": {
         "category": "cloth",
-        "purpose": "Update pin vertex group, release frame, stiffness, or constrained axes on a registered cloth item.",
-        "key_args": ["cloth_name", "pin_vgroup", "pin_release_frame", "pin_stiffness", "pin_axes"],
+        "purpose": "Strictly validate and atomically update material preset/properties, pins, shrinkage, and seam settings on a registered cloth item.",
+        "key_args": [
+            "cloth_name", "pin_vgroup", "pin_release_frame", "pin_stiffness", "pin_axes",
+            "preset", "density", "stretch_scale", "bending_ke", "shrink_ratio",
+            "shrink_start_frame", "shrink_end_frame", "shrink_group",
+            "seam_group_a", "seam_group_b", "seam_open_frame",
+        ],
     },
     "soft_body_only": {
         "category": "cloth",
@@ -1058,7 +1109,7 @@ def describe_capabilities(*, context: bpy.types.Context | None = None) -> dict[s
                 ("FIRM_13KPA", "MEDIUM_8KPA", "SOFT_4KPA", "FIRM_15KPA", "CUSTOM", "SOFT_2KPA"),
             ),
             "tissue_preset": _enum_keys_from_i18n("tissue_preset", _TISSUE_PRESETS),
-            "cloth_preset": _enum_keys_from_i18n("cloth_preset", ("COTTON", "SPANDEX", "SILK", "CUSTOM")),
+            "cloth_preset": _enum_keys_from_i18n("cloth_preset", _CLOTH_PRESETS),
             "express_garment_type": _enum_keys_from_i18n(
                 "express_garment_type",
                 ("TOP_STRAPS", "STRAPLESS", "SKIRT_WAIST", "FREE_SCARF"),
@@ -1076,7 +1127,7 @@ def describe_capabilities(*, context: bpy.types.Context | None = None) -> dict[s
                 "live_preview_backend",
                 ("AUTO", "D3D12", "VULKAN", "METAL", "MOCK"),
             ),
-            "pin_mode": _enum_keys_from_i18n("pin_mode", ("OFF", "AUDIT", "CORRECT", "RIGID_KABSCH")),
+            "pin_mode": _enum_keys_from_i18n("pin_mode", _PIN_MODES),
             "pin_attachment_mode": _enum_keys_from_i18n("pin_attachment_mode", _PIN_ATTACHMENT_MODES),
             "pin_axes": _enum_keys_from_i18n("pin_axes", _PIN_AXES_CHOICES),
             "build_soft_region_mode": list(_BUILD_SOFT_REGION_MODES),
@@ -1089,13 +1140,31 @@ def describe_capabilities(*, context: bpy.types.Context | None = None) -> dict[s
             "young_modulus_kpa": [float(_SOFT_KPA_MIN), float(_SOFT_KPA_MAX)],
             "damping": [float(_SOLVER_DAMPING_MIN), float(_SOLVER_DAMPING_MAX)],
             "global_soft_damping": [float(_SOLVER_DAMPING_MIN), float(_SOLVER_DAMPING_MAX)],
+            "global_damping_rate": [float(_SOLVER_DAMPING_MIN), float(_SOLVER_DAMPING_MAX)],
             "poisson": [float(_SOLVER_POISSON_MIN), float(_SOLVER_POISSON_MAX)],
             "global_poisson": [float(_SOLVER_POISSON_MIN), float(_SOLVER_POISSON_MAX)],
             "density": [100.0, 5000.0],
+            "cloth_density": [float(_CLOTH_DENSITY_MIN), float(_CLOTH_DENSITY_MAX)],
+            "stretch_scale": [float(_CLOTH_STRETCH_SCALE_MIN), float(_CLOTH_STRETCH_SCALE_MAX)],
+            "bending_ke": [float(_CLOTH_BENDING_KE_MIN), float(_CLOTH_BENDING_KE_MAX)],
+            "pin_stiffness": [float(_PIN_STIFFNESS_MIN), float(_PIN_STIFFNESS_MAX)],
+            "pin_release_frame": [-1, _BLENDER_MAXFRAME],
+            "shrink_ratio": [float(_CLOTH_SHRINK_RATIO_MIN), float(_CLOTH_SHRINK_RATIO_MAX)],
+            "shrink_start_frame": [0, _BLENDER_MAXFRAME],
+            "shrink_end_frame": [0, _BLENDER_MAXFRAME],
+            "seam_open_frame": [-1, _BLENDER_MAXFRAME],
             "gravity_scale": [0.0, 1.0],
             "tissue_factor": [0.0, 1.0],
             "substeps": [_SOLVER_SUBSTEPS_MIN, _SOLVER_SUBSTEPS_MAX],
             "iterations": [_SOLVER_ITERATIONS_MIN, _SOLVER_ITERATIONS_MAX],
+            "pre_roll_seconds": [float(_PRE_ROLL_MIN), float(_PRE_ROLL_MAX)],
+            "global_friction": [float(_FRICTION_MIN), float(_FRICTION_MAX)],
+            "post_release_friction": [float(_FRICTION_MIN), float(_FRICTION_MAX)],
+            "post_release_frame": [-1, _BLENDER_MAXFRAME],
+            "ground_z": [None, None],
+            "ground_friction": [0.0, None],
+            "stitch_stiffness": [0.0, None],
+            "cloth_clearance_gap_mm": [float(_CLEARANCE_GAP_MM_MIN), float(_CLEARANCE_GAP_MM_MAX)],
             "soft_cache_influence": [0.0, 1.0],
             "body_contact_radius": [_CONTACT_RADIUS_MIN, _CONTACT_RADIUS_MAX],
             "cloth_contact_radius": [_CONTACT_RADIUS_MIN, _CONTACT_RADIUS_MAX],
@@ -1200,10 +1269,12 @@ def _validated_pin_attachment_mode(value: str) -> str:
 
 
 def _validated_pin_stiffness(value: float) -> float:
-    out = float(value)
-    if not (math.isfinite(out) and out >= 0.0):
-        raise ValueError(f"pin_stiffness must be finite and >= 0, got {value!r}.")
-    return out
+    return _validated_float_range(
+        value,
+        "pin_stiffness",
+        min_val=_PIN_STIFFNESS_MIN,
+        max_val=_PIN_STIFFNESS_MAX,
+    )
 
 
 def _validated_pin_axes(value: str) -> str:
@@ -4135,6 +4206,24 @@ def configure_solver(
     draft_mode: bool | None = None,
     body_contact_radius: float | None = None,
     cloth_contact_radius: float | None = None,
+    ground_enabled: bool | None = None,
+    ground_z: float | None = None,
+    ground_friction: float | None = None,
+    stitch_stiffness: float | None = None,
+    pre_roll_seconds: float | None = None,
+    global_friction: float | None = None,
+    global_damping_rate: float | None = None,
+    use_post_release_friction: bool | None = None,
+    post_release_friction: float | None = None,
+    post_release_frame: int | None = None,
+    cloth_clearance_gap_mm: float | None = None,
+    pin_mode: str | None = None,
+    relative_damping: bool | None = None,
+    short_tet_contact_filter: bool | None = None,
+    cage_diagnostics: bool | None = None,
+    sparse_target_transfer: bool | None = None,
+    fixed_baseline: bool | None = None,
+    fixed_baseline_path: str | None = None,
     context: bpy.types.Context | None = None,
 ) -> dict[str, object]:
     """Strictly validate and update scene-level solver settings atomically (all-or-nothing)."""
@@ -4142,113 +4231,63 @@ def configure_solver(
     settings = ctx.scene.nedo_settings
     try:
         # 1. Validate EVERY passed parameter before mutating settings
-        exec_v = (
-            _validated_enum(execution_mode, "execution_mode", _EXECUTION_MODES)
-            if execution_mode is not None
-            else None
-        )
-        fstart_v = (
-            _validated_int(frame_start, "frame_start", min_val=0, max_val=_BLENDER_MAXFRAME)
-            if frame_start is not None
-            else None
-        )
-        fend_v = (
-            _validated_int(frame_end, "frame_end", min_val=1, max_val=_BLENDER_MAXFRAME)
-            if frame_end is not None
-            else None
-        )
-        eff_start = fstart_v if fstart_v is not None else int(settings.frame_start)
-        eff_end = fend_v if fend_v is not None else int(settings.frame_end)
+        updates: list[tuple[str, object]] = []
+        validated: dict[str, object] = {}
+        for name, val, choices in (
+            ("execution_mode", execution_mode, _EXECUTION_MODES),
+            ("normalization_mode", normalization_mode, _NORMALIZATION_MODES),
+            ("recess_mode", recess_mode, _RECESS_MODES),
+            ("pin_mode", pin_mode, _PIN_MODES),
+        ):
+            if val is not None:
+                validated[name] = _validated_enum(val, name, choices)
+        for name, val, lo, hi in (
+            ("frame_start", frame_start, 0, _BLENDER_MAXFRAME),
+            ("frame_end", frame_end, 1, _BLENDER_MAXFRAME),
+            ("substeps", substeps, _SOLVER_SUBSTEPS_MIN, _SOLVER_SUBSTEPS_MAX),
+            ("iterations", iterations, _SOLVER_ITERATIONS_MIN, _SOLVER_ITERATIONS_MAX),
+            ("post_release_frame", post_release_frame, -1, _BLENDER_MAXFRAME),
+        ):
+            if val is not None:
+                validated[name] = _validated_int(val, name, min_val=lo, max_val=hi)
+        eff_start = int(validated["frame_start"]) if "frame_start" in validated else int(settings.frame_start)
+        eff_end = int(validated["frame_end"]) if "frame_end" in validated else int(settings.frame_end)
         if eff_end < eff_start:
             raise ValueError(f"frame_end ({eff_end}) must be >= frame_start ({eff_start}).")
-
-        damp_v = (
-            _validated_float_range(
-                global_soft_damping,
-                "global_soft_damping",
-                min_val=_SOLVER_DAMPING_MIN,
-                max_val=_SOLVER_DAMPING_MAX,
-            )
-            if global_soft_damping is not None
-            else None
-        )
-        pois_v = (
-            _validated_float_range(
-                global_poisson,
-                "global_poisson",
-                min_val=_SOLVER_POISSON_MIN,
-                max_val=_SOLVER_POISSON_MAX,
-            )
-            if global_poisson is not None
-            else None
-        )
-        sub_v = (
-            _validated_int(substeps, "substeps", min_val=_SOLVER_SUBSTEPS_MIN, max_val=_SOLVER_SUBSTEPS_MAX)
-            if substeps is not None
-            else None
-        )
-        iter_v = (
-            _validated_int(iterations, "iterations", min_val=_SOLVER_ITERATIONS_MIN, max_val=_SOLVER_ITERATIONS_MAX)
-            if iterations is not None
-            else None
-        )
-        norm_v = (
-            _validated_enum(normalization_mode, "normalization_mode", _NORMALIZATION_MODES)
-            if normalization_mode is not None
-            else None
-        )
-        recess_v = (
-            _validated_enum(recess_mode, "recess_mode", _RECESS_MODES)
-            if recess_mode is not None
-            else None
-        )
-        infl_v = (
-            _validated_float_range(soft_cache_influence, "soft_cache_influence", min_val=0.0, max_val=1.0)
-            if soft_cache_influence is not None
-            else None
-        )
-        draft_v = _validated_bool(draft_mode, "draft_mode") if draft_mode is not None else None
-        bcr_v = (
-            _validated_float_range(
-                body_contact_radius,
-                "body_contact_radius",
-                min_val=_CONTACT_RADIUS_MIN,
-                max_val=_CONTACT_RADIUS_MAX,
-            )
-            if body_contact_radius is not None
-            else None
-        )
-        ccr_v = (
-            _validated_float_range(
-                cloth_contact_radius,
-                "cloth_contact_radius",
-                min_val=_CONTACT_RADIUS_MIN,
-                max_val=_CONTACT_RADIUS_MAX,
-            )
-            if cloth_contact_radius is not None
-            else None
-        )
+        for name, val, lo, hi in (
+            ("global_soft_damping", global_soft_damping, _SOLVER_DAMPING_MIN, _SOLVER_DAMPING_MAX),
+            ("global_poisson", global_poisson, _SOLVER_POISSON_MIN, _SOLVER_POISSON_MAX),
+            ("soft_cache_influence", soft_cache_influence, 0.0, 1.0),
+            ("body_contact_radius", body_contact_radius, _CONTACT_RADIUS_MIN, _CONTACT_RADIUS_MAX),
+            ("cloth_contact_radius", cloth_contact_radius, _CONTACT_RADIUS_MIN, _CONTACT_RADIUS_MAX),
+            ("ground_z", ground_z, None, None),
+            ("ground_friction", ground_friction, 0.0, None),
+            ("stitch_stiffness", stitch_stiffness, 0.0, None),
+            ("pre_roll_seconds", pre_roll_seconds, _PRE_ROLL_MIN, _PRE_ROLL_MAX),
+            ("global_friction", global_friction, _FRICTION_MIN, _FRICTION_MAX),
+            ("global_damping_rate", global_damping_rate, _SOLVER_DAMPING_MIN, _SOLVER_DAMPING_MAX),
+            ("post_release_friction", post_release_friction, _FRICTION_MIN, _FRICTION_MAX),
+            ("cloth_clearance_gap_mm", cloth_clearance_gap_mm, _CLEARANCE_GAP_MM_MIN, _CLEARANCE_GAP_MM_MAX),
+        ):
+            if val is not None:
+                validated[name] = _validated_float_range(val, name, min_val=lo, max_val=hi)
+        for name, val in (
+            ("draft_mode", draft_mode),
+            ("ground_enabled", ground_enabled),
+            ("use_post_release_friction", use_post_release_friction),
+            ("relative_damping", relative_damping),
+            ("short_tet_contact_filter", short_tet_contact_filter),
+            ("cage_diagnostics", cage_diagnostics),
+            ("sparse_target_transfer", sparse_target_transfer),
+            ("fixed_baseline", fixed_baseline),
+        ):
+            if val is not None:
+                validated[name] = _validated_bool(val, name)
+        if fixed_baseline_path is not None:
+            validated["fixed_baseline_path"] = _validated_str(fixed_baseline_path, "fixed_baseline_path")
 
         # 2. Apply validated values atomically with full rollback on any RNA assignment failure
-        updates: list[tuple[str, object]] = [
-            (attr, val)
-            for attr, val in (
-                ("execution_mode", exec_v),
-                ("frame_start", fstart_v),
-                ("frame_end", fend_v),
-                ("global_soft_damping", damp_v),
-                ("global_poisson", pois_v),
-                ("substeps", sub_v),
-                ("iterations", iter_v),
-                ("normalization_mode", norm_v),
-                ("recess_mode", recess_v),
-                ("soft_cache_influence", infl_v),
-                ("draft_mode", draft_v),
-                ("body_contact_radius", bcr_v),
-                ("cloth_contact_radius", ccr_v),
-            )
-            if val is not None
-        ]
+        updates = list(validated.items())
         prev_snapshot: list[tuple[str, object]] = []
         try:
             for attr, val in updates:
@@ -4280,6 +4319,24 @@ def configure_solver(
                 "draft_mode": bool(settings.draft_mode),
                 "body_contact_radius": round(float(settings.body_contact_radius), 6),
                 "cloth_contact_radius": round(float(settings.cloth_contact_radius), 6),
+                "ground_enabled": bool(getattr(settings, "ground_enabled", False)),
+                "ground_z": round(float(getattr(settings, "ground_z", 0.0)), 6),
+                "ground_friction": round(float(getattr(settings, "ground_friction", 0.6)), 4),
+                "stitch_stiffness": round(float(getattr(settings, "stitch_stiffness", 1000.0)), 4),
+                "pre_roll_seconds": round(float(getattr(settings, "pre_roll_seconds", 0.6)), 4),
+                "global_friction": round(float(getattr(settings, "global_friction", 0.6)), 4),
+                "global_damping_rate": round(float(getattr(settings, "global_damping_rate", 1.5)), 4),
+                "use_post_release_friction": bool(getattr(settings, "use_post_release_friction", False)),
+                "post_release_friction": round(float(getattr(settings, "post_release_friction", 0.18)), 4),
+                "post_release_frame": int(getattr(settings, "post_release_frame", -1)),
+                "cloth_clearance_gap_mm": round(float(getattr(settings, "cloth_clearance_gap_mm", 2.5)), 4),
+                "pin_mode": str(getattr(settings, "pin_mode", "OFF")),
+                "relative_damping": bool(getattr(settings, "relative_damping", False)),
+                "short_tet_contact_filter": bool(getattr(settings, "short_tet_contact_filter", False)),
+                "cage_diagnostics": bool(getattr(settings, "cage_diagnostics", False)),
+                "sparse_target_transfer": bool(getattr(settings, "sparse_target_transfer", False)),
+                "fixed_baseline": bool(getattr(settings, "fixed_baseline", False)),
+                "fixed_baseline_path": str(getattr(settings, "fixed_baseline_path", "")),
             },
         )
     except Exception as exc:
@@ -4371,38 +4428,135 @@ def configure_cloth(
     pin_release_frame: int | None = None,
     pin_stiffness: float | None = None,
     pin_axes: str | None = None,
+    preset: str | None = None,
+    density: float | None = None,
+    stretch_scale: float | None = None,
+    bending_ke: float | None = None,
+    shrink_ratio: float | None = None,
+    shrink_start_frame: int | None = None,
+    shrink_end_frame: int | None = None,
+    shrink_group: str | None = None,
+    seam_group_a: str | None = None,
+    seam_group_b: str | None = None,
+    seam_open_frame: int | None = None,
     context: bpy.types.Context | None = None,
 ) -> dict[str, object]:
-    """Update an already-registered cloth item (only the arguments that are not ``None``)."""
+    """Strictly validate and atomically update an already-registered cloth item (only non-``None`` args)."""
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
-        stiffness_v = _validated_pin_stiffness(pin_stiffness) if pin_stiffness is not None else None
-        axes_v = _validated_pin_axes(pin_axes) if pin_axes is not None else None
+        # 1. Validate EVERY passed parameter before mutating the slot
+        vals: dict[str, object] = {}
+        if preset is not None:
+            vals["preset"] = _validated_enum(preset, "preset", _CLOTH_PRESETS)
+        if pin_axes is not None:
+            vals["pin_axes"] = _validated_pin_axes(pin_axes)
+        if pin_stiffness is not None:
+            vals["pin_stiffness"] = _validated_pin_stiffness(pin_stiffness)
+        for name, val, lo, hi in (
+            ("density", density, _CLOTH_DENSITY_MIN, _CLOTH_DENSITY_MAX),
+            ("stretch_scale", stretch_scale, _CLOTH_STRETCH_SCALE_MIN, _CLOTH_STRETCH_SCALE_MAX),
+            ("bending_ke", bending_ke, _CLOTH_BENDING_KE_MIN, _CLOTH_BENDING_KE_MAX),
+            ("shrink_ratio", shrink_ratio, _CLOTH_SHRINK_RATIO_MIN, _CLOTH_SHRINK_RATIO_MAX),
+        ):
+            if val is not None:
+                vals[name] = _validated_float_range(val, name, min_val=lo, max_val=hi)
+        if pin_release_frame is not None:
+            vals["pin_release_frame"] = _normalize_pin_release_frame(
+                _validated_int(pin_release_frame, "pin_release_frame", min_val=-1, max_val=_BLENDER_MAXFRAME)
+            )
+        for name, val, lo in (
+            ("shrink_start_frame", shrink_start_frame, 0),
+            ("shrink_end_frame", shrink_end_frame, 0),
+            ("seam_open_frame", seam_open_frame, -1),
+        ):
+            if val is not None:
+                vals[name] = _validated_int(val, name, min_val=lo, max_val=_BLENDER_MAXFRAME)
+        for name, val in (
+            ("pin_vgroup", pin_vgroup),
+            ("shrink_group", shrink_group),
+            ("seam_group_a", seam_group_a),
+            ("seam_group_b", seam_group_b),
+        ):
+            if val is not None:
+                vals[name] = _validated_str(val, name)
+
         slot = next(
             (it for it in settings.cloth_items if it.obj is not None and it.obj.name == str(cloth_name)),
             None,
         )
         if slot is None:
             raise ValueError(f"Cloth '{cloth_name}' is not registered; call add_cloth first.")
-        if pin_vgroup is not None:
-            slot.pin_vgroup = str(pin_vgroup)
-        if pin_release_frame is not None:
-            slot.pin_release_frame = _normalize_pin_release_frame(pin_release_frame)
-        if stiffness_v is not None:
-            slot.pin_stiffness = stiffness_v
-        if axes_v is not None:
-            slot.pin_axes = axes_v
+
+        if "shrink_start_frame" in vals or "shrink_end_frame" in vals:
+            eff_s = int(vals.get("shrink_start_frame", getattr(slot, "shrink_start_frame", 1)))
+            eff_e = int(vals.get("shrink_end_frame", getattr(slot, "shrink_end_frame", 37)))
+            if eff_e < eff_s:
+                raise ValueError(f"shrink_end_frame ({eff_e}) must be >= shrink_start_frame ({eff_s}).")
+
+        # 2. Deterministic order: preset defaults first, then explicit overrides
+        preset_defaults = CLOTH_PRESETS.get(str(vals["preset"])) if "preset" in vals else None
+        if preset_defaults is not None:
+            for k in ("density", "stretch_scale", "bending_ke"):
+                vals.setdefault(k, float(preset_defaults[k]))
+        order = (
+            "preset", "density", "stretch_scale", "bending_ke",
+            "pin_vgroup", "pin_release_frame", "pin_stiffness", "pin_axes",
+            "shrink_ratio", "shrink_start_frame", "shrink_end_frame", "shrink_group",
+            "seam_group_a", "seam_group_b", "seam_open_frame",
+        )
+        updates = [(k, vals[k]) for k in order if k in vals]
+
+        # 3. Atomic snapshot rollback (restore preset first so update callbacks cannot clobber overrides)
+        _missing = object()
+        prev_snapshot: dict[str, object] = {}
+        try:
+            for attr, val in updates:
+                if attr == "preset":
+                    for p_attr in _CLOTH_PRESET_RESTORE_ORDER:
+                        prev_snapshot.setdefault(p_attr, getattr(slot, p_attr, _missing))
+                else:
+                    prev_snapshot.setdefault(attr, getattr(slot, attr, _missing))
+                setattr(slot, attr, val)
+        except Exception:
+            restored: set[str] = set()
+            for p_attr in _CLOTH_PRESET_RESTORE_ORDER:
+                if p_attr in prev_snapshot:
+                    restored.add(p_attr)
+                    if prev_snapshot[p_attr] is not _missing:
+                        try:
+                            setattr(slot, p_attr, prev_snapshot[p_attr])
+                        except Exception:
+                            pass
+            for attr, old_val in reversed(list(prev_snapshot.items())):
+                if attr not in restored and old_val is not _missing:
+                    try:
+                        setattr(slot, attr, old_val)
+                    except Exception:
+                        pass
+            raise
+
         return _store_last_report(
             settings,
             {
                 "op": "api.configure_cloth",
                 "ok": True,
                 "cloth": str(cloth_name),
-                "pin_vgroup": str(slot.pin_vgroup),
-                "pin_release_frame": int(slot.pin_release_frame),
-                "pin_stiffness": float(slot.pin_stiffness),
-                "pin_axes": str(slot.pin_axes),
+                "preset": str(getattr(slot, "preset", "COTTON")),
+                "density": round(float(getattr(slot, "density", 0.18)), 6),
+                "stretch_scale": round(float(getattr(slot, "stretch_scale", 1.0)), 6),
+                "bending_ke": float(getattr(slot, "bending_ke", 2.0e-4)),
+                "pin_vgroup": str(getattr(slot, "pin_vgroup", "")),
+                "pin_release_frame": int(getattr(slot, "pin_release_frame", -1)),
+                "pin_stiffness": float(getattr(slot, "pin_stiffness", 0.0)),
+                "pin_axes": str(getattr(slot, "pin_axes", "XYZ")),
+                "shrink_ratio": round(float(getattr(slot, "shrink_ratio", 1.0)), 6),
+                "shrink_start_frame": int(getattr(slot, "shrink_start_frame", 1)),
+                "shrink_end_frame": int(getattr(slot, "shrink_end_frame", 37)),
+                "shrink_group": str(getattr(slot, "shrink_group", "")),
+                "seam_group_a": str(getattr(slot, "seam_group_a", "")),
+                "seam_group_b": str(getattr(slot, "seam_group_b", "")),
+                "seam_open_frame": int(getattr(slot, "seam_open_frame", -1)),
             },
         )
     except Exception as exc:
