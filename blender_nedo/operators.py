@@ -4202,10 +4202,11 @@ class NEDO_OT_import_result(bpy.types.Operator):
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
         explicit = (self.job_dir or "").strip()
+        selected_device = selected_local_device(get_addon_preferences(context))
         native_selected = (settings.execution_mode == "LOCAL_SOLVE" and
-                           selected_local_device(get_addon_preferences(context)) == AMD_OPENCL_DEVICE)
+                           selected_device == AMD_OPENCL_DEVICE)
         has_native_claim = amd_rebind.scene_claim(context.scene, getattr(settings, "active_job_id", "")) is not None
-        if native_selected or has_native_claim:
+        if native_selected or (has_native_claim and not explicit and settings.execution_mode == "LOCAL_SOLVE" and selected_device != "CUDA"):
             try:
                 if explicit:
                     raise ValueError("AMD rebind uses only this scene's verified completed job. Do not choose an outbox folder.")
