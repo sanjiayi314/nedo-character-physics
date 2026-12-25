@@ -289,6 +289,7 @@ def _draw_live_preview_controls(
             line2 += " [rec]"
         j_icon = "CHECKMARK" if min_j_v > 0.05 else ("ERROR" if min_j_v <= 0.0 else "INFO")
         lp_box.label(text=line2, icon=j_icon)
+        lp_box.label(text=tr(context, "live_preview_auto_stop_hint"), icon="INFO")
 
 
 def _count_selected_body_verts(body_obj: bpy.types.Object | None) -> int:
