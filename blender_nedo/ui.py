@@ -191,7 +191,10 @@ def _draw_preflight_issues(
             op.target = target
         else:
             _draw_wrapped_label(box, display_text, width=34, icon=issue_icon)
-            if code == "CLOTH_PROXY_RECEIPT_MISMATCH":
+            details = issue.get("details") if isinstance(issue.get("details"), dict) else {}
+            if code == "CLOTH_PROXY_RECEIPT_MISMATCH" or details.get("recovery_op") == "nedo.restore_cloth_sources":
+                if details.get("proxy_readonly"):
+                    _draw_wrapped_label(box, tr(context, "hint_restore_proxy_before_fix"), width=34, icon="INFO")
                 recovery = box.row(align=True)
                 recovery.enabled = not settings.is_running
                 recovery.operator("nedo.restore_cloth_sources", text=tr(context, "btn_restore_cloth_source"))

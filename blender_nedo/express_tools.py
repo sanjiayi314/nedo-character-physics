@@ -2491,6 +2491,27 @@ def apply_preflight_fix(context: bpy.types.Context, settings, code: str, target:
         if getattr(st, "target_body_obj", None) is not None
     ]
 
+    def _guard_proxy_mutation(scope_objs, *, block_on_orphan_receipt: bool = True) -> dict[str, object] | None:
+        from .cloth_proxy import guard_owned_cloth_mutation  # noqa: PLC0415
+
+        guard = guard_owned_cloth_mutation(
+            context,
+            settings,
+            targets=scope_objs,
+            block_on_orphan_receipt=block_on_orphan_receipt,
+        )
+        if not guard:
+            return None
+        return {
+            "ok": False,
+            "code": code_u,
+            "target": target_str,
+            "error": str(guard["error"]),
+            "reason": guard["reason"],
+            **({"recovery_op": guard["recovery_op"]} if guard.get("recovery_op") else {}),
+            **({"affected_targets": guard["affected_targets"]} if guard.get("affected_targets") else {}),
+        }
+
     try:
         if code_u == "BODY_SCALE_INVALID":
             if body is None or body.type != "MESH":
@@ -2507,8 +2528,14 @@ def apply_preflight_fix(context: bpy.types.Context, settings, code: str, target:
                     raise ValueError(
                         f"'{target_obj.name}' is not an active body or registered garment target. Run Pre-Flight Check again."
                     )
+                blocked = _guard_proxy_mutation([target_obj], block_on_orphan_receipt=False)
+                if blocked is not None:
+                    return blocked
                 res = move_pre_armature_topo_modifiers(context, target_obj)
             else:
+                blocked = _guard_proxy_mutation(allowed_topo, block_on_orphan_receipt=False)
+                if blocked is not None:
+                    return blocked
                 seen_p: set[int] = set()
                 moved_all: list[str] = []
                 for o in allowed_topo:
@@ -2523,9 +2550,15 @@ def apply_preflight_fix(context: bpy.types.Context, settings, code: str, target:
             if target_obj is not None:
                 if target_obj not in cloths:
                     raise ValueError(f"'{target_obj.name}' is not a registered cloth item.")
+                blocked = _guard_proxy_mutation([target_obj])
+                if blocked is not None:
+                    return blocked
                 _ensure_single_user_editable_mesh(target_obj)
                 res = {"repaired": {target_obj.name: repair_cloth_non_manifold_edges(target_obj)}}
             else:
+                blocked = _guard_proxy_mutation(cloths)
+                if blocked is not None:
+                    return blocked
                 for o in cloths:
                     _ensure_single_user_editable_mesh(o)
                 res = {"repaired": {o.name: repair_cloth_non_manifold_edges(o) for o in cloths}}
@@ -2535,6 +2568,9 @@ def apply_preflight_fix(context: bpy.types.Context, settings, code: str, target:
             cloth = target_obj if target_obj is not None else cloths[0]
             if cloth not in cloths:
                 raise ValueError(f"'{cloth.name}' is not a registered cloth item.")
+            blocked = _guard_proxy_mutation([cloth])
+            if blocked is not None:
+                return blocked
             bound = bool(ensure_cloth_armature_binding(context, body, cloth))
             if not bound:
                 raise ValueError(f"Could not auto-bind '{cloth.name}' to '{body.name}' armature.")
@@ -2593,6 +2629,9 @@ def apply_preflight_fix(context: bpy.types.Context, settings, code: str, target:
                 scope_cloths = [target_obj]
             else:
                 scope_cloths = list(cloths)
+            blocked = _guard_proxy_mutation(scope_cloths)
+            if blocked is not None:
+                return blocked
             for cobj in scope_cloths:
                 _ensure_single_user_editable_mesh(cobj)
             gap_m = max(0.004, float(getattr(settings, "cloth_clearance_gap_mm", 2.5)) / 1000.0)
@@ -2604,6 +2643,10 @@ def apply_preflight_fix(context: bpy.types.Context, settings, code: str, target:
                 raise ValueError("Body and cloth objects are required to re-pin.")
             if target_obj is not None and target_obj not in cloths:
                 raise ValueError(f"'{target_obj.name}' is not a registered cloth item.")
+            scope_pin = [target_obj] if target_obj is not None else list(cloths)
+            blocked = _guard_proxy_mutation(scope_pin)
+            if blocked is not None:
+                return blocked
             re_pinned = {}
             for slot in getattr(settings, "cloth_items", ()):
                 cobj = slot.obj
@@ -2656,6 +2699,7 @@ def run_preflight_fix_and_recheck(
             "preflight_ok": bool(getattr(settings, "last_preflight_ok", False)),
             "issues": [],
             "error": str(fix_res.get("error", "Auto-fix failed")),
+            **({"recovery_op": fix_res["recovery_op"]} if fix_res.get("recovery_op") else {}),
         }
 
     run_deep = bool(getattr(settings, "deep_preflight", False)) or (code_u in DEEP_PREFLIGHT_ISSUE_CODES)
