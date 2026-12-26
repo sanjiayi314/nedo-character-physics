@@ -368,3 +368,168 @@ fn finish_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     pos_curr[i] = vec4<f32>(next.xyz, prev.w);
     vel_curr[i] = vec4<f32>(v_new, vel_curr[i].w);
 }
+
+// One immutable clipped proposal per trial. Sticky error words survive all trials
+// in the frame; alpha alone resets at the start of each trial.
+@group(2) @binding(0) var<storage,read> orientation_cells: array<vec4<u32>>;
+@group(2) @binding(1) var<storage,read> orientation_materials: array<vec4<f32>>;
+@group(2) @binding(2) var<storage,read_write> orientation_status: array<atomic<u32>>;
+fn orient_finite(a:vec3<f32>)->bool {return all(abs(a)<=vec3<f32>(8.0));}
+@compute @workgroup_size(1)
+fn orientation_reset(){atomicStore(&orientation_status[0],bitcast<u32>(1.0));}
+@compute @workgroup_size(64)
+fn dat_freeze_trial(@builtin(global_invocation_id) gid:vec3<u32>){
+ let i=gid.x;if(i>=dat.num_verts){return;}
+ let p=candidate[i].xyz;let q=snapshot[i].pos;
+ let f=bitcast<f32>(atomicLoad(&frac_u32[i]));
+ let raw=update_in[i].xyz;
+ if(!(orient_finite(p)&&orient_finite(q)&&orient_finite(raw)&&f>=0.0&&f<=1.0)){
+   atomicStore(&orientation_status[1],1u);update_in[i]=vec4<f32>(0.0);return;
+ }
+ let dv=raw*f;
+ let clipped=dv*motion_budget(p-q,dv);
+ if(!orient_finite(clipped)){atomicStore(&orientation_status[1],1u);update_in[i]=vec4<f32>(0.0);return;}
+ update_in[i]=vec4<f32>(clipped,update_in[i].w);
+}
+fn orient_det(a:vec3<f32>,b:vec3<f32>,c:vec3<f32>)->f32{return dot(a,cross(b,c));}
+fn orient_prefix(c:vec4<f32>,t:f32,threshold:f32)->bool{
+ // Bernstein control bounds on the complete [0,t] determinant cubic.
+ let x=c.y*t;let y=c.z*t*t;let z=c.w*t*t*t;
+ let b=vec4<f32>(c.x,c.x+x/3.0,c.x+2.0*x/3.0+y/3.0,c.x+x+y+z);
+ return all(b>=vec4<f32>(threshold));
+}
+const LIVE_ORIENTATION_FLOOR:f32=0.18;
+struct OrientationTrial {
+ coeff:vec4<f32>,
+ err:f32,
+ rest:f32,
+ well_formed:bool,
+ valid:bool,
+};
+fn orientation_trial(i:u32,quantized:bool,alpha:f32)->OrientationTrial{
+ let ids=orientation_cells[i];
+ if(i>=arrayLength(&orientation_materials)||any(ids>=vec4<u32>(arrayLength(&candidate)))||
+    any(ids>=vec4<u32>(arrayLength(&update_in)))||
+    ids.x==ids.y||ids.x==ids.z||ids.x==ids.w||ids.y==ids.z||ids.y==ids.w||ids.z==ids.w){
+   return OrientationTrial(vec4<f32>(0.0),0.0,0.0,false,false);
+ }
+ let p=candidate[ids.x].xyz;
+ let a=candidate[ids.y].xyz-p;let b=candidate[ids.z].xyz-p;let c=candidate[ids.w].xyz-p;
+ var dp=update_in[ids.x].xyz;
+ var dy=update_in[ids.y].xyz;
+ var dz=update_in[ids.z].xyz;
+ var dw=update_in[ids.w].xyz;
+ if(quantized){
+   dp=(p+alpha*dp)-p;
+   let py=candidate[ids.y].xyz;let pz=candidate[ids.z].xyz;let pw=candidate[ids.w].xyz;
+   dy=(py+alpha*dy)-py;dz=(pz+alpha*dz)-pz;dw=(pw+alpha*dw)-pw;
+ }
+ let da=dy-dp;let db=dz-dp;let dc=dw-dp;
+ let rest=6.0*orientation_materials[i].x;
+ if(!(orient_finite(p)&&orient_finite(a)&&orient_finite(b)&&orient_finite(c)&&
+      orient_finite(dp)&&orient_finite(da)&&orient_finite(db)&&orient_finite(dc)&&rest>0.0&&rest<512.0)){
+   return OrientationTrial(vec4<f32>(0.0),0.0,rest,false,false);
+ }
+ let coeff=vec4<f32>(orient_det(a,b,c),
+   orient_det(da,b,c)+orient_det(a,db,c)+orient_det(a,b,dc),
+   orient_det(da,db,c)+orient_det(da,b,dc)+orient_det(a,db,dc),
+   orient_det(da,db,dc));
+ let scale=max(max(length(a)+length(da),length(b)+length(db)),length(c)+length(dc));
+ let extent=length(p)+scale+length(dp)+1.0e-8;
+ let err=0.0001220703125*max(scale*scale*extent,1.0e-30);
+ let well_formed=all(abs(coeff)<=vec4<f32>(512.0))&&err>0.0&&err<=512.0;
+ let valid=well_formed&&coeff.x>2.0*err;
+ return OrientationTrial(coeff,err,rest,well_formed,valid);
+}
+fn orient_monotone(c:vec4<f32>,t:f32,err:f32)->bool{
+ let x=2.0*c.z*t;let y=3.0*c.w*t*t;
+ return all(vec3<f32>(c.y,c.y+x*0.5,c.y+x+y)>=vec3<f32>(4.0*err));
+}
+fn orientation_allowed(tr:OrientationTrial,t:f32,recovery:bool)->bool{
+ let threshold=LIVE_ORIENTATION_FLOOR*tr.rest+tr.err;
+ if(tr.coeff.x>=threshold){return orient_prefix(tr.coeff,t,threshold);}
+ return recovery&&orient_monotone(tr.coeff,t,tr.err);
+}
+fn orientation_scaled_allowed(tr:OrientationTrial,recovery:bool)->bool{
+ if(!tr.valid){return false;}
+ var allowed=orientation_allowed(tr,1.0,recovery);
+ if(tr.coeff.x<LIVE_ORIENTATION_FLOOR*tr.rest+tr.err){
+   allowed=allowed&&(tr.coeff.y+tr.coeff.z+tr.coeff.w>=4.0*tr.err);
+ }
+ return allowed;
+}
+fn orientation_note_limit(i:u32,uncertain:bool){
+ atomicAdd(&orientation_status[3],1u);
+ atomicMin(&orientation_status[6],i);
+ if(uncertain){atomicAdd(&orientation_status[7],1u);}
+}
+fn orientation_reduce_trial(i:u32,recovery:bool){
+ if(i>=arrayLength(&orientation_cells)){return;}
+ // The actual current geometry must be assessed WITHOUT any unaccepted
+ // displacement scale. A large finite proposal cannot poison valid current J.
+ let current_trial=orientation_trial(i,true,0.0);
+ if(!current_trial.well_formed||current_trial.coeff.x< -2.0*current_trial.err){
+   atomicStore(&orientation_status[2],1u);return;
+ }
+ if(!current_trial.valid){
+   atomicMin(&orientation_status[0],0u);orientation_note_limit(i,true);return;
+ }
+ let full=orientation_trial(i,true,1.0);
+ if(orientation_scaled_allowed(full,recovery)){return;}
+ var lo=0.0;var hi=1.0;
+ for(var k=0u;k<18u;k++){
+  let mid=0.5*(lo+hi);
+  let scaled=orientation_trial(i,true,mid);
+  if(orientation_scaled_allowed(scaled,recovery)){lo=mid;}else{hi=mid;}
+ }
+ // Retreat from a numerically tight bracket; the final global-alpha pass
+ // must still prove this exact quantized endpoint, including every tet.
+ atomicMin(&orientation_status[0],bitcast<u32>(max(0.0,lo-0.000244140625)));
+ orientation_note_limit(i,!full.valid);
+}
+@compute @workgroup_size(64)
+fn orientation_reduce(@builtin(global_invocation_id) gid:vec3<u32>){orientation_reduce_trial(gid.x,false);}
+@compute @workgroup_size(64)
+fn orientation_reduce_recovery(@builtin(global_invocation_id) gid:vec3<u32>){orientation_reduce_trial(gid.x,true);}
+fn orientation_verify_trial(i:u32,recovery:bool){
+ if(i>=arrayLength(&orientation_cells)){return;}
+ let alpha=bitcast<f32>(atomicLoad(&orientation_status[0]));
+ if(alpha==0.0){return;}
+ let tr=orientation_trial(i,true,alpha);
+ // Initial-state validity was classified separately at alpha=0 above.
+ // Quantized trial uncertainty holds THIS proposal, not the whole frame.
+ if(!orientation_scaled_allowed(tr,recovery)){
+   atomicMin(&orientation_status[0],0u);orientation_note_limit(i,!tr.valid);
+ }
+}
+@compute @workgroup_size(64)
+fn orientation_verify(@builtin(global_invocation_id) gid:vec3<u32>){orientation_verify_trial(gid.x,false);}
+@compute @workgroup_size(64)
+fn orientation_verify_recovery(@builtin(global_invocation_id) gid:vec3<u32>){orientation_verify_trial(gid.x,true);}
+fn proven_alpha()->f32{
+ if(atomicLoad(&orientation_status[1])!=0u||atomicLoad(&orientation_status[2])!=0u){return 0.0;}
+ return bitcast<f32>(atomicLoad(&orientation_status[0]));
+}
+@compute @workgroup_size(1)
+fn orientation_record_actual(){
+ let alpha=proven_alpha();
+ atomicMin(&orientation_status[4],bitcast<u32>(alpha));
+ if(alpha==0.0){atomicAdd(&orientation_status[5],1u);}
+}
+@compute @workgroup_size(64)
+fn dat_apply_pred_proven(@builtin(global_invocation_id) gid:vec3<u32>){
+ let i=gid.x;if(i>=dat.num_verts){return;}
+ if(atomicLoad(&orientation_status[1])!=0u||atomicLoad(&orientation_status[2])!=0u){return;}
+ let cur=candidate[i];candidate[i]=vec4<f32>(cur.xyz+proven_alpha()*update_in[i].xyz,cur.w);
+}
+@compute @workgroup_size(64)
+fn dat_apply_and_accept_proven(@builtin(global_invocation_id) gid:vec3<u32>){
+ let i=gid.x;if(i>=dat.num_verts){return;}
+ if(atomicLoad(&orientation_status[1])!=0u||atomicLoad(&orientation_status[2])!=0u||proven_alpha()==0.0){return;}
+ let cur=candidate[i];let next=cur.xyz+proven_alpha()*update_in[i].xyz;
+ candidate[i]=vec4<f32>(next,cur.w);last_grad[i]=raw_grad[i];last_update[i]=vec4<f32>(next-cur.xyz,0.0);
+}
+@compute @workgroup_size(1)
+fn dat_commit_scale_proven(){
+ if(atomicLoad(&orientation_status[1])==0u&&atomicLoad(&orientation_status[2])==0u&&proven_alpha()>0.0){log_scale[0]=log_scale[1];}
+}

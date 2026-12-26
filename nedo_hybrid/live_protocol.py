@@ -2096,9 +2096,9 @@ def _load_live_arrays_before_copy(npz: Any, meta: dict[str, Any]):
     if n <= 0 or t <= 0 or p > n:
         raise LiveProtocolValidationError("Invalid live geometry counts")
     for name in ("vertex_cage_ids", "vertex_mass", "pin_mask"):
-        if len(raw[name]) != n: raise LiveProtocolValidationError(f"{name} count mismatch")
+        if len(raw[name]) != n: raise LiveProtocolValidationError(f"{name} shape/count mismatch")
     for name in ("tet_volume", "tet_dm_inv", "tet_stiffness_scale", "tet_density", "tet_cage_ids"):
-        if len(raw[name]) != t: raise LiveProtocolValidationError(f"{name} count mismatch")
+        if len(raw[name]) != t: raise LiveProtocolValidationError(f"{name} shape/count mismatch")
     if len(raw["pin_weights"]) != p:
         raise LiveProtocolValidationError("pin_weights count mismatch")
     def slices(key, count, nonempty):
