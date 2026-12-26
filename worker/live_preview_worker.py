@@ -623,10 +623,18 @@ def _live_gpu_tet_j(pos_xyz, tets, volumes, np):
     p=np.asarray(pos_xyz,dtype=np.float64)
     t=np.asarray(tets)
     v=np.asarray(volumes,dtype=np.float64)
-    if p.ndim!=2 or p.shape[1]!=3 or not np.isfinite(p).all() or not np.isfinite(v).all() or np.any(v<=0):
-        return np.full(len(t),np.nan,dtype=np.float64)
-    d=p[t[:,1:]]-p[t[:,:1]]
-    return np.einsum("ij,ij->i",d[:,0],np.cross(d[:,1],d[:,2]))/(6.0*v)
+    out=np.full(len(t),np.nan,dtype=np.float64)
+    if p.ndim!=2 or p.shape[1]!=3 or t.ndim!=2 or t.shape[1]!=4 or v.shape!=(len(t),):
+        return out
+    if np.any(t<0) or np.any(t>=len(p)):
+        return out
+    # A corrupt point invalidates only its actual incident cells. Other cages
+    # retain their independent FP64 evidence; no NaN enters the calculation.
+    corners=p[t]
+    finite=np.isfinite(corners).all(axis=(1,2)) & np.isfinite(v) & (v>0)
+    d=corners[finite,1:]-corners[finite,:1]
+    out[finite]=np.einsum("ij,ij->i",d[:,0],np.cross(d[:,1],d[:,2]))/(6.0*v[finite])
+    return out
 
 def _live_gpu_discrete_ok(pos_xyz, model, np):
     j=_live_gpu_tet_j(pos_xyz,model.tets,model.tet_volume,np)
@@ -650,6 +658,89 @@ def _live_gpu_pin_lag(pos_xyz,target_pins,model,np):
 
 def _live_gpu_min_json(j,np):
     return float(j.min()) if len(j) and np.isfinite(j).all() else (1.0 if not len(j) else None)
+
+_LIVE_GPU_RECOVERY_SEPARATION_M = 0.045  # actual default query radius, > 8mm contact reach
+
+def _live_gpu_recovery_bernstein(prior,merged,model,np):
+    """Conservative FP64 cubic witness for the discrete prior->merged segment."""
+    t=model.tets
+    p=np.asarray(prior,np.float64)[t]
+    q=np.asarray(merged,np.float64)[t]
+    v=6.0*np.asarray(model.tet_volume,np.float64)
+    if not np.isfinite(p).all() or not np.isfinite(q).all() or not np.isfinite(v).all() or np.any(v<=0):
+        return False
+    a,b,c=np.moveaxis(p[:,1:]-p[:,:1],1,0)
+    delta=q-p
+    da,db,dc=np.moveaxis(delta[:,1:]-delta[:,:1],1,0)
+    det=lambda x,y,z:np.einsum("ij,ij->i",x,np.cross(y,z))
+    c0=det(a,b,c);c1=det(da,b,c)+det(a,db,c)+det(a,b,dc)
+    c2=det(da,db,c)+det(da,b,dc)+det(a,db,dc);c3=det(da,db,dc)
+    b1=c1/3.0;b2=2.0*c1/3.0+c2/3.0;b3=c1+c2+c3
+    norm=lambda x:np.linalg.norm(x,axis=1)
+    scale=np.maximum.reduce([norm(a)+norm(da),norm(b)+norm(db),norm(c)+norm(dc)])
+    extent=norm(p[:,0])+norm(delta[:,0])+scale+1e-30
+    err=128.0*np.finfo(np.float64).eps*np.maximum(scale*scale*extent,1e-30)
+    unchanged=np.all(da==0,axis=1)&np.all(db==0,axis=1)&np.all(dc==0,axis=1)
+    full_floor=np.minimum.reduce([c0,c0+b1,c0+b2,c0+b3])>=_LIVE_GPU_J_FLOOR*v+err
+    # Relative Bernstein differences have B0 exactly zero: the remaining
+    # controls above the rounding bound prove no-worse, including subfloor J.
+    no_worse=np.minimum.reduce([b1,b2,b3])>=err
+    return bool(np.isfinite(c0).all() and np.all(c0>err) and np.all(unchanged|full_floor|no_worse))
+
+def _live_gpu_partial_recovery(prior,pos,grad,kin,model,np):
+    """Discard corrupt local endpoints; certify only the discrete merged segment.
+
+    No assertion is made about discarded, possibly non-finite GPU trajectories.
+    Caller must independently certify no shared external/optimizer fault.
+    """
+    p=np.asarray(prior,np.float32);q=np.asarray(pos,np.float32);g=np.asarray(grad);k=np.asarray(kin)
+    n=len(p);t=model.tets
+    if q.shape!=p.shape or k.shape!=p.shape or g.shape!=(n,4) or not np.isfinite(p).all():
+        return None
+    if len(model.cage_vert_slices)!=model.num_cages or len(model.cage_tet_slices)!=model.num_cages:
+        return None
+    before,after,bad_j=_live_gpu_transition(p,q,model,np)
+    if not np.isfinite(before).all() or np.any(before<=0):
+        return None
+    failed=[];kept=[];v_cursor=0;t_cursor=0
+    for ci,((v0,v1),(t0,t1)) in enumerate(zip(model.cage_vert_slices,model.cage_tet_slices)):
+        if not (v0==v_cursor and v0<v1<=n and t0==t_cursor and t0<t1<=len(t)
+                and np.all(t[t0:t1]>=v0) and np.all(t[t0:t1]<v1)):
+            return None
+        v_cursor=v1;t_cursor=t1
+        sl=slice(v0,v1);free=~model.pin_mask[sl]
+        invalid=(bool(bad_j[t0:t1].any()) or not np.isfinite(q[sl]).all()
+            or not np.isfinite(k[sl]).all() or not np.isfinite(g[sl][free]).all())
+        if not invalid:
+            invalid=bool(np.max(np.abs(q[sl]))>1e4 or np.max(np.linalg.norm(q[sl].astype(np.float64)-k[sl].astype(np.float64),axis=1))>2.0)
+        (failed if invalid else kept).append(ci)
+    if v_cursor!=n or t_cursor!=len(t) or not failed or not kept:
+        return None
+    merged=q.copy();merged_kin=k.copy()
+    for ci in failed:
+        sl=slice(*model.cage_vert_slices[ci]);merged[sl]=p[sl];merged_kin[sl]=p[sl]
+    _,_,bad=_live_gpu_transition(p,merged,model,np)
+    if bad.any() or not np.isfinite(merged).all() or not np.isfinite(merged_kin).all():
+        return None
+    if not _live_gpu_recovery_bernstein(p,merged,model,np):
+        return None
+    # World floor is fixed at -1000 in both real packers; convex endpoint
+    # envelope keeps the entire discrete segment above it with query margin.
+    if min(float(p[:,1].min()),float(merged[:,1].min()))<=-1000.0+_LIVE_GPU_RECOVERY_SEPARATION_M:
+        return None
+    hulls=[]
+    for v0,v1 in model.cage_vert_slices:
+        hull=np.concatenate([p[v0:v1],merged[v0:v1]],axis=0).astype(np.float64)
+        hulls.append((hull.min(axis=0),hull.max(axis=0)))
+    min_gap=float("inf")
+    for i in failed:
+        for j in kept:
+            lo,hi=hulls[i];ol,oh=hulls[j]
+            gap=float(np.max(np.maximum(lo-oh,ol-hi)))
+            margin=128.0*np.finfo(np.float64).eps*max(1.0,float(np.max(np.abs(np.r_[lo,hi,ol,oh]))))
+            if gap<=_LIVE_GPU_RECOVERY_SEPARATION_M+margin:return None
+            min_gap=min(min_gap,gap)
+    return merged,merged_kin,failed,min_gap
 
 class TinyNedoGpuSolver:
     """Persistent GPU-resident multi-cage ``tinyNeDO v2`` soft-body solver on ``wgpu``."""
@@ -1422,8 +1513,12 @@ class TinyNedoGpuSolver:
         kin_cage: Any,
         out_flags: int,
         proof_invalid: bool = False,
+        recovery_context: bool | None = None,
     ) -> tuple[Any, Any, Any, float, int, float, float, int, str | None]:
-        """Validate GPU readback positions + gradients and recover to a verified state on failure."""
+        """Validate actual endpoints; direct CPU callers with context None attest
+        no external colliders or unresolved resident optimizer state. Native step
+        supplies an explicit context and checks resident shared scale on faults.
+        """
         from nedo_hybrid.live_protocol import OUT_FLAG_INVERSION_RECOVERED
 
         np = self._np
@@ -1459,6 +1554,60 @@ class TinyNedoGpuSolver:
         if proof_invalid or bad_j.any() or (not pos_ok) or (not grad_ok) or (not math.isfinite(max_disp)) or (max_disp > 2.0):
             self.recoveries_total += 1
             out_flags |= OUT_FLAG_INVERSION_RECOVERED
+            # A local discrete correction is allowed only after disjoint swept
+            # endpoint and per-cell Bernstein proof, no external colliders, and
+            # no unresolved global state. Native scale read is fault-only.
+            shared_ok=False
+            if not proof_invalid and recovery_context is not False:
+                if recovery_context is None:
+                    shared_ok=True  # explicit CPU-only direct-call contract
+                else:
+                    try:
+                        scale=np.frombuffer(self.queue.read_buffer(self.log_scale_buf),dtype=np.float32)
+                        shared_ok=(scale.shape==(8,) and bool(np.isfinite(scale).all())
+                            and bool(np.all((scale.reshape(2,4)[:,:3]>=-11.5)&(scale.reshape(2,4)[:,:3]<=.5)))
+                            and bool(np.all(scale.reshape(2,4)[:,3]==0.0)))
+                    except Exception:
+                        shared_ok=False
+            partial=_live_gpu_partial_recovery(prior,pos_xyz,grad4,kin_cage,self.model,np) if shared_ok else None
+            kept_history_verified=None
+            if partial is not None and recovery_context is True:
+                # Shared scale finiteness is insufficient: retained optimizer
+                # history must also be actual, complete and finite. These two
+                # COPY_SRC reads are fault-only; healthy normal frames never read.
+                try:
+                    kept=np.ones(len(prior),dtype=bool)
+                    for ci in partial[2]:
+                        kept[slice(*self.model.cage_vert_slices[ci])]=False
+                    kept_history_verified=True
+                    for buf in (self.last_grad_buf,self.last_update_buf):
+                        history=np.frombuffer(self.queue.read_buffer(buf),dtype=np.float32)
+                        if history.shape!=(len(prior)*4,) or not np.isfinite(history.reshape(-1,4)[kept]).all():
+                            kept_history_verified=False
+                    if not kept_history_verified:
+                        partial=None
+                except Exception:
+                    kept_history_verified=False
+                    partial=None
+            self._orientation_diag["kept_history_verified"]=kept_history_verified
+            if partial is not None:
+                merged,merged_kin,failed,min_gap=partial
+                okay,min_j,inverted_tets=self._validate_cage_state(merged,self.model.tets,self.model.tet_volume)
+                if okay:
+                    safe_pins=merged[self.model.pin_indices].copy()
+                    self._upload_state(merged,safe_pins if self.p_count else None,failed)
+                    self.last_safe_pos=merged.copy();self.last_safe_pins=safe_pins.copy()
+                    grad=grad4[:,:3].astype(np.float64).copy()
+                    for ci in failed:
+                        grad[slice(*self.model.cage_vert_slices[ci])]=0.0
+                    grad_rms=float(np.sqrt(np.mean(np.sum(grad[free_mask]**2,axis=1)))) if free_mask.any() else 0.0
+                    max_disp=float(np.max(np.linalg.norm(merged.astype(np.float64)-merged_kin.astype(np.float64),axis=1)))
+                    warning_msg=f"Discrete partial recovery: restored prior cages={failed}; retained independently proved endpoints."
+                    self.warnings.append(warning_msg)
+                    self._orientation_diag.update({"accepted":False,"partial_accepted":True,
+                        "failed_cages":list(failed),"discrete_recovery_bernstein":True,
+                        "discrete_recovery_separation_m":min_gap})
+                    return merged,merged_kin,safe_pins,float(min_j),int(inverted_tets),max_disp,grad_rms,out_flags,warning_msg
             # The prior actual endpoint is the only complete known-safe frame.
             # No pin overwrite or unproved local cage splice may enter here.
             ok, min_j, inverted_tets=self._validate_cage_state(prior,self.model.tets,self.model.tet_volume)
@@ -1855,7 +2004,10 @@ class TinyNedoGpuSolver:
             grad_rms,
             out_flags,
             warning_msg,
-        ) = self._postprocess_readback(pos_xyz, grad4, target_pins, kin_cage, out_flags, bool(orientation[1] or orientation[2]))
+        ) = self._postprocess_readback(
+            pos_xyz, grad4, target_pins, kin_cage, out_flags, bool(orientation[1] or orientation[2]),
+            recovery_context=(n_caps==0 and (self.prev_capsules is None or len(self.prev_capsules)==0)),
+        )
 
         self._orientation_diag.update({
             "last_trial_alpha":float(orientation[0:1].view(np.float32)[0]),
