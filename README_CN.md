@@ -1,5 +1,7 @@
 # NeDO Character Physics (`nedo-character-physics` v0.8.1)
 
+**本地 v0.9.0 候选（尚未发布）：** 已整合 PR #6 的 OpenCL 异步传输与常驻历史安全机制；RX 6650 XT 真机两组历史任务与真实 CPU 参考的坐标误差均为 0.000 mm，仅其中一组耗时改善。360° 大腿袖、深臀及三端袜环仍待完整几何和物理验收。对外发布版本保持 v0.8.1，本机无 CUDA 硬件，未完成 CUDA 原生实测。
+
 > **AMD 本地解算预览（`v0.7.0` 起）**：仅针对 [安装指南](docs/amd_opencl_setup.md) 列出的 Windows 10 x64 + RX 6650 XT 配置，默认关闭；支持落地摩擦、Z/XY 弹性钉、逐笼重力、双域/统一归一化、特定缝线附着 CLI、帧边界暂停续算及已验证缓存手动重挂。其他显卡、系统和驱动未验证，NVIDIA CUDA 与 Colab 路线保持独立不受影响。
 
 [English](README.md) | **简体中文**

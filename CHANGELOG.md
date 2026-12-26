@@ -7,15 +7,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## Unreleased (v0.9.0 candidate, NOT_RELEASE)
 
 ### Integrated locally for review
-- Integrate PRs #11, #12, #13, #14, #15, #9, #2, #4, #5 and #10, with separate corrective commits for verified AMD import routing, exact seam/stiffness validation, preview/cloth-proxy ownership guards, bounded ZIP/NPZ validation and materialization, deterministic closest-triangle identity, conservative CPU broadphase validation, and accessible modal/keyboard interaction. Selected necessary fixes from #1 and #3 preserve I/R/Space shortcuts. #6 (native source identity and async history contract), #7 and #8 are not merged in full.
+- Integrate PRs #11, #12, #13, #14, #15, #9, #2, #4, #6, #5 and #10, with separate corrective commits for verified AMD import routing, exact seam/stiffness validation, preview/cloth-proxy ownership guards, bounded ZIP/NPZ validation and materialization, deterministic closest-triangle identity, conservative CPU broadphase validation, and accessible modal/keyboard interaction. Selected necessary fixes from #1 and #3 preserve I/R/Space shortcuts. #7 and #8 are not merged in full.
 - Live GPU preview: volume proposals pass through the existing DAT path and a continuous cubic orientation proof with a 0.18 healthy-state floor, actual quantized trial verification, and per-tetrahedron FP64 readback checks. This is a partial cage-only improvement, not a complete VT/EE, local active-set or co-moving-frame backport.
 - Optional garment extensions: explicit skin-conform and rigid attachment review roles, true triangle-frame follower binding, and an opt-in strict initial clearance gate against actual body and registered soft cages. Real authored garments with unresolved intersections remain review items, not automatically certified.
 - Default-off experimental Live Preview normal transport preserves complete smooth fans and original non-target normals, with whole-target legacy fallback on invalid input or budget exhaustion. PC2/offline normals are not changed.
 
+- AMD OpenCL PR #6: ordered asynchronous transfers, packed accepted-state/status reads, conservative immutable host history ownership, exact reuse receipts and fail-closed epoch poisoning. Native source identity has been regenerated and verified (36 files; SHA-256 `fd5bed6810b8e176f63d6dfa40066918942179097c2183563c9b18c832d0ee64`). Real RX 6650 XT qualification and two historical cloth/soft-body jobs match the prior native solver and the actual CPU reference byte for byte across all six frames and PC2 caches. Mean native substep wall time improved 42.10 to 35.16 ms on the small fixture but rose 199.50 to 205.51 ms on the ribbons fixture; no general speed-up is claimed.
+
 ### Remaining release blockers
-- Native OpenCL source identity is unchanged; PR #6 and the full three-backend physical thigh-ring feature require a separately reviewed native contract and qualified hardware verification.
+- PR #6 is qualified and locally integrated. Full three-backend physical thigh-ring support is not integrated: isolated CPU, RX 6650 XT OpenCL and WebGPU diagnostics reproduce inward displacement and safe positive volume, but do not yet establish sufficient indentation, two-sided bulges, complete body/cuff collision, or strict isolation on all backends. CUDA hardware is unavailable for native testing.
 - The full 360-degree upper-thigh sleeve and deeper glute redesign are not shipped: real anatomy/collider-clearance gates are not yet satisfied. M4 per-vertex weak anchors and full authored-garment dynamic validation, M5 complete offline/high-detail normal coverage, complete M1 contact/coframe/local active set, and the remaining physical release gates are not claimed.
-- Source manifest, release version metadata, and published release remain at v0.8.1 pending review and full validation. No remote PR/release state is changed.
+- The local native code manifest is versioned by its new actual digest. Release version metadata and published release remain at v0.8.1 pending review and full validation. No remote PR/release state is changed.
 
 ## [0.8.1] - 2026-12-23
 

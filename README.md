@@ -1,5 +1,7 @@
 # NeDO Character Physics (`nedo-character-physics` v0.8.1)
 
+**Local v0.9.0 candidate (not a release):** PR #6 is now integrated with verified resident OpenCL history and asynchronous ownership. On a real RX 6650 XT, two historical jobs match the actual CPU reference at 0.000 mm; only one fixture showed a wall-time improvement. The upper-thigh sleeve/deep-glute and three-backend garter features remain experimental, pending complete geometry and physical acceptance. The published version is still v0.8.1; CUDA hardware was not available for native validation.
+
 **English** | [简体中文](README_CN.md)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
