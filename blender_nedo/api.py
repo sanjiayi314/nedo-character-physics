@@ -1164,7 +1164,7 @@ def describe_capabilities(*, context: bpy.types.Context | None = None) -> dict[s
             "post_release_frame": [-1, _BLENDER_MAXFRAME],
             "ground_z": [None, None],
             "ground_friction": [0.0, None],
-            "stitch_stiffness": [0.0, None],
+            "stitch_stiffness": [1.0, None],
             "cloth_clearance_gap_mm": [float(_CLEARANCE_GAP_MM_MIN), float(_CLEARANCE_GAP_MM_MAX)],
             "soft_cache_influence": [0.0, 1.0],
             "body_contact_radius": [_CONTACT_RADIUS_MIN, _CONTACT_RADIUS_MAX],
@@ -1613,6 +1613,15 @@ def inspect_scene(context: bpy.types.Context | None = None) -> dict[str, object]
         raise
 
 
+def _guard_cloth_control_change(context, settings, targets, *, require_clean_scene=False):
+    from .cloth_proxy import guard_owned_cloth_mutation
+    refusal = guard_owned_cloth_mutation(
+        context, settings, targets=targets, require_clean_scene=require_clean_scene
+    )
+    if refusal:
+        raise ValueError(str(refusal["error"]))
+
+
 def _require_live_preview_stopped_ok(action_label: str, guard: dict[str, object]) -> None:
     """Raise RuntimeError if ``ensure_live_preview_stopped`` failed cleanup postconditions."""
     if not guard.get("ok", False):
@@ -1625,6 +1634,9 @@ def smart_detect_scene(*, assign_clothes=False, context=None):
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        assign_clothes = _validated_bool(assign_clothes, "assign_clothes")
+        if assign_clothes:
+            _guard_cloth_control_change(ctx, settings, None, require_clean_scene=True)
         lp_guard = ensure_live_preview_stopped(ctx, reason="api.smart_detect_scene")
         _require_live_preview_stopped_ok("smart_detect_scene", lp_guard)
         with ctx.temp_override(scene=ctx.scene):
@@ -4201,6 +4213,10 @@ def configure_soft_item(
         )
 
         idx, slot = _find_soft_slot(settings, soft)
+        if attach_v is not None and attach_v != slot.pin_attachment_mode:
+            lp_guard = ensure_live_preview_stopped(ctx, reason="api.configure_soft_item")
+            _require_live_preview_stopped_ok("configure_soft_item", lp_guard)
+            idx, slot = _find_soft_slot(settings, soft)
         if clamped_kpa is not None:
             slot.young_modulus_kpa = clamped_kpa
         if density_v is not None:
@@ -4311,7 +4327,7 @@ def configure_solver(
             ("cloth_contact_radius", cloth_contact_radius, _CONTACT_RADIUS_MIN, _CONTACT_RADIUS_MAX),
             ("ground_z", ground_z, None, None),
             ("ground_friction", ground_friction, 0.0, None),
-            ("stitch_stiffness", stitch_stiffness, 0.0, None),
+            ("stitch_stiffness", stitch_stiffness, 1.0, None),
             ("pre_roll_seconds", pre_roll_seconds, _PRE_ROLL_MIN, _PRE_ROLL_MAX),
             ("global_friction", global_friction, _FRICTION_MIN, _FRICTION_MAX),
             ("global_damping_rate", global_damping_rate, _SOLVER_DAMPING_MIN, _SOLVER_DAMPING_MAX),
@@ -4335,6 +4351,19 @@ def configure_solver(
         if fixed_baseline_path is not None:
             validated["fixed_baseline_path"] = _validated_str(fixed_baseline_path, "fixed_baseline_path")
 
+        # Only the values actually serialized in _capture_param_snapshots
+        # qualify for live hot updates. A no-op does not stop a preview.
+        hot_fields = {"global_soft_damping", "global_poisson"}
+        changed = {k for k, v in validated.items() if getattr(settings, k) != v}
+        lp_guard = {"was_active": False}
+        if changed - hot_fields:
+            lp_guard = ensure_live_preview_stopped(ctx, reason="api.configure_solver")
+            _require_live_preview_stopped_ok("configure_solver", lp_guard)
+            start = int(validated.get("frame_start", settings.frame_start))
+            end = int(validated.get("frame_end", settings.frame_end))
+            if end < start:
+                raise ValueError("Frame range changed while stopping preview.")
+
         # 2. Apply validated values atomically with full rollback on any RNA assignment failure
         updates = list(validated.items())
         prev_snapshot: list[tuple[str, object]] = []
@@ -4355,6 +4384,7 @@ def configure_solver(
             {
                 "op": "api.configure_solver",
                 "ok": True,
+                "live_preview_stopped": bool(lp_guard.get("was_active", False)),
                 "execution_mode": str(settings.execution_mode),
                 "frame_start": int(settings.frame_start),
                 "frame_end": int(settings.frame_end),
@@ -4421,8 +4451,6 @@ def add_cloth(
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
-        lp_guard = ensure_live_preview_stopped(ctx, reason="api.add_cloth")
-        _require_live_preview_stopped_ok("add_cloth", lp_guard)
         c_obj = bpy.data.objects.get(str(cloth_name))
         if c_obj is None or c_obj.type != "MESH":
             raise ValueError(f"Cloth mesh '{cloth_name}' not found.")
@@ -4432,6 +4460,14 @@ def add_cloth(
             (i for i, it in enumerate(settings.cloth_items) if it.obj == c_obj),
             None,
         )
+        if pin_vgroup is not None:
+            _validated_str(pin_vgroup, "pin_vgroup")
+        norm_rel = _normalize_pin_release_frame(_validated_int(pin_release_frame, "pin_release_frame", min_val=-1, max_val=_BLENDER_MAXFRAME))
+        changes_group = existing_idx is not None and pin_vgroup is not None and pin_vgroup != settings.cloth_items[existing_idx].pin_vgroup
+        if existing_idx is None or changes_group:
+            _guard_cloth_control_change(ctx, settings, [c_obj], require_clean_scene=existing_idx is None)
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.add_cloth")
+        _require_live_preview_stopped_ok("add_cloth", lp_guard)
         if existing_idx is not None:
             slot = settings.cloth_items[existing_idx]
             idx = existing_idx
@@ -4445,7 +4481,6 @@ def add_cloth(
             slot.pin_vgroup = str(pin_vgroup)
         elif not slot.pin_vgroup and "Pin" in c_obj.vertex_groups:
             slot.pin_vgroup = "Pin"
-        norm_rel = _normalize_pin_release_frame(pin_release_frame)
         if not already_registered or norm_rel >= 1:
             slot.pin_release_frame = norm_rel
         if stiffness_v is not None:
@@ -4497,8 +4532,6 @@ def configure_cloth(
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
-        lp_guard = ensure_live_preview_stopped(ctx, reason="api.configure_cloth")
-        _require_live_preview_stopped_ok("configure_cloth", lp_guard)
         # 1. Validate EVERY passed parameter before mutating the slot
         vals: dict[str, object] = {}
         if preset is not None:
@@ -4548,6 +4581,17 @@ def configure_cloth(
             if eff_e < eff_s:
                 raise ValueError(f"shrink_end_frame ({eff_e}) must be >= shrink_start_frame ({eff_s}).")
 
+        group_fields = {"pin_vgroup", "shrink_group", "seam_group_a", "seam_group_b"}
+        anchor_changed = any(k in vals and vals[k] != getattr(slot, k, "") for k in group_fields)
+        if anchor_changed:
+            _guard_cloth_control_change(ctx, settings, [slot.obj])
+
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.configure_cloth")
+        _require_live_preview_stopped_ok("configure_cloth", lp_guard)
+        if not any(it.obj is not None and it.obj == slot.obj for it in settings.cloth_items):
+            raise ValueError("Cloth registration changed while stopping preview.")
+        if anchor_changed:
+            _guard_cloth_control_change(ctx, settings, [slot.obj])
         # 2. Deterministic order: preset defaults first, then explicit overrides
         preset_defaults = CLOTH_PRESETS.get(str(vals["preset"])) if "preset" in vals else None
         if preset_defaults is not None:
@@ -4690,8 +4734,6 @@ def add_cross_stitch(
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
-        lp_guard = ensure_live_preview_stopped(ctx, reason="api.add_cross_stitch")
-        _require_live_preview_stopped_ok("add_cross_stitch", lp_guard)
         a = _find_cloth_index(settings, cloth_a)
         b = _find_cloth_index(settings, cloth_b)
         if a == b:
@@ -4712,6 +4754,9 @@ def add_cross_stitch(
         if not (math.isfinite(stiffness_v) and stiffness_v >= 1.0):
             raise ValueError(f"stiffness must be finite and >= 1, got {stiffness!r}.")
         brk = int(break_frame)
+        _guard_cloth_control_change(ctx, settings, [settings.cloth_items[a].obj, settings.cloth_items[b].obj])
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.add_cross_stitch")
+        _require_live_preview_stopped_ok("add_cross_stitch", lp_guard)
         item = settings.cross_stitch_items.add()
         item.cloth_a_index = a
         item.cloth_b_index = b
@@ -4855,8 +4900,6 @@ def setup_character(
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
-        lp_guard = ensure_live_preview_stopped(ctx, reason="api.setup_character")
-        _require_live_preview_stopped_ok("setup_character", lp_guard)
         # 1. Validate body, cloth & tissue inputs atomically BEFORE mutating scene state
         tissue_preset_v = _validated_tissue_preset(tissue_preset) if tissue_preset is not None else None
         surf_v = (
@@ -4905,6 +4948,8 @@ def setup_character(
         from .cloth_proxy import owned_proxy_state
         if owned_proxy_state(ctx.scene):
             raise ValueError("Restore Cloth Sources (api.restore_cloth_sources) before rebuilding character setup.")
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.setup_character")
+        _require_live_preview_stopped_ok("setup_character", lp_guard)
         settings.body_object = resolved_body
         body_obj = settings.body_object
         ensure_object_mode(ctx, [body_obj])
@@ -5066,8 +5111,6 @@ def auto_pin_cloth(
     settings = ctx.scene.nedo_settings
     guard_refusal: dict[str, object] | None = None
     try:
-        lp_guard = ensure_live_preview_stopped(ctx, reason="api.auto_pin_cloth")
-        _require_live_preview_stopped_ok("auto_pin_cloth", lp_guard)
         body_obj = settings.body_object
         c_obj = bpy.data.objects.get(str(cloth_name))
         if c_obj is None or c_obj.type != "MESH":
@@ -5080,6 +5123,8 @@ def auto_pin_cloth(
         )
         if guard_refusal:
             raise ValueError(str(guard_refusal["error"]))
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.auto_pin_cloth")
+        _require_live_preview_stopped_ok("auto_pin_cloth", lp_guard)
         res = auto_pin_garment(
             ctx,
             body_obj,
@@ -5230,11 +5275,14 @@ def fix_preflight_issue(
     context: bpy.types.Context | None = None,
 ) -> dict[str, object]:
     """Run an automated 1-click fix for a structured preflight issue code and re-check."""
-    from .express_tools import run_preflight_fix_and_recheck  # noqa: PLC0415
+    from .express_tools import run_preflight_fix_and_recheck, preflight_proxy_refusal  # noqa: PLC0415
 
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        refusal = preflight_proxy_refusal(ctx, settings, code, target)
+        if refusal:
+            return _store_last_report(settings, {"op": "api.fix_preflight_issue", **refusal})
         lp_guard = ensure_live_preview_stopped(ctx, reason="api.fix_preflight_issue")
         _require_live_preview_stopped_ok("fix_preflight_issue", lp_guard)
         res = run_preflight_fix_and_recheck(ctx, settings, str(code), target=str(target or ""))
@@ -5297,11 +5345,11 @@ def fix_all_preflight_issues(
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
-        lp_guard = ensure_live_preview_stopped(ctx, reason="api.fix_all_preflight_issues")
-        _require_live_preview_stopped_ok("fix_all_preflight_issues", lp_guard)
         limit = _validated_int(max_fixes, "max_fixes", min_val=1)
         deep_flag = _batch_preflight_depth(settings, deep)
         destructive_ok = _validated_bool(allow_destructive, "allow_destructive")
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.fix_all_preflight_issues")
+        _require_live_preview_stopped_ok("fix_all_preflight_issues", lp_guard)
         current_issues = [it.to_dict() for it in run_preflight_structured(ctx, settings, deep=deep_flag)]
 
         fixed: list[dict[str, object]] = []
@@ -5639,11 +5687,11 @@ def split_cloth_parts(
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
-        lp_guard = ensure_live_preview_stopped(ctx, reason="api.split_cloth_parts")
-        _require_live_preview_stopped_ok("split_cloth_parts", lp_guard)
         c_obj = bpy.data.objects.get(str(cloth_name))
         if c_obj is None or c_obj.type != "MESH":
             raise ValueError(f"Cloth mesh '{cloth_name}' not found.")
+        lp_guard = ensure_live_preview_stopped(ctx, reason="api.split_cloth_parts")
+        _require_live_preview_stopped_ok("split_cloth_parts", lp_guard)
         res = split_cloth_loose_islands(ctx, c_obj, max_parts=int(max_parts), min_faces=int(min_faces))
         return _store_last_report(
             settings,

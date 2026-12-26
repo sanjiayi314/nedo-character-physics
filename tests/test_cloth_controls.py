@@ -546,11 +546,14 @@ def test_pairs_rejects_seam_open_frame_zero_without_seam_pairs():
             {},
             {"seam_open_frame": -1},
             {"seam_open_frame": None},
-            {"seam_open_frame": False},
-            {"seam_open_frame": True},
         ):
             out = pairs_fn(item, 18)
             assert out.shape == (0, 2)
+
+        for bad in (False, True, 0.5, "0", -2):
+            for seam in ([], [[0, 1]]):
+                with pytest.raises(ValueError, match="seam_open_frame"):
+                    pairs_fn({"seam_open_frame": bad, "seam_pairs": seam}, 18)
 
 
 def test_export_solver_controls_and_v060_preflight_reject_nonpositive_stitch_stiffness():
@@ -577,7 +580,7 @@ def test_export_solver_controls_and_v060_preflight_reject_nonpositive_stitch_sti
         SimpleNamespace(seam_group_a="A", seam_group_b="B", seam_open_frame=0),
     ]
     for cloth_item in seam_cases:
-        for bad_k in (0.0, -10.0, float("nan"), float("inf")):
+        for bad_k in (0.0, 0.5, -10.0, float("nan"), float("inf")):
             settings = SimpleNamespace(
                 cloth_items=[cloth_item],
                 soft_items=[],

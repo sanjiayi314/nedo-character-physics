@@ -4728,16 +4728,19 @@ def ensure_live_preview_stopped(
 
     still_active = bool(is_live_preview_active())
     still_pending = bool(getattr(session, "_pending_cleanup", False))
+    still_flagged = bool(getattr(settings, "live_preview_active", False)) if settings is not None else False
     if stop_ok:
+        if still_flagged:
+            cleanup_errors.append("live preview scene flag remained active.")
         if still_active:
             cleanup_errors.append(f"live preview session remained active (state={getattr(session, 'state', '?')}).")
         if still_pending and not cleanup_errors:
             cleanup_errors.append("live preview session still has pending cleanup items.")
 
     if require_clean:
-        ok = stop_ok and (not cleanup_errors) and (not still_active) and (not still_pending)
+        ok = stop_ok and (not cleanup_errors) and (not still_active) and (not still_pending) and (not still_flagged)
     else:
-        ok = not still_active
+        ok = not still_active and not still_flagged
 
     out: dict[str, Any] = {
         "ok": ok,

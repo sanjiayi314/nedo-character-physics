@@ -73,11 +73,20 @@ def _cross_pairs(group, cloths):
     return np.unique(np.column_stack(mapped), axis=0)
 
 
+def _seam_opening(raw):
+    """None/-1 means closed; zero and positive integer frames are real events."""
+    if raw is None:
+        return -1
+    if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, (int, np.integer)) or raw < -1:
+        raise ValueError("seam_open_frame must be -1, None, or a nonnegative integer")
+    return int(raw)
+
+
 def _pairs(item, count):
     raw = item.get("seam_pairs")
+    opening = _seam_opening(item.get("seam_open_frame"))
     if raw is None or len(raw) == 0:
-        opening = item.get("seam_open_frame")
-        if opening is not None and not isinstance(opening, bool) and int(opening) >= 0:
+        if opening >= 0:
             raise ValueError("seam_open_frame requires pre-split seam_pairs")
         return np.empty((0, 2), dtype=np.int64)
     pairs = np.asarray(raw)
@@ -414,8 +423,8 @@ class ClothControls:
                 digest.update(u.tobytes())
             pairs = _pairs(item, n)
             if len(pairs):
-                opening = item.get("seam_open_frame")
-                opening = None if opening is None or int(opening) < 0 else int(opening)
+                opening = _seam_opening(item.get("seam_open_frame"))
+                opening = None if opening < 0 else opening
                 self._groups.append((mesh.sim_to_orig[pairs] + cloth.vert_slice.start, opening))
             stiffness, axes = parse_compliant_pin(item)
             if stiffness and np.any(cloth.sim_pin_mask):
@@ -445,8 +454,8 @@ class ClothControls:
                 self._groups.append((pairs, opening))
                 digest.update(pairs.tobytes())
                 digest.update(json.dumps([opening, stiffness]).encode())
-        if len(self._groups) > len(self._custom_stiffness) and (self.stiffness <= 0 or not math.isfinite(self.stiffness)):
-            raise ValueError("stitch_stiffness must be finite and positive")
+        if len(self._groups) > len(self._custom_stiffness) and (self.stiffness < 1 or not math.isfinite(self.stiffness)):
+            raise ValueError("stitch_stiffness must be finite and >= 1")
         if self.post_release_friction is not None:
             self.post_release_friction = float(self.post_release_friction)
             if not math.isfinite(self.post_release_friction) or self.post_release_friction < 0.0:

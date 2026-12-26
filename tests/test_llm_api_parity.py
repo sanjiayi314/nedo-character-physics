@@ -4789,6 +4789,8 @@ def test_configure_solver_full_parity_validation_and_rollback(addon):
         {"ground_friction": float("nan")},
         {"ground_friction": False},
         {"stitch_stiffness": -1.0},
+        {"stitch_stiffness": 0.0},
+        {"stitch_stiffness": 0.5},
         {"stitch_stiffness": float("inf")},
         {"pre_roll_seconds": -0.1},
         {"pre_roll_seconds": 5.1},
@@ -4874,7 +4876,7 @@ def test_describe_capabilities_cloth_and_solver_parity_and_enum_consumers(addon)
     assert bounds["post_release_frame"] == [-1, 1_048_574]
     assert bounds["ground_z"] == [None, None]
     assert bounds["ground_friction"] == [0.0, None]
-    assert bounds["stitch_stiffness"] == [0.0, None]
+    assert bounds["stitch_stiffness"] == [1.0, None]
     assert bounds["cloth_clearance_gap_mm"] == [0.5, 25.0]
 
     # Declared enums cloth_preset and pin_mode are consumed by configure_cloth / configure_solver
@@ -5023,3 +5025,22 @@ def test_ast_cloth_and_solver_property_parity(addon):
 
 
 
+
+
+def test_configure_solver_only_real_hot_parameters_skip_stop(addon, monkeypatch):
+    from unittest.mock import Mock
+    api=addon.api
+    st=_make_settings()
+    ctx=_make_ctx(st)
+    stop=Mock(return_value={"ok": True, "was_active": True})
+    monkeypatch.setattr(api,"ensure_live_preview_stopped",stop)
+    report=api.configure_solver(global_soft_damping=1.5, global_poisson=0.4, context=ctx)
+    assert report["ok"] and not report["live_preview_stopped"] and stop.call_count==0
+    with pytest.raises(ValueError):
+        api.configure_solver(stitch_stiffness=0.5,context=ctx)
+    assert stop.call_count==0
+    report=api.configure_solver(ground_enabled=True, context=ctx)
+    assert report["ok"] and report["live_preview_stopped"] and stop.call_count==1
+    with pytest.raises(ValueError):
+        api.configure_cloth("missing", density=-1,context=ctx)
+    assert stop.call_count==1

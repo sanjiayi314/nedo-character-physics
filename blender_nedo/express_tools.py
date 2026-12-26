@@ -2485,6 +2485,30 @@ def _rebuild_proxy_only(context: bpy.types.Context, settings, body: bpy.types.Ob
     return {"method": "create_watertight_proxy", "proxy": proxy.name}
 
 
+def preflight_proxy_refusal(context, settings, code, target=""):
+    """Pure ownership check for UI/API entrypoints before stopping preview."""
+    from .cloth_proxy import guard_owned_cloth_mutation, owned_proxy_state
+    if not owned_proxy_state(context.scene):
+        return None
+    code = str(code).strip().upper()
+    if code not in {"PRE_ARMATURE_TOPO_MOD", "CLOTH_NON_MANIFOLD", "CLOTH_UNRIGGED_PIN",
+                    "CLOTH_CAGE_INTERSECT", "CLOTH_PIN_STAB"}:
+        return None
+    cloths = [it.obj for it in getattr(settings, "cloth_items", ()) if it.obj is not None]
+    if target:
+        obj = context.scene.objects.get(str(target))
+        if obj is None:
+            return {"ok": False, "error": f"Target {target!r} no longer exists in the active scene."}
+        scope = [obj]
+    else:
+        scope = cloths
+    refusal = guard_owned_cloth_mutation(context, settings, targets=scope,
+        block_on_orphan_receipt=code != "PRE_ARMATURE_TOPO_MOD")
+    if refusal:
+        return {"ok": False, **refusal}
+    return None
+
+
 def apply_preflight_fix(context: bpy.types.Context, settings, code: str, target: str = "") -> dict[str, object]:
     """Run the 1-click fix for a structured preflight issue ``code``. Refuses stale targets."""
     code_u = str(code).strip().upper()

@@ -872,7 +872,7 @@ def build_cloth_sim_proxy(context,settings,cloth_name,*,target_tris=4500):
             raise ValueError('Rest transforms do not agree.')
         meta=dict(source=ob.name,proxy=proxy.name,source_vertices=len(x),source_tris=len(t),vertices=len(src),
                   tris=len(pt),target_tris=int(target_tris),slot=i,source_x=_digest(x),source_t=_digest(t),
-                  proxy_x=_digest(y),proxy_t=_digest(pt),pin_group=pname,armature_weights_verified=True,f0_collision_check=contacts,
+                  proxy_x=_digest(y),proxy_t=_digest(pt),pin_group=pname,slot_pin_group_at_build=str(slot.pin_vgroup or ""),armature_weights_verified=True,f0_collision_check=contacts,
                   mesh_quality=quality,**proof)
         proxy[_META]=json.dumps(meta)
         if slot.obj!=ob:
@@ -1589,5 +1589,21 @@ def validate_owned_solver_target(context,settings,proxy):
     high,actual=_locate(context,settings,proxy.name)
     if actual!=proxy:
         raise ValueError('Simulation target identity mismatch.')
-    return _proof(_validate(high,actual))
+    meta = _validate(high,actual)
+    slot = slots[_meta_slot(actual)]
+    current_pin = str(getattr(slot, "pin_vgroup", "") or "")
+    if current_pin != str(meta.get("slot_pin_group_at_build", meta.get("pin_group", "")) or ""):
+        raise ValueError("Pin group changed on owned simulation proxy. Restore Cloth Sources (nedo.restore_cloth_sources) before changing anchors.")
+    protected = {str(getattr(slot, key, "") or "") for key in ("seam_group_a", "seam_group_b")}
+    for stitch in getattr(settings, "cross_stitch_items", ()):
+        for side in ("a", "b"):
+            if getattr(stitch, "cloth_" + side + "_index", -1) == _meta_slot(actual):
+                protected.add(str(getattr(stitch, "vgroup_" + side, "") or ""))
+    attr = actual.data.attributes.get("nedo_source_vid")
+    ids = np.empty(len(actual.data.vertices), dtype=np.int32)
+    attr.data.foreach_get("value", ids)
+    for name in protected - {""}:
+        if high.vertex_groups.get(name) is None or not np.all(np.isin(np.flatnonzero(_weights(high,name)>0), ids)):
+            raise ValueError(f"Anchor group {name!r} is not completely preserved on owned proxy. Run nedo.restore_cloth_sources.")
+    return _proof(meta)
 

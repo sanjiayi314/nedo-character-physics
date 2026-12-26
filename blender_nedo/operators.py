@@ -1855,6 +1855,8 @@ class NEDO_OT_cross_stitch_add(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
+        if _reject_if_owned_cloth_mutation(self, context, settings, require_clean_scene=True):
+            return {"CANCELLED"}
         lp_guard = ensure_live_preview_stopped(context, reason="cross_stitch_add")
         if not _accept_live_preview_guard(self, settings, lp_guard, "Add Cross-Cloth Stitch"):
             return {"CANCELLED"}
@@ -3760,9 +3762,6 @@ class NEDO_OT_clear_cloth_penetration(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
-        lp_guard = ensure_live_preview_stopped(context, reason="clear_cloth_penetration")
-        if not _accept_live_preview_guard(self, settings, lp_guard, "Clear Cloth Penetration"):
-            return {"CANCELLED"}
         targets: list[bpy.types.Object] = []
         if self.all_garments:
             for item in settings.cloth_items:
@@ -3786,6 +3785,9 @@ class NEDO_OT_clear_cloth_penetration(bpy.types.Operator):
             return {"CANCELLED"}
 
         if _reject_if_owned_cloth_mutation(self, context, settings, targets=targets):
+            return {"CANCELLED"}
+        lp_guard = ensure_live_preview_stopped(context, reason="clear_cloth_penetration")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Clear Cloth Penetration"):
             return {"CANCELLED"}
 
         ensure_object_mode(
@@ -3848,9 +3850,6 @@ class NEDO_OT_repair_cloth_manifold(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
-        lp_guard = ensure_live_preview_stopped(context, reason="repair_cloth_manifold")
-        if not _accept_live_preview_guard(self, settings, lp_guard, "Repair Cloth Manifold"):
-            return {"CANCELLED"}
         targets: list[bpy.types.Object] = []
         for item in settings.cloth_items:
             if item.obj is not None and item.obj.type == "MESH" and item.obj not in targets:
@@ -3868,6 +3867,9 @@ class NEDO_OT_repair_cloth_manifold(bpy.types.Operator):
             return {"CANCELLED"}
 
         if _reject_if_owned_cloth_mutation(self, context, settings, targets=targets):
+            return {"CANCELLED"}
+        lp_guard = ensure_live_preview_stopped(context, reason="repair_cloth_manifold")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Repair Cloth Manifold"):
             return {"CANCELLED"}
 
         ensure_object_mode(context, targets)
@@ -4333,6 +4335,12 @@ class NEDO_OT_import_result(bpy.types.Operator):
         default="",
     )
 
+    verified_amd_rebind: BoolProperty(
+        name="Rebind Previously Verified AMD Caches",
+        description="Explicitly restore this scene's authenticated AMD cache without changing the active device",
+        default=False,
+    )
+
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
         lp_guard = ensure_live_preview_stopped(context, reason="import_result")
@@ -4340,10 +4348,10 @@ class NEDO_OT_import_result(bpy.types.Operator):
             return {"CANCELLED"}
         explicit = (self.job_dir or "").strip()
         selected_device = selected_local_device(get_addon_preferences(context))
-        native_selected = (settings.execution_mode == "LOCAL_SOLVE" and
-                           selected_device == AMD_OPENCL_DEVICE)
-        has_native_claim = amd_rebind.scene_claim(context.scene, getattr(settings, "active_job_id", "")) is not None
-        if native_selected or (has_native_claim and not explicit and settings.execution_mode == "LOCAL_SOLVE" and selected_device != "CUDA"):
+        if amd_rebind.use_verified_rebind(
+            settings.execution_mode, selected_device,
+            verified_request=bool(getattr(self, "verified_amd_rebind", False)),
+        ):
             try:
                 if explicit:
                     raise ValueError("AMD rebind uses only this scene's verified completed job. Do not choose an outbox folder.")
@@ -4599,9 +4607,15 @@ class NEDO_OT_fix_preflight_issue(bpy.types.Operator):
         return self.execute(context)
 
     def execute(self, context: bpy.types.Context) -> set[str]:
-        from .express_tools import run_preflight_fix_and_recheck  # noqa: PLC0415
+        from .express_tools import run_preflight_fix_and_recheck, preflight_proxy_refusal  # noqa: PLC0415
 
         settings = context.scene.nedo_settings
+        refusal = preflight_proxy_refusal(context, settings, self.code, self.target)
+        if refusal:
+            settings.status_text = str(refusal["error"])
+            _store_report_json(settings, {"op": self.bl_idname, "code": self.code, **refusal})
+            self.report({"ERROR"}, settings.status_text)
+            return {"CANCELLED"}
         lp_guard = ensure_live_preview_stopped(context, reason="fix_preflight_issue")
         if not _accept_live_preview_guard(self, settings, lp_guard, "Fix Pre-Flight Issue"):
             return {"CANCELLED"}
@@ -4663,9 +4677,6 @@ class NEDO_OT_auto_pin_cloth(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
-        lp_guard = ensure_live_preview_stopped(context, reason="auto_pin_cloth")
-        if not _accept_live_preview_guard(self, settings, lp_guard, "Auto-Pin Cloth"):
-            return {"CANCELLED"}
         if not (0 <= settings.cloth_active_index < len(settings.cloth_items)):
             _store_report_json(
                 settings,
@@ -4684,6 +4695,9 @@ class NEDO_OT_auto_pin_cloth(bpy.types.Operator):
             return {"CANCELLED"}
 
         if _reject_if_owned_cloth_mutation(self, context, settings, targets=[c_obj]):
+            return {"CANCELLED"}
+        lp_guard = ensure_live_preview_stopped(context, reason="auto_pin_cloth")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Auto-Pin Cloth"):
             return {"CANCELLED"}
 
         new_expand = max(0, min(6, int(c_item.express_pin_expand) + int(self.expand_delta)))

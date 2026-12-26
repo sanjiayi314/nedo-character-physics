@@ -103,8 +103,6 @@ EXPECTED_GUARDED_CORE_FUNCS: tuple[tuple[str, str], ...] = (
 )
 
 HOT_PARAM_APIS_MUST_NOT_AUTO_STOP: tuple[str, ...] = (
-    "configure_soft_item",
-    "configure_solver",
     "start_live_preview",
     "stop_live_preview",
     "reset_live_preview",
@@ -580,7 +578,7 @@ def test_apis_abort_on_guard_failure_and_record_live_preview_stopped(stubbed_ble
     }
     settings = types.SimpleNamespace(
         last_report_json="",
-        body_object=None,
+        body_object=types.SimpleNamespace(type="MESH", name="Body"),
         cloth_items=[],
         soft_items=[],
         frame_start=1,

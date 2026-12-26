@@ -20,7 +20,7 @@ import bmesh
 import bpy
 import numpy as np
 
-from .cloth_controls import export_cloth_controls, export_solver_controls
+from .cloth_controls import export_cloth_controls, export_solver_controls, _has_seam_config
 from .deep_preflight import gravity_sag_warning
 from .proxy_collider import (
     TOPOLOGY_CHANGING_MODIFIER_TYPES,
@@ -1467,16 +1467,11 @@ def _check_v060_settings(settings, errors: list[str], warnings: list[str]) -> No
             if len(counts) == 2 and counts[0] == counts[1] > 0:
                 stiffnesses.add(stiffness)
 
-    has_seam = any(
-        getattr(c, "seam_group_a", "")
-        or getattr(c, "seam_group_b", "")
-        or (
-            (opening := getattr(c, "seam_open_frame", -1)) is not None
-            and not isinstance(opening, bool)
-            and int(opening) >= 0
-        )
-        for c in cloth_items
-    )
+    try:
+        has_seam = any(_has_seam_config(c) for c in cloth_items)
+    except ValueError as exc:
+        errors.append(str(exc))
+        has_seam = False
     seam_stiffness = None
     if has_seam:
         try:
@@ -1485,6 +1480,8 @@ def _check_v060_settings(settings, errors: list[str], warnings: list[str]) -> No
                 "stitch_stiffness",
                 positive=True,
             )
+            if seam_stiffness < 1:
+                raise ValueError("stitch_stiffness must be finite and >= 1")
         except ValueError as exc:
             errors.append(str(exc))
 

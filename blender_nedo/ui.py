@@ -9,7 +9,7 @@ import unicodedata
 import bpy
 
 from .amd_opencl_client import DEVICE as AMD_OPENCL_DEVICE, opencl_status, selected_local_device
-from .amd_rebind import scene_claim
+from .amd_rebind import scene_claim, use_verified_rebind
 from .i18n import get_enum_items, localize_runtime_text, tr
 from .properties import get_addon_preferences
 
@@ -864,8 +864,11 @@ def _draw_express_panel(
     util_row = card4.row(align=True)
     util_row.operator("nedo.export_alembic", text="Alembic", icon="EXPORT")
     util_row.operator("nedo.export_usd", text="USD", icon="EXPORT")
-    rebind = bool(amd_check is not None and scene_claim(context.scene, settings.active_job_id))
-    util_row.operator("nedo.import_result", text=tr(context, "btn_rebind_amd" if rebind else "btn_import"), icon="IMPORT")
+    rebind = bool(scene_claim(context.scene, settings.active_job_id) and use_verified_rebind(settings.execution_mode, selected_local_device(prefs)))
+    if amd_check is None or rebind:
+        util_row.operator("nedo.import_result", text=tr(context, "btn_rebind_amd" if rebind else "btn_import"), icon="IMPORT")
+    if not rebind and scene_claim(context.scene, settings.active_job_id):
+        util_row.operator("nedo.import_result", text=tr(context, "btn_rebind_amd"), icon="IMPORT").verified_amd_rebind = True
     clr = util_row.row(align=True)
     clr.enabled = not settings.is_running
     clr.operator("nedo.clear_caches", text="", icon="TRASH")
@@ -1575,11 +1578,13 @@ class NEDO_PT_main(bpy.types.Panel):
         box4.prop(settings, "deep_preflight", text=tr(context, "deep_preflight"))
         row_util = box4.row(align=True)
         row_util.operator("nedo.preflight_check", text=tr(context, "btn_preflight"), icon="CHECKMARK")
-        rebind = bool(amd_check is not None and scene_claim(context.scene, settings.active_job_id))
+        rebind = bool(scene_claim(context.scene, settings.active_job_id) and use_verified_rebind(settings.execution_mode, selected_local_device(prefs)))
         if amd_check is None or rebind:
             row_util.operator("nedo.import_result", text=tr(context, "btn_rebind_amd" if rebind else "btn_import"), icon="IMPORT")
         else:
             box4.label(text=tr(context, "amd_opencl_autobind"), icon="INFO")
+        if not rebind and scene_claim(context.scene, settings.active_job_id):
+            row_util.operator("nedo.import_result", text=tr(context, "btn_rebind_amd"), icon="IMPORT").verified_amd_rebind = True
         clr = row_util.row(align=True)
         clr.enabled = not settings.is_running
         clr.operator("nedo.clear_caches", text=tr(context, "btn_clear_cache"), icon="TRASH")
