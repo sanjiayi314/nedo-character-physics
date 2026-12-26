@@ -183,6 +183,7 @@ class NativeOptimizer:
             ("update",n,3),("proposal",n,3)):
             self.framed[name]=self.buf(name,rows,w)
         self.state="idle"
+        self.history_resident=False
         self.calls=self.accepts=self.substeps=0
 
     def const(self,name,a):
@@ -193,11 +194,20 @@ class NativeOptimizer:
     def qi(self,x):return self.scalar(C.c_int32,int(x))
     def qf(self,x):return self.scalar(C.c_float,float(x))
     def qu(self,x):return self.scalar(C.c_uint32,int(x))
-    def begin(self,grad,update,logscale):
+    def invalidate_history(self):
+        self.history_resident=False
+    def begin(self,grad=None,update=None,logscale=None,*,clear_err=True):
         if self.state!="idle":raise RuntimeError("Close prior substep")
-        for b,a,shape in ((self.hgrad,grad,(self.n,3)),(self.hupdate,update,(self.n,3)),(self.hscale,logscale,(self.d,3))):
-            self.ar.write(b,checked(a,shape,F,b.name,True).tobytes())
-        self.ar.write(self.err,bytes(4))
+        provided=(grad is not None,update is not None,logscale is not None)
+        if any(provided) and not all(provided):
+            raise ValueError("Provide all three host history arrays or all None to reuse resident history")
+        if all(provided):
+            for b,a,shape in ((self.hgrad,grad,(self.n,3)),(self.hupdate,update,(self.n,3)),(self.hscale,logscale,(self.d,3))):
+                self.ar.write(b,checked(a,shape,F,b.name,True).tobytes())
+        elif not self.history_resident:
+            raise RuntimeError("Resident optimizer history has not been initialized")
+        if clear_err:
+            self.ar.write(self.err,bytes(4))
         self.state="ready"
 
     def step(self,gradient,current,inertia):
@@ -241,15 +251,33 @@ class NativeOptimizer:
         self.accepts+=1
         self.state="ready"
 
-    def finish(self):
+    def read_history(self):
+        if self.state!="idle" or not self.history_resident:
+            raise RuntimeError("Resident optimizer history is not available for readback")
+        if hasattr(self.ar,"read_async"):
+            g_req=self.ar.read_async(self.hgrad)
+            u_req=self.ar.read_async(self.hupdate)
+            scale_raw=self.ar.read(self.hscale)
+            arrays=(g_req.as_array(F,(self.n,3)),u_req.as_array(F,(self.n,3)),
+                    np.frombuffer(scale_raw,dtype=F).copy().reshape(self.d,3))
+        else:
+            arrays=tuple(np.frombuffer(self.ar.read(b),dtype=F).copy().reshape(shape)
+                         for b,shape in ((self.hgrad,(self.n,3)),(self.hupdate,(self.n,3)),(self.hscale,(self.d,3))))
+        for x in arrays:
+            if not np.isfinite(x).all():raise FloatingPointError("OpenCL history no longer finite")
+        return arrays
+
+    def finish_status(self,flags,*,read_history=False):
+        if self.state!="ready" or self.calls!=self.accepts:raise RuntimeError("Every proposal must be accepted")
+        if int(flags):
+            self.history_resident=False
+            raise FloatingPointError(f"OpenCL optimizer failed (status 0x{int(flags):x})")
+        self.state="idle"
+        self.history_resident=True
+        self.substeps+=1
+        return self.read_history() if read_history else (None,None,None)
+
+    def finish(self,*,read_history=True):
         if self.state!="ready" or self.calls!=self.accepts:raise RuntimeError("Every proposal must be accepted")
         flags=int.from_bytes(self.ar.read(self.err),"little")
-        if flags:raise FloatingPointError(f"OpenCL optimizer failed (status 0x{flags:x})")
-        result=[]
-        for b,shape in ((self.hgrad,(self.n,3)),(self.hupdate,(self.n,3)),(self.hscale,(self.d,3))):
-            x=np.frombuffer(self.ar.read(b),dtype=F).copy().reshape(shape)
-            if not np.isfinite(x).all():raise FloatingPointError("OpenCL history no longer finite")
-            result.append(x)
-        self.state="idle"
-        self.substeps+=1
-        return tuple(result)
+        return self.finish_status(flags,read_history=read_history)

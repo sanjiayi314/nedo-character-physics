@@ -545,21 +545,26 @@ class CpuReferenceSolver:
                     budget = None
                     snapshot = self.detect(candidate)
 
-        _vectors(candidate, n, "projected positions")
-        if model.tets is not None:
-            tet = candidate[model.tets].double()
-            ratio = torch.linalg.det(tet[:, 1:] - tet[:, :1]) / (6 * model.tet_volume.double())
-            if (ratio <= 0).any() or not torch.isfinite(ratio).all():
-                raise FloatingPointError("CPU tetrahedron inverted or degenerate")
-        terms = {}
-        if compute_energy:
-            value, terms = self.energy.evaluate(candidate, inertia, x, body,
-                                                 cloth_pairs=snapshot.contacts, **stiffness)
-            if not torch.isfinite(value):
-                raise FloatingPointError("Nonfinite CPU energy")
-            terms = {name: float(term) for name, term in terms.items()}
+        try:
+            _vectors(candidate, n, "projected positions")
+            if model.tets is not None:
+                tet = candidate[model.tets].double()
+                ratio = torch.linalg.det(tet[:, 1:] - tet[:, :1]) / (6 * model.tet_volume.double())
+                if (ratio <= 0).any() or not torch.isfinite(ratio).all():
+                    raise FloatingPointError("CPU tetrahedron inverted or degenerate")
+            terms = {}
+            if compute_energy:
+                value, terms = self.energy.evaluate(candidate, inertia, x, body,
+                                                     cloth_pairs=snapshot.contacts, **stiffness)
+                if not torch.isfinite(value):
+                    raise FloatingPointError("Nonfinite CPU energy")
+                terms = {name: float(term) for name, term in terms.items()}
 
-        velocity = _vectors((candidate - x) / dt, n, "result velocity")
+            velocity = _vectors((candidate - x) / dt, n, "result velocity")
+        except BaseException:
+            reject=getattr(self._resident_backend,"reject_substep",None)
+            if callable(reject):reject()
+            raise
         state.previous_velocity, state.velocity = v, velocity
         state.positions, state.history = candidate, history
         state.collision_snapshot = None
