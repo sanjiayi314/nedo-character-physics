@@ -1373,9 +1373,10 @@ def bind_cloth_followers(context,settings,proxy_or_cloth_name,follower_names=(),
         reserved.update((it.cage_obj,it.target_body_obj))
     reserved.update((body,high,proxy))
     trim_objects={name:_local_obj(context,name) for name in all_names}
-    from .garment_roles import garment_name_head,SKIN_CONFORM
-    if any(garment_name_head(name)!='skin' and trim_objects[name].get('nedo_garment_role')!=SKIN_CONFORM for name in skins):
-        raise ValueError("Skin-conform binding requires explicit stocking/sock or authored skin role.")
+    if skins:
+        from .garment_roles import garment_name_head,SKIN_CONFORM
+        if any(garment_name_head(name)!='skin' and trim_objects[name].get('nedo_garment_role')!=SKIN_CONFORM for name in skins):
+            raise ValueError("Skin-conform binding requires explicit stocking/sock or authored skin role.")
     anchor_names = _normalize_tie_anchors(soft_tie_anchors, ties, rings)
     anchor_refs = {}
     for name, rows in anchor_names.items():

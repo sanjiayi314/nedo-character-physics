@@ -1184,13 +1184,17 @@ def _load_job(inbox_dir: Path) -> tuple[dict, dict[str, np.ndarray]]:
     return cfg, arrays
 
 
-def _check_manifest(inbox_dir: Path, errors: list[str], warnings: list[str]) -> None:
+def _check_manifest(inbox_dir: Path, errors: list[str], warnings: list[str], *, verify_hashes: bool = True) -> None:
     mpath = inbox_dir / "manifest.json"
     if not mpath.is_file():
         warnings.append("manifest.json is missing (bundle not committed yet?).")
         return
     try:
-        data = json.loads(mpath.read_text(encoding="utf-8"))
+        with mpath.open("rb") as stream:
+            raw = stream.read(DEFAULT_MAX_META_JSON_BYTES + 1)
+        if len(raw) > DEFAULT_MAX_META_JSON_BYTES:
+            raise ValueError("manifest exceeds bounded JSON size")
+        data = json.loads(raw.decode("utf-8"))
         for ent in data["files"]:
             fp = (inbox_dir / ent["name"]).resolve()
             fp.relative_to(inbox_dir.resolve())
@@ -1198,8 +1202,11 @@ def _check_manifest(inbox_dir: Path, errors: list[str], warnings: list[str]) -> 
                 errors.append(f"manifest file missing: {ent['name']}")
             elif fp.stat().st_size != ent["size"]:
                 errors.append(f"manifest size mismatch: {ent['name']}")
-            elif hashlib.sha256(fp.read_bytes()).hexdigest() != str(ent["sha256"]).lower():
-                errors.append(f"manifest SHA-256 mismatch: {ent['name']}")
+            elif verify_hashes:
+                with fp.open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                if digest != str(ent["sha256"]).lower():
+                    errors.append(f"manifest SHA-256 mismatch: {ent['name']}")
     except Exception as exc:
         errors.append(f"manifest.json unreadable or invalid: {exc}")
 
@@ -1271,7 +1278,17 @@ def audit_exported_job_bundle(
     errors: list[str] = []
     warnings: list[str] = []
     metrics: dict[str, Any] = {}
-    cfg, arrays = _load_job(root)
+    try:
+        cfg, arrays = _load_job(root)
+    except (ValueError, OSError, EOFError) as exc:
+        # A corrupt/unsafe archive must fail closed with the public structured
+        # audit receipt. Check manifest metadata only: never hash arbitrary
+        # payloads or decompress again after the safe loader has rejected.
+        errors.append(f"job.npz rejected by safe loader: {exc}")
+        _check_manifest(root, errors, warnings, verify_hashes=False)
+        warnings.append("manifest content hashes not checked after safe NPZ rejection")
+        metrics["job_load"] = {"passed": False, "geometry_checks_run": False}
+        return {"passed": False, "errors": errors, "warnings": warnings, "metrics": metrics}
     _check_manifest(root, errors, warnings)
     _check_v060_config(cfg, arrays, errors, warnings)
 

@@ -3979,7 +3979,7 @@ class LivePreviewSession:
             if preview_obj.matrix_world != body_mw:
                 preview_obj.matrix_world = body_mw.copy()
             _write_mesh_positions_flat(preview_obj.data, self._out_coords.ravel())
-            if self._m5_adapter is not None:
+            if getattr(self, "_m5_adapter", None) is not None:
                 self._present_m5_normals(preview_obj.data)
         finally:
             self._applying_preview = False

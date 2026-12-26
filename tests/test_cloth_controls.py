@@ -695,4 +695,3 @@ def test_properties_stitch_stiffness_min_bound_contract():
                         found[(node.name, stmt.target.id)] = kw
     assert found[("NedoSceneSettings", "stitch_stiffness")]["min"] == 1.0
     assert found[("NedoCrossStitchItem", "stiffness")]["min"] == 1.0
-
