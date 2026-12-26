@@ -45,6 +45,16 @@ _PAIR_BATCH_CAP = 524288
 def _pairs(lo, hi, other_lo, other_hi, ids, exclusion_keys, radius, *, triangular=False):
     """Memory-bounded 1D sort-and-sweep AABB broad phase. Keep extra pairs for DAT's swept motion test."""
     n = len(other_lo)
+    if (not math.isfinite(radius) or radius < 0 or lo.ndim != 2 or lo.shape[1] != 3
+            or hi.shape != lo.shape or other_lo.ndim != 2 or other_lo.shape[1] != 3
+            or other_hi.shape != other_lo.shape or ids.ndim != 1 or exclusion_keys.ndim != 1
+            or ids.dtype not in (torch.int32, torch.int64)
+            or exclusion_keys.dtype not in (torch.int32, torch.int64)
+            or any(not torch.isfinite(a).all() for a in (lo, hi, other_lo, other_hi))
+            or torch.any(lo > hi) or torch.any(other_lo > other_hi)
+            or (len(ids) and (ids.min() < 0 or ids.max() >= len(lo)))
+            or (len(exclusion_keys) > 1 and torch.any(exclusion_keys[:-1] > exclusion_keys[1:]))):
+        raise ValueError("invalid CPU broadphase bounds, IDs or radius")
     if n == 0 or len(ids) == 0:
         return torch.empty(0, dtype=torch.int32), torch.empty(0, dtype=torch.int32)
     # Structure of arrays lets NumPy compare contiguous axis slices instead
@@ -55,6 +65,8 @@ def _pairs(lo, hi, other_lo, other_hi, ids, exclusion_keys, radius, *, triangula
     keys = exclusion_keys.numpy()
     q_lo = lo[:, ids] - radius
     q_hi = hi[:, ids] + radius
+    if not (np.isfinite(q_lo).all() and np.isfinite(q_hi).all()):
+        raise ValueError("nonfinite expanded CPU broadphase bounds")
 
     span = other_hi.max(axis=1) - other_lo.min(axis=1)
     ax0, ax1, ax2 = (int(a) for a in np.argsort(span)[::-1])

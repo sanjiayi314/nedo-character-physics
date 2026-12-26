@@ -499,3 +499,14 @@ def test_exported_static_ring_job(runtime, tmp_path):
     continuous = advance("continuous", 3)
     assert np.array_equal(first, resumed[:2])
     assert np.array_equal(resumed, continuous)
+
+
+def test_v090_cpu_sweep_invalid_geometry_fails_closed():
+    from nedo_hybrid.cpu_reference import _pairs
+    lo=torch.zeros((3,3),dtype=torch.float32);hi=lo+1
+    ids=torch.arange(3,dtype=torch.int64);keys=torch.empty(0,dtype=torch.int64)
+    bad=lo.clone();bad[0,0]=float("nan")
+    for args in [(bad,hi,lo,hi,ids,keys,.1),(lo,hi,hi,lo,ids,keys,.1),
+                 (lo,hi,lo,hi,torch.tensor([3]),keys,.1),(lo,hi,lo,hi,ids,keys,float("inf")),
+                 (lo,hi,lo,hi,ids,torch.tensor([2,1]),.1)]:
+        with pytest.raises(ValueError): _pairs(*args)
