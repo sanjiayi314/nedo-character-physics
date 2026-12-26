@@ -272,6 +272,7 @@ def _load_source_members(repo: Path) -> dict[str, bytes]:
             files[rel] = name if group == "blender_nedo" else "_bundled_runtime/" + rel
     _require(len(set(f.casefold() for f in files.values())) == len(files), "Archive path collision")
     output = {archive: _read_source(repo, source, archive) for source, archive in files.items()}
+    _require(output["safe_npz.py"] == output["_bundled_runtime/nedo_hybrid/safe_npz.py"], "Standalone and runtime safe NPZ implementation differ")
     _require(sum(map(len, output.values())) <= _MAX_TOTAL_BYTES, "Release source exceeds ceiling")
     return output
 
