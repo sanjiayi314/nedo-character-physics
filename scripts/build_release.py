@@ -104,6 +104,9 @@ _TOP = {
     "pyproject.toml": "_bundled_runtime/pyproject.toml",
 }
 _MAX_MEMBER_BYTES = 256 * 1024
+# The reviewed API catalog grew past 256 KiB. Only this exact source/archive
+# mapping receives the bounded allowance; all other members retain 256 KiB.
+_MAX_REVIEWED_API_BYTES = 320 * 1024
 _MAX_TOTAL_BYTES = 4 * 1024 * 1024
 _EXT_ID = "blender_nedo"
 _HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -204,13 +207,13 @@ def _audit_source_tree(repo: Path, group: str, approved: tuple[str, ...], *, opt
     ))
 
 
-def _source_text(source: bytes, member: str) -> str:
+def _source_text(source: bytes, member: str, *, limit: int = _MAX_MEMBER_BYTES) -> str:
     spelling = PurePosixPath(member)
     _require(
         spelling.name in {"LICENSE", "NOTICE"} or spelling.suffix in _SOURCE_TEXT_SUFFIXES,
         f"Non-source release member: {member}",
     )
-    _require(0 < len(source) <= _MAX_MEMBER_BYTES, f"Invalid release source size: {member}")
+    _require(0 < len(source) <= limit, f"Invalid release source size: {member}")
     _require(
         not _CONTROL_BYTES.search(source) and not source.startswith(_BINARY_MAGIC),
         f"Binary data forbidden in release source: {member}",
@@ -251,15 +254,17 @@ def _read_source(repo: Path, rel: str, archive_path: str) -> bytes:
             _regular(repo / parent, parent.as_posix(), directory=True)
     path = repo / rel
     info = _regular(path, rel)
-    _require(0 < info.st_size <= _MAX_MEMBER_BYTES, f"Invalid release source size: {rel}")
+    limit = (_MAX_REVIEWED_API_BYTES if (rel, archive_path) ==
+             ("blender_nedo/api.py", "api.py") else _MAX_MEMBER_BYTES)
+    _require(0 < info.st_size <= limit, f"Invalid release source size: {rel}")
     # Size capped independently of the stat, including across a concurrent edit.
     with path.open("rb") as fp:
-        source = fp.read(_MAX_MEMBER_BYTES + 1)
+        source = fp.read(limit + 1)
     if archive_path in _ALLOWED_BINARY_MEMBERS:
         _require(0 < len(source) <= _MAX_MEMBER_BYTES, f"Invalid release asset size: {archive_path}")
         _require(not source.startswith(_BINARY_MAGIC), f"Disguised binary forbidden in release asset: {archive_path}")
     else:
-        _source_text(source, archive_path)
+        _source_text(source, archive_path, limit=limit)
     return source
 
 

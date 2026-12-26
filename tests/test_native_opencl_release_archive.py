@@ -251,3 +251,23 @@ assert not {'opencl_resident_fp32', 'torch', 'warp'} & set(sys.modules)
                               cwd=tmp_path, capture_output=True, text=True, timeout=10)
         assert proc.returncode == 0 and "usage:" in proc.stdout, proc.stderr
 
+
+
+def test_reviewed_api_only_has_bounded_member_allowance(tmp_path):
+    root = fake_tree(tmp_path)
+    api = root / "blender_nedo/api.py"
+    payload = b"#" + b"a" * (320 * 1024 - 2) + b"\n"
+    write(api, payload)
+    assert P["_read_source"](root, "blender_nedo/api.py", "api.py") == payload
+    write(api, payload + b"#")
+    with pytest.raises(P["ReleasePolicyError"], match="Invalid release source size"):
+        P["_read_source"](root, "blender_nedo/api.py", "api.py")
+    payload_small = b"#" + b"a" * (256 * 1024) + b"\n"
+    write(api, payload_small)
+    with pytest.raises(P["ReleasePolicyError"], match="Invalid release source size"):
+        P["_read_source"](root, "blender_nedo/api.py", "_bundled_runtime/api.py")
+    write(root / "blender_nedo/operators.py", payload_small)
+    with pytest.raises(P["ReleasePolicyError"], match="Invalid release source size"):
+        P["_read_source"](root, "blender_nedo/operators.py", "api.py")
+    assert P["_MAX_MEMBER_BYTES"] == 256 * 1024
+    assert P["_MAX_TOTAL_BYTES"] == 4 * 1024 * 1024
