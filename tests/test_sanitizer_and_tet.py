@@ -1203,3 +1203,32 @@ def test_spatial_index_and_skinning_fallback_without_scipy(
     np.testing.assert_allclose(fb_c, ref_c, atol=1e-12)
     np.testing.assert_array_equal(fb_st, ref_st)
     np.testing.assert_allclose(fb_sw, ref_sw, atol=1e-6)
+
+
+def test_v090_spatial_exact_tie_preserves_original_face_id(monkeypatch):
+    # Repeated/coincident triangles deliberately carry distinct face identities.
+    # The centroid tree is free to return any of these equal candidates.
+    v = np.array([[0.,0.,0.],[1.,0.,0.],[0.,1.,0.]])
+    faces = np.tile(np.array([[0,1,2]], dtype=np.int64), (33,1))
+    q = np.array([[.25,.25,.1],[.5,0.,0.],[0.,0.,0.]])
+    expected = _query_closest_mesh_numpy_bruteforce(q,v,faces)
+    index = _TriangleSpatialIndex(v,faces)
+    out= index.query(q,k_init=1)
+    assert np.array_equal(out[1], np.zeros(len(q),dtype=np.int64))
+    for a,b in zip(out,expected):
+        np.testing.assert_array_equal(a,b)
+    import nedo_hybrid.sanitizer as sanitizer
+    monkeypatch.setattr(sanitizer,"_get_ckdtree",lambda:None)
+    fallback=sanitizer._query_closest_mesh_numpy(q,v,faces)
+    for a,b in zip(fallback,expected):
+        np.testing.assert_array_equal(a,b)
+
+
+def test_v090_spatial_nonfinite_and_invalid_faces_fail_closed():
+    v=np.array([[0.,0.,0.],[1.,0.,0.],[0.,1.,0.]])
+    f=np.array([[0,1,2]],dtype=np.int64)
+    with pytest.raises(ValueError): _TriangleSpatialIndex(v,np.array([[-1,1,2]]))
+    with pytest.raises(ValueError): _TriangleSpatialIndex(np.full((3,3),np.nan),f)
+    with pytest.raises(ValueError): _TriangleSpatialIndex(v,f.astype(float))
+    with pytest.raises(ValueError): _TriangleSpatialIndex(v,f).query([[np.nan,0.,0.]])
+    with pytest.raises(ValueError): _query_closest_mesh_numpy_bruteforce([[0.,0.,0.]],v,np.array([[0,1,3]]))

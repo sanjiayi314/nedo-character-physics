@@ -574,6 +574,25 @@ def _get_ckdtree() -> Any | None:
         return None
 
 
+def _checked_triangle_faces(mesh_faces: np.ndarray, verts: np.ndarray) -> np.ndarray:
+    """Reject malformed nonfinite geometry before creating spatial indices."""
+    raw = np.asarray(mesh_faces)
+    if (verts.ndim != 2 or verts.shape[1] != 3 or not np.isfinite(verts).all()
+            or raw.ndim != 2 or raw.shape[1] != 3 or raw.dtype.kind not in "iu"
+            or not len(raw) or np.any(raw < 0) or np.any(raw >= len(verts))):
+        raise ValueError("invalid triangle mesh geometry")
+    return np.asarray(raw, dtype=np.int64)
+
+
+def _checked_query_points(query_pts: np.ndarray) -> np.ndarray:
+    q = np.asarray(query_pts, dtype=np.float64)
+    if q.size == 0:
+        return q.reshape(0, 3)
+    if q.ndim != 2 or q.shape[1] != 3 or not np.isfinite(q).all():
+        raise ValueError("invalid triangle query points")
+    return q
+
+
 class _TriangleSpatialIndex:
     """Reusable exact closest-point triangle index backed by ``scipy.spatial.cKDTree``.
 
@@ -585,7 +604,7 @@ class _TriangleSpatialIndex:
 
     def __init__(self, mesh_verts: np.ndarray, mesh_faces: np.ndarray) -> None:
         verts = np.asarray(mesh_verts, dtype=np.float64)
-        faces = np.asarray(mesh_faces, dtype=np.int64)
+        faces = _checked_triangle_faces(mesh_faces, verts)
         if faces.ndim != 2 or faces.shape[1] != 3 or len(faces) == 0:
             raise ValueError(f"mesh_faces must be non-empty (F, 3), got {faces.shape}")
 
@@ -669,17 +688,19 @@ class _TriangleSpatialIndex:
             c_pts, c_bary, c_d2 = _closest_point_on_triangles_single(
                 q_pts[pc], self.a[tc], self.b[tc], self.c[tc]
             )
-            starts = np.flatnonzero(np.concatenate(([True], pc[1:] != pc[:-1])))
-            counts = np.diff(np.append(starts, len(pc)))
-            grp_min = np.minimum.reduceat(c_d2, starts)
-            g = pc[starts]
-            better = grp_min < best_d2[g]
+            if not (np.isfinite(c_d2).all() and np.isfinite(c_pts).all()
+                    and np.isfinite(c_bary).all()):
+                raise ValueError("nonfinite closest-triangle result")
+            # KD-tree result order is not a model identity. Preserve the
+            # original brute-force tie break (lowest original triangle ID).
+            order = np.lexsort((tc, c_d2, pc))
+            ordered_p = pc[order]
+            first = order[np.flatnonzero(np.concatenate(([True], ordered_p[1:] != ordered_p[:-1])))]
+            g = pc[first]
+            better = ((c_d2[first] < best_d2[g]) |
+                      ((c_d2[first] == best_d2[g]) & (tc[first] < best_tri[g])))
             if not np.any(better):
                 continue
-
-            hit = np.flatnonzero(c_d2 <= np.repeat(grp_min, counts))
-            gid = np.repeat(np.arange(len(starts)), counts)[hit]
-            first = hit[np.unique(gid, return_index=True)[1]]
             sel = first[better]
             gb = g[better]
             best_d2[gb] = c_d2[sel]
@@ -691,7 +712,7 @@ class _TriangleSpatialIndex:
         self, query_pts: np.ndarray, *, k_init: int = 8
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Exact closest point on indexed mesh for ``query_pts`` ``(Q, 3)``."""
-        q_pts = np.asarray(query_pts, dtype=np.float64)
+        q_pts = _checked_query_points(query_pts)
         n_q = len(q_pts)
         if n_q == 0:
             return (
@@ -702,7 +723,7 @@ class _TriangleSpatialIndex:
             )
 
         best_pts = np.empty((n_q, 3), dtype=np.float64)
-        best_tri = np.zeros(n_q, dtype=np.int64)
+        best_tri = np.full(n_q, np.iinfo(np.int64).max, dtype=np.int64)
         best_bary = np.empty((n_q, 3), dtype=np.float64)
         best_d2 = np.full(n_q, np.inf, dtype=np.float64)
 
@@ -716,7 +737,10 @@ class _TriangleSpatialIndex:
                 c_pts, c_bary, c_d2 = _closest_point_on_triangles_single(
                     q_pts, self.a[t_idx], self.b[t_idx], self.c[t_idx]
                 )
-                better = c_d2 < best_d2
+                if not (np.isfinite(c_d2).all() and np.isfinite(c_pts).all()
+                        and np.isfinite(c_bary).all()):
+                    raise ValueError("nonfinite closest-triangle result")
+                better = (c_d2 < best_d2) | ((c_d2 == best_d2) & (t_idx < best_tri))
                 if np.any(better):
                     best_d2[better] = c_d2[better]
                     best_pts[better] = c_pts[better]
@@ -761,6 +785,8 @@ class _TriangleSpatialIndex:
                     q_pts, pi, ti, best_pts, best_tri, best_bary, best_d2
                 )
 
+        if not np.isfinite(best_d2).all() or np.any(best_tri >= len(self.a)):
+            raise ValueError("no finite closest-triangle result")
         dists = np.sqrt(np.maximum(best_d2, 0.0))
         return best_pts, best_tri, best_bary, dists
 
@@ -771,9 +797,9 @@ def _query_closest_mesh_numpy_bruteforce(
     mesh_faces: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Pure-NumPy exact closest point on triangle mesh with AABB pruning."""
-    q_pts = np.asarray(query_pts, dtype=np.float64)
+    q_pts = _checked_query_points(query_pts)
     verts = np.asarray(mesh_verts, dtype=np.float64)
-    faces = np.asarray(mesh_faces, dtype=np.int64)
+    faces = _checked_triangle_faces(mesh_faces, verts)
     n_q = len(q_pts)
     if n_q == 0:
         return (
@@ -812,6 +838,9 @@ def _query_closest_mesh_numpy_bruteforce(
         c_pts, c_bary, c_d2 = _closest_point_on_triangles_single(
             p, a[cand], b[cand], c[cand]
         )
+        if not (np.isfinite(c_d2).all() and np.isfinite(c_pts).all()
+                and np.isfinite(c_bary).all()):
+            raise ValueError("nonfinite closest-triangle result")
         best_local = int(np.argmin(c_d2))
         closest_pts[i] = c_pts[best_local]
         tri_indices[i] = cand[best_local]
@@ -830,7 +859,7 @@ def _query_closest_mesh_numpy(
 
     Returns ``(closest_pts, tri_indices, barycentric, unsigned_dist)``.
     """
-    q_pts = np.asarray(query_pts, dtype=np.float64)
+    q_pts = _checked_query_points(query_pts)
     if len(q_pts) == 0:
         return (
             np.empty((0, 3), dtype=np.float64),
