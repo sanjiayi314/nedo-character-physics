@@ -1669,3 +1669,93 @@ def run_deep_preflight_scene(
     return errors, warnings, metrics
 
 
+
+def _paired_segment_distance(p0,p1,q0,q1):
+    """Exact segment/segment distance: four boundaries plus interior stationary point."""
+    u,v,w=p1-p0,q1-q0,p0-q0
+    dot=lambda a,b:np.einsum("ij,ij->i",a,b)
+    a,b,c,d,e=dot(u,u),dot(u,v),dot(v,v),dot(u,w),dot(v,w)
+    def pseg(p,x,y):
+        r=y-x;q=np.clip(dot(p-x,r)/np.maximum(dot(r,r),1.e-30),0.,1.)
+        return np.linalg.norm(p-x-q[:,None]*r,axis=1)
+    best=np.minimum.reduce((pseg(p0,q0,q1),pseg(p1,q0,q1),pseg(q0,p0,p1),pseg(q1,p0,p1)))
+    den=a*c-b*b
+    valid=den>1.e-28
+    s=np.divide(b*e-c*d,den,out=np.zeros_like(den),where=valid)
+    t=np.divide(a*e-b*d,den,out=np.zeros_like(den),where=valid)
+    good=valid&(s>=0)&(s<=1)&(t>=0)&(t<=1)
+    interior=np.linalg.norm(w+s[:,None]*u-t[:,None]*v,axis=1)
+    return np.minimum(best,np.where(good,interior,np.inf))
+
+
+def exact_mesh_clearance_gate(cloth_vertices,cloth_faces,target_vertices,target_faces,*,minimum_m,require_closed=False):
+    """Conservative threshold proof in meters: all potentially near triangles.
+
+    Includes both point-face directions, all nine edge-edge combinations and
+    exact triangle crossing. Open targets only certify local oriented-nearest
+    signs and surface separation; no closed-volume claim is made.
+    """
+    a=np.asarray(cloth_vertices,dtype=np.float64);b=np.asarray(target_vertices,dtype=np.float64)
+    f=np.asarray(cloth_faces,dtype=np.int64);g=np.asarray(target_faces,dtype=np.int64)
+    length=float(minimum_m)
+    if not np.isfinite(length) or length<=0:raise ValueError("Invalid clearance threshold.")
+    for v,t in ((a,f),(b,g)):
+        if v.ndim!=2 or v.shape[1]!=3 or not np.isfinite(v).all() or t.ndim!=2 or t.shape[1]!=3 or not len(t) or t.min()<0 or t.max()>=len(v):
+            raise ValueError("Invalid actual clearance geometry.")
+        if np.any(np.linalg.norm(np.cross(v[t[:,1]]-v[t[:,0]],v[t[:,2]]-v[t[:,0]]),axis=1)<=1.e-14):
+            raise ValueError("Degenerate actual clearance triangle.")
+    edges=np.concatenate((g[:,[0,1]],g[:,[1,2]],g[:,[2,0]]))
+    canonical=np.sort(edges,axis=1);_,inv,counts=np.unique(canonical,axis=0,return_inverse=True,return_counts=True)
+    direction=np.where(edges[:,0]<edges[:,1],1,-1)
+    closed=bool(np.all(counts==2) and not np.any(np.bincount(inv,weights=direction)))
+    if require_closed and not closed:
+        raise ValueError("A soft cage must be a closed consistently oriented target for signed clearance.")
+    if closed:
+        inside=winding_inside(a,b,g)
+        sign_scope="closed oriented target winding"
+        if np.any(inside):
+            return {"passed":False,"minimum_m":length,"target_closed":True,"sign_scope":sign_scope,"inside_vertices":int(np.sum(inside)),"witness_vertex":int(np.flatnonzero(inside)[0])}
+    else:
+        dist,tri=nearest_triangles(a,b,g);near=dist<=max(4*length,.01)
+        t=b[g[tri[near]]]
+        if len(t):
+            normals=np.cross(t[:,1]-t[:,0],t[:,2]-t[:,0])
+            # Sign relative to the plane of the nearest actual triangle.
+            signed=np.einsum("ij,ij->i",a[near]-t[:,0],normals)/np.linalg.norm(normals,axis=1)
+            bad=signed< -1.e-7
+            if np.any(bad):
+                return {"passed":False,"minimum_m":length,"target_closed":False,
+                        "sign_scope":"open local nearest triangle only; global inside not certified",
+                        "negative_local_vertices":int(bad.sum()),"witness_vertex":int(np.flatnonzero(near)[np.flatnonzero(bad)[0]])}
+        sign_scope="open local nearest triangle only; global inside not certified"
+    origin=b.mean(axis=0);ta=(a-origin)[f];tb=(b-origin)[g]
+    lo_a,hi_a,lo_b,hi_b=ta.min(1),ta.max(1),tb.min(1),tb.max(1)
+    order=np.argsort(lo_b[:,0],kind="stable");lo=lo_b[order];hi=hi_b[order]
+    max_width=float(np.max(hi[:,0]-lo[:,0]));tested=0;best=float("inf")
+    # Expand by outward floating margin; exact distances below the threshold
+    # (including a conservative 1nm rounding allowance) fail.
+    cap=length+1.e-9
+    for i in range(len(ta)):
+        start=np.searchsorted(lo[:,0],lo_a[i,0]-max_width-cap,side="left")
+        end=np.searchsorted(lo[:,0],hi_a[i,0]+cap,side="right")
+        for pos in range(start,end,16384):
+            sel=slice(pos,min(end,pos+16384))
+            mask=np.all(hi[sel]>=lo_a[i]-cap,axis=1)&np.all(lo[sel]<=hi_a[i]+cap,axis=1)
+            ids=order[sel][mask]
+            if not len(ids):continue
+            x=np.broadcast_to(ta[i],(len(ids),3,3));y=tb[ids]
+            tested+=len(ids)
+            cross=triangle_pairs_intersect(x,y,eps=1.e-9)
+            if np.any(cross):
+                return {"passed":False,"minimum_m":length,"target_closed":closed,"sign_scope":sign_scope,"tested_pairs":tested,"distance_m":0.,"witness_faces":[i,int(ids[np.flatnonzero(cross)[0]])],"intersection":True}
+            ds=[point_triangle_distance(x[:,j],y[:,0],y[:,1],y[:,2]) for j in range(3)]
+            ds.extend(point_triangle_distance(y[:,j],x[:,0],x[:,1],x[:,2]) for j in range(3))
+            ds.extend(_paired_segment_distance(x[:,j],x[:,(j+1)%3],y[:,k],y[:,(k+1)%3]) for j in range(3) for k in range(3))
+            d=np.minimum.reduce(ds);j=int(np.argmin(d));best=min(best,float(d[j]))
+            if not np.isfinite(d).all():raise ValueError("Nonfinite mesh clearance computation.")
+            if d[j]<cap:
+                return {"passed":False,"minimum_m":length,"target_closed":closed,"sign_scope":sign_scope,"tested_pairs":tested,"distance_m":float(d[j]),"witness_faces":[i,int(ids[j])],"intersection":False}
+    return {"passed":True,"minimum_m":length,"target_closed":closed,"sign_scope":sign_scope,
+            "tested_pairs":tested,"minimum_tested_distance_m":best if np.isfinite(best) else None,
+            "certified_lower_bound_m":length}
+

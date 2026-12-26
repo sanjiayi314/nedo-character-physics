@@ -4,6 +4,19 @@ All notable changes to `nedo-character-physics` (Blender extension `blender_nedo
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased (v0.9.0 candidate, NOT_RELEASE)
+
+### Integrated locally for review
+- Integrate PRs #11, #12, #13, #14, #15, #9, #2, #4, #5 and #10, with separate corrective commits for verified AMD import routing, exact seam/stiffness validation, preview/cloth-proxy ownership guards, bounded ZIP/NPZ validation and materialization, deterministic closest-triangle identity, conservative CPU broadphase validation, and accessible modal/keyboard interaction. Selected necessary fixes from #1 and #3 preserve I/R/Space shortcuts. #6 (native source identity and async history contract), #7 and #8 are not merged in full.
+- Live GPU preview: volume proposals pass through the existing DAT path and a continuous cubic orientation proof with a 0.18 healthy-state floor, actual quantized trial verification, and per-tetrahedron FP64 readback checks. This is a partial cage-only improvement, not a complete VT/EE, local active-set or co-moving-frame backport.
+- Optional garment extensions: explicit skin-conform and rigid attachment review roles, true triangle-frame follower binding, and an opt-in strict initial clearance gate against actual body and registered soft cages. Real authored garments with unresolved intersections remain review items, not automatically certified.
+- Default-off experimental Live Preview normal transport preserves complete smooth fans and original non-target normals, with whole-target legacy fallback on invalid input or budget exhaustion. PC2/offline normals are not changed.
+
+### Remaining release blockers
+- Native OpenCL source identity is unchanged; PR #6 and the full three-backend physical thigh-ring feature require a separately reviewed native contract and qualified hardware verification.
+- The full 360-degree upper-thigh sleeve and deeper glute redesign are not shipped: real anatomy/collider-clearance gates are not yet satisfied. M4 per-vertex weak anchors and full authored-garment dynamic validation, M5 complete offline/high-detail normal coverage, complete M1 contact/coframe/local active set, and the remaining physical release gates are not claimed.
+- Source manifest, release version metadata, and published release remain at v0.8.1 pending review and full validation. No remote PR/release state is changed.
+
 ## [0.8.1] - 2026-12-23
 
 Built on top of `v0.8.0` with **zero edits under `amd_opencl/runtime/`** (`source_manifest.json` unchanged). Focuses on real multi-part garment coupling (simulation proxy + high-res bodice + gold piping + back cords), eliminating mid-breast collapse & undercut normal artifacts across offline baking and WebGPU live preview, and hardening Pre-Flight + AMD OpenCL budget safety.

@@ -101,6 +101,7 @@ def _make_settings(**overrides):
         sparse_target_transfer=False,
         fixed_baseline=False,
         fixed_baseline_path="",
+        live_preview_transport_normals=False,
         auto_cage_region="AUTO_ALL",
         auto_cage_vgroup_l="",
         auto_cage_vgroup_r="",
@@ -4960,6 +4961,7 @@ def test_ast_cloth_and_solver_property_parity(addon):
         "live_preview_worker_ms",
         "live_preview_min_j",
         "live_preview_param_rev",
+        "live_preview_normals_status",
         # Preflight / report JSON caches
         "last_preflight_ok",
         "last_preflight_summary",
@@ -5004,7 +5006,7 @@ def test_ast_cloth_and_solver_property_parity(addon):
     }
     scene_all_props = _class_ann_props(props_tree, "NedoSceneSettings")
     scene_solver_props = scene_all_props - scene_non_solver_props
-    assert len(scene_solver_props) == 31
+    assert len(scene_solver_props) == 32
 
     solver_pos, solver_kw = _fn_all_args(api_tree, "configure_solver")
     solver_api_props = solver_kw - {"context"}
@@ -5044,3 +5046,30 @@ def test_configure_solver_only_real_hot_parameters_skip_stop(addon, monkeypatch)
     with pytest.raises(ValueError):
         api.configure_cloth("missing", density=-1,context=ctx)
     assert stop.call_count==1
+
+
+def test_live_preview_transport_normals_cold_strict_parity(addon, monkeypatch):
+    from unittest.mock import Mock
+    api = addon.api
+    st = _make_settings()
+    ctx = _make_ctx(st)
+    stop = Mock(return_value={"ok": True, "was_active": True})
+    monkeypatch.setattr(api, "ensure_live_preview_stopped", stop)
+    for invalid in ("true", 1, 0, []):
+        with pytest.raises(ValueError):
+            api.configure_solver(context=ctx, live_preview_transport_normals=invalid)
+        assert st.live_preview_transport_normals is False
+    assert stop.call_count == 0
+    assert api.configure_solver(context=ctx)["live_preview_transport_normals"] is False
+    assert stop.call_count == 0
+    result = api.configure_solver(context=ctx, live_preview_transport_normals=True)
+    assert result["live_preview_transport_normals"] is True
+    assert result["live_preview_stopped"] and stop.call_count == 1
+    assert api.configure_solver(context=ctx, live_preview_transport_normals=True)["live_preview_transport_normals"]
+    assert stop.call_count == 1
+    assert api.configure_solver(context=ctx, live_preview_transport_normals=False)["live_preview_transport_normals"] is False
+    assert stop.call_count == 2
+    caps = api.describe_capabilities(context=ctx)
+    assert "live_preview_transport_normals" in caps["functions"]["configure_solver"]["key_args"]
+    assert caps["bounds"]["live_preview_transport_normals"] == [False, True]
+    assert caps["parameter_semantics"]["live_preview_transport_normals"]["update"] == "cold"

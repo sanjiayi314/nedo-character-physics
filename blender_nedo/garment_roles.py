@@ -8,17 +8,20 @@ import unicodedata
 SIM_CLOTH = "SIM_CLOTH"
 FOLLOWER_TRIM = "FOLLOWER_TRIM"
 RIGID_ACCESSORY = "RIGID_ACCESSORY"
+SKIN_CONFORM = "SKIN_CONFORM"
 FIXED_KINEMATIC = "FIXED_KINEMATIC"
 EXCLUDED_DIRTY = "EXCLUDED_DIRTY"
 
 _EN = {
-    "main": "dress skirt shirt jacket coat cloth outfit top bodice bodysuit jumpsuit swimsuit leotard unitard catsuit pants trousers shorts cape vest bra bikini hoodie sweater blouse kimono robe apron scarf shawl tunic corset garment wear uniform lingerie stockings socks duduo doudu bandeau qipao cheongsam camisole panel silk",
+    "main": "dress skirt shirt jacket coat cloth outfit top bodice bodysuit jumpsuit swimsuit leotard unitard catsuit pants trousers shorts cape vest bra bikini hoodie sweater blouse kimono robe apron scarf shawl tunic corset garment wear uniform lingerie duduo doudu bandeau qipao cheongsam camisole panel silk",
+    "skin": "stocking stockings sock socks",
     "trim": "piping pipings welt welts welting trim trims cord cords strap straps lace laces ribbon ribbons bow bows drawstring drawstrings binding bindings braid braids",
-    "rigid": "cuff cuffs aglet aglets eyelet eyelets button buttons buckle buckles brooch brooches pin pins zipper zippers ring rings clasp clasps grommet grommets",
-    "collar": "collar collars",
+    "rigid": "cuff cuffs aglet aglets eyelet eyelets button buttons buckle buckles brooch brooches bell bells pin pins zipper zippers ring rings clasp clasps grommet grommets",
+    "collar": "collar collars choker chokers",
 }
 _ZH = {
     "main": "连衣裙 旗袍 肚兜 紧身衣 连体衣 抹胸 裙子 裙 上衣 衣身 胸衣 衣片 丝绸片 丝绸 面料 围裙 前襟 披肩 和服",
+    "skin": "丝袜 长袜 短袜 袜子",
     "trim": "包边 滚边 嵌条 系带 绑带 抽绳 系绳 饰绳 花边 蕾丝 饰带 缎带 丝带 蝴蝶结 盘绳",
     "rigid": "袖箍 袖扣 腿环 绳头 带头 鸡眼 扣眼 盘扣 纽扣 钮扣 搭扣 胸针 别针 拉链 饰环 金属环",
     "collar": "立领 硬领 衣领",
@@ -66,7 +69,13 @@ def classify_blender_garment(obj, *, boundary_edges, height_m, self_intersection
     near = sorted({n for n in near_main_names if n and n != name})
     related = candidate_count > 1 and bool(near)
     h = float(height_m) if height_m is not None and math.isfinite(height_m) else None
-    if head == "rigid" or (head == "collar" and h is not None and h < .04):
+    explicit = getattr(obj, "get", lambda *_: None)("nedo_garment_role")
+    secondary_roles = (SKIN_CONFORM, RIGID_ACCESSORY, FOLLOWER_TRIM)
+    if explicit in secondary_roles:
+        nominal, why = explicit, "authored_nedo_garment_role_requires_actual_binding"
+    elif head == "skin":
+        nominal, why = SKIN_CONFORM, "exact_skin_conform_name_requires_body_binding"
+    elif head == "rigid" or (head == "collar" and h is not None and h < .04):
         nominal, why = RIGID_ACCESSORY, "rigid_name_or_low_collar"
     elif head == "trim":
         nominal, why = FOLLOWER_TRIM, "trim_name"
@@ -84,9 +93,13 @@ def classify_blender_garment(obj, *, boundary_edges, height_m, self_intersection
     has_pin, pin_count, nv = _pin_stats(obj, pin_vgroup)
     dirty = self_intersections is not None and self_intersections > 0
     reasons = [why]
+    if explicit is not None and explicit not in (SIM_CLOTH, *secondary_roles, FIXED_KINEMATIC, EXCLUDED_DIRTY):
+        reasons.append("invalid_authored_role_ignored_for_review")
     if dirty:
         reasons.append("rest_self_intersection")
-    if has_pin and nv and 20 * pin_count >= 19 * nv:
+    if nominal == SKIN_CONFORM:
+        role = EXCLUDED_DIRTY if dirty else SKIN_CONFORM
+    elif has_pin and nv and 20 * pin_count >= 19 * nv:
         role = FIXED_KINEMATIC
         reasons.append("effective_pin_fraction_ge_0.95")
     elif dirty and nominal in (FOLLOWER_TRIM, RIGID_ACCESSORY):
@@ -96,7 +109,9 @@ def classify_blender_garment(obj, *, boundary_edges, height_m, self_intersection
     return {
         "name": name, "object_name": name, "garment_role": role, "nominal_role": nominal,
         "role_reasons": reasons,
-        "suggested_target": near[0] if nominal == FOLLOWER_TRIM and len(near) == 1 else None,
+        "suggested_target": near[0] if nominal in (FOLLOWER_TRIM, RIGID_ACCESSORY) and len(near) == 1 else None,
+        "binding_domain": "body" if nominal == SKIN_CONFORM else None,
+        "binding_verified": False if nominal in (SKIN_CONFORM, RIGID_ACCESSORY, FOLLOWER_TRIM) else None,
         "diagnostics": {"boundary_edges": boundary_edges, "height_m": h,
                         "self_intersections": self_intersections, "pin_vgroup": pin_vgroup,
                         "has_pin_vgroup": has_pin, "verts": nv, "effective_pinned": pin_count,
@@ -110,6 +125,9 @@ def partition_garments(rows):
     return {"classified_garments": rows,
             "sim_names": [r["name"] for r in rows if r["garment_role"] == SIM_CLOTH],
             "follower_candidates": [r for r in rows if r["garment_role"] == FOLLOWER_TRIM],
+            "skin_conform_candidates": [r for r in rows if r["garment_role"] == SKIN_CONFORM],
+            "rigid_accessory_candidates": [r for r in rows if r["garment_role"] == RIGID_ACCESSORY],
+            "attachment_review_candidates": [r for r in rows if r["nominal_role"] in (SKIN_CONFORM, RIGID_ACCESSORY) and not r.get("binding_verified")],
             "follow_review_candidates": [r for r in rows if r["garment_role"] == EXCLUDED_DIRTY
                                          and r["nominal_role"] == FOLLOWER_TRIM]}
 
@@ -283,7 +301,7 @@ def classify_scene_rows(raw_items, primary_body, candidate_clothes, *, context, 
         if obj == primary_body or obj.get("nedo_cloth_proxy_owner"):
             continue
         family = any(garment_name_head(tok) == "main" for tok in re.split(r"[_ .-]+", name))
-        if (body_name or ignored) and not (cloth_name or (head in ("trim", "rigid", "collar") and family)):
+        if (body_name or ignored) and not (cloth_name or (head in ("trim", "rigid", "collar", "skin") and (family or head == "skin"))):
             continue
         b = entry["boundary_edges"]
         # The old inventory rounds height in Blender units. Use unrounded world Z in meters.
@@ -318,7 +336,7 @@ def classify_scene_rows(raw_items, primary_body, candidate_clothes, *, context, 
         diag = {}
         if measure is not None:
             diag = measure.get(name) or {}
-        elif initial["nominal_role"] in (FOLLOWER_TRIM, RIGID_ACCESSORY):
+        elif initial["nominal_role"] in (FOLLOWER_TRIM, RIGID_ACCESSORY, SKIN_CONFORM):
             try:
                 diag = _rest_measure(context, obj)
             except (RuntimeError, ValueError, TypeError, IndexError) as exc:
@@ -328,5 +346,8 @@ def classify_scene_rows(raw_items, primary_body, candidate_clothes, *, context, 
         final["diagnostics"]["self_intersections_capped"] = diag.get("self_intersections_capped")
         if diag.get("error"):
             final["diagnostics"]["error"] = str(diag["error"])
+        if final["nominal_role"] == SKIN_CONFORM:
+            final["suggested_target"] = getattr(primary_body, "name", None)
+            final["role_reasons"].append("body_binding_requires_explicit_attachment")
         rows.append(final)
     return partition_garments(rows)

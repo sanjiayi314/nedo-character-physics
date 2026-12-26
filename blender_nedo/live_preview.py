@@ -74,6 +74,12 @@ STATE_RUNNING = "RUNNING"
 STATE_PAUSED = "PAUSED"
 STATE_STOPPING = "STOPPING"
 
+# M5 is experimental and default-off. A complete target is admitted or
+# rejected as one unit; never reduce its fan mask to satisfy time budgets.
+M5_NORMAL_MAX_FANS = 1024
+M5_NORMAL_SETUP_BUDGET_MS = 150.0
+M5_NORMAL_DISPLAY_BUDGET_MS = 8.0
+
 VALID_BACKENDS = ("auto", "d3d12", "vulkan", "metal", "mock")
 PREVIEW_OBJ_PREFIX = "_NeDO_LivePreview_"
 PREVIEW_MESH_PREFIX = "_NeDO_LivePreviewMesh_"
@@ -2694,6 +2700,14 @@ class LivePreviewSession:
         self._last_cage_delta_bl: np.ndarray | None = None
         self._last_frame: Any = None
 
+        # M5 optional viewport-only normal transport. No imports or scratch
+        # allocations on the original default-off path.
+        self._m5_adapter: Any = None
+        self._m5_last_positions: np.ndarray | None = None
+        self._m5_display_revision: int = 0
+        self._m5_last_accepted_seq: int = -1
+        self._m5_normals_diag: dict[str, Any] = {"state": "OFF"}
+
         # Clock, sequence barrier, dirty flags, & hot-parameter snapshots
         self.frame_dirty: bool = True
         self.pose_dirty: bool = True
@@ -3070,6 +3084,121 @@ class LivePreviewSession:
         _tag_view3d_redraw()
         return True
 
+    def _set_m5_normals_status(self, report: dict[str, Any]) -> None:
+        self._m5_normals_diag = dict(report)
+        settings = self._get_settings()
+        if settings is not None and hasattr(settings, "live_preview_normals_status"):
+            state = str(report.get("state", "OFF"))
+            text = "M5 " + state
+            if report.get("reason"):
+                text += ": " + str(report["reason"])
+            if report.get("elapsedMs") is not None:
+                text += f" ({float(report['elapsedMs']):.2f} ms)"
+            settings.live_preview_normals_status = text if state != "OFF" else ""
+
+    def _init_m5_normals(self, body_obj, preview_obj, settings) -> None:
+        if not bool(getattr(settings, "live_preview_transport_normals", False)):
+            return
+        started = time.perf_counter()
+        try:
+            from .preview_normal_adapter import PreviewNormalAdapter
+            self._assert_safe_preview_write(body_obj, self._get_collider(), preview_obj)
+            target = np.zeros(self.n_body_verts, dtype=bool)
+            ids = self._packed_skin_body_ids[self._packed_skin_blend > 0]
+            if len(ids) == 0 or np.any(ids < 0) or np.any(ids >= len(target)):
+                raise ValueError("no valid positive skin-blend target")
+            target[ids] = True
+            def owned(mesh):
+                self._assert_safe_preview_write(body_obj, self._get_collider(), preview_obj)
+                return int(mesh.as_pointer()) == int(preview_obj.data.as_pointer())
+            adapter = PreviewNormalAdapter(
+                preview_obj.data, target, ownership_check=owned, enabled=True,
+                max_target_fans=M5_NORMAL_MAX_FANS,
+            )
+            self._m5_adapter = adapter
+            elapsed = (time.perf_counter()-started)*1000.0
+            if elapsed > M5_NORMAL_SETUP_BUDGET_MS:
+                self._disable_m5_normals(preview_obj.data, "full target setup budget exceeded",
+                    {"setupMs": elapsed, "targetFans": adapter.target_fan_count,
+                     "setupBudgetMs": M5_NORMAL_SETUP_BUDGET_MS})
+                return
+            self._set_m5_normals_status({"state": "WAITING_ACCEPTED_FRAME", "setupMs": elapsed,
+                "targetFans": adapter.target_fan_count, "frameBudgetMs": M5_NORMAL_DISPLAY_BUDGET_MS})
+        except _PreviewOwnershipViolationError:
+            raise
+        except Exception as exc:
+            if self._m5_adapter is not None:
+                self._disable_m5_normals(preview_obj.data, str(exc))
+            else:
+                self._set_m5_normals_status({"state": "LEGACY_FALLBACK", "reason": str(exc),
+                    "setupMs": (time.perf_counter()-started)*1000.0})
+
+    def _disable_m5_normals(self, mesh, reason, detail=None) -> None:
+        adapter = self._m5_adapter
+        report = dict(detail or {})
+        if adapter is not None:
+            # No stale prior transported normal is left on a new pose.
+            # If exact full-target rollback fails, normal display cannot
+            # safely continue; caller handles the existing stop lifecycle.
+            adapter.restore_baseline(mesh)
+            report["legacyEncodingRestored"] = True
+            adapter.close()
+        self._m5_adapter = None
+        self._m5_last_positions = None
+        report.update(state="LEGACY_FALLBACK", reason=str(reason))
+        self._set_m5_normals_status(report)
+
+    def _present_m5_normals(self, mesh) -> None:
+        adapter = self._m5_adapter
+        if adapter is None:
+            return
+        settings = self._get_settings()
+        if settings is None or not bool(getattr(settings, "live_preview_transport_normals", False)):
+            self._disable_m5_normals(mesh, "option disabled")
+            return
+        started = time.perf_counter()
+        frame = self._last_frame
+        accepted = int(frame.seq) if frame is not None else None
+        if accepted is None or accepted < self._min_accepted_seq:
+            if self._m5_last_positions is not None:
+                adapter.restore_baseline(mesh)
+                self._m5_last_positions = None
+            self._set_m5_normals_status({"state": "WAITING_ACCEPTED_FRAME", "acceptedSolverSeq": None,
+                "targetFans": adapter.target_fan_count, "legacyEncodingRestored": True})
+            return
+        if accepted < self._m5_last_accepted_seq:
+            self._disable_m5_normals(mesh, "stale accepted solver sequence", {"acceptedSolverSeq": accepted})
+            return
+        self._m5_last_accepted_seq = accepted
+        self._m5_display_revision += 1
+        if self._m5_last_positions is not None and np.array_equal(self._out_coords,self._m5_last_positions):
+            report = dict(self._m5_normals_diag)
+            report.update(state="UNCHANGED_DISPLAY", displayRevision=self._m5_display_revision,
+                          acceptedSolverSeq=accepted, sceneGenId=self.session_generation)
+            self._set_m5_normals_status(report)
+            return
+        try:
+            report = adapter.apply_display(mesh, display_revision=self._m5_display_revision,
+                accepted_solver_seq=accepted, scene_gen_id=self.session_generation)
+        except _PreviewOwnershipViolationError:
+            raise
+        except Exception as exc:
+            self._disable_m5_normals(mesh, str(exc), {"acceptedSolverSeq": accepted,
+                "displayRevision": self._m5_display_revision})
+            return
+        self._m5_last_positions = self._out_coords.copy()
+        elapsed = (time.perf_counter()-started)*1000.0
+        report["elapsedMs"] = elapsed
+        report["frameBudgetMs"] = M5_NORMAL_DISPLAY_BUDGET_MS
+        report["targetFans"] = adapter.target_fan_count
+        if report.get("error"):
+            self._disable_m5_normals(mesh, report["error"], report)
+        elif elapsed > M5_NORMAL_DISPLAY_BUDGET_MS:
+            self._disable_m5_normals(mesh, "full target display budget exceeded", report)
+        else:
+            report["state"] = ("PARTIAL_VALID_FANS" if report.get("applied") else "FANS_REJECTED") if report.get("failedFans") else "ACTIVE"
+            self._set_m5_normals_status(report)
+
     def _release_runtime_buffers(self) -> None:
         self.model = None
         self._tracked_capsules = []
@@ -3163,6 +3292,10 @@ class LivePreviewSession:
         self._body_vis_snapshot = None
         self._orig_proxy_vis = None
         self._saved_soft_cache_mods = []
+        self._m5_last_positions = None
+        self._m5_display_revision = 0
+        self._m5_last_accepted_seq = -1
+        self._set_m5_normals_status({"state": "OFF"})
         self._min_accepted_seq = 0
         win0 = getattr(context, "window", None)
         try:
@@ -3346,6 +3479,7 @@ class LivePreviewSession:
             self._preview_collection_ptrs = [int(scene.collection.as_pointer())]
             scene[PREVIEW_SCENE_OBJ_REF_PROP] = preview_obj
             scene[PREVIEW_SCENE_TOKEN_PROP] = self._session_token
+            self._init_m5_normals(body_obj, preview_obj, settings)
 
             # Temporarily mute any existing baked NeDO_SoftBody* MESH_CACHE modifiers on body_obj
             self._saved_soft_cache_mods = []
@@ -3845,6 +3979,8 @@ class LivePreviewSession:
             if preview_obj.matrix_world != body_mw:
                 preview_obj.matrix_world = body_mw.copy()
             _write_mesh_positions_flat(preview_obj.data, self._out_coords.ravel())
+            if self._m5_adapter is not None:
+                self._present_m5_normals(preview_obj.data)
         finally:
             self._applying_preview = False
         _tag_view3d_redraw()
@@ -4321,6 +4457,14 @@ class LivePreviewSession:
                     if not client.is_alive():
                         self.client = None
 
+            if self._m5_adapter is not None:
+                try:
+                    self._m5_adapter.close()
+                    self._m5_adapter = None
+                    self._m5_last_positions = None
+                except Exception as exc:
+                    cleanup_errors.append(f"M5 scratch cleanup: {exc}")
+
             # 3. Strip inherited ownership tags from any user duplicates, then remove ONLY pointer+token-verified
             # preview object & session-created links (Blocker B1!)
             scene = _find_scene_by_ptr_or_name(self._scene_ptr, self.scene_name)
@@ -4609,6 +4753,8 @@ class LivePreviewSession:
         ok = len(cleanup_errors) == 0
         if not ok and not error_message:
             self.last_error = "; ".join(cleanup_errors)
+        if self._m5_normals_diag.get("state") not in ("OFF", "LEGACY_FALLBACK"):
+            self._set_m5_normals_status({**self._m5_normals_diag, "state": "STOPPED"})
         final_msg = error_message if error_message else (f"Stopped ({reason})" if ok else f"Cleanup error: {cleanup_errors[0]}")
         self._sync_scene_ui_props(status=final_msg, fps=0.0, worker_ms=0.0)
         _tag_view3d_redraw()
@@ -4656,6 +4802,7 @@ class LivePreviewSession:
             "frames_sent": int(self.frames_sent),
             "frames_received": int(self.frames_received),
             "hot_param_updates": int(self.hot_param_updates_sent),
+            "m5_normals": dict(self._m5_normals_diag),
             "reset_jumps": int(self.reset_jumps_sent),
             "dg_total_callbacks": int(self.dg_total_callbacks),
             "dg_filtered_preview_self": int(self.dg_filtered_preview_self),

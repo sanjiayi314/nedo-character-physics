@@ -2284,7 +2284,7 @@ def _classified_with_triage(row, measured):
     result["diagnostics"] = diag
     if count and "rest_self_intersection" not in result.get("role_reasons", ()):
         result["role_reasons"] = [*result.get("role_reasons", ()), "rest_self_intersection"]
-    if count and result["garment_role"] != "FIXED_KINEMATIC" and result["nominal_role"] in ("FOLLOWER_TRIM","RIGID_ACCESSORY"):
+    if count and result["garment_role"] != "FIXED_KINEMATIC" and result["nominal_role"] in ("FOLLOWER_TRIM","RIGID_ACCESSORY","SKIN_CONFORM"):
         result["garment_role"] = "EXCLUDED_DIRTY"
     return result
 
@@ -5064,7 +5064,7 @@ class NEDO_OT_express_prepare(bpy.types.Operator):
                 "soft_fallback_reason": soft_fallback_reason,
                 "clothes": len(cloth_objs),
                 "unsuitable_clothes": unsuitable_names,
-                **{k:detected.get(k, []) for k in ("classified_garments","follower_candidates","follow_review_candidates")},
+                **{k:detected.get(k, []) for k in ("classified_garments","follower_candidates","follow_review_candidates","skin_conform_candidates","rigid_accessory_candidates","attachment_review_candidates")},
                 "cloth_triage": triage_results,
                 "per_cloth_errors": per_cloth_errors,
                 "issues": [it.to_dict() for it in issues],

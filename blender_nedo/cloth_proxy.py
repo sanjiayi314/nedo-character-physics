@@ -617,7 +617,7 @@ def _check_source(ob, omit=()):
         raise ValueError('Topology modifier precedes armature; cannot reconstruct rest geometry.')
 
 
-def _f0_contacts(context,settings,source):
+def _f0_contacts(context,settings,source,*,strict_clearance=False):
     """Read the same frame and modifier convention as the exported garment, not the displayed shell."""
     from mathutils.bvhtree import BVHTree
     from .proxy_collider import disable_export_modifiers,restore_modifiers
@@ -629,9 +629,19 @@ def _f0_contacts(context,settings,source):
         if obj==source or obj.type!='MESH':
             raise ValueError('Expected separate body/collider mesh targets.')
         targets.append(obj)
+    cage_names=[]
+    if strict_clearance:
+        if getattr(settings,'body_object',None) is None:
+            raise ValueError("Strict physical clearance requires the actual registered body mesh.")
+        for item in getattr(settings,'soft_items',()):
+            cage=getattr(item,'cage_obj',None)
+            if cage is None or cage==source or cage.type!='MESH' or cage.name in cage_names:
+                raise ValueError("Strict clearance requires each registered soft cage to be a distinct actual mesh.")
+            cage_names.append(cage.name)
+            if cage not in targets:targets.append(cage)
     report={'frame':int(getattr(settings,'frame_start',context.scene.frame_start)),
             'targets':[obj.name for obj in targets],'candidate_batches':0,'rejected_batches':0,
-            'scope':'assigned F0 geometry only','exact_final_pairs':{}}
+            'scope':'assigned F0 geometry only','exact_final_pairs':{},'soft_cage_targets':cage_names}
     scene=context.scene
     frame,sub=scene.frame_current,scene.frame_subframe
     flags=disable_export_modifiers([source,*targets])
@@ -644,7 +654,9 @@ def _f0_contacts(context,settings,source):
             x,t=_arrays(ev.data)
             w=np.asarray(ev.matrix_world,dtype=np.float64)
             return x@w[:3,:3].T+w[:3,3],t
-        h,_=evaluated(source)
+        h,source_triangles=evaluated(source)
+        if strict_clearance and not np.array_equal(source_triangles,_arrays(source.data)[1]):
+            raise ValueError("Strict F0 source triangulation differs from the base simulation layer.")
         if len(h)!=len(source.data.vertices) or not np.isfinite(h).all():
             raise ValueError('F0 source topology/coordinates differ from the base simulation layer.')
         obstacles=[(o.name,*evaluated(o)) for o in targets]
@@ -672,6 +684,42 @@ def _f0_contacts(context,settings,source):
             return False
         return True
     return accept,h,obstacles,report
+
+
+def _actual_proxy_f0(context,settings,proxy):
+    from .proxy_collider import disable_export_modifiers,restore_modifiers
+    scene=context.scene
+    frame,sub=scene.frame_current,scene.frame_subframe
+    saved=disable_export_modifiers([proxy])
+    try:
+        scene.frame_set(int(getattr(settings,'frame_start',scene.frame_start)))
+        context.view_layer.update()
+        ev=proxy.evaluated_get(context.evaluated_depsgraph_get())
+        x,t=_arrays(ev.data)
+        w=np.asarray(ev.matrix_world,dtype=np.float64)
+        if len(x)!=len(proxy.data.vertices):raise ValueError("Actual solver proxy F0 topology changed.")
+        return x@w[:3,:3].T+w[:3,3],t
+    finally:
+        restore_modifiers(saved)
+        scene.frame_set(frame,subframe=sub)
+        context.view_layer.update()
+
+
+def _strict_rest_clearance(h,t,low,lt,obstacles,contacts,unit,minimum_mm):
+    from .deep_preflight import exact_mesh_clearance_gate
+    reports={}
+    for name,v,f in obstacles:
+        target={"vertices":len(v),"triangles":len(f),"geometry_sha256":_digest(v),"topology_sha256":_digest(f)}
+        for label,points,faces in (("source_base",h,t),("sim_proxy",low,lt)):
+            rec=exact_mesh_clearance_gate(points*unit,faces,v*unit,f,minimum_m=minimum_mm*.001,
+                                          require_closed=name in contacts["soft_cage_targets"])
+            target[label]=rec
+            if not rec["passed"]:
+                raise ValueError(f"Actual {label} F0 clearance to {name!r} failed (>={minimum_mm:g} mm required): {rec}. No proxy installed.")
+        reports[name]=target
+    if not reports:raise ValueError("No actual strict-clearance targets.")
+    return {"minimum_mm":minimum_mm,"scope":"actual evaluated F0 source base and SIM proxy vs registered body/rigid/all soft cages; no motion or visual-shell release",
+            "soft_cage_count":len(contacts["soft_cage_targets"]),"targets":reports}
 
 
 def _proof(meta):
@@ -723,10 +771,17 @@ def _validate(high,proxy):
     return m
 
 
-def build_cloth_sim_proxy(context,settings,cloth_name,*,target_tris=4500):
+def build_cloth_sim_proxy(context,settings,cloth_name,*,target_tris=4500,minimum_rest_clearance_mm=None):
     """Prepare a proxy in an existing slot before submission; never edit the source mesh."""
     import bpy
     ob=_local_obj(context,cloth_name)
+    strict_mm=None
+    if minimum_rest_clearance_mm is not None:
+        if isinstance(minimum_rest_clearance_mm,bool):
+            raise ValueError("minimum_rest_clearance_mm must be a finite number >=2.5.")
+        strict_mm=float(minimum_rest_clearance_mm)
+        if not np.isfinite(strict_mm) or strict_mm<2.5:
+            raise ValueError("minimum_rest_clearance_mm must be >=2.5.")
     if context.mode!='OBJECT':
         raise ValueError('Object mode required.')
     if getattr(settings,'is_running',False):
@@ -744,7 +799,21 @@ def build_cloth_sim_proxy(context,settings,cloth_name,*,target_tris=4500):
         if meta['target_tris']!=target_tris:
             raise ValueError('Existing proxy has another budget. Clear it before rebuilding.')
         quality=meta['mesh_quality']
-        return dict(_proof(meta),already_built=True,f0_collision_check=meta.get('f0_collision_check'),
+        checked=meta.get('f0_collision_check')
+        if strict_mm is not None:
+            if _HISTORY in proxy:
+                raise ValueError("Restore original visual sources before requalifying physical F0 clearance; cached high visual geometry is not the solver rest.")
+            _,h,obs,checked=_f0_contacts(context,settings,high,strict_clearance=True)
+            ids=np.empty(len(proxy.data.vertices),dtype=np.int32)
+            proxy.data.attributes['nedo_source_vid'].data.foreach_get('value',ids)
+            _,t=_arrays(high.data);_,lt=_arrays(proxy.data)
+            unit=float(context.scene.unit_settings.scale_length)
+            if not np.isfinite(unit) or unit<=0:raise ValueError("Invalid scene scale.")
+            actual,actual_t=_actual_proxy_f0(context,settings,proxy)
+            if not np.array_equal(actual_t,lt) or np.max(np.linalg.norm(actual-h[ids],axis=1))*unit>1.e-6:
+                raise ValueError("Actual solver proxy F0 geometry no longer matches its retained source identities.")
+            checked['strict_rest_clearance']=_strict_rest_clearance(h,t,actual,actual_t,obs,checked,unit,strict_mm)
+        return dict(_proof(meta),already_built=True,f0_collision_check=checked,
                     mesh_quality=quality,warnings=[quality['warning']] if not quality['passed'] else [])
     job_id=str(getattr(settings,'active_job_id','') or '')
     if job_id:
@@ -776,7 +845,7 @@ def build_cloth_sim_proxy(context,settings,cloth_name,*,target_tris=4500):
     edge_rows=np.sort(np.concatenate((t[:,[0,1]],t[:,[1,2]],t[:,[2,0]])),axis=1)
     if not np.any(np.unique(edge_rows,axis=0,return_counts=True)[1]==1):
         raise ValueError('No open cloth boundary: supply an unthickened open base layer, not a solid shell.')
-    accept,h,obstacles,contacts=_f0_contacts(context,settings,ob)
+    accept,h,obstacles,contacts=_f0_contacts(context,settings,ob,**({"strict_clearance":True} if strict_mm is not None else {}))
     # All tolerances and area-derived target lengths use meters, including
     # non-uniform object transforms. Keep / write the original local endpoints.
     unit=float(context.scene.unit_settings.scale_length)
@@ -817,6 +886,8 @@ def build_cloth_sim_proxy(context,settings,cloth_name,*,target_tris=4500):
     if len(find_triangle_intersections(h[src],tris,max_pairs=1)):
         raise ValueError('Proxy would self-intersect in the evaluated F0 pose; no mesh was installed.')
     contacts['exact_f0_self_pairs']=0
+    if strict_mm is not None:
+        contacts['strict_rest_clearance']=_strict_rest_clearance(h,t,h[src],tris,obstacles,contacts,unit,strict_mm)
     owner=uuid4().hex
     mesh=bpy.data.meshes.new('NeDO_Proxy_'+owner[:12])
     proxy=None
@@ -870,6 +941,14 @@ def build_cloth_sim_proxy(context,settings,cloth_name,*,target_tris=4500):
         context.view_layer.update()
         if not np.allclose(np.asarray(proxy.matrix_world),np.asarray(ob.matrix_world),rtol=0,atol=1.e-7):
             raise ValueError('Rest transforms do not agree.')
+        if strict_mm is not None:
+            actual,actual_t=_actual_proxy_f0(context,settings,proxy)
+            err=float(np.linalg.norm(actual-h[src],axis=1).max()*unit)
+            if not np.array_equal(actual_t,tris) or err>1.e-6:
+                raise ValueError("Actual constructed proxy F0 differs from its retained source IDs.")
+            if err>0:
+                contacts['strict_rest_clearance']=_strict_rest_clearance(h,t,actual,actual_t,obstacles,contacts,unit,strict_mm)
+            contacts['strict_rest_clearance']['actual_proxy_f0_readback_max_error_m']=err
         meta=dict(source=ob.name,proxy=proxy.name,source_vertices=len(x),source_tris=len(t),vertices=len(src),
                   tris=len(pt),target_tris=int(target_tris),slot=i,source_x=_digest(x),source_t=_digest(t),
                   proxy_x=_digest(y),proxy_t=_digest(pt),pin_group=pname,slot_pin_group_at_build=str(slot.pin_vgroup or ""),armature_weights_verified=True,f0_collision_check=contacts,
@@ -1205,7 +1284,7 @@ def _visual_file_seal(mod, absolute, expected=None):
 def _validate_visual_outputs(old, existing, absolute):
     if old["result"]["status"] != "BOUND":
         return False  # a pending specification is never a validated visual cache
-    expected_n = len(old["options"]["follower_names"]) + len(old["options"]["soft_tie_names"])
+    expected_n = len(old["options"]["follower_names"]) + len(old["options"]["soft_tie_names"]) + len(old["options"].get("skin_conform_names",())) + len(old["options"].get("rigid_accessories",{}))
     rows = [(row, mod) for row, (_, mod) in zip(old["created"], existing) if row.get("disk_cache")]
     if len(rows) != expected_n:
         return False
@@ -1216,17 +1295,63 @@ def _validate_visual_outputs(old, existing, absolute):
     return True
 
 
+def _normalize_frame_followers(follower_names,soft_tie_names,skin_conform_names,rigid_accessories):
+    rings=_list_names(follower_names)
+    ties=_list_names(soft_tie_names)
+    skins=_list_names(skin_conform_names)
+    if rigid_accessories is None:rigid_accessories={}
+    if not isinstance(rigid_accessories,dict):
+        raise ValueError("rigid_accessories must map object names to explicit parent specs.")
+    rigids={}
+    for name,spec in rigid_accessories.items():
+        if not isinstance(name,str) or not name or not isinstance(spec,dict) or set(spec)-{'parent','anchor_vertex_group'} or spec.get('parent') not in ('cloth','body'):
+            raise ValueError("Invalid rigid accessory: use explicit parent 'cloth' or 'body'.")
+        vg=spec.get('anchor_vertex_group')
+        if vg is not None and (not isinstance(vg,str) or not vg):
+            raise ValueError("Invalid rigid accessory anchor vertex group.")
+        rigids[name]={'parent':spec['parent'],**({'anchor_vertex_group':vg} if vg else {})}
+    all_names=rings+ties+skins+list(rigids)
+    if len(set(all_names))!=len(all_names):
+        raise ValueError("Visual follower roles must be mutually disjoint.")
+    # Explicit authored skin role is verified against actual mesh below; exact
+    # name-only checking is insufficient for authored garments.
+    return rings,ties,skins,rigids,all_names
+
+
+def _prevalidate_frame_follower_objects(context,settings,proxy_or_cloth_name,body_name,skins,rigids):
+    """Read-only new-role object checks before stopping an active Live Preview."""
+    if not (skins or rigids):
+        return
+    high,proxy=_locate(context,settings,proxy_or_cloth_name)
+    body=_local_obj(context,body_name) if body_name else getattr(settings,'body_object',None)
+    if body is None or body in (high,proxy) or body.type!='MESH':
+        raise ValueError("Choose an independent actual body mesh for frame following.")
+    reserved={it.obj for it in settings.cloth_items if it.obj}
+    for it in getattr(settings,'soft_items',()):
+        reserved.update((it.cage_obj,it.target_body_obj))
+    reserved.update((body,high,proxy))
+    from .garment_roles import garment_name_head,SKIN_CONFORM
+    for name in skins+list(rigids):
+        ob=_local_obj(context,name)
+        if ob in reserved or ob.data.shape_keys:
+            raise ValueError(f'{name}: not an eligible separate visual follower.')
+        if name in skins and garment_name_head(name)!='skin' and ob.get('nedo_garment_role')!=SKIN_CONFORM:
+            raise ValueError("Skin-conform binding requires explicit stocking/sock or authored skin role.")
+        vg=rigids.get(name,{}).get('anchor_vertex_group')
+        if vg and (ob.vertex_groups.get(vg) is None or not np.any(_weights(ob,vg)>0)):
+            raise ValueError(f'{name}: rigid anchor vertex group is missing or empty.')
+
+
 def bind_cloth_followers(context,settings,proxy_or_cloth_name,follower_names=(),*,body_name=None,
                          anti_poke_through_mm=1.5,anti_poke_group=None,trim_method='RING_PC2',
                          soft_tie_names=(),soft_tie_anchors=None,allow_visual_self_intersection=False,
-                         local_smooth_iterations=0):
+                         local_smooth_iterations=0,rigid_accessories=None,skin_conform_names=()):
     """Stage downstream visuals; the collision mesh, solver proof and original mesh stay unchanged."""
     import bpy
     from .deep_preflight import find_triangle_intersections
     high,proxy=_locate(context,settings,proxy_or_cloth_name)
     meta=_validate(high,proxy)
-    rings=_list_names(follower_names)
-    ties=_list_names(soft_tie_names)
+    rings,ties,skins,rigids,all_names=_normalize_frame_followers(follower_names,soft_tie_names,skin_conform_names,rigid_accessories)
     if set(rings)&set(ties) or str(trim_method).upper()!='RING_PC2':
         raise ValueError('Use distinct ring and soft-tie lists; supported trim_method is RING_PC2.')
     clearance=float(anti_poke_through_mm)
@@ -1241,13 +1366,16 @@ def bind_cloth_followers(context,settings,proxy_or_cloth_name,follower_names=(),
         raise ValueError('local_smooth_iterations must be an integer in [0, 1000].')
     if local_smooth_iterations and not (anti_poke_group and clearance):
         raise ValueError('Local smoothing requires a local anti-poke group and positive clearance.')
-    if ties and not body:
-        raise ValueError('Choose a body for soft-tie following.')
+    if (ties or skins or rigids) and not body:
+        raise ValueError('Choose an actual body for soft-tie, skin-conform or rigid following.')
     reserved={it.obj for it in settings.cloth_items if it.obj}
     for it in getattr(settings,'soft_items',()):
         reserved.update((it.cage_obj,it.target_body_obj))
     reserved.update((body,high,proxy))
-    trim_objects={name:_local_obj(context,name) for name in rings+ties}
+    trim_objects={name:_local_obj(context,name) for name in all_names}
+    from .garment_roles import garment_name_head,SKIN_CONFORM
+    if any(garment_name_head(name)!='skin' and trim_objects[name].get('nedo_garment_role')!=SKIN_CONFORM for name in skins):
+        raise ValueError("Skin-conform binding requires explicit stocking/sock or authored skin role.")
     anchor_names = _normalize_tie_anchors(soft_tie_anchors, ties, rings)
     anchor_refs = {}
     for name, rows in anchor_names.items():
@@ -1267,12 +1395,23 @@ def bind_cloth_followers(context,settings,proxy_or_cloth_name,follower_names=(),
     opts=dict(follower_names=rings,body_name=body.name if body else None,anti_poke_group=anti_poke_group,
               anti_poke_through_mm=clearance,trim_method='RING_PC2',soft_tie_names=ties,
               allow_visual_self_intersection=bool(allow_visual_self_intersection))
+    if skins:opts['skin_conform_names']=skins
+    if rigids:opts['rigid_accessories']=rigids
     if anchor_names:
         opts['soft_tie_anchors'] = anchor_names
     if local_smooth_iterations:
         opts['local_smooth_iterations'] = local_smooth_iterations
     old=json.loads(proxy[_HISTORY]) if _HISTORY in proxy else None
     signature=_cache_signature(proxy,body)
+    if skins or rigids:
+        source_seals=[]
+        for name in skins+list(rigids):
+            ob=trim_objects[name]
+            x,t=_arrays(ob.data)
+            vg=rigids.get(name,{}).get('anchor_vertex_group')
+            source_seals.append([name,_digest(x),_digest(t),_digest(np.asarray(ob.matrix_basis,dtype=np.float64)),
+                                 _digest(_weights(ob,vg)) if vg else None])
+        signature.append(['triangle_frame_visual_v1',source_seals])
     if anchor_refs:
         signature.append(_tie_reference_signature(context,settings,proxy,anchor_refs))
     existing=[]
@@ -1362,8 +1501,8 @@ def bind_cloth_followers(context,settings,proxy_or_cloth_name,follower_names=(),
                 raise ValueError('Protection was requested but was not installed.')
             _owned_mod(new,proxy,high,guard)
         outputs=[]
-        pending=bool(rings or ties) and _get_cache(proxy) is None
-        if not pending and (rings or ties):
+        pending=bool(all_names) and _get_cache(proxy) is None
+        if not pending and all_names:
             start,end=_frame_range(proxy,settings)
             for name in rings:
                 from .cloth_proxy_effects import bake_ring_pc2
@@ -1397,6 +1536,30 @@ def bind_cloth_followers(context,settings,proxy_or_cloth_name,follower_names=(),
                     if m.type=='ARMATURE':
                         _set_flags(m,[False,False])
                 outputs.append(dict(object_name=name,method='SOFT_TIE_PC2',**info))
+            for name in skins+list(rigids):
+                from .garment_transfer import bake_triangle_frame_pc2
+                ob=trim_objects[name]
+                rigid=name in rigids
+                parent=high if rigid and rigids[name]['parent']=='cloth' else body
+                if parent==body and not any(m.type=='MESH_CACHE' and 'SoftBody' in m.name and m.show_viewport for m in body.modifiers):
+                    raise ValueError(f'{body.name}: an enabled actual body soft cache is needed for body frame following.')
+                _record_arms(proxy,new,ob)
+                token=uuid4().hex
+                fp=resolve_visual_cache_root(settings)/'nedo_followers'/owner/(token+'.pc2')
+                modname='NeDO_FrameFollower_Cache_'+owner[:8]+'_'+token[:6]
+                if ob.modifiers.get(modname) or fp.exists():
+                    raise ValueError('Frame follower artifact naming collision.')
+                try:
+                    rec=bake_triangle_frame_pc2(scene,parent,ob,body,fp,context=context,frame_start=start,
+                                                 frame_end=end,mod_name=modname,rigid=rigid,
+                                                 anchor_vertex_group=rigids.get(name,{}).get('anchor_vertex_group'))
+                    _owned_mod(new,proxy,ob,ob.modifiers[rec['modifier']],file=str(fp))
+                except Exception:
+                    m=ob.modifiers.get(modname)
+                    if m:ob.modifiers.remove(m)
+                    if fp.is_file():fp.unlink()
+                    raise
+                outputs.append(dict(object_name=name,method='RIGID_TRIANGLE_FRAME' if rigid else 'SKIN_CONFORM_TRIANGLE_FRAME',**rec))
         if pending:
             notes.append('Visual PC2 bakes pending verified cache import.')
         result={'source':high.name,'proxy':proxy.name,'status':'PENDING_CACHE' if pending else 'BOUND',

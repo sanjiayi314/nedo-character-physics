@@ -884,8 +884,8 @@ _API_FUNCTION_CATALOG: dict[str, dict[str, object]] = {
         "key_args": ["context"],
     },
     "smart_detect_scene": {"category": "scene", "purpose": "Classify garments and optionally add only SIM_CLOTH candidates.", "key_args": ["assign_clothes", "context"]},
-    "build_cloth_sim_proxy": {"category": "cloth", "purpose": "Build a single-layer simulation proxy preserving pin identities; swap slots before submitting.", "key_args": ["cloth_name", "target_tris", "context"]},
-    "bind_cloth_followers": {"category": "cloth", "purpose": "Bind the visual high garment, named ring trims or explicit body followers, without changing solver targets.", "key_args": ["proxy_or_cloth_name", "follower_names", "body_name", "anti_poke_through_mm", "anti_poke_group", "local_smooth_iterations", "trim_method", "soft_tie_names", "soft_tie_anchors", "allow_visual_self_intersection", "context"]},
+    "build_cloth_sim_proxy": {"category": "cloth", "purpose": "Build a single-layer simulation proxy preserving pin identities; swap slots before submitting.", "key_args": ["cloth_name", "target_tris", "minimum_rest_clearance_mm", "context"]},
+    "bind_cloth_followers": {"category": "cloth", "purpose": "Bind the visual high garment, named ring trims or explicit body followers, without changing solver targets.", "key_args": ["proxy_or_cloth_name", "follower_names", "body_name", "anti_poke_through_mm", "anti_poke_group", "local_smooth_iterations", "trim_method", "soft_tie_names", "soft_tie_anchors", "allow_visual_self_intersection", "rigid_accessories", "skin_conform_names", "context"]},
     "restore_cloth_sources": {"category": "cloth", "purpose": "Restore source garments and remove owned visual bindings.", "key_args": ["context"]},
     "inspect_scene": {
         "category": "discovery",
@@ -953,7 +953,7 @@ _API_FUNCTION_CATALOG: dict[str, dict[str, object]] = {
             "global_damping_rate", "use_post_release_friction", "post_release_friction",
             "post_release_frame", "cloth_clearance_gap_mm", "pin_mode", "relative_damping",
             "short_tet_contact_filter", "cage_diagnostics", "sparse_target_transfer",
-            "fixed_baseline", "fixed_baseline_path",
+            "fixed_baseline", "fixed_baseline_path", "live_preview_transport_normals",
         ],
     },
     "add_cloth": {
@@ -1172,6 +1172,7 @@ def describe_capabilities(*, context: bpy.types.Context | None = None) -> dict[s
             "selection_brush_radius": [_BRUSH_RADIUS_MIN, _BRUSH_RADIUS_MAX],
             "feather_rings": [_FEATHER_RINGS_MIN, _FEATHER_RINGS_MAX],
             "proxy_surface_offset_mm": [-5.0, 10.0],
+            "live_preview_transport_normals": [False, True],
             "frame_start": [0, _BLENDER_MAXFRAME],
             "frame_end": [1, _BLENDER_MAXFRAME],
         }
@@ -1228,6 +1229,10 @@ def describe_capabilities(*, context: bpy.types.Context | None = None) -> dict[s
             "enums": enums,
             "bounds": bounds,
             "workflow": workflow,
+            "parameter_semantics": {"live_preview_transport_normals": {
+                "type": "boolean", "default": False, "update": "cold",
+                "scope": "Live Preview display normals only; no offline solve or PC2 change",
+            }},
         }
         if settings is not None:
             return _store_last_report(settings, payload)
@@ -1652,14 +1657,16 @@ def smart_detect_scene(*, assign_clothes=False, context=None):
         raise
 
 
-def build_cloth_sim_proxy(cloth_name, *, target_tris=4500, context=None):
+def build_cloth_sim_proxy(cloth_name, *, target_tris=4500, minimum_rest_clearance_mm=None, context=None):
     from . import cloth_proxy
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        if minimum_rest_clearance_mm is not None:
+            minimum_rest_clearance_mm = _validated_float_range(minimum_rest_clearance_mm, "minimum_rest_clearance_mm", min_val=2.5)
         lp_guard = ensure_live_preview_stopped(ctx, reason="api.build_cloth_sim_proxy")
         _require_live_preview_stopped_ok("build_cloth_sim_proxy", lp_guard)
-        result = cloth_proxy.build_cloth_sim_proxy(ctx, settings, cloth_name, target_tris=target_tris)
+        result = cloth_proxy.build_cloth_sim_proxy(ctx, settings, cloth_name, target_tris=target_tris, **({"minimum_rest_clearance_mm":minimum_rest_clearance_mm} if minimum_rest_clearance_mm is not None else {}))
         return _store_last_report(
             settings,
             {"op": "api.build_cloth_sim_proxy", "ok": True, "live_preview_stopped": bool(lp_guard.get("was_active", False)), **result},
@@ -1672,7 +1679,7 @@ def build_cloth_sim_proxy(cloth_name, *, target_tris=4500, context=None):
 def bind_cloth_followers(proxy_or_cloth_name, follower_names=(), *, body_name=None,
                          anti_poke_through_mm=1.5, anti_poke_group=None, trim_method="RING_PC2",
                          soft_tie_names=(), soft_tie_anchors=None, allow_visual_self_intersection=False,
-                         local_smooth_iterations=0, context=None):
+                         local_smooth_iterations=0, rigid_accessories=None, skin_conform_names=(), context=None):
     """Bind visuals with optional tie anchors and local corrective smoothing.
 
     soft_tie_anchors maps tie names to [{object, vertex_group?}]. A positive
@@ -1683,6 +1690,9 @@ def bind_cloth_followers(proxy_or_cloth_name, follower_names=(), *, body_name=No
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        if rigid_accessories is not None or skin_conform_names != ():
+            _, _, skins, rigids, _ = cloth_proxy._normalize_frame_followers(follower_names, soft_tie_names, skin_conform_names, rigid_accessories)
+            cloth_proxy._prevalidate_frame_follower_objects(ctx, settings, proxy_or_cloth_name, body_name, skins, rigids)
         lp_guard = ensure_live_preview_stopped(ctx, reason="api.bind_cloth_followers")
         _require_live_preview_stopped_ok("bind_cloth_followers", lp_guard)
         result = cloth_proxy.bind_cloth_followers(
@@ -1690,7 +1700,9 @@ def bind_cloth_followers(proxy_or_cloth_name, follower_names=(), *, body_name=No
             anti_poke_through_mm=anti_poke_through_mm, anti_poke_group=anti_poke_group,
             trim_method=trim_method, soft_tie_names=soft_tie_names, soft_tie_anchors=soft_tie_anchors,
             local_smooth_iterations=local_smooth_iterations,
-            allow_visual_self_intersection=allow_visual_self_intersection)
+            allow_visual_self_intersection=allow_visual_self_intersection,
+            **({"rigid_accessories":rigid_accessories} if rigid_accessories is not None else {}),
+            **({"skin_conform_names":skin_conform_names} if skin_conform_names else {}))
         return _store_last_report(
             settings,
             {"op": "api.bind_cloth_followers", "ok": True, "live_preview_stopped": bool(lp_guard.get("was_active", False)), **result},
@@ -4289,6 +4301,7 @@ def configure_solver(
     sparse_target_transfer: bool | None = None,
     fixed_baseline: bool | None = None,
     fixed_baseline_path: str | None = None,
+    live_preview_transport_normals: bool | None = None,
     context: bpy.types.Context | None = None,
 ) -> dict[str, object]:
     """Strictly validate and update scene-level solver settings atomically (all-or-nothing)."""
@@ -4345,6 +4358,7 @@ def configure_solver(
             ("cage_diagnostics", cage_diagnostics),
             ("sparse_target_transfer", sparse_target_transfer),
             ("fixed_baseline", fixed_baseline),
+            ("live_preview_transport_normals", live_preview_transport_normals),
         ):
             if val is not None:
                 validated[name] = _validated_bool(val, name)
@@ -4416,6 +4430,7 @@ def configure_solver(
                 "sparse_target_transfer": bool(getattr(settings, "sparse_target_transfer", False)),
                 "fixed_baseline": bool(getattr(settings, "fixed_baseline", False)),
                 "fixed_baseline_path": str(getattr(settings, "fixed_baseline_path", "")),
+                "live_preview_transport_normals": bool(getattr(settings, "live_preview_transport_normals", False)),
             },
         )
     except Exception as exc:

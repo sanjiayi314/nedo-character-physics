@@ -244,6 +244,10 @@ def _draw_live_preview_controls(
     lp_box = layout.box()
     lp_active = bool(getattr(settings, "live_preview_active", False))
     if not lp_active:
+        if hasattr(settings, "live_preview_transport_normals"):
+            normals_row = lp_box.row(align=True)
+            normals_row.enabled = not settings.is_running
+            normals_row.prop(settings, "live_preview_transport_normals", text=tr(context, "live_preview_transport_normals"))
         row = lp_box.row(align=True)
         row.scale_y = 1.15
         sub_start = row.row(align=True)
@@ -293,6 +297,9 @@ def _draw_live_preview_controls(
         j_icon = "CHECKMARK" if min_j_v > 0.05 else ("ERROR" if min_j_v <= 0.0 else "INFO")
         lp_box.label(text=line2, icon=j_icon)
         lp_box.label(text=tr(context, "live_preview_auto_stop_hint"), icon="INFO")
+        normals_status = str(getattr(settings, "live_preview_normals_status", "") or "")
+        if normals_status:
+            _draw_wrapped_label(lp_box, normals_status, width=34, icon="INFO", context=context)
 
 
 def _count_selected_body_verts(body_obj: bpy.types.Object | None) -> int:
