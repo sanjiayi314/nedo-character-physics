@@ -348,10 +348,20 @@ def sanitize_cloth_mesh(
     )
 
 
+def _seam_opening(raw):
+    """None/-1 means closed; zero and positive integer frames are real events."""
+    if raw is None:
+        return -1
+    if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, (int, np.integer)) or raw < -1:
+        raise ValueError("seam_open_frame must be -1, None, or a nonnegative integer")
+    return int(raw)
+
+
 def _pairs(item, count):
     raw = item.get("seam_pairs")
+    opening = _seam_opening(item.get("seam_open_frame"))
     if raw is None or len(raw) == 0:
-        if int(item.get("seam_open_frame") or 0) > 0:
+        if opening >= 0:
             raise ValueError("seam_open_frame requires pre-split seam_pairs")
         return np.empty((0, 2), dtype=np.int64)
     pairs = np.asarray(raw)

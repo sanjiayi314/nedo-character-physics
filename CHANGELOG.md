@@ -4,6 +4,40 @@ All notable changes to `nedo-character-physics` (Blender extension `blender_nedo
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.2] - 2026-12-27
+
+Consolidates 11 reviewed community/automation PRs (`#2`, `#4`, `#5`, `#6`, `#9`, `#10`, `#11`, `#12`, `#13`, `#14`, `#15`, plus targeted modal/focus fixes from `#1`/`#3` preserving single-key `I`/`R`/`Space` shortcuts) together with verified Live Preview stability, multi-part garment binding, and AMD OpenCL async-transfer improvements.
+
+### Added
+- **Live GPU Preview Orientation Proof & Certified Partial Recovery (`worker/live_preview_worker.py`, `nedo_hybrid/live_assets/planar_dat.wgsl`, `volume_guard.wgsl`)**:
+  - Volume proposals now route through the existing DAT path with a continuous cubic Bernstein orientation proof (`0.18` healthy-state floor), quantized trial checks, and per-tetrahedron FP64 readback verification.
+  - Added certified discrete partial recovery: when an isolated cage faults while sibling cages remain healthy and separated, only the failed cage resets while healthy cages preserve their exact device velocity and history bytes.
+- **Multi-Part Garment Extensions & Live Preview Normal Transport (`blender_nedo/garment_roles.py`, `garment_transfer.py`, `cloth_proxy.py`, `normal_transport.py`, `preview_normal_adapter.py`)**:
+  - Added explicit `SKIN_CONFORM` and `RIGID_ACCESSORY` review roles, exact triangle-frame follower binding, and an opt-in strict `>= 2.5 mm` initial rest clearance gate against the actual body mesh and all registered soft cages.
+  - Added default-off budgeted Live Preview smooth-fan normal transport preserving original UV/non-target normals with automatic whole-target fallback on invalid input or budget exhaustion.
+- **Unified Safe `.npz` Loader & Workflow Guards (`blender_nedo/safe_npz.py`, `nedo_hybrid/safe_npz.py`, `blender_nedo/live_preview.py`, `cloth_proxy.py`, `api.py`)**:
+  - Added pure-stdlib + NumPy bounded `.npz` archive pre-screening and streaming materialization across `blender_nedo`, `nedo_hybrid`, and `worker` (defending against decompression bombs / malformed ZIP headers while keeping structured audit failures).
+  - Added unified `ensure_live_preview_stopped` auto-stop lifecycle guard across mutating, brush, prepare, import, and export entry points, plus unified cloth simulation proxy read-only guards and bilingual recovery guidance.
+  - Extended `blender_nedo.api.configure_cloth` and `configure_solver` to 100% Human <-> LLM parameter parity (`15/15` cloth and `31/31` solver properties).
+
+### Changed & Optimized
+- **AMD OpenCL Async Transfers & Safe Resident History (`amd_opencl/runtime/`, PR `#6`)**:
+  - Enabled ordered asynchronous host-device transfers, packed accepted-state/status readbacks, immutable host history snapshots, and fail-closed epoch poisoning (`source_manifest.json` 36-file SHA-256: `fd5bed6810b8e176f63d6dfa40066918942179097c2183563c9b18c832d0ee64`).
+  - Verified on real AMD Radeon RX 6650 XT (CPython 3.12.5 isolated runtime): byte-for-byte identical PC2 caches (`max/rms = 0.000000 mm`) against both prior native OpenCL and the CPU reference across two 6-frame cloth/soft-body jobs; blocking reads dropped from `405 -> 40` on the 13-ribbon fixture (final substep wall time `42.10 -> 35.94 ms` small, `199.50 -> 166.75 ms` ribbons, with run-to-run variance).
+- **Spatial Indexing & CPU Broadphase (`nedo_hybrid/sanitizer.py`, `tet_builder.py`, `cpu_reference.py`, PR `#2` & `#4`)**:
+  - Replaced unindexed linear triangle/tet scans with shared `scipy.spatial.cKDTree` indexing (with deterministic face-ID tie breaking) and batched near-boundary skinning projection.
+  - Replaced all-pairs CPU broadphase with memory-bounded NumPy 1D sort-and-sweep (`_PAIR_BATCH_CAP = 524288`) and fail-closed non-finite geometry rejection.
+- **Interactive Demo Polish (`demo_interactive/`, PR `#5`, `#10`, partial `#1`/`#3`)**:
+  - Upgraded border contrast tokens, slider hit targets, floating status pill hover/Escape/rail avoidance, and modal focus/inert guards while retaining single-key `I`/`R`/`Space` shortcuts.
+
+### Fixed
+- **AMD Rebind Routing (`blender_nedo/operators.py`, `ui.py`, PR `#11`)**: Restricted AMD verified cache rebinding strictly to active AMD OpenCL mode so switching to `GPUDOCK_DIRECT`, `FOLDER_SYNC`, or local `CUDA` no longer rejects manual job imports.
+- **Cloth Seam & Stitch Validation (`blender_nedo/cloth_controls.py`, `exporter.py`, `properties.py`, `nedo_hybrid/cloth_controls.py`, PR `#12`)**: Unified `seam_open_frame >= 0` semantics and strict positive `stitch_stiffness` validation across UI, exporter, broadphase preflight, and solver.
+
+### Verification & Roadmap Note
+- Verified on the release candidate commit: `1,098 passed` (`pytest`, `0 failed`, `108 skipped` for optional/platform-specific environments), `30/30` RX 6650 XT D3D12 WebGPU live preview parity + GPU partial recovery, real RX 6650 XT OpenCL probe + 2-job byte-exact CPU parity, `19/19` headless Blender 5.4 integration tests, and Blender CLI extension archive build/verification. (NVIDIA CUDA changes were validated on CPU/unit suites; no local CUDA GPU was available.)
+- Deferred to `v0.9.0`: 360° upper-thigh sleeves, deeper glutes, and three-backend thigh-garter skindentation remain on the `v0.9.0` roadmap pending full closed-manifold remeshing and multi-backend physical acceptance.
+
 ## [0.8.1] - 2026-12-23
 
 Built on top of `v0.8.0` with **zero edits under `amd_opencl/runtime/`** (`source_manifest.json` unchanged). Focuses on real multi-part garment coupling (simulation proxy + high-res bodice + gold piping + back cords), eliminating mid-breast collapse & undercut normal artifacts across offline baking and WebGPU live preview, and hardening Pre-Flight + AMD OpenCL budget safety.

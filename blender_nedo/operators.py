@@ -1699,6 +1699,42 @@ def _cloth_layout_guard(context, settings, first_removed=None):
     return ""
 
 
+def _reject_if_owned_cloth_mutation(
+    op: bpy.types.Operator,
+    context: bpy.types.Context,
+    settings,
+    *,
+    targets=None,
+    require_clean_scene: bool = False,
+) -> bool:
+    """Cancel operator before mutating cloth if an owned simulation proxy is active."""
+    from .cloth_proxy import guard_owned_cloth_mutation  # noqa: PLC0415
+
+    guard = guard_owned_cloth_mutation(
+        context,
+        settings,
+        targets=targets,
+        require_clean_scene=require_clean_scene,
+    )
+    if not guard:
+        return False
+    err_msg = str(guard["error"])
+    settings.status_text = err_msg
+    report: dict[str, object] = {
+        "op": getattr(op, "bl_idname", ""),
+        "ok": False,
+        "error": err_msg,
+        "reason": guard["reason"],
+    }
+    if guard.get("recovery_op"):
+        report["recovery_op"] = guard["recovery_op"]
+    if guard.get("affected_targets"):
+        report["affected_targets"] = guard["affected_targets"]
+    _store_report_json(settings, report)
+    op.report({"ERROR"}, err_msg)
+    return True
+
+
 class NEDO_OT_cloth_remove(bpy.types.Operator):
     bl_idname = "nedo.cloth_remove"
     bl_label = "Remove Cloth Item"
@@ -1819,6 +1855,8 @@ class NEDO_OT_cross_stitch_add(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
+        if _reject_if_owned_cloth_mutation(self, context, settings, require_clean_scene=True):
+            return {"CANCELLED"}
         lp_guard = ensure_live_preview_stopped(context, reason="cross_stitch_add")
         if not _accept_live_preview_guard(self, settings, lp_guard, "Add Cross-Cloth Stitch"):
             return {"CANCELLED"}
@@ -2246,7 +2284,7 @@ def _classified_with_triage(row, measured):
     result["diagnostics"] = diag
     if count and "rest_self_intersection" not in result.get("role_reasons", ()):
         result["role_reasons"] = [*result.get("role_reasons", ()), "rest_self_intersection"]
-    if count and result["garment_role"] != "FIXED_KINEMATIC" and result["nominal_role"] in ("FOLLOWER_TRIM","RIGID_ACCESSORY"):
+    if count and result["garment_role"] != "FIXED_KINEMATIC" and result["nominal_role"] in ("FOLLOWER_TRIM","RIGID_ACCESSORY","SKIN_CONFORM"):
         result["garment_role"] = "EXCLUDED_DIRTY"
     return result
 
@@ -3724,9 +3762,6 @@ class NEDO_OT_clear_cloth_penetration(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
-        lp_guard = ensure_live_preview_stopped(context, reason="clear_cloth_penetration")
-        if not _accept_live_preview_guard(self, settings, lp_guard, "Clear Cloth Penetration"):
-            return {"CANCELLED"}
         targets: list[bpy.types.Object] = []
         if self.all_garments:
             for item in settings.cloth_items:
@@ -3747,6 +3782,12 @@ class NEDO_OT_clear_cloth_penetration(bpy.types.Operator):
                 },
             )
             self.report({"ERROR"}, "Add and assign at least one Cloth Object first.")
+            return {"CANCELLED"}
+
+        if _reject_if_owned_cloth_mutation(self, context, settings, targets=targets):
+            return {"CANCELLED"}
+        lp_guard = ensure_live_preview_stopped(context, reason="clear_cloth_penetration")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Clear Cloth Penetration"):
             return {"CANCELLED"}
 
         ensure_object_mode(
@@ -3809,9 +3850,6 @@ class NEDO_OT_repair_cloth_manifold(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
-        lp_guard = ensure_live_preview_stopped(context, reason="repair_cloth_manifold")
-        if not _accept_live_preview_guard(self, settings, lp_guard, "Repair Cloth Manifold"):
-            return {"CANCELLED"}
         targets: list[bpy.types.Object] = []
         for item in settings.cloth_items:
             if item.obj is not None and item.obj.type == "MESH" and item.obj not in targets:
@@ -3826,6 +3864,12 @@ class NEDO_OT_repair_cloth_manifold(bpy.types.Operator):
                 },
             )
             self.report({"ERROR"}, "Add and assign at least one Cloth Object first.")
+            return {"CANCELLED"}
+
+        if _reject_if_owned_cloth_mutation(self, context, settings, targets=targets):
+            return {"CANCELLED"}
+        lp_guard = ensure_live_preview_stopped(context, reason="repair_cloth_manifold")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Repair Cloth Manifold"):
             return {"CANCELLED"}
 
         ensure_object_mode(context, targets)
@@ -4291,16 +4335,23 @@ class NEDO_OT_import_result(bpy.types.Operator):
         default="",
     )
 
+    verified_amd_rebind: BoolProperty(
+        name="Rebind Previously Verified AMD Caches",
+        description="Explicitly restore this scene's authenticated AMD cache without changing the active device",
+        default=False,
+    )
+
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
         lp_guard = ensure_live_preview_stopped(context, reason="import_result")
         if not _accept_live_preview_guard(self, settings, lp_guard, "Import Result"):
             return {"CANCELLED"}
         explicit = (self.job_dir or "").strip()
-        native_selected = (settings.execution_mode == "LOCAL_SOLVE" and
-                           selected_local_device(get_addon_preferences(context)) == AMD_OPENCL_DEVICE)
-        has_native_claim = amd_rebind.scene_claim(context.scene, getattr(settings, "active_job_id", "")) is not None
-        if native_selected or has_native_claim:
+        selected_device = selected_local_device(get_addon_preferences(context))
+        if amd_rebind.use_verified_rebind(
+            settings.execution_mode, selected_device,
+            verified_request=bool(getattr(self, "verified_amd_rebind", False)),
+        ):
             try:
                 if explicit:
                     raise ValueError("AMD rebind uses only this scene's verified completed job. Do not choose an outbox folder.")
@@ -4556,9 +4607,15 @@ class NEDO_OT_fix_preflight_issue(bpy.types.Operator):
         return self.execute(context)
 
     def execute(self, context: bpy.types.Context) -> set[str]:
-        from .express_tools import run_preflight_fix_and_recheck  # noqa: PLC0415
+        from .express_tools import run_preflight_fix_and_recheck, preflight_proxy_refusal  # noqa: PLC0415
 
         settings = context.scene.nedo_settings
+        refusal = preflight_proxy_refusal(context, settings, self.code, self.target)
+        if refusal:
+            settings.status_text = str(refusal["error"])
+            _store_report_json(settings, {"op": self.bl_idname, "code": self.code, **refusal})
+            self.report({"ERROR"}, settings.status_text)
+            return {"CANCELLED"}
         lp_guard = ensure_live_preview_stopped(context, reason="fix_preflight_issue")
         if not _accept_live_preview_guard(self, settings, lp_guard, "Fix Pre-Flight Issue"):
             return {"CANCELLED"}
@@ -4574,9 +4631,18 @@ class NEDO_OT_fix_preflight_issue(bpy.types.Operator):
 
         if not res.get("ok", False):
             err_msg = str(res.get("error", "Auto-fix failed"))
+            if res.get("recovery_op"):
+                settings.status_text = err_msg
             _store_report_json(
                 settings,
-                {"op": self.bl_idname, "ok": False, "code": self.code, "fix": res.get("fix"), "error": err_msg},
+                {
+                    "op": self.bl_idname,
+                    "ok": False,
+                    "code": self.code,
+                    "fix": res.get("fix"),
+                    "error": err_msg,
+                    **({"recovery_op": res["recovery_op"]} if res.get("recovery_op") else {}),
+                },
             )
             self.report({"ERROR"}, f"Auto-fix failed ({self.code}): {err_msg}")
             return {"CANCELLED"}
@@ -4611,9 +4677,6 @@ class NEDO_OT_auto_pin_cloth(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
-        lp_guard = ensure_live_preview_stopped(context, reason="auto_pin_cloth")
-        if not _accept_live_preview_guard(self, settings, lp_guard, "Auto-Pin Cloth"):
-            return {"CANCELLED"}
         if not (0 <= settings.cloth_active_index < len(settings.cloth_items)):
             _store_report_json(
                 settings,
@@ -4629,6 +4692,12 @@ class NEDO_OT_auto_pin_cloth(bpy.types.Operator):
                 {"op": self.bl_idname, "ok": False, "error": "Active cloth item has no valid mesh assigned."},
             )
             self.report({"WARNING"}, "Active cloth item has no valid mesh assigned.")
+            return {"CANCELLED"}
+
+        if _reject_if_owned_cloth_mutation(self, context, settings, targets=[c_obj]):
+            return {"CANCELLED"}
+        lp_guard = ensure_live_preview_stopped(context, reason="auto_pin_cloth")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Auto-Pin Cloth"):
             return {"CANCELLED"}
 
         new_expand = max(0, min(6, int(c_item.express_pin_expand) + int(self.expand_delta)))
@@ -4766,6 +4835,8 @@ class NEDO_OT_express_prepare(bpy.types.Operator):
         from .api import inspect_scene  # noqa: PLC0415
 
         settings = context.scene.nedo_settings
+        if _reject_if_owned_cloth_mutation(self, context, settings, require_clean_scene=True):
+            return {"CANCELLED"}
         lp_guard = ensure_live_preview_stopped(context, reason="express_prepare")
         if not _accept_live_preview_guard(self, settings, lp_guard, "One-Click Prepare"):
             return {"CANCELLED"}
@@ -4993,7 +5064,7 @@ class NEDO_OT_express_prepare(bpy.types.Operator):
                 "soft_fallback_reason": soft_fallback_reason,
                 "clothes": len(cloth_objs),
                 "unsuitable_clothes": unsuitable_names,
-                **{k:detected.get(k, []) for k in ("classified_garments","follower_candidates","follow_review_candidates")},
+                **{k:detected.get(k, []) for k in ("classified_garments","follower_candidates","follow_review_candidates","skin_conform_candidates","rigid_accessory_candidates","attachment_review_candidates")},
                 "cloth_triage": triage_results,
                 "per_cloth_errors": per_cloth_errors,
                 "issues": [it.to_dict() for it in issues],

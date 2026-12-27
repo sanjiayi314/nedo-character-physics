@@ -1108,6 +1108,20 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
     )
 
     # M2 Live Viewport Preview runtime state (strictly SKIP_SAVE so .blend stays clean)
+    live_preview_transport_normals: BoolProperty(
+        name="Transport authored normals (experimental)",
+        description="Opt-in viewport-only full-fan authored normal transport. Falls back to original split normals if CPU budget or integrity checks fail. PC2 is unaffected.",
+        default=False,
+        options={"SKIP_SAVE"},
+    )
+
+    live_preview_normals_status: StringProperty(
+        name="Live normal transport status",
+        description="Actual optional M5 normal transport result or legacy fallback reason",
+        default="",
+        options={"SKIP_SAVE"},
+    )
+
     live_preview_active: BoolProperty(
         name="Live Preview Active",
         description="True while the real-time viewport preview session is running",
@@ -1471,7 +1485,7 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
         description="Exclude sub-radius interior tet diagonals on the same soft cage from self-contact",
     )
     pin_mode: EnumProperty(name="Dynamic attachments", default=0, items=_items_pin_mode)
-    stitch_stiffness: FloatProperty(name="Stitch stiffness", default=1000.0, min=0.0)
+    stitch_stiffness: FloatProperty(name="Stitch stiffness", default=1000.0, min=1.0)
     cross_stitch_items: CollectionProperty(type=NedoCrossStitchItem)
     cross_stitch_active_index: IntProperty(name="Active Cross-Stitch Index", default=0)
     draft_mode: BoolProperty(

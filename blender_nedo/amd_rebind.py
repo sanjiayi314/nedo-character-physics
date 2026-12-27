@@ -37,6 +37,11 @@ MAX_ARTIFACTS = 4096
 REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
 
+def use_verified_rebind(execution_mode, selected_device, *, verified_request=False):
+    """Ordinary Import follows active AMD mode; explicit recovery authenticates old evidence."""
+    return bool(verified_request or (execution_mode == "LOCAL_SOLVE" and selected_device == native.DEVICE))
+
+
 def _need(ok, message):
     if not ok:
         raise ValueError(message)
