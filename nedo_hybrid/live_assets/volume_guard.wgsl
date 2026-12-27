@@ -53,3 +53,16 @@ fn gather_volume(@builtin(global_invocation_id) gid: vec3<u32>) {
         positions[i] = vec4<f32>(cur.xyz + correction.xyz / correction.w, cur.w);
     }
 }
+
+// Explicit trial scratch; no candidate publication here.
+@group(0) @binding(7) var<storage,read_write> volume_proposal: array<vec4<f32>>;
+@compute @workgroup_size(64)
+fn gather_volume_proposal(@builtin(global_invocation_id) gid:vec3<u32>) {
+    let i=gid.x;
+    if(i>=arrayLength(&volume_proposal)){return;}
+    volume_proposal[i]=vec4<f32>(0.0);
+    if(positions[i].w>0.5){return;}
+    var correction=vec4<f32>(0.0);
+    for(var j=offsets[i];j<offsets[i+1u];j++){correction+=changes[corners[j]];}
+    if(correction.w>0.0){volume_proposal[i]=vec4<f32>(correction.xyz/correction.w,0.0);}
+}

@@ -1,4 +1,4 @@
-# NeDO Character Physics (`nedo-character-physics` v0.8.1)
+# NeDO Character Physics (`nedo-character-physics` v0.8.2)
 
 **English** | [简体中文](README_CN.md)
 
@@ -37,7 +37,7 @@ All demos are real physics solves on Google Colab NVIDIA GPUs (A100 / L4 / T4), 
 
 Press **`N`** in the 3D Viewport and open the **`NeDO Physics`** tab. It opens in **Express Mode** (4 guided cards) with one-click **`[ Easy | Pro ]`** and **`[ English | 中文 ]`** toggles, **Purple** soft cages, **Cyan** proxy collider, anatomical tissue layering, **Refine** brush tools, and **▶ Live Preview** right inside the panel.
 
-![NeDO Character Physics v0.8.1 Express panel in Blender (English)](docs/images/ui_panel_en.png)
+![NeDO Character Physics v0.8.2 Express panel in Blender (English)](docs/images/ui_panel_en.png)
 
 ---
 
@@ -45,21 +45,21 @@ Press **`N`** in the 3D Viewport and open the **`NeDO Physics`** tab. It opens i
 
 No Git checkout is needed. Works on **Blender 4.2 LTS – 5.x** across Windows, macOS, and Linux.
 
-1. Download `blender_nedo-0.8.1.zip` from [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases).
-2. In Blender, open **`Edit > Preferences > Get Extensions`**, click the top-right dropdown menu, select **`Install from Disk...`**, and choose `blender_nedo-0.8.1.zip`.
+1. Download `blender_nedo-0.8.2.zip` from [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases).
+2. In Blender, open **`Edit > Preferences > Get Extensions`**, click the top-right dropdown menu, select **`Install from Disk...`**, and choose `blender_nedo-0.8.2.zip`.
 3. Alternatively, install from the command line:
 
    - **Linux**:
      ```bash
-     blender --command extension install-file -r user_default --enable blender_nedo-0.8.1.zip
+     blender --command extension install-file -r user_default --enable blender_nedo-0.8.2.zip
      ```
    - **macOS**:
      ```bash
-     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.8.1.zip
+     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.8.2.zip
      ```
    - **Windows (PowerShell)**:
      ```powershell
-     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.8.1.zip
+     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.8.2.zip
      ```
 
 ---
@@ -190,6 +190,15 @@ Everything below is for readers who want the measured numbers, the internals, or
 
 ---
 
+## Highlights in `v0.8.2`
+
+- **AMD OpenCL Async Transfers & Byte-Exact Parity (`amd_opencl/runtime/`, PR `#6`)**: Ordered async host-device transfers, packed status readbacks, immutable resident history snapshots, and fail-closed epoch checks (`source_manifest.json` SHA `fd5bed68…`), verified `0.000000 mm` byte-exact against CPU & prior OpenCL on real RX 6650 XT (blocking reads `405 -> 40`).
+- **Live Preview Stability & Certified Partial Recovery (`worker/live_preview_worker.py`, `planar_dat.wgsl`, `volume_guard.wgsl`)**: Volume proposals routed through DAT + continuous cubic Bernstein `0.18` orientation proof + isolated per-cage partial recovery preserving healthy cages' device velocities and history bytes (`30/30` RX 6650 XT WebGPU parity), plus optional budgeted smooth-fan normal transport (`normal_transport.py`).
+- **Workflow Safety, Security & Performance (PR `#2`, `#4`, `#9`, `#11`–`#15`)**:
+  - Unified bounded safe `.npz` archive loader (`safe_npz.py`), `ensure_live_preview_stopped` lifecycle auto-stop guard, unified cloth-proxy read-only guards, AMD-only rebind routing fix, unified `seam_open_frame >= 0` & positive `stitch_stiffness` checks, and 100% `configure_cloth` / `configure_solver` LLM API parity.
+  - Shared `cKDTree` spatial indexing + batched skinning projection, NumPy 1D sort-and-sweep CPU broadphase, and optional `SKIN_CONFORM` / `RIGID_ACCESSORY` triangle-frame follower binding + `>= 2.5 mm` body & soft-cage clearance gate.
+  - Verified: `1,098` pytest + `30/30` RX 6650 XT WebGPU + real RX 6650 XT OpenCL parity + `19/19` headless Blender 5.4 integration tests (`0` failures).
+
 ## Highlights in `v0.8.1`
 
 - **Multi-Part Garment Simulation Proxy & Unified Visual Followers (`blender_nedo/garment_roles.py`, `cloth_proxy.py`, `cloth_proxy_effects.py`, `ring_centerline.py`, `soft_tie_transport.py`, `bake_exporter.py`)**:
@@ -288,7 +297,7 @@ python scripts/build_release.py --output-dir dist
 python scripts/build_release.py --output-dir dist --blender /path/to/blender
 ```
 
-Then install `dist/blender_nedo-0.8.1.zip` via Preferences or `--command extension install-file`.
+Then install `dist/blender_nedo-0.8.2.zip` via Preferences or `--command extension install-file`.
 
 ---
 
@@ -297,7 +306,7 @@ Then install `dist/blender_nedo-0.8.1.zip` via Preferences or `--command extensi
 ```text
 nedo-character-physics/
 ├── blender_nedo/                  # Zero-dependency Blender 4.2–5.x extension (internal id: blender_nedo)
-│   ├── blender_manifest.toml      # Extension metadata (v0.8.1, blender_version_min = "4.2.0")
+│   ├── blender_manifest.toml      # Extension metadata (v0.8.2, blender_version_min = "4.2.0")
 │   ├── properties.py              # Scene/item properties (Easy/Pro, kPa, tissue layering, Live Preview state)
 │   ├── ui.py / i18n.py            # Express Easy Mode, Edit-Mode brush toolbar & 4-step Pro bilingual N-Panel
 │   ├── express_tools.py           # Auto-detect triage, purple helper overlay, Auto-Pin, split islands, motions, MP4
