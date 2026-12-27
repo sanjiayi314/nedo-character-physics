@@ -302,25 +302,56 @@ class OpenCLBridge:
             if stitch.targets is None or str(stitch.targets.dtype)!="torch.float32":
                 raise ValueError("A finite FP32 attachment target is required each substep")
             boundary["attachment_targets"]=cpu(stitch.targets,F)
-        value=epoch.substep(cpu(x,F),cpu(inertia,F),cpu(target,F),
-             cpu(history.last_gradient,F,(-1,3)),cpu(history.last_update,F,(-1,3)),cpu(history.log_scale,F,(-1,3)),clean,
-             dm=cpu(dm,F,(-1,2,2)) if changed else None,body_stiffness=body_stiffness,
-             cloth_stiffness=cloth_stiffness,want_reference=need_snapshot,**boundary)
-        info["dm_epoch"]=dm._version
-        info["dm_refreshes"]+=int(changed)
-        if self.cancel_check is not None:self.cancel_check()
-        import torch
-        solver.dat._fractions.copy_(torch.from_numpy(value.fraction))
-        h=type(history)(torch.from_numpy(value.last_gradient[None]),
-             torch.from_numpy(value.last_update[None]),torch.from_numpy(value.log_scale[None]))
-        snapshot=None
-        if need_snapshot:
-            snapshot=solver.detect(torch.from_numpy(value.reference))
-            q=snapshot.contacts
-            if (len(q.vertex_ids),len(q.edge_a))!=value.counts:
-                raise RuntimeError("CPU boundary diagnostics disagreed with the actual OpenCL catalogue")
-        self.substeps+=1
-        return torch.from_numpy(value.position),h,snapshot
+        # Concrete, independent CPU snapshot is the public contract. Cache
+        # immutable bytes, never a Tensor version (NumPy/data aliases can mutate
+        # backing storage without incrementing a torch version counter).
+        history_arrays=tuple(cpu(v,F,(-1,3)) for v in
+                             (history.last_gradient,history.last_update,history.log_scale))
+        expected_shapes=((epoch.s.force.n,3),(epoch.s.force.n,3),(epoch.opt.d,3))
+        if any(v.shape!=shape or not np.isfinite(v).all() for v,shape in zip(history_arrays,expected_shapes)):
+            raise ValueError("Incomplete or nonfinite public OpenCL history")
+        payload=tuple(v.tobytes() for v in history_arrays)
+        reuse=(getattr(epoch.opt,"history_resident",False) and
+               info.get("resident_history_bytes")==payload)
+        inputs=(None,None,None) if reuse else tuple(np.frombuffer(v,dtype=F).reshape(-1,3) for v in payload)
+        try:
+            value=epoch.substep(cpu(x,F),cpu(inertia,F),cpu(target,F),*inputs,clean,
+                 dm=cpu(dm,F,(-1,2,2)) if changed else None,body_stiffness=body_stiffness,
+                 cloth_stiffness=cloth_stiffness,want_reference=need_snapshot,**boundary)
+            if self.cancel_check is not None:self.cancel_check()
+            import torch
+            arrays=(value.last_gradient,value.last_update,value.log_scale)
+            if any(v is None for v in arrays):
+                raise RuntimeError("Public OpenCL boundary requires complete history")
+            history_bytes=tuple(v.tobytes() for v in arrays)
+            h=type(history)(*(torch.from_numpy(v.copy()[None]) for v in arrays))
+            snapshot=None
+            if need_snapshot:
+                snapshot=solver.detect(torch.from_numpy(value.reference))
+                q=snapshot.contacts
+                if (len(q.vertex_ids),len(q.edge_a))!=value.counts:
+                    raise RuntimeError("CPU boundary diagnostics disagreed with the actual OpenCL catalogue")
+            solver.dat._fractions.copy_(torch.from_numpy(value.fraction))
+            info["dm_epoch"]=dm._version
+            info["dm_refreshes"]+=int(changed)
+            info["resident_history_bytes"]=history_bytes
+            self.substeps+=1
+            return torch.from_numpy(value.position),h,snapshot
+        except BaseException:
+            self.reject_substep()
+            raise
+
+    def reject_substep(self):
+        """A failed outer boundary cannot seed or account another accepted step."""
+        if self.last is not None:
+            e=self.last["epoch"]
+            e.clean=False
+            self.last.pop("resident_history_bytes",None)
+            if hasattr(e.opt,"invalidate_history"):e.opt.invalidate_history()
+
+    def flush_history(self,state):
+        # Public History is already an independent concrete snapshot.
+        return getattr(state,"history",None)
     def _retire(self):
         info=self.last
         if info is None:return
