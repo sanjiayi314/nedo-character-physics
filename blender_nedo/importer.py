@@ -22,6 +22,12 @@ from .exporter import (
     verify_manifest,
 )
 from .proxy_collider import ensure_object_mode
+from .safe_npz import (
+    DEFAULT_JOB_MAX_BYTES,
+    DEFAULT_JOB_MAX_MEMBERS,
+    DEFAULT_MAX_META_JSON_BYTES,
+    open_safe_npz,
+)
 
 
 PC2_MAGIC = b"POINTCACHE2\x00"
@@ -459,17 +465,25 @@ def _resolve_exported_frame_start(
             npz_path = inbox_root / cid / "job.npz"
             if npz_path.is_file():
                 try:
-                    with np.load(npz_path, allow_pickle=False) as z:
-                        if "config_json" in z.files:
-                            cfg = json.loads(bytes(z["config_json"].tolist()).decode("utf-8"))
-                            if isinstance(cfg, dict):
-                                raw_fs = cfg.get("frame_start")
-                                if (
-                                    isinstance(raw_fs, (int, float))
-                                    and not isinstance(raw_fs, bool)
-                                    and np.isfinite(raw_fs)
-                                ):
-                                    return float(raw_fs)
+                    with open_safe_npz(
+                        npz_path,
+                        max_compressed_bytes=DEFAULT_JOB_MAX_BYTES,
+                        max_uncompressed_bytes=DEFAULT_JOB_MAX_BYTES,
+                        max_members=DEFAULT_JOB_MAX_MEMBERS,
+                        max_member_bytes={"config_json": DEFAULT_MAX_META_JSON_BYTES},
+                    ) as z:
+                        if "config_json" in z:
+                            cfg_arr = np.asarray(z["config_json"])
+                            if cfg_arr.dtype == np.uint8 and cfg_arr.ndim == 1:
+                                cfg = json.loads(cfg_arr.tobytes().decode("utf-8"))
+                                if isinstance(cfg, dict):
+                                    raw_fs = cfg.get("frame_start")
+                                    if (
+                                        isinstance(raw_fs, (int, float))
+                                        and not isinstance(raw_fs, bool)
+                                        and np.isfinite(raw_fs)
+                                    ):
+                                        return float(raw_fs)
                 except Exception:
                     pass
 

@@ -616,6 +616,132 @@ def _recover_failed_cages(solver, pos, pins, kin, bad_vertices):
 # ---------------------------------------------------------------------------
 
 
+_LIVE_GPU_J_FLOOR = 0.18
+
+def _live_gpu_tet_j(pos_xyz, tets, volumes, np):
+    """FP64 per-tet Jacobians of the actual FP32 state, not a minimum proxy."""
+    p=np.asarray(pos_xyz,dtype=np.float64)
+    t=np.asarray(tets)
+    v=np.asarray(volumes,dtype=np.float64)
+    out=np.full(len(t),np.nan,dtype=np.float64)
+    if p.ndim!=2 or p.shape[1]!=3 or t.ndim!=2 or t.shape[1]!=4 or v.shape!=(len(t),):
+        return out
+    if np.any(t<0) or np.any(t>=len(p)):
+        return out
+    # A corrupt point invalidates only its actual incident cells. Other cages
+    # retain their independent FP64 evidence; no NaN enters the calculation.
+    corners=p[t]
+    finite=np.isfinite(corners).all(axis=(1,2)) & np.isfinite(v) & (v>0)
+    d=corners[finite,1:]-corners[finite,:1]
+    out[finite]=np.einsum("ij,ij->i",d[:,0],np.cross(d[:,1],d[:,2]))/(6.0*v[finite])
+    return out
+
+def _live_gpu_discrete_ok(pos_xyz, model, np):
+    j=_live_gpu_tet_j(pos_xyz,model.tets,model.tet_volume,np)
+    return bool(np.isfinite(j).all() and np.all(j>=_LIVE_GPU_J_FLOOR)),j
+
+def _live_gpu_transition(old_pos,new_pos,model,np):
+    before=_live_gpu_tet_j(old_pos,model.tets,model.tet_volume,np)
+    after=_live_gpu_tet_j(new_pos,model.tets,model.tet_volume,np)
+    # Strict no-worse prevents a per-frame epsilon from accumulating below floor.
+    # The arithmetic is FP64 on the exactly stored FP32 endpoints; the GPU uses
+    # its own additional positive proof margin before publishing.
+    bad=~np.isfinite(before)|~np.isfinite(after)|(before<=0)|(after<np.minimum(before,_LIVE_GPU_J_FLOOR))
+    return before,after,bad
+
+def _live_gpu_pin_lag(pos_xyz,target_pins,model,np):
+    if not model.num_pins:return 0.0
+    q=np.asarray(target_pins,dtype=np.float64)
+    p=np.asarray(pos_xyz,dtype=np.float64)[model.pin_indices]
+    if q.shape!=p.shape or not np.isfinite(q).all():return None
+    return float(np.max(np.linalg.norm(p-q,axis=1)))
+
+def _live_gpu_min_json(j,np):
+    return float(j.min()) if len(j) and np.isfinite(j).all() else (1.0 if not len(j) else None)
+
+_LIVE_GPU_RECOVERY_SEPARATION_M = 0.045  # actual default query radius, > 8mm contact reach
+
+def _live_gpu_recovery_bernstein(prior,merged,model,np):
+    """Conservative FP64 cubic witness for the discrete prior->merged segment."""
+    t=model.tets
+    p=np.asarray(prior,np.float64)[t]
+    q=np.asarray(merged,np.float64)[t]
+    v=6.0*np.asarray(model.tet_volume,np.float64)
+    if not np.isfinite(p).all() or not np.isfinite(q).all() or not np.isfinite(v).all() or np.any(v<=0):
+        return False
+    a,b,c=np.moveaxis(p[:,1:]-p[:,:1],1,0)
+    delta=q-p
+    da,db,dc=np.moveaxis(delta[:,1:]-delta[:,:1],1,0)
+    det=lambda x,y,z:np.einsum("ij,ij->i",x,np.cross(y,z))
+    c0=det(a,b,c);c1=det(da,b,c)+det(a,db,c)+det(a,b,dc)
+    c2=det(da,db,c)+det(da,b,dc)+det(a,db,dc);c3=det(da,db,dc)
+    b1=c1/3.0;b2=2.0*c1/3.0+c2/3.0;b3=c1+c2+c3
+    norm=lambda x:np.linalg.norm(x,axis=1)
+    scale=np.maximum.reduce([norm(a)+norm(da),norm(b)+norm(db),norm(c)+norm(dc)])
+    extent=norm(p[:,0])+norm(delta[:,0])+scale+1e-30
+    err=128.0*np.finfo(np.float64).eps*np.maximum(scale*scale*extent,1e-30)
+    unchanged=np.all(da==0,axis=1)&np.all(db==0,axis=1)&np.all(dc==0,axis=1)
+    full_floor=np.minimum.reduce([c0,c0+b1,c0+b2,c0+b3])>=_LIVE_GPU_J_FLOOR*v+err
+    # Relative Bernstein differences have B0 exactly zero: the remaining
+    # controls above the rounding bound prove no-worse, including subfloor J.
+    no_worse=np.minimum.reduce([b1,b2,b3])>=err
+    return bool(np.isfinite(c0).all() and np.all(c0>err) and np.all(unchanged|full_floor|no_worse))
+
+def _live_gpu_partial_recovery(prior,pos,grad,kin,model,np):
+    """Discard corrupt local endpoints; certify only the discrete merged segment.
+
+    No assertion is made about discarded, possibly non-finite GPU trajectories.
+    Caller must independently certify no shared external/optimizer fault.
+    """
+    p=np.asarray(prior,np.float32);q=np.asarray(pos,np.float32);g=np.asarray(grad);k=np.asarray(kin)
+    n=len(p);t=model.tets
+    if q.shape!=p.shape or k.shape!=p.shape or g.shape!=(n,4) or not np.isfinite(p).all():
+        return None
+    if len(model.cage_vert_slices)!=model.num_cages or len(model.cage_tet_slices)!=model.num_cages:
+        return None
+    before,after,bad_j=_live_gpu_transition(p,q,model,np)
+    if not np.isfinite(before).all() or np.any(before<=0):
+        return None
+    failed=[];kept=[];v_cursor=0;t_cursor=0
+    for ci,((v0,v1),(t0,t1)) in enumerate(zip(model.cage_vert_slices,model.cage_tet_slices)):
+        if not (v0==v_cursor and v0<v1<=n and t0==t_cursor and t0<t1<=len(t)
+                and np.all(t[t0:t1]>=v0) and np.all(t[t0:t1]<v1)):
+            return None
+        v_cursor=v1;t_cursor=t1
+        sl=slice(v0,v1);free=~model.pin_mask[sl]
+        invalid=(bool(bad_j[t0:t1].any()) or not np.isfinite(q[sl]).all()
+            or not np.isfinite(k[sl]).all() or not np.isfinite(g[sl][free]).all())
+        if not invalid:
+            invalid=bool(np.max(np.abs(q[sl]))>1e4 or np.max(np.linalg.norm(q[sl].astype(np.float64)-k[sl].astype(np.float64),axis=1))>2.0)
+        (failed if invalid else kept).append(ci)
+    if v_cursor!=n or t_cursor!=len(t) or not failed or not kept:
+        return None
+    merged=q.copy();merged_kin=k.copy()
+    for ci in failed:
+        sl=slice(*model.cage_vert_slices[ci]);merged[sl]=p[sl];merged_kin[sl]=p[sl]
+    _,_,bad=_live_gpu_transition(p,merged,model,np)
+    if bad.any() or not np.isfinite(merged).all() or not np.isfinite(merged_kin).all():
+        return None
+    if not _live_gpu_recovery_bernstein(p,merged,model,np):
+        return None
+    # World floor is fixed at -1000 in both real packers; convex endpoint
+    # envelope keeps the entire discrete segment above it with query margin.
+    if min(float(p[:,1].min()),float(merged[:,1].min()))<=-1000.0+_LIVE_GPU_RECOVERY_SEPARATION_M:
+        return None
+    hulls=[]
+    for v0,v1 in model.cage_vert_slices:
+        hull=np.concatenate([p[v0:v1],merged[v0:v1]],axis=0).astype(np.float64)
+        hulls.append((hull.min(axis=0),hull.max(axis=0)))
+    min_gap=float("inf")
+    for i in failed:
+        for j in kept:
+            lo,hi=hulls[i];ol,oh=hulls[j]
+            gap=float(np.max(np.maximum(lo-oh,ol-hi)))
+            margin=128.0*np.finfo(np.float64).eps*max(1.0,float(np.max(np.abs(np.r_[lo,hi,ol,oh]))))
+            if gap<=_LIVE_GPU_RECOVERY_SEPARATION_M+margin:return None
+            min_gap=min(min_gap,gap)
+    return merged,merged_kin,failed,min_gap
+
 class TinyNedoGpuSolver:
     """Persistent GPU-resident multi-cage ``tinyNeDO v2`` soft-body solver on ``wgpu``."""
 
@@ -651,7 +777,7 @@ class TinyNedoGpuSolver:
         ok_rest, min_j_rest, inv_rest = validate_cage_state(
             model.rest_positions, model.tets, model.tet_volume, min_j_floor=0.0
         )
-        if not ok_rest:
+        if not ok_rest or not _live_gpu_discrete_ok(model.rest_positions,model,np)[0]:
             raise ValueError(
                 f"Invalid rest cage geometry on GPU solver init (min_J={min_j_rest:.4g}, inverted={inv_rest})"
             )
@@ -834,7 +960,9 @@ class TinyNedoGpuSolver:
         # A/B double-buffered combined staging buffers (pos_curr + raw_grad in one map_async!)
         self.pos_nbytes = self.n * 16
         self._staging_stride = _align_up(self.pos_nbytes, 256)
-        self._staging_total = self._staging_stride + self.pos_nbytes
+        self._orientation_offset = self._staging_stride + self.pos_nbytes
+        self._staging_total = self._orientation_offset + 32
+        self.orientation_status_buf = mk_buf(32, S)
         self.staging_ab = [
             mk_buf(self._staging_total, wgpu.BufferUsage.COPY_DST | wgpu.BufferUsage.MAP_READ),
             mk_buf(self._staging_total, wgpu.BufferUsage.COPY_DST | wgpu.BufferUsage.MAP_READ),
@@ -851,7 +979,7 @@ class TinyNedoGpuSolver:
         # Corner indices are grouped once, with no per-substep CPU readback.
         guard = self.device.create_shader_module(code=(adir / "volume_guard.wgsl").read_text("utf-8"))
         project = mk_pipe(guard, "project_volume")
-        gather = mk_pipe(guard, "gather_volume")
+        gather = mk_pipe(guard, "gather_volume_proposal")
         corners = tets_u32.ravel()
         offsets = np.r_[0, np.bincount(corners, minlength=self.n).cumsum()].astype(np.uint32)
         changes = mk_buf(len(corners) * 16, S)
@@ -862,8 +990,9 @@ class TinyNedoGpuSolver:
         gather_bg = bg(gather, 0, [
             (3, self.candidate_buf), (4, changes), (5, mk_buf(offsets, S)),
             (6, mk_buf(np.argsort(corners, kind="stable").astype(np.uint32), S)),
+            (7, self.update_out_buf),
         ])
-        self._volume_ops = [(project, project_bg, self.wg_t), (gather, gather_bg, self.wg_v)] * 3
+        volume_pair = [(project, (project_bg,), self.wg_t), (gather, (gather_bg,), self.wg_v)]
 
         p = pipes
         stages = {
@@ -1156,7 +1285,29 @@ class TinyNedoGpuSolver:
             ),
         }
 
-        self._pre_ops = [stages[k] for k in ("prepare", "rel_damp", "bp_clear", "dat_init", "dat_apply_pred")]
+        # Build precise auto-layout bindings for the new optional proof entries.
+        def proof_stage(entry, g0, g1, g2, wg):
+            pipe = mk_pipe(m_dat, entry)
+            return (pipe, (bg(pipe, 0, g0), bg(pipe, 1, g1), bg(pipe, 2, g2)), wg)
+        status = [(2, self.orientation_status_buf)]
+        vert_trial = [(2, self.candidate_buf), (3, self.update_out_buf)]
+        proof = [
+            proof_stage("orientation_reset", [], [], status, 1),
+            proof_stage("dat_freeze_trial", [(0,self.dat_u)], vert_trial + [(8,self.frac_u32_buf),(9,self.snapshot_buf)], status,self.wg_v),
+            proof_stage("orientation_reduce", [], vert_trial, [(0,self.tets_buf),(1,self.tet_mat_buf),*status],self.wg_t),
+            proof_stage("orientation_verify", [], vert_trial, [(0,self.tets_buf),(1,self.tet_mat_buf),*status],self.wg_t),
+        ]
+        recovery_proof = proof[:2] + [
+            proof_stage("orientation_reduce_recovery", [], vert_trial, [(0,self.tets_buf),(1,self.tet_mat_buf),*status],self.wg_t),
+            proof_stage("orientation_verify_recovery", [], vert_trial, [(0,self.tets_buf),(1,self.tet_mat_buf),*status],self.wg_t),
+        ]
+        record_actual = proof_stage("orientation_record_actual", [], [], status, 1)
+        proof.append(record_actual)
+        recovery_proof.append(record_actual)
+        pred_proven = proof_stage("dat_apply_pred_proven", [(0,self.dat_u)], vert_trial,status,self.wg_v)
+        accept_proven = proof_stage("dat_apply_and_accept_proven",[(0,self.dat_u)],vert_trial+[(4,self.raw_grad_buf),(5,self.last_grad_buf),(6,self.last_update_buf)],status,self.wg_v)
+        commit_proven = proof_stage("dat_commit_scale_proven",[],[(7,self.log_scale_buf)],status,1)
+        self._pre_ops = [stages[k] for k in ("prepare", "rel_damp", "bp_clear", "dat_init")] + proof + [pred_proven]
         self._iter_ops = [
             stages[k]
             for k in (
@@ -1172,10 +1323,9 @@ class TinyNedoGpuSolver:
                 "n_update",
                 "n_finish",
                 "dat_init",
-                "dat_apply",
-                "dat_commit",
             )
-        ]
+        ] + proof + [accept_proven,commit_proven]
+        self._volume_ops = (volume_pair + [stages["dat_init"]] + recovery_proof + [pred_proven]) * 3
         self._post_op = stages["finish_step"]
 
         # Host-side simulation tracking & safety state
@@ -1204,6 +1354,7 @@ class TinyNedoGpuSolver:
         self._last_worker_ms = 0.0
         self._last_min_j = float(self._init_min_j)
         self._last_grad_rms = 0.0
+        self._orientation_diag = {"kind":"init", "continuous_proof":False}
 
     def _upload_state(self, xyz: Any, pin_targets: Any | None = None, cages: list[int] | None = None) -> None:
         np = self._np
@@ -1254,8 +1405,8 @@ class TinyNedoGpuSolver:
             ok, min_j, inv = self._validate_cage_state(
                 init_xyz, self.model.tets, self.model.tet_volume, min_j_floor=0.0
             )
-            if not ok:
-                msg = f"Reset pin_targets produced invalid/inverted cage (min_J={min_j:.4g}, inverted={inv})"
+            if not ok or not _live_gpu_discrete_ok(init_xyz,self.model,np)[0]:
+                msg = f"Reset pin_targets violates J>=0.18 discrete guard (min_J={min_j:.4g}, inverted={inv})"
                 self.warnings.append(msg)
                 return False, msg
             next_pins = pins_arr.copy()
@@ -1265,11 +1416,14 @@ class TinyNedoGpuSolver:
             ok, min_j, inv = self._validate_cage_state(
                 init_xyz, self.model.tets, self.model.tet_volume, min_j_floor=0.0
             )
-            if not ok:
-                msg = f"Invalid rest cage geometry (min_J={min_j:.4g}, inverted={inv})"
+            if not ok or not _live_gpu_discrete_ok(init_xyz,self.model,np)[0]:
+                msg = f"Invalid rest cage: J>=0.18 discrete guard not satisfied (min_J={min_j:.4g}, inverted={inv})"
                 self.warnings.append(msg)
                 return False, msg
 
+        next_pins=init_xyz[self.model.pin_indices].copy()
+        self._orientation_diag={"kind":"explicit_reset","continuous_proof":False,
+                                "min_j":float(min_j),"accepted":True}
         self._upload_state(init_xyz, next_pins if self.p_count > 0 else None)
         self.prev_pins = next_pins
         self.last_safe_pos = init_xyz.copy()
@@ -1358,8 +1512,13 @@ class TinyNedoGpuSolver:
         target_pins: Any,
         kin_cage: Any,
         out_flags: int,
+        proof_invalid: bool = False,
+        recovery_context: bool | None = None,
     ) -> tuple[Any, Any, Any, float, int, float, float, int, str | None]:
-        """Validate GPU readback positions + gradients and recover to a verified state on failure."""
+        """Validate actual endpoints; direct CPU callers with context None attest
+        no external colliders or unresolved resident optimizer state. Native step
+        supplies an explicit context and checks resident shared scale on faults.
+        """
         from nedo_hybrid.live_protocol import OUT_FLAG_INVERSION_RECOVERED
 
         np = self._np
@@ -1367,6 +1526,11 @@ class TinyNedoGpuSolver:
         pos_ok, min_j, inverted_tets = self._validate_cage_state(
             pos_xyz, self.model.tets, self.model.tet_volume, min_j_floor=0.0
         )
+        prior=self.last_safe_pos.copy()
+        before_j,after_j,bad_j=_live_gpu_transition(prior,pos_xyz,self.model,np)
+        self._orientation_diag={"kind":"continuous", "continuous_proof":False,
+            "before_min_j":_live_gpu_min_json(before_j,np), "proposed_min_j":_live_gpu_min_json(after_j,np),
+            "cpu_violation_count":int(bad_j.sum()), "preexisting_subfloor_count":int((before_j<_LIVE_GPU_J_FLOOR).sum())}
         kin_ref = kin_cage
         if pos_ok and np.isfinite(kin_ref).all():
             max_disp = float(np.max(np.linalg.norm(pos_xyz - kin_ref, axis=1)))
@@ -1387,32 +1551,87 @@ class TinyNedoGpuSolver:
             grad_rms = float(np.sqrt(np.mean(np.sum(xyz * xyz, axis=1))))
             grad_ok = bool(math.isfinite(grad_rms))
 
-        if (not pos_ok) or (not grad_ok) or (not math.isfinite(max_disp)) or (max_disp > 2.0):
+        if proof_invalid or bad_j.any() or (not pos_ok) or (not grad_ok) or (not math.isfinite(max_disp)) or (max_disp > 2.0):
             self.recoveries_total += 1
             out_flags |= OUT_FLAG_INVERSION_RECOVERED
-            warning_msg = (
-                f"Inversion/NaN guard triggered (pos_ok={pos_ok}, grad_ok={grad_ok}, "
-                f"min_J={min_j:.4g}, inverted={inverted_tets}, max_disp={max_disp:.3f}m); recovered safe state"
-            )
-            bad_grad = free_mask & ~np.isfinite(grad4).all(axis=1)
-            pos_xyz, safe_pins, kin_ref, min_j, inverted_tets, failed = _recover_failed_cages(
-                self, pos_xyz, target_pins, kin_cage, bad_grad
-            )
-            warning_msg += f" (cages={failed})"
+            # A local discrete correction is allowed only after disjoint swept
+            # endpoint and per-cell Bernstein proof, no external colliders, and
+            # no unresolved global state. Native scale read is fault-only.
+            shared_ok=False
+            if not proof_invalid and recovery_context is not False:
+                if recovery_context is None:
+                    shared_ok=True  # explicit CPU-only direct-call contract
+                else:
+                    try:
+                        scale=np.frombuffer(self.queue.read_buffer(self.log_scale_buf),dtype=np.float32)
+                        shared_ok=(scale.shape==(8,) and bool(np.isfinite(scale).all())
+                            and bool(np.all((scale.reshape(2,4)[:,:3]>=-11.5)&(scale.reshape(2,4)[:,:3]<=.5)))
+                            and bool(np.all(scale.reshape(2,4)[:,3]==0.0)))
+                    except Exception:
+                        shared_ok=False
+            partial=_live_gpu_partial_recovery(prior,pos_xyz,grad4,kin_cage,self.model,np) if shared_ok else None
+            kept_history_verified=None
+            if partial is not None and recovery_context is True:
+                # Shared scale finiteness is insufficient: retained optimizer
+                # history must also be actual, complete and finite. These two
+                # COPY_SRC reads are fault-only; healthy normal frames never read.
+                try:
+                    kept=np.ones(len(prior),dtype=bool)
+                    for ci in partial[2]:
+                        kept[slice(*self.model.cage_vert_slices[ci])]=False
+                    kept_history_verified=True
+                    for buf in (self.last_grad_buf,self.last_update_buf):
+                        history=np.frombuffer(self.queue.read_buffer(buf),dtype=np.float32)
+                        if history.shape!=(len(prior)*4,) or not np.isfinite(history.reshape(-1,4)[kept]).all():
+                            kept_history_verified=False
+                    if not kept_history_verified:
+                        partial=None
+                except Exception:
+                    kept_history_verified=False
+                    partial=None
+            self._orientation_diag["kept_history_verified"]=kept_history_verified
+            if partial is not None:
+                merged,merged_kin,failed,min_gap=partial
+                okay,min_j,inverted_tets=self._validate_cage_state(merged,self.model.tets,self.model.tet_volume)
+                if okay:
+                    safe_pins=merged[self.model.pin_indices].copy()
+                    self._upload_state(merged,safe_pins if self.p_count else None,failed)
+                    self.last_safe_pos=merged.copy();self.last_safe_pins=safe_pins.copy()
+                    grad=grad4[:,:3].astype(np.float64).copy()
+                    for ci in failed:
+                        grad[slice(*self.model.cage_vert_slices[ci])]=0.0
+                    grad_rms=float(np.sqrt(np.mean(np.sum(grad[free_mask]**2,axis=1)))) if free_mask.any() else 0.0
+                    max_disp=float(np.max(np.linalg.norm(merged.astype(np.float64)-merged_kin.astype(np.float64),axis=1)))
+                    warning_msg=f"Discrete partial recovery: restored prior cages={failed}; retained independently proved endpoints."
+                    self.warnings.append(warning_msg)
+                    self._orientation_diag.update({"accepted":False,"partial_accepted":True,
+                        "failed_cages":list(failed),"discrete_recovery_bernstein":True,
+                        "discrete_recovery_separation_m":min_gap})
+                    return merged,merged_kin,safe_pins,float(min_j),int(inverted_tets),max_disp,grad_rms,out_flags,warning_msg
+            # The prior actual endpoint is the only complete known-safe frame.
+            # No pin overwrite or unproved local cage splice may enter here.
+            ok, min_j, inverted_tets=self._validate_cage_state(prior,self.model.tets,self.model.tet_volume)
+            if not ok or not np.isfinite(before_j).all() or np.any(before_j<=0):
+                raise RuntimeError("No verified prior state for orientation recovery")
+            pos_xyz=prior
+            safe_pins=prior[self.model.pin_indices].copy()
+            kin_ref=prior.copy()
+            warning_msg=("Continuous orientation/health guard rejected actual frame: "
+                         f"proof_invalid={proof_invalid}, tet_regressions={int(bad_j.sum())}, "
+                         f"pos_ok={pos_ok}, grad_ok={grad_ok}; restored previous verified state.")
             self.warnings.append(warning_msg)
-            self._upload_state(pos_xyz, safe_pins, failed)
-            self.last_safe_pos = pos_xyz.copy()
-            self.last_safe_pins = safe_pins.copy()
-            max_disp = float(np.max(np.linalg.norm(pos_xyz - kin_ref, axis=1)))
-            grad = grad4[:, :3].astype(np.float64)
-            for ci in failed:
-                grad[slice(*self.model.cage_vert_slices[ci])] = 0.0
-            grad_rms = float(np.sqrt(np.mean(np.sum(grad[free_mask] ** 2, axis=1)))) if free_mask.any() else 0.0
-            return pos_xyz, kin_ref, safe_pins, float(min_j), int(inverted_tets), max_disp, grad_rms, out_flags, warning_msg
+            self._upload_state(pos_xyz,safe_pins if self.p_count else None)
+            self.last_safe_pos=pos_xyz.copy()
+            self.last_safe_pins=safe_pins.copy()
+            self._orientation_diag["accepted"]=False
+            return pos_xyz,kin_ref,safe_pins,float(min_j),int(inverted_tets),0.0,0.0,out_flags,warning_msg
 
-        self.last_safe_pos = pos_xyz.copy()
-        self.last_safe_pins = target_pins.copy()
-        return pos_xyz, kin_ref, target_pins, float(min_j), int(inverted_tets), max_disp, grad_rms, out_flags, None
+        committed_pins=pos_xyz[self.model.pin_indices].copy()
+        self.last_safe_pos=pos_xyz.copy()
+        self.last_safe_pins=committed_pins.copy()
+        self._orientation_diag["accepted"]=True
+        self._orientation_diag["continuous_proof"]=True
+        return pos_xyz,kin_ref,committed_pins,float(min_j),int(inverted_tets),max_disp,grad_rms,out_flags,None
 
     def step(self, pose: Any) -> dict[str, Any]:
         """Advance simulation for one ``LivePoseInput`` and return output dict."""
@@ -1457,31 +1676,35 @@ class TinyNedoGpuSolver:
             )
             warning_msg: str | None = None
             flags = OUT_FLAG_RESET_APPLIED
-            if kin_ok:
-                safe_pos = kin_cage
-                safe_kin = kin_cage
-                safe_pins = target_pins.copy()
-                min_j_out = float(kin_min_j)
-                inv_out = int(kin_inv)
+            healthy,_=_live_gpu_discrete_ok(kin_cage,self.model,np)
+            if kin_ok and healthy:
+                safe_pos=kin_cage
+                safe_kin=kin_cage
+                safe_pins=safe_pos[self.model.pin_indices].copy()
+                min_j_out=float(kin_min_j)
+                inv_out=int(kin_inv)
+                mode="healthy_discrete_target"
             else:
-                self.recoveries_total += 1
-                flags |= OUT_FLAG_INVERSION_RECOVERED
-                warning_msg = (
-                    f"RESET_JUMP pin_targets produced invalid/inverted cage "
-                    f"(min_J={kin_min_j:.4g}, inverted={kin_inv}); recovered rigid safe state"
-                )
+                self.recoveries_total+=1
+                flags|=OUT_FLAG_INVERSION_RECOVERED
+                rigid=self._compute_kinematic_cages(self.model,target_pins,exact_pins=False)
+                rigid_ok,_=_live_gpu_discrete_ok(rigid,self.model,np)
+                if rigid_ok:
+                    safe_pos=rigid
+                    mode="healthy_rigid_discrete_fallback"
+                else:
+                    safe_pos=self.last_safe_pos.copy()
+                    mode="prior_verified_endpoint_preserved"
+                okay,min_j_out,inv_out=self._validate_cage_state(safe_pos,self.model.tets,self.model.tet_volume)
+                if not okay:raise RuntimeError("No verified discrete fallback")
+                safe_pins=safe_pos[self.model.pin_indices].copy()
+                safe_kin=safe_pos.copy()
+                warning_msg=f"RESET_JUMP target rejected by J>=0.18 guard (J={kin_min_j:.6g}); {mode}; not a continuous proof"
                 self.warnings.append(warning_msg)
-                safe_pos, safe_pins, min_j_out, inv_out, _mode = _select_safe_cage_state(
-                    self.model,
-                    target_pins,
-                    self.last_safe_pos,
-                    self.last_safe_pins,
-                    prefer_last_safe=False,
-                    compute_kinematic_cages=self._compute_kinematic_cages,
-                    validate_cage_state=self._validate_cage_state,
-                    np=np,
-                )
-                safe_kin = safe_pos.copy()
+            self._orientation_diag={"kind":"discrete_jump","continuous_proof":False,
+                "mode":mode,"min_j":float(min_j_out),
+                "accepted_target":mode=="healthy_discrete_target",
+                "accepted_pin_lag_m":_live_gpu_pin_lag(safe_pos,target_pins,self.model,np)}
 
             self._upload_state(safe_pos, safe_pins if self.p_count > 0 else None)
             self.prev_pins = safe_pins.copy()
@@ -1674,6 +1897,7 @@ class TinyNedoGpuSolver:
         self._staging_cursor = 1 - self._staging_cursor
         st_buf = self.staging_ab[st_slot]
 
+        self.queue.write_buffer(self.orientation_status_buf, 0, struct.pack("<8I",0,0,0,0,0x3f800000,0,0xffffffff,0))
         enc = self.device.create_command_encoder()
         pre_ops = self._pre_ops
         iter_ops = self._iter_ops
@@ -1708,9 +1932,10 @@ class TinyNedoGpuSolver:
                         for g_idx, g_bg in enumerate(bgs):
                             set_bg(g_idx, g_bg)
                         dispatch(wg)
-                for pipe, group, wg in self._volume_ops:
+                for pipe, bgs, wg in self._volume_ops:
                     set_pipe(pipe)
-                    set_bg(0, group)
+                    for g_idx, g_bg in enumerate(bgs):
+                        set_bg(g_idx, g_bg)
                     dispatch(wg)
                 set_pipe(post_pipe)
                 for g_idx, g_bg in enumerate(post_bgs):
@@ -1743,9 +1968,10 @@ class TinyNedoGpuSolver:
                         for g_idx, g_bg in enumerate(bgs):
                             set_bg(g_idx, g_bg)
                         dispatch(wg)
-                for pipe, group, wg in self._volume_ops:
+                for pipe, bgs, wg in self._volume_ops:
                     set_pipe(pipe)
-                    set_bg(0, group)
+                    for g_idx, g_bg in enumerate(bgs):
+                        set_bg(g_idx, g_bg)
                     dispatch(wg)
                 set_pipe(post_pipe)
                 for g_idx, g_bg in enumerate(post_bgs):
@@ -1755,6 +1981,7 @@ class TinyNedoGpuSolver:
 
         enc.copy_buffer_to_buffer(self.pos_curr_buf, 0, st_buf, 0, self.pos_nbytes)
         enc.copy_buffer_to_buffer(self.raw_grad_buf, 0, st_buf, self._staging_stride, self.pos_nbytes)
+        enc.copy_buffer_to_buffer(self.orientation_status_buf, 0, st_buf, self._orientation_offset, 32)
         self.queue.submit([enc.finish()])
 
         # Single async map & readback on A/B staging slot
@@ -1765,7 +1992,8 @@ class TinyNedoGpuSolver:
         pos_xyz = np.frombuffer(raw_ab, dtype=np.float32, count=self.n * 4, offset=0).reshape(self.n, 4)[:, :3].copy()
         grad4 = np.frombuffer(raw_ab, dtype=np.float32, count=self.n * 4, offset=self._staging_stride).reshape(self.n, 4).copy()
 
-        # Health check & automatic inversion / NaN guard (covers both pos_xyz & grad4)
+        orientation=np.frombuffer(raw_ab,dtype=np.uint32,count=8,offset=self._orientation_offset)
+        # Health check & actual per-tet FP64 transition validation
         (
             pos_xyz,
             kin_ref,
@@ -1776,8 +2004,25 @@ class TinyNedoGpuSolver:
             grad_rms,
             out_flags,
             warning_msg,
-        ) = self._postprocess_readback(pos_xyz, grad4, target_pins, kin_cage, out_flags)
+        ) = self._postprocess_readback(
+            pos_xyz, grad4, target_pins, kin_cage, out_flags, bool(orientation[1] or orientation[2]),
+            recovery_context=(n_caps==0 and (self.prev_capsules is None or len(self.prev_capsules)==0)),
+        )
 
+        self._orientation_diag.update({
+            "last_trial_alpha":float(orientation[0:1].view(np.float32)[0]),
+            "frame_min_actual_alpha":float(orientation[4:5].view(np.float32)[0]),
+            "invalid_trial":bool(orientation[1]),"invalid_tet":bool(orientation[2]),
+            "limiting_tet_hits":int(orientation[3]),"held_trial_count":int(orientation[5]),
+            "uncertain_tet_hits":int(orientation[7]),
+            "first_qualifying_limiting_tet":None if int(orientation[6])==0xffffffff else int(orientation[6]),
+            "accepted_pin_lag_m":_live_gpu_pin_lag(pos_xyz,target_pins,self.model,np),
+            "accepted_min_j":float(min_j),
+        })
+        if min_j < 0.18 and not warning_msg:
+            warning_msg = "Continuous orientation: pre-existing subfloor cell remains; normal proposals held unless recovery is proved."
+            self.warnings.append(warning_msg)
+        self.last_safe_pins = committed_pins.copy()
         self.prev_pins = committed_pins.copy()
         self.prev_capsules = pose.capsules[:n_caps].copy() if n_caps > 0 else None
         self.prev_frame = int(pose.frame)
@@ -1820,6 +2065,7 @@ class TinyNedoGpuSolver:
             "last_worker_ms": round(self._last_worker_ms, 4),
             "last_min_j": round(self._last_min_j, 6),
             "last_grad_rms": round(self._last_grad_rms, 6),
+            "orientation": dict(self._orientation_diag),
             "warnings": list(self.warnings)[-8:],
         }
 
