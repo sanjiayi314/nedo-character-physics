@@ -326,6 +326,7 @@ class StudioApp {
       telemetryClothRow: document.getElementById('telemetry-cloth-row'),
       telemetryClothVerts: document.getElementById('telemetry-cloth-verts'),
       loadingOverlay: document.getElementById('loading-overlay'),
+      loadingPanel: document.querySelector('#loading-overlay .overlay-panel'),
       loadingStatus: document.getElementById('loading-status'),
       loadingProgress: document.getElementById('loading-progress'),
       loadingPercent: document.getElementById('loading-percent'),
@@ -339,6 +340,8 @@ class StudioApp {
         : null;
     this.prefersReducedMotion = Boolean(this.reducedMotionQuery?.matches);
 
+    this.previousFocusTarget = null;
+    this.modalSessionActive = false;
     this.state = {
       mode: 'idle',
       paused: this.prefersReducedMotion,
@@ -379,6 +382,10 @@ class StudioApp {
     this.selectedHandleId = null;
     this.nudgedHandleId = null;
     this.hoveredHandleId = null;
+    this.hoverPillDismissedHandleId = null;
+    this.hoverPillAnchorHandleId = null;
+    this.hoverPillHovered = false;
+    this.hoverPillHideTimer = null;
     this.lastPointerX = 0;
     this.lastPointerY = 0;
     this.dragPlane = new THREE.Plane();
@@ -675,13 +682,20 @@ class StudioApp {
 
     // Dismiss hint pill
     this.dom.btnDismissHint.addEventListener('click', () => {
+      const focusInsideHint = this.dom.hintPill.contains(document.activeElement);
       this.dom.hintPill.hidden = true;
+      if (focusInsideHint) {
+        this.focusTopbarFallback();
+      }
     });
 
     // Retry asset load
     this.dom.btnRetryLoad.addEventListener('click', () => {
       this.loadAssets();
     });
+    for (const dialog of [this.dom.loadingOverlay, this.dom.errorOverlay]) {
+      dialog.addEventListener('cancel', (e) => e.preventDefault());
+    }
   }
 
   bindReducedMotionPreference() {
@@ -737,8 +751,8 @@ class StudioApp {
     this.lastPartKey = '';
     this.lastTetCount = -1;
 
-    const activeId = this.dragHandleId || this.hoveredHandleId;
-    if (activeId) {
+    const activeId = this.dragHandleId || this.hoveredHandleId || this.hoverPillAnchorHandleId;
+    if (activeId && !this.dom.hoverPill.hidden) {
       this.updateHoverPillContent(activeId, Boolean(this.dragHandleId));
     }
     if (this.lastSoftImpulseKey && this.dom.softImpulseTag) {
@@ -747,12 +761,92 @@ class StudioApp {
     this.syncActivePartTelemetry();
   }
 
+  focusTopbarFallback() {
+    const isFocusableVisible = (el) => {
+      if (!el || el.disabled || el.hidden) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+    };
+
+    if (isFocusableVisible(this.dom.btnToggleDrawer)) {
+      this.dom.btnToggleDrawer.focus();
+      return;
+    }
+
+    const topbar = document.querySelector('.studio-topbar');
+    if (!topbar) return;
+    const candidates = topbar.querySelectorAll(
+      'button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])'
+    );
+    for (const el of candidates) {
+      if (isFocusableVisible(el)) {
+        el.focus();
+        return;
+      }
+    }
+  }
+
   setDrawerCollapsed(collapsed) {
+    if (collapsed && this.dom.rail.contains(document.activeElement)) this.dom.btnToggleDrawer.focus();
     this.state.drawerCollapsed = collapsed;
     this.dom.rail.dataset.collapsed = String(collapsed);
+    this.dom.rail.inert = collapsed;
     this.dom.btnToggleDrawer.setAttribute('aria-expanded', String(!collapsed));
     const toggleKey = collapsed ? 'expandPanel' : 'collapsePanel';
     this.dom.btnToggleDrawer.setAttribute('aria-label', this.i18n.t(toggleKey));
+  }
+
+  isAnyOverlayOpen() {
+    return this.modalSessionActive || this.dom.loadingOverlay.open || this.dom.errorOverlay.open;
+  }
+
+  isElementFocusable(el) {
+    if (!el || !el.isConnected || el.disabled || el.hidden || el === document.body ||
+        el === document.documentElement || el.closest('[hidden], [inert], dialog:not([open])')) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+  }
+
+  switchModalOverlay(dialog, focusTarget) {
+    if (!this.modalSessionActive) {
+      const active = document.activeElement;
+      this.previousFocusTarget = this.isElementFocusable(active) ? active : null;
+      this.modalSessionActive = true;
+    }
+    // Open successor before closing predecessor: no interval with active page shortcut.
+    if (!dialog.open) dialog.showModal();
+    for (const other of [this.dom.loadingOverlay, this.dom.errorOverlay]) {
+      if (other !== dialog && other.open) other.close();
+    }
+    focusTarget?.focus();
+  }
+
+  closeModalSession() {
+    for (const dialog of [this.dom.loadingOverlay, this.dom.errorOverlay]) {
+      if (dialog.open) dialog.close();
+    }
+    this.modalSessionActive = false;
+    const target = this.previousFocusTarget;
+    this.previousFocusTarget = null;
+    if (this.isElementFocusable(target)) target.focus();
+    else this.focusTopbarFallback();
+  }
+
+  cancelActivePointer() {
+    const id = this.activePointerId;
+    if (id === null) return false;
+    // Mark canceled before release, to avoid lostpointercapture reentering endDrag.
+    this.activePointerId = null;
+    this.dragHandleId = null;
+    this.hoveredHandleId = null;
+    this.ikRig?.endDrag();
+    const canvas = this.dom.canvas;
+    try { if (canvas.hasPointerCapture?.(id)) canvas.releasePointerCapture(id); } catch { /* already released */ }
+    this.controls.enabled = true;
+    canvas.dataset.cursor = '';
+    this.hoverPillDismissedHandleId = null;
+    this.hideHoverPill();
+    return true;
   }
 
   setLoadingProgress(percent, statusKey) {
@@ -765,9 +859,8 @@ class StudioApp {
   }
 
   showError(message) {
-    this.dom.loadingOverlay.hidden = true;
     this.dom.errorMessage.textContent = message;
-    this.dom.errorOverlay.hidden = false;
+    this.switchModalOverlay(this.dom.errorOverlay, this.dom.btnRetryLoad);
   }
 
   disposeCurrentModel() {
@@ -829,9 +922,9 @@ class StudioApp {
   }
 
   async loadAssets() {
+    this.cancelActivePointer();
     this.disposeCurrentModel();
-    this.dom.errorOverlay.hidden = true;
-    this.dom.loadingOverlay.hidden = false;
+    this.switchModalOverlay(this.dom.loadingOverlay, this.dom.loadingPanel);
     this.setLoadingProgress(5, 'loadingMeta');
 
     const metaUrl = new URL('assets/rig_meta.json', document.baseURI).href;
@@ -916,7 +1009,7 @@ class StudioApp {
 
       this.posePlayer.play(this.state.mode);
       this.setLoadingProgress(100, 'loadingPhysics');
-      this.dom.loadingOverlay.hidden = true;
+      this.closeModalSession();
     } catch (err) {
       const msg = String(err?.message || err || '');
       const isMissing =
@@ -1320,13 +1413,34 @@ class StudioApp {
     }
   }
 
-  positionHoverPill(clientX, clientY) {
+  cancelHoverPillHideTimer() {
+    if (this.hoverPillHideTimer !== null) {
+      clearTimeout(this.hoverPillHideTimer);
+      this.hoverPillHideTimer = null;
+    }
+  }
+
+  scheduleHoverPillHide(delayMs = 180) {
+    if (this.hoverPillHideTimer !== null) return;
+    this.hoverPillHideTimer = window.setTimeout(() => {
+      this.hoverPillHideTimer = null;
+      if (!this.hoverPillHovered && this.activePointerId === null) {
+        this.hoveredHandleId = null;
+        this.dom.canvas.dataset.cursor = '';
+        this.hideHoverPill();
+      }
+    }, delayMs);
+  }
+
+  positionHoverPill(clientX, clientY, isDragging = false) {
+    this.cancelHoverPillHideTimer();
     const pill = this.dom.hoverPill;
+    pill.dataset.dragging = String(Boolean(isDragging));
     pill.hidden = false;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     const rect = pill.getBoundingClientRect();
-    const offsetX = 18;
+    const offsetX = isDragging ? 18 : 14;
     const offsetY = -16;
 
     let x = clientX + offsetX;
@@ -1345,7 +1459,11 @@ class StudioApp {
   }
 
   hideHoverPill() {
+    this.cancelHoverPillHideTimer();
+    this.hoverPillHovered = false;
+    this.hoverPillAnchorHandleId = null;
     this.dom.hoverPill.hidden = true;
+    this.dom.hoverPill.dataset.dragging = 'false';
   }
 
   clearPresetRadios() {
@@ -1526,6 +1644,19 @@ class StudioApp {
 
   bindPointerAndKeyboard() {
     const canvas = this.dom.canvas;
+    const hoverPill = this.dom.hoverPill;
+
+    hoverPill.addEventListener('pointerenter', () => {
+      this.hoverPillHovered = true;
+      this.cancelHoverPillHideTimer();
+    });
+
+    hoverPill.addEventListener('pointerleave', () => {
+      this.hoverPillHovered = false;
+      if (this.activePointerId === null) {
+        this.scheduleHoverPillHide(180);
+      }
+    });
 
     // Capture phase ensures character/handle hit intercepts BEFORE OrbitControls starts rotating
     canvas.addEventListener(
@@ -1535,7 +1666,11 @@ class StudioApp {
         this.cameraResetAlpha = 1;
 
         const hit = this.findHitAtClient(e.clientX, e.clientY, e.pointerType, true);
-        if (!hit) return;
+        if (!hit) {
+          this.hoverPillDismissedHandleId = null;
+          this.hideHoverPill();
+          return;
+        }
 
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -1556,6 +1691,9 @@ class StudioApp {
         this.selectedHandleId = hit.handleId;
         this.hoveredHandleId = hit.handleId;
         this.syncHandleSelectorUI();
+        this.hoverPillDismissedHandleId = null;
+        this.hoverPillHovered = false;
+        this.hoverPillAnchorHandleId = null;
         this.lastPointerX = e.clientX;
         this.lastPointerY = e.clientY;
 
@@ -1582,7 +1720,7 @@ class StudioApp {
         }
         canvas.dataset.cursor = 'grabbing';
         this.updateHoverPillContent(hit.handleId, true);
-        this.positionHoverPill(e.clientX, e.clientY);
+        this.positionHoverPill(e.clientX, e.clientY, true);
       },
       { capture: true }
     );
@@ -1610,65 +1748,90 @@ class StudioApp {
         }
 
         this.ikRig.updateDrag(this.dragLastTarget);
-        this.positionHoverPill(e.clientX, e.clientY);
+        this.positionHoverPill(e.clientX, e.clientY, true);
         return;
       }
 
       // Hover detection only when not dragging or orbiting
       if (e.buttons !== 0) {
+        this.hoverPillDismissedHandleId = null;
         this.hideHoverPill();
         return;
       }
 
       const hit = this.findHitAtClient(e.clientX, e.clientY, e.pointerType);
       if (hit) {
+        this.cancelHoverPillHideTimer();
         this.hoveredHandleId = hit.handleId;
         canvas.dataset.cursor = 'grab';
-        this.updateHoverPillContent(hit.handleId, false);
-        this.positionHoverPill(e.clientX, e.clientY);
+
+        if (this.hoverPillDismissedHandleId === hit.handleId) {
+          return;
+        }
+        this.hoverPillDismissedHandleId = null;
+
+        const needsReposition =
+          hoverPill.hidden ||
+          this.hoverPillAnchorHandleId !== hit.handleId ||
+          hoverPill.dataset.dragging === 'true';
+        if (needsReposition) {
+          this.hoverPillAnchorHandleId = hit.handleId;
+          this.updateHoverPillContent(hit.handleId, false);
+          this.positionHoverPill(e.clientX, e.clientY, false);
+        }
       } else {
         this.hoveredHandleId = null;
+        this.hoverPillDismissedHandleId = null;
         canvas.dataset.cursor = '';
-        this.hideHoverPill();
+        if (!hoverPill.hidden && !this.hoverPillHovered) {
+          this.scheduleHoverPillHide(180);
+        }
       }
     });
 
     const endDragPointer = (e) => {
       if (this.activePointerId === null || e.pointerId !== this.activePointerId) return;
 
-      if (canvas.hasPointerCapture?.(e.pointerId)) {
-        try {
-          canvas.releasePointerCapture(e.pointerId);
-        } catch {
-          // Ignore release errors.
-        }
-      }
-
-      this.ikRig?.endDrag();
       this.activePointerId = null;
       this.dragHandleId = null;
+      try { if (canvas.hasPointerCapture?.(e.pointerId)) canvas.releasePointerCapture(e.pointerId); } catch { /* already released */ }
+      this.ikRig?.endDrag();
       this.controls.enabled = true;
 
       const hoverHit = this.findHitAtClient(e.clientX, e.clientY, e.pointerType);
       if (hoverHit) {
         this.hoveredHandleId = hoverHit.handleId;
+        this.hoverPillDismissedHandleId = null;
+        this.hoverPillAnchorHandleId = hoverHit.handleId;
         canvas.dataset.cursor = 'grab';
         this.updateHoverPillContent(hoverHit.handleId, false);
-        this.positionHoverPill(e.clientX, e.clientY);
+        this.positionHoverPill(e.clientX, e.clientY, false);
       } else {
         this.hoveredHandleId = null;
+        this.hoverPillDismissedHandleId = null;
         canvas.dataset.cursor = '';
         this.hideHoverPill();
       }
     };
 
     canvas.addEventListener('pointerup', endDragPointer);
-    canvas.addEventListener('pointercancel', endDragPointer);
-    canvas.addEventListener('pointerleave', () => {
+    canvas.addEventListener('pointercancel', (e) => {
+      if (e.pointerId === this.activePointerId) this.cancelActivePointer();
+    });
+    canvas.addEventListener('lostpointercapture', (e) => {
+      if (e.pointerId === this.activePointerId) this.cancelActivePointer();
+    });
+    canvas.addEventListener('pointerleave', (e) => {
       if (this.activePointerId === null) {
+        if (e.relatedTarget && (e.relatedTarget === hoverPill || hoverPill.contains(e.relatedTarget))) {
+          return;
+        }
         this.hoveredHandleId = null;
+        this.hoverPillDismissedHandleId = null;
         canvas.dataset.cursor = '';
-        this.hideHoverPill();
+        if (!hoverPill.hidden && !this.hoverPillHovered) {
+          this.scheduleHoverPillHide(180);
+        }
       }
     });
 
@@ -1743,44 +1906,34 @@ class StudioApp {
       }
     });
 
-    // Global keyboard shortcuts: P pause/resume, I / Space soft impulse, R reset, Escape release handle
-    const NON_TEXT_INPUT_TYPES = new Set(['checkbox', 'radio', 'range', 'button', 'submit', 'reset']);
+    // Keep existing I/R/Space meanings; never hijack native controls or text composition.
     window.addEventListener('keydown', (e) => {
+      if (this.isAnyOverlayOpen() || e.defaultPrevented || e.isComposing) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
-      const activeEl = document.activeElement;
-      const tag = activeEl?.tagName;
-      const isTextInput =
-        tag === 'TEXTAREA' ||
-        activeEl?.isContentEditable ||
-        (tag === 'INPUT' && !NON_TEXT_INPUT_TYPES.has((activeEl.type || '').toLowerCase()));
-      if (isTextInput) {
+      if (e.key === 'Escape') {
+        if (this.cancelActivePointer()) e.preventDefault();
+        else if (this.nudgedHandleId && typeof this.releaseActiveHandle === 'function') {
+          e.preventDefault();
+          this.releaseActiveHandle();
+        } else if (!hoverPill.hidden) {
+          e.preventDefault();
+          this.hoverPillDismissedHandleId = this.hoveredHandleId || this.hoverPillAnchorHandleId;
+          this.hideHoverPill();
+        }
         return;
       }
-
-      const isNativeButton =
-        tag === 'BUTTON' || (tag === 'INPUT' && ['button', 'submit', 'reset'].includes((activeEl.type || '').toLowerCase()));
-
+      const interactive = (el) => el?.isContentEditable ||
+        el?.closest?.('input,textarea,select,button,a[href],[contenteditable]:not([contenteditable="false"]),[role="button"],[role="textbox"],[role="slider"],[role="combobox"],[role="checkbox"],[role="radio"]');
+      if (interactive(document.activeElement) || interactive(e.target)) return;
       if (e.key === 'p' || e.key === 'P') {
-        if (isNativeButton) return;
         e.preventDefault();
         this.setPaused(!this.state.paused);
-      } else if (e.key === 'i' || e.key === 'I') {
-        if (isNativeButton) return;
-        e.preventDefault();
-        this.triggerSoftImpulse();
-      } else if (e.code === 'Space' || e.key === ' ') {
-        if (tag === 'INPUT' || tag === 'BUTTON' || tag === 'SELECT' || tag === 'A') {
-          return;
-        }
+      } else if (e.key === 'i' || e.key === 'I' || e.code === 'Space' || e.key === ' ') {
         e.preventDefault();
         this.triggerSoftImpulse();
       } else if (e.key === 'r' || e.key === 'R') {
-        if (isNativeButton) return;
         e.preventDefault();
         this.resetAll();
-      } else if (e.key === 'Escape' && (this.activePointerId !== null || this.nudgedHandleId !== null)) {
-        e.preventDefault();
-        this.releaseActiveHandle();
       }
     });
   }

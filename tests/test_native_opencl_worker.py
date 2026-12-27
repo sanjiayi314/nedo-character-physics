@@ -430,7 +430,12 @@ def test_device_affine_preview_minimum_is_eight(monkeypatch):
     spec = importlib.util.spec_from_file_location("native_qualified_opt_shape_test", path)
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
-    spec.loader.exec_module(module)
+    prev_no_pyc = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = prev_no_pyc
 
     def case(n):
         return module.OptSpec(

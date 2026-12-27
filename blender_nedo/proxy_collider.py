@@ -788,6 +788,7 @@ def _apply_monotonic_recess_displacement(
     world_scale: float = 1.0,
     up_local: Vector | None = None,
     footprint: bool = False,
+    lower_allowance_m: float = 0.0,
 ) -> tuple[int, dict[str, object]]:
     """Apply a single monotonic ribcage/pelvis flattening pass without remeshing yet.
 
@@ -890,7 +891,7 @@ def _apply_monotonic_recess_displacement(
     # When the upper border already slopes naturally inward (anatomical chest), a 0.60 upper factor
     # preserves natural sternum contour; on vertical/flat walls, apply full `recess_depth` evenly.
     upper_factor = 1.0 if base_hi >= (base_lo - 0.008 * inv_scale) else 0.60
-    wall_lo = max(safe_floor, base_lo - float(recess_depth))
+    wall_lo = max(safe_floor, base_lo - float(recess_depth) - lower_allowance_m * inv_scale)
     wall_hi = max(safe_floor, base_hi - float(recess_depth) * upper_factor)
 
     def _target_fp_at_z(z_val: float) -> float:
@@ -994,6 +995,7 @@ def _apply_monotonic_recess_displacement(
             round(float(lateral_local.z), 6),
         ],
         "wall_lo_hi": [round(wall_lo, 6), round(wall_hi, 6)],
+        "lower_allowance_m": lower_allowance_m,
         "z_lo_hi": [round(bz_min, 6), round(bz_max, 6)],
         "x_lo_hi": [round(bx_min, 6), round(bx_max, 6)],
         "displaced_verts": displaced,
@@ -1829,6 +1831,7 @@ def create_watertight_proxy(
                     "region_key": str(p.get("region_key", p_vg) or p_vg),
                     "recess_vgroup": p_vg,
                     "recess_depth": p_depth,
+                    "lower_allowance_m": float(p.get("lower_allowance_m", 0.0)),
                     "outward_dir": p_out,
                     "strip_bone_vgroups": [str(x) for x in (p.get("strip_bone_vgroups") or [])],
                     "anchor_bone": str(p.get("anchor_bone", "") or ""),
@@ -1919,6 +1922,7 @@ def create_watertight_proxy(
                         world_scale=world_scale,
                         up_local=up_local,
                         footprint=(recess_mode == RECESS_MODE_FOOTPRINT),
+                        lower_allowance_m=float(p_spec.get("lower_allowance_m", 0.0)),
                     )
                     total_disp += disp
                     if info:

@@ -5,7 +5,7 @@ Keep the ordinary CPU/CUDA/GPUDock workers and the opt-in native OpenCL entry po
 
     python -B scripts/build_release.py --output-dir dist
     python -B scripts/build_release.py --refresh-opencl-source-manifest
-    python -B scripts/build_release.py --verify-archive dist/blender_nedo-0.7.0.zip
+    python -B scripts/build_release.py --verify-archive dist/blender_nedo-0.8.2.zip
     python -B scripts/build_release.py --output-dir dist --blender /path/to/blender
 """
 
@@ -32,16 +32,24 @@ import zipfile
 _ADDON = """
 __init__.py amd_opencl_client.py amd_rebind.py api.py bake_exporter.py blender_manifest.toml
 cloth_controls.py deep_preflight.py exporter.py express_tools.py garment_transfer.py
-gpudock_client.py i18n.py importer.py operators.py properties.py proxy_collider.py
-proxy_motion.py soft_cage_builder.py sparse_transport.py ui.py
+_amd_budget_sanitize.py amd_broadphase_preflight.py garment_roles.py cloth_proxy.py cloth_proxy_effects.py ring_centerline.py soft_tie_transport.py
+gpudock_client.py i18n.py importer.py live_preview.py operators.py properties.py
+proxy_collider.py proxy_motion.py safe_npz.py soft_cage_builder.py sparse_transport.py ui.py
+normal_transport.py preview_normal_adapter.py
 """.split()
 _HYBRID = """
-__init__.py baseline.py cloth_controls.py coords.py cpu_reference.py dynamic_pins.py
-hybrid_model.py hybrid_solver.py lab_frame_state.py manifest.py native_attachment_input.py native_checkpoint.py pc2.py relative_damping.py runner.py
-sanitizer.py soft_gravity.py sparse_transport.py stability.py tet_builder.py
+__init__.py baseline.py broadphase_budget.py cloth_controls.py coords.py cpu_reference.py dynamic_pins.py
+hybrid_model.py hybrid_solver.py lab_frame_state.py live_protocol.py manifest.py
+native_attachment_input.py native_checkpoint.py pc2.py relative_damping.py runner.py
+safe_npz.py sanitizer.py skin_transfer.py soft_gravity.py sparse_transport.py stability.py tet_builder.py tissue_field.py
+live_assets/NOTICE live_assets/physics_grad.wgsl live_assets/planar_dat.wgsl
+live_assets/relative_damping.wgsl live_assets/tet_grad.wgsl live_assets/tiny_nedo_v2.wgsl
+live_assets/volume_guard.wgsl
+live_assets/tiny_nedo_v2_w32.f32.bin live_assets/tiny_nedo_v2_w32.manifest.json
 """.split()
 _WORKER = """
-__init__.py folder_watcher.py gpudock_bridge.py local_runner.py opencl_runner.py requirements-extra.txt
+__init__.py folder_watcher.py gpudock_bridge.py live_preview_worker.py local_runner.py
+opencl_runner.py requirements-extra.txt
 """.split()
 # Relative to amd_opencl/runtime. Keep this exact, not a git/directory glob.
 _OPENCL_RUNTIME_SOURCES = tuple("""
@@ -97,11 +105,17 @@ _TOP = {
     "pyproject.toml": "_bundled_runtime/pyproject.toml",
 }
 _MAX_MEMBER_BYTES = 256 * 1024
+# The reviewed API catalog grew past 256 KiB. Only this exact source/archive
+# mapping receives the bounded allowance; all other members retain 256 KiB.
+_MAX_REVIEWED_API_BYTES = 320 * 1024
 _MAX_TOTAL_BYTES = 4 * 1024 * 1024
 _EXT_ID = "blender_nedo"
 _HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
 _VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
-_SOURCE_TEXT_SUFFIXES = {".py", ".cl", ".toml", ".txt", ".md", ".json"}
+_SOURCE_TEXT_SUFFIXES = {".py", ".cl", ".wgsl", ".toml", ".txt", ".md", ".json"}
+_ALLOWED_BINARY_MEMBERS = frozenset({
+    "_bundled_runtime/nedo_hybrid/live_assets/tiny_nedo_v2_w32.f32.bin",
+})
 _CONTROL_BYTES = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _BINARY_MAGIC = (b"MZ\x90", b"\x7fELF", b"PK\x03\x04", b"\x93NUMPY",
                  b"\x1f\x8b", b"\x89PNG", b"\xd0\xcf\x11\xe0",
@@ -194,13 +208,13 @@ def _audit_source_tree(repo: Path, group: str, approved: tuple[str, ...], *, opt
     ))
 
 
-def _source_text(source: bytes, member: str) -> str:
+def _source_text(source: bytes, member: str, *, limit: int = _MAX_MEMBER_BYTES) -> str:
     spelling = PurePosixPath(member)
     _require(
-        spelling.name == "LICENSE" or spelling.suffix in _SOURCE_TEXT_SUFFIXES,
+        spelling.name in {"LICENSE", "NOTICE"} or spelling.suffix in _SOURCE_TEXT_SUFFIXES,
         f"Non-source release member: {member}",
     )
-    _require(0 < len(source) <= _MAX_MEMBER_BYTES, f"Invalid release source size: {member}")
+    _require(0 < len(source) <= limit, f"Invalid release source size: {member}")
     _require(
         not _CONTROL_BYTES.search(source) and not source.startswith(_BINARY_MAGIC),
         f"Binary data forbidden in release source: {member}",
@@ -241,11 +255,17 @@ def _read_source(repo: Path, rel: str, archive_path: str) -> bytes:
             _regular(repo / parent, parent.as_posix(), directory=True)
     path = repo / rel
     info = _regular(path, rel)
-    _require(0 < info.st_size <= _MAX_MEMBER_BYTES, f"Invalid release source size: {rel}")
+    limit = (_MAX_REVIEWED_API_BYTES if (rel, archive_path) ==
+             ("blender_nedo/api.py", "api.py") else _MAX_MEMBER_BYTES)
+    _require(0 < info.st_size <= limit, f"Invalid release source size: {rel}")
     # Size capped independently of the stat, including across a concurrent edit.
     with path.open("rb") as fp:
-        source = fp.read(_MAX_MEMBER_BYTES + 1)
-    _source_text(source, archive_path)
+        source = fp.read(limit + 1)
+    if archive_path in _ALLOWED_BINARY_MEMBERS:
+        _require(0 < len(source) <= _MAX_MEMBER_BYTES, f"Invalid release asset size: {archive_path}")
+        _require(not source.startswith(_BINARY_MAGIC), f"Disguised binary forbidden in release asset: {archive_path}")
+    else:
+        _source_text(source, archive_path, limit=limit)
     return source
 
 
@@ -258,6 +278,7 @@ def _load_source_members(repo: Path) -> dict[str, bytes]:
             files[rel] = name if group == "blender_nedo" else "_bundled_runtime/" + rel
     _require(len(set(f.casefold() for f in files.values())) == len(files), "Archive path collision")
     output = {archive: _read_source(repo, source, archive) for source, archive in files.items()}
+    _require(output["safe_npz.py"] == output["_bundled_runtime/nedo_hybrid/safe_npz.py"], "Standalone and runtime safe NPZ implementation differ")
     _require(sum(map(len, output.values())) <= _MAX_TOTAL_BYTES, "Release source exceeds ceiling")
     return output
 
