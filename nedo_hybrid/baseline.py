@@ -8,9 +8,14 @@ from pathlib import Path
 import re
 import tempfile
 import zipfile
+import zlib
 import numpy as np
 
 from .manifest import load_job_npz, save_job_npz, sha256_file
+
+_MAX_BASELINE_TOTAL_BYTES = 512_000_000
+_BASELINE_READ_CHUNK_BYTES = 64 * 1024
+_ALLOWED_ZIP_COMPRESS_TYPES = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
 
 
 def signature(obj):
@@ -92,17 +97,30 @@ class PortableBaseline:
         self.files = {}
         self.destination = Path(outbox) / "fixed_baseline.zip"
         self.source_names = set()
+        self._source_sizes = {}
+        self._extracted_sizes = {}
         if source is not None:
             # Isolate imported files from automatically generated caches.
             self.root /= sha256_file(source)
-            with zipfile.ZipFile(source) as archive:
-                info = archive.infolist()
-                if (not info or len(info) > 1024 or sum(m.file_size for m in info) > 512_000_000
-                        or any(not re.fullmatch(r"[a-f0-9]{64}\.(mesh|order)\.npz", m.filename) for m in info)):
-                    raise ValueError("Invalid fixed baseline archive")
-                self.source_names = set(archive.namelist())
-                if len(info) != len(self.source_names):
-                    raise ValueError("Duplicate baseline payload")
+            try:
+                with zipfile.ZipFile(source) as archive:
+                    info = archive.infolist()
+                    if (not info or len(info) > 1024
+                            or any(m.file_size < 0 for m in info)
+                            or sum(m.file_size for m in info) > _MAX_BASELINE_TOTAL_BYTES
+                            or any(
+                                (m.flag_bits & 1)
+                                or m.compress_type not in _ALLOWED_ZIP_COMPRESS_TYPES
+                                or not re.fullmatch(r"[a-f0-9]{64}\.(mesh|order)\.npz", m.filename)
+                                for m in info
+                            )):
+                        raise ValueError("Invalid fixed baseline archive")
+                    self.source_names = set(archive.namelist())
+                    if len(info) != len(self.source_names):
+                        raise ValueError("Duplicate baseline payload")
+                    self._source_sizes = {m.filename: int(m.file_size) for m in info}
+            except zipfile.BadZipFile as exc:
+                raise ValueError("Invalid fixed baseline archive") from exc
 
     def require(self, name):
         if self.source is None:
@@ -110,16 +128,69 @@ class PortableBaseline:
         if name not in self.source_names:
             raise ValueError(f"Fixed baseline does not match the requested geometry: {name}")
         self.root.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(self.source) as archive:
-            data = archive.read(name)
         path = self.root / name
-        if path.is_file():
-            if sha256_file(path) != hashlib.sha256(data).hexdigest():
+        other_bytes = sum(size for k, size in self._extracted_sizes.items() if k != name)
+        remaining_total = _MAX_BASELINE_TOTAL_BYTES - other_bytes
+        if remaining_total < 0:
+            raise ValueError("Fixed baseline decompressed total exceeds allowed limit")
+
+        tmp_path = None
+        try:
+            with zipfile.ZipFile(self.source) as archive:
+                info = archive.getinfo(name)
+                if (info.flag_bits & 1) or info.compress_type not in _ALLOWED_ZIP_COMPRESS_TYPES:
+                    raise ValueError("Invalid fixed baseline archive")
+                declared_size = int(info.file_size)
+                expected_size = self._source_sizes[name]
+                if declared_size < 0 or declared_size > expected_size:
+                    raise ValueError(f"Baseline member size mismatch: {name}")
+                member_limit = min(declared_size, remaining_total)
+
+                digest = hashlib.sha256()
+                member_bytes = 0
+                with archive.open(info, "r") as stream:
+                    if path.is_file():
+                        while True:
+                            remaining = member_limit - member_bytes
+                            chunk = stream.read(min(_BASELINE_READ_CHUNK_BYTES, remaining + 1))
+                            if not chunk:
+                                break
+                            member_bytes += len(chunk)
+                            if member_bytes > member_limit:
+                                raise ValueError(
+                                    f"Baseline payload exceeds allowed decompressed size: {name}"
+                                )
+                            digest.update(chunk)
+                    else:
+                        with tempfile.NamedTemporaryFile(dir=self.root, delete=False) as tmp:
+                            tmp_path = Path(tmp.name)
+                            while True:
+                                remaining = member_limit - member_bytes
+                                chunk = stream.read(min(_BASELINE_READ_CHUNK_BYTES, remaining + 1))
+                                if not chunk:
+                                    break
+                                member_bytes += len(chunk)
+                                if member_bytes > member_limit:
+                                    raise ValueError(
+                                        f"Baseline payload exceeds allowed decompressed size: {name}"
+                                    )
+                                digest.update(chunk)
+                                tmp.write(chunk)
+        except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+            raise ValueError(f"Invalid fixed baseline payload: {name}") from exc
+        except BaseException:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+            raise
+
+        self._extracted_sizes[name] = member_bytes
+        if tmp_path is None:
+            if sha256_file(path) != digest.hexdigest():
                 raise ValueError(f"Imported baseline mismatch: {name}")
             return
-        with tempfile.NamedTemporaryFile(dir=self.root, delete=False) as tmp:
-            tmp.write(data)
-        os.replace(tmp.name, path)
+        os.replace(tmp_path, path)
 
     def record(self, name):
         self.files[name] = self.root / name
