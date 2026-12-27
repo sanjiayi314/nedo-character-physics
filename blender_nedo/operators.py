@@ -4456,7 +4456,9 @@ class NEDO_OT_fix_preflight_issue(bpy.types.Operator):
 
         settings = context.scene.nedo_settings
         try:
-            res = run_preflight_fix_and_recheck(context, settings, self.code, target=self.target)
+            res = run_preflight_fix_and_recheck(
+                context, settings, self.code, target=self.target, allow_clear_all=True
+            )
         except Exception as exc:
             _store_report_json(
                 settings,

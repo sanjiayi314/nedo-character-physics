@@ -43,6 +43,109 @@ _BVH_PAIR_THRESHOLD = 50_000_000
 
 
 # ---------------------------------------------------------------------------
+# Unified cloth-control exemption contract (aligned with nedo_hybrid solver)
+# ---------------------------------------------------------------------------
+
+
+def _parse_pin_stiffness_safe(raw: Any) -> float:
+    """Return finite nonnegative pin_stiffness, or 0.0 for missing/invalid values."""
+    if raw is None or isinstance(raw, bool):
+        return 0.0
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    return val if math.isfinite(val) and val > 0.0 else 0.0
+
+
+def is_compliant_pin_stiffness(raw: Any) -> bool:
+    """True when ``pin_stiffness > 0`` (compliant spring pin; no hard kinematic pin in solver)."""
+    return _parse_pin_stiffness_safe(raw) > 0.0
+
+
+def resolve_kinematic_pin_mask(pin_mask: Any, pin_stiffness: Any) -> tuple[np.ndarray, bool]:
+    """Return ``(effective_kinematic_mask, is_compliant_exempted)``.
+
+    Mirrors ``nedo_hybrid.runner`` (``cloth_pin_np`` and ``_build_cloth_pin_trajs``): when
+    ``pin_stiffness > 0.0``, the garment has no hard kinematic pins on CPU, CUDA, or AMD paths.
+    """
+    mask = np.asarray(pin_mask, dtype=bool)
+    if is_compliant_pin_stiffness(pin_stiffness):
+        return np.zeros_like(mask, dtype=bool), True
+    return mask, False
+
+
+def is_stitch_closed_at_rest(open_frame: Any) -> bool:
+    """True when a seam or cross-stitch is closed at frame 0 (rest pose).
+
+    Mirrors ``nedo_hybrid.cloth_controls.ClothControls.initial_contact_faces``:
+    only ``open_frame == 0`` is already open at rest; ``None``, negative, or ``> 0`` is closed.
+    """
+    if open_frame is None or isinstance(open_frame, bool):
+        return True
+    try:
+        frame = int(open_frame)
+    except (TypeError, ValueError):
+        return True
+    return frame != 0
+
+
+def collect_bundle_sewn_pairs(
+    cloths: Sequence[dict[str, Any]],
+    cloth_ids: Sequence[int],
+    cross_stitches: Sequence[dict[str, Any]] | None = None,
+) -> list[tuple[int, int, Any]]:
+    """Collect closed-at-rest intra-cloth ``seam_pairs`` and inter-cloth ``cross_stitches``.
+
+    Indices in the returned ``[(local_a, local_b, pairs), ...]`` list are local positions in
+    ``cloth_ids``, matching ``audit_rest_intersections``.
+    """
+    id_to_local = {int(k): local_i for local_i, k in enumerate(cloth_ids)}
+    sewn: list[tuple[int, int, Any]] = []
+    for local_i, k in enumerate(cloth_ids):
+        cloth = cloths[int(k)] if 0 <= int(k) < len(cloths) else {}
+        if not isinstance(cloth, dict):
+            continue
+        pairs = cloth.get("seam_pairs")
+        if pairs is not None and len(pairs) and is_stitch_closed_at_rest(cloth.get("seam_open_frame")):
+            sewn.append((local_i, local_i, pairs))
+    for st in cross_stitches or ():
+        if not isinstance(st, dict):
+            continue
+        if not is_stitch_closed_at_rest(st.get("break_frame")):
+            continue
+        a, b = st.get("cloth_a"), st.get("cloth_b")
+        if isinstance(a, bool) or isinstance(b, bool):
+            continue
+        if a in id_to_local and b in id_to_local:
+            pairs = st.get("pairs", [])
+            if pairs is not None and len(pairs):
+                sewn.append((id_to_local[a], id_to_local[b], pairs))
+    return sewn
+
+
+def _import_cloth_controls():
+    """Import sibling ``cloth_controls`` safely under both package and standalone loading."""
+    if __package__:
+        from . import cloth_controls
+        return cloth_controls
+    import importlib.util
+    import sys
+
+    path = Path(__file__).resolve().with_name("cloth_controls.py")
+    name = "_deep_preflight_cloth_controls"
+    mod = sys.modules.get(name)
+    if mod is None:
+        spec = importlib.util.spec_from_file_location(name, path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Could not load cloth_controls from {path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+    return mod
+
+
+# ---------------------------------------------------------------------------
 # Geometry helpers
 # ---------------------------------------------------------------------------
 
@@ -990,6 +1093,7 @@ def audit_rest_intersections(
     proxy: Any = None,
     *,
     sewn_pairs: Sequence[tuple[int, int, Any]] = (),
+    require_coincident_sewn: bool = False,
     cloth_names: Sequence[str] | None = None,
     cloth_indices: Sequence[int] | None = None,
     eps: float = 1.0e-9,
@@ -1026,9 +1130,32 @@ def audit_rest_intersections(
     cf = np.concatenate([f + int(o) for f, o in zip(faces, offsets)])
     sew = []
     for a, b, pr in sewn_pairs:
-        pr = np.asarray(pr, dtype=np.int64).reshape(-1, 2)
-        if len(pr) and 0 <= int(a) < len(rests) and 0 <= int(b) < len(rests):
-            sew.append(np.stack([pr[:, 0] + offsets[int(a)], pr[:, 1] + offsets[int(b)]], axis=1))
+        ia, ib = int(a), int(b)
+        if not (0 <= ia < len(rests) and 0 <= ib < len(rests)):
+            continue
+        try:
+            arr = np.asarray(pr)
+        except Exception:
+            continue
+        if arr.size == 0 or arr.ndim != 2 or arr.shape[1] != 2 or arr.dtype.kind not in "iu":
+            continue
+        pr_i = arr.astype(np.int64, copy=False)
+        in_bounds = (
+            (pr_i[:, 0] >= 0)
+            & (pr_i[:, 0] < len(rests[ia]))
+            & (pr_i[:, 1] >= 0)
+            & (pr_i[:, 1] < len(rests[ib]))
+        )
+        pr_i = pr_i[in_bounds]
+        if not len(pr_i):
+            continue
+        global_pairs = np.stack([pr_i[:, 0] + offsets[ia], pr_i[:, 1] + offsets[ib]], axis=1)
+        if require_coincident_sewn:
+            dist = np.linalg.norm(pos[global_pairs[:, 0]] - pos[global_pairs[:, 1]], axis=1)
+            global_pairs = global_pairs[dist <= eps]
+            if not len(global_pairs):
+                continue
+        sew.append(global_pairs)
     sew_arr = np.concatenate(sew) if sew else None
     cc = find_triangle_intersections(pos, cf, eps=eps, sewn_pairs=sew_arr)
     report["cloth_cloth"] = int(len(cc))
@@ -1294,18 +1421,29 @@ def audit_exported_job_bundle(
     # Gate 4: cloth pins vs cages
     if body_frames is not None and cages and cloths:
         cl_frames, cl_masks, cl_rel = [], [], []
+        compliant_exempted: list[dict[str, Any]] = []
         for k, c in enumerate(cloths):
             fr = arrays.get(f"cloth_{k}_frames")
             if fr is None:
                 continue
             cl_frames.append(fr)
-            cl_masks.append(arrays.get(f"cloth_{k}_pin_mask", np.zeros(fr.shape[1], bool)))
+            raw_mask = arrays.get(f"cloth_{k}_pin_mask", np.zeros(fr.shape[1], bool))
+            stiff = c.get("pin_stiffness", 0.0)
+            eff_mask, exempted = resolve_kinematic_pin_mask(raw_mask, stiff)
+            cl_masks.append(eff_mask)
+            if exempted:
+                compliant_exempted.append({
+                    "cloth": k,
+                    "name": str(c.get("name") or f"cloth_{k}"),
+                    "pin_stiffness": _parse_pin_stiffness_safe(stiff),
+                })
             rel = c.get("pin_release_frame")
             cl_rel.append(None if rel is None else int(rel))
         if cl_frames:
             stab = audit_cloth_pin_cage_clearance(
                 cl_frames, cl_masks, cl_rel, body_frames,
                 [(c["verts"], c["faces"]) for c in cages if c["faces"] is not None], max_samples=max_samples * 3)
+            stab["compliant_pin_exempted"] = compliant_exempted
             metrics["cloth_pin_cage_clearance"] = stab
             errors.extend(stab["errors"])
     metrics.setdefault("cloth_pin_cage_clearance", {"skipped": True})
@@ -1373,15 +1511,11 @@ def audit_exported_job_bundle(
             c_faces.append(f)
             c_ids.append(k)
     if c_rests:
-        sewn = []
-        for st in cfg.get("cross_stitches", []) or []:
-            a, b = st.get("cloth_a"), st.get("cloth_b")
-            if a in c_ids and b in c_ids:
-                sewn.append((c_ids.index(a), c_ids.index(b), st.get("pairs", [])))
+        sewn = collect_bundle_sewn_pairs(cloths, c_ids, cfg.get("cross_stitches", []) or [])
         proxy_ent = (body_frames[0], body_faces) if body_frames is not None and body_faces is not None else None
         inter = audit_rest_intersections(
             c_rests, c_faces, [(c["verts"], c["faces"]) for c in cages if c["faces"] is not None], proxy_ent,
-            sewn_pairs=sewn, cloth_indices=c_ids,
+            sewn_pairs=sewn, require_coincident_sewn=True, cloth_indices=c_ids,
             cloth_names=[cloths[k].get("name") or f"cloth_{k}" for k in c_ids])
         metrics["rest_intersections"] = inter
         errors.extend(inter["errors"])
@@ -1395,6 +1529,40 @@ def audit_exported_job_bundle(
 # ---------------------------------------------------------------------------
 
 
+def _intra_seam_pairs_scene(
+    cloth_items,
+    cloth_rest_nedo: list[np.ndarray],
+    frame_start: int,
+) -> tuple[list[tuple[int, int, np.ndarray]], list[str]]:
+    """Resolve closed-at-rest intra-cloth seam pairs ``[(i, i, pairs)]`` and per-cloth warnings."""
+    cc = _import_cloth_controls()
+    out: list[tuple[int, int, np.ndarray]] = []
+    warnings: list[str] = []
+    for i, item in enumerate(cloth_items):
+        a = str(getattr(item, "seam_group_a", "") or "")
+        b = str(getattr(item, "seam_group_b", "") or "")
+        raw_open = getattr(item, "seam_open_frame", -1)
+        opening = -1 if raw_open is None or isinstance(raw_open, bool) else int(raw_open)
+        if not (a or b or opening > 0):
+            continue
+        rel_open = max(0, opening - int(frame_start)) if opening > 0 else None
+        if not is_stitch_closed_at_rest(rel_open):
+            continue
+        obj = getattr(item, "obj", None)
+        if obj is None:
+            continue
+        try:
+            sides = [np.flatnonzero(cc._weights(obj, group) > 0) for group in (a, b)]
+            pairs = cc._pair_seam(cloth_rest_nedo[i], *sides)
+            if pairs:
+                out.append((i, i, np.asarray(pairs, dtype=np.int64)))
+        except Exception as exc:
+            warnings.append(
+                f"Rest intersection check ignored seam exclusions for cloth '{getattr(obj, 'name', i)}': {exc}"
+            )
+    return out, warnings
+
+
 def _cross_stitch_pairs_scene(settings, cloth_items, cloth_rest_nedo: list[np.ndarray], frame_start: int) -> list:
     """Sewn vertex pairs ``[(cloth_a, cloth_b, pairs)]`` of the scene's cross stitches (best effort)."""
     if not (getattr(settings, "cross_stitch_items", None) or []):
@@ -1404,7 +1572,8 @@ def _cross_stitch_pairs_scene(settings, cloth_items, cloth_rest_nedo: list[np.nd
     arrays = {f"cloth_{i}_rest": r for i, r in enumerate(cloth_rest_nedo)}
     out = []
     for st in export_cross_stitches(settings, cloth_items, arrays, frame_start):
-        out.append((int(st["cloth_a"]), int(st["cloth_b"]), np.asarray(st["pairs"], dtype=np.int64)))
+        if is_stitch_closed_at_rest(st.get("break_frame")):
+            out.append((int(st["cloth_a"]), int(st["cloth_b"]), np.asarray(st["pairs"], dtype=np.int64)))
     return out
 
 
@@ -1570,12 +1739,28 @@ def run_deep_preflight_scene(
     # Gate 4
     metrics["cloth_pin_cage_clearance"] = {"skipped": True}
     if softs and clothes:
-        masks = [(_extract_vgroup_weights(c.obj, c.pin_vgroup) > 0.0) if c.pin_vgroup and c.pin_vgroup in c.obj.vertex_groups
-                 else np.zeros(len(c.obj.data.vertices), bool) for c in clothes]
+        masks = []
+        compliant_exempted = []
+        for idx, c in enumerate(clothes):
+            raw_mask = (
+                (_extract_vgroup_weights(c.obj, c.pin_vgroup) > 0.0)
+                if c.pin_vgroup and c.pin_vgroup in c.obj.vertex_groups
+                else np.zeros(len(c.obj.data.vertices), bool)
+            )
+            stiff = getattr(c, "pin_stiffness", 0.0)
+            eff_mask, exempted = resolve_kinematic_pin_mask(raw_mask, stiff)
+            masks.append(eff_mask)
+            if exempted:
+                compliant_exempted.append({
+                    "cloth": idx,
+                    "name": c.obj.name,
+                    "pin_stiffness": _parse_pin_stiffness_safe(stiff),
+                })
         rels = [pin_release_frame_to_job(getattr(c, "pin_release_frame", -1), f0) for c in clothes]
         stab = audit_cloth_pin_cage_clearance(
             [np.stack(cf) for cf in cloth_f], masks, rels, proxy_a,
             [(cv, tr) for cv, _i, tr in cage_rest], frame_indices=frames - f0)
+        stab["compliant_pin_exempted"] = compliant_exempted
         metrics["cloth_pin_cage_clearance"] = stab
         errors.extend(stab["errors"])
     # Gate 5: local tet quality + exact rest-pose triangle intersections
@@ -1593,14 +1778,18 @@ def run_deep_preflight_scene(
     metrics["tet_quality"] = tet
     if clothes:
         rests = [cf[0] for cf in cloth_f]
+        sewn_intra, seam_warnings = _intra_seam_pairs_scene(clothes, rests, f0)
+        warnings.extend(seam_warnings)
         try:
-            sewn = _cross_stitch_pairs_scene(settings, clothes, rests, f0)
+            sewn_cross = _cross_stitch_pairs_scene(settings, clothes, rests, f0)
         except Exception as exc:  # stitches are validated elsewhere; never let them hide the geometry check
-            sewn = []
+            sewn_cross = []
             warnings.append(f"Rest intersection check ignored cross-stitch exclusions: {exc}")
+        sewn = [*sewn_intra, *sewn_cross]
         inter = audit_rest_intersections(
             rests, cloth_tris, [(cv, tr) for cv, _i, tr in cage_rest if tr is not None], (proxy_a[0], faces),
-            sewn_pairs=sewn, cloth_indices=[i for i, _ in cloth_slots], cloth_names=[c.obj.name for c in clothes])
+            sewn_pairs=sewn, require_coincident_sewn=True,
+            cloth_indices=[i for i, _ in cloth_slots], cloth_names=[c.obj.name for c in clothes])
         metrics["rest_intersections"] = inter
         errors.extend(inter["errors"])
     return errors, warnings, metrics

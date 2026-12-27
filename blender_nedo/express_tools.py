@@ -2466,7 +2466,73 @@ def _rebuild_proxy_only(context: bpy.types.Context, settings, body: bpy.types.Ob
     return {"method": "create_watertight_proxy", "proxy": proxy.name}
 
 
-def apply_preflight_fix(context: bpy.types.Context, settings, code: str, target: str = "") -> dict[str, object]:
+def _remove_collection_at(coll, index: int) -> None:
+    """Remove item at ``index`` from a Blender CollectionProperty or Python list."""
+    if type(coll) is list:
+        del coll[index]
+    else:
+        coll.remove(index)
+
+
+def _remove_registered_cloth_target(context: bpy.types.Context, settings, target_obj) -> dict[str, object]:
+    """Remove only the targeted registered cloth slot and any cross-stitches referencing it."""
+    if getattr(settings, "is_running", False):
+        raise ValueError("Finish or cancel the active solver before editing cloth slots.")
+    matches = [
+        idx
+        for idx, slot in enumerate(getattr(settings, "cloth_items", ()) or ())
+        if getattr(slot, "obj", None) == target_obj
+    ]
+    if not matches:
+        raise ValueError(f"'{target_obj.name}' is not a registered cloth item.")
+    from .operators import _cloth_layout_guard  # noqa: PLC0415
+
+    refusal = _cloth_layout_guard(context, settings, first_removed=min(matches))
+    if refusal:
+        raise ValueError(refusal)
+
+    stitches = getattr(settings, "cross_stitch_items", None)
+    removed_stitches = 0
+    active_stitch = int(getattr(settings, "cross_stitch_active_index", 0) or 0)
+    for idx in reversed(matches):
+        _remove_collection_at(settings.cloth_items, idx)
+        if stitches is not None:
+            for stitch_idx in reversed(range(len(stitches))):
+                stitch = stitches[stitch_idx]
+                a_idx = getattr(stitch, "cloth_a_index", None)
+                b_idx = getattr(stitch, "cloth_b_index", None)
+                if idx in (a_idx, b_idx):
+                    _remove_collection_at(stitches, stitch_idx)
+                    removed_stitches += 1
+                    if stitch_idx < active_stitch:
+                        active_stitch -= 1
+                    continue
+                if isinstance(a_idx, int) and a_idx > idx:
+                    stitch.cloth_a_index = a_idx - 1
+                if isinstance(b_idx, int) and b_idx > idx:
+                    stitch.cloth_b_index = b_idx - 1
+    if hasattr(settings, "cloth_active_index"):
+        cur = int(getattr(settings, "cloth_active_index", 0) or 0)
+        settings.cloth_active_index = max(0, min(cur, len(settings.cloth_items) - 1))
+    if stitches is not None and hasattr(settings, "cross_stitch_active_index"):
+        settings.cross_stitch_active_index = max(0, min(active_stitch, len(stitches) - 1))
+    return {
+        "soft_only": False,
+        "removed_cloth": target_obj.name,
+        "removed_clothes": len(matches),
+        "removed_cross_stitches": removed_stitches,
+        "remaining_clothes": len(settings.cloth_items),
+    }
+
+
+def apply_preflight_fix(
+    context: bpy.types.Context,
+    settings,
+    code: str,
+    target: str = "",
+    *,
+    allow_clear_all: bool = False,
+) -> dict[str, object]:
     """Run the 1-click fix for a structured preflight issue ``code``. Refuses stale targets."""
     code_u = str(code).strip().upper()
     scene = context.scene
@@ -2578,12 +2644,26 @@ def apply_preflight_fix(context: bpy.types.Context, settings, code: str, target:
                 context.view_layer.update()
                 res = {"proxy_visibility_migrated": True, "rebuilt_proxy": rebuilt["proxy"]}
         elif code_u == "CLOTH_SELF_INTERSECT":
-            # This explicit fix clears every garment. Restore owned objects and
-            # receipts first using precisely the same transaction as the public API.
-            from .api import soft_body_only
-            cleared = soft_body_only(context=context)
-            res = {"soft_only": True, "removed_clothes": cleared["cleared_count"],
-                   "restored_proxies": cleared.get("restored_proxies", [])}
+            if target_obj is not None:
+                res = _remove_registered_cloth_target(context, settings, target_obj)
+            elif allow_clear_all:
+                # Explicit full clear authorized by caller: restore owned objects and
+                # receipts first using precisely the same transaction as the public API.
+                from .api import soft_body_only
+                cleared = soft_body_only(context=context)
+                res = {"soft_only": True, "removed_clothes": cleared["cleared_count"],
+                       "restored_proxies": cleared.get("restored_proxies", [])}
+            else:
+                return {
+                    "ok": False,
+                    "code": code_u,
+                    "target": target_str,
+                    "requires_confirmation": True,
+                    "error": (
+                        "Refused to clear all registered garments without an explicit target cloth "
+                        "or allow_clear_all=True."
+                    ),
+                }
         elif code_u == "CLOTH_CAGE_INTERSECT":
             if not cloths:
                 raise ValueError("No registered cloth objects to push outward.")
@@ -2604,12 +2684,20 @@ def apply_preflight_fix(context: bpy.types.Context, settings, code: str, target:
                 raise ValueError("Body and cloth objects are required to re-pin.")
             if target_obj is not None and target_obj not in cloths:
                 raise ValueError(f"'{target_obj.name}' is not a registered cloth item.")
+            from .deep_preflight import is_compliant_pin_stiffness  # noqa: PLC0415
+
             re_pinned = {}
+            skipped_compliant: list[str] = []
+            manual_pin_cloths: list[dict[str, str]] = []
             for slot in getattr(settings, "cloth_items", ()):
                 cobj = slot.obj
                 if cobj is None or cobj.type != "MESH":
                     continue
                 if target_obj is not None and cobj != target_obj:
+                    continue
+                # Compliant spring pins (pin_stiffness > 0) are exempt from hard kinematic pin-stab.
+                if is_compliant_pin_stiffness(getattr(slot, "pin_stiffness", 0.0)):
+                    skipped_compliant.append(cobj.name)
                     continue
                 # Never auto-pin intentionally unpinned garments or overwrite manual pin groups!
                 if slot.pin_vgroup == PIN_VGROUP_DEFAULT:
@@ -2625,11 +2713,44 @@ def apply_preflight_fix(context: bpy.types.Context, settings, code: str, target:
                     slot.pin_vgroup = str(p_res.get("pin_vgroup", "") or "")
                     pr_res = prune_stabbing_auto_pins(context, settings, cobj)
                     re_pinned[cobj.name] = {"pinned": p_res["pinned_verts"], "pruned": pr_res["pruned"]}
+                else:
+                    manual_pin_cloths.append(
+                        {"cloth": cobj.name, "pin_vgroup": str(getattr(slot, "pin_vgroup", "") or "")}
+                    )
             if not re_pinned:
-                raise ValueError(
-                    "No NeDO Auto-Pin group found on the affected garment; edit manual pins or re-run Auto-Pin."
-                )
-            res = {"re_pinned": re_pinned}
+                if skipped_compliant and not manual_pin_cloths:
+                    return {
+                        "ok": True,
+                        "code": code_u,
+                        "target": target_str,
+                        "re_pinned": {},
+                        "skipped_compliant": skipped_compliant,
+                        "message": (
+                            "Skipped compliant-pin garment(s) (pin_stiffness > 0); "
+                            "no hard kinematic pin modification needed."
+                        ),
+                    }
+                return {
+                    "ok": False,
+                    "code": code_u,
+                    "target": target_str,
+                    "manual_only": True,
+                    "manual_pin_cloths": manual_pin_cloths,
+                    **({"skipped_compliant": skipped_compliant} if skipped_compliant else {}),
+                    "suggestion": (
+                        "Edit the manual pin vertex group to remove vertices inside soft cages, "
+                        "switch to NeDO_AutoPin, or enable compliant pins (pin_stiffness > 0)."
+                    ),
+                    "error": (
+                        "Manual pin vertex group is preserved and not auto-modified. "
+                        "Adjust the manual pin group, switch to NeDO_AutoPin, or set pin_stiffness > 0."
+                    ),
+                }
+            res = {
+                "re_pinned": re_pinned,
+                **({"skipped_compliant": skipped_compliant} if skipped_compliant else {}),
+                **({"manual_pin_cloths": manual_pin_cloths} if manual_pin_cloths else {}),
+            }
         else:
             return {"ok": False, "code": code_u, "error": f"No auto-fix available for {code_u}."}
     except Exception as exc:
@@ -2643,12 +2764,15 @@ def run_preflight_fix_and_recheck(
     code: str,
     *,
     target: str = "",
+    allow_clear_all: bool = False,
 ) -> dict[str, object]:
     """Shared auto-fix + re-check entry point (forces deep re-check when fixing deep issue codes)."""
     from .exporter import run_preflight_structured  # noqa: PLC0415
 
     code_u = str(code or "").strip().upper()
-    fix_res = apply_preflight_fix(context, settings, code_u, target=str(target or ""))
+    fix_res = apply_preflight_fix(
+        context, settings, code_u, target=str(target or ""), allow_clear_all=bool(allow_clear_all)
+    )
     if not fix_res.get("ok", False):
         return {
             "ok": False,

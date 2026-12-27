@@ -730,7 +730,7 @@ class PreflightIssue:
             "can_auto_fix": bool(self.fix_op),
             **({"details": self.details} if self.details else {}),
             **({"destructive": True, "batch_fix_by_default": False}
-               if self.fix_label_key == "fix_soft_only" else {}),
+               if self.fix_label_key in ("fix_soft_only", "fix_remove_cloth") else {}),
         }
 
 
@@ -1248,11 +1248,12 @@ def run_preflight_structured(
                     issues.metrics["pair_summary"] = _metrics["rest_intersections"].get("pair_summary", {})
                 import re as _re
 
-                active_cloths = [
-                    it.obj
+                active_cloth_slots = [
+                    it
                     for it in getattr(settings, "cloth_items", ())
                     if it.obj is not None and it.obj.type == "MESH" and it.obj.data is not None
                 ]
+                active_cloths = [it.obj for it in active_cloth_slots]
                 cloth_tri_spans: list[tuple[int, int, str]] = []
                 tri_cursor = 0
                 for c_ob in active_cloths:
@@ -1278,6 +1279,19 @@ def run_preflight_structured(
                                 return cname
                     return active_cloths[0].name if len(active_cloths) == 1 else ""
 
+                def _single_cloth_intersect_target(pair_summary: dict | None) -> str:
+                    if not isinstance(pair_summary, dict) or pair_summary.get("inter_cloth"):
+                        return ""
+                    intra = pair_summary.get("intra_cloth") or []
+                    names = {
+                        str(name)
+                        for row in intra
+                        if isinstance(row, dict)
+                        for name in (row.get("names") or ())
+                        if name
+                    }
+                    return next(iter(names)) if len(names) == 1 else ""
+
                 for m in d_errors:
                     if "Proxy vs non-soft body divergence" in m:
                         _err(
@@ -1287,20 +1301,45 @@ def run_preflight_structured(
                             fix_label_key="fix_proxy_visibility",
                         )
                     elif "pins stab into soft cage" in m:
-                        _err(
-                            "CLOTH_PIN_STAB",
-                            f"[deep] {m}",
-                            target=_cloth_target_by_idx(m),
-                            fix_op="nedo.fix_preflight_issue",
-                            fix_label_key="fix_repin",
+                        target_name = _cloth_target_by_idx(m)
+                        target_slot = next(
+                            (slot for slot in active_cloth_slots if slot.obj.name == target_name),
+                            None,
                         )
+                        uses_auto_pin = (
+                            target_slot is None
+                            or str(getattr(target_slot, "pin_vgroup", "") or "") == "NeDO_AutoPin"
+                        )
+                        if uses_auto_pin:
+                            _err(
+                                "CLOTH_PIN_STAB",
+                                f"[deep] {m}",
+                                target=target_name,
+                                fix_op="nedo.fix_preflight_issue",
+                                fix_label_key="fix_repin",
+                            )
+                        else:
+                            _err(
+                                "CLOTH_PIN_STAB",
+                                f"[deep] {m}",
+                                target=target_name,
+                                fix_op="",
+                                fix_label_key="fix_manual_pin",
+                                details={
+                                    "manual_only": True,
+                                    "manual_pin_group": str(getattr(target_slot, "pin_vgroup", "") or ""),
+                                },
+                            )
                     elif "cloth triangle pair(s) intersect each other" in m:
+                        pair_summary = (_metrics.get("rest_intersections") or {}).get("pair_summary", {})
+                        single_target = _single_cloth_intersect_target(pair_summary)
                         _err(
                             "CLOTH_SELF_INTERSECT",
                             f"[deep] {m}",
+                            target=single_target,
                             fix_op="nedo.fix_preflight_issue",
-                            fix_label_key="fix_soft_only",
-                            details={"pair_summary": (_metrics.get("rest_intersections") or {}).get("pair_summary", {})},
+                            fix_label_key="fix_remove_cloth" if single_target else "fix_soft_only",
+                            details={"pair_summary": pair_summary},
                         )
                     elif "intersect soft cage" in m:
                         _err(

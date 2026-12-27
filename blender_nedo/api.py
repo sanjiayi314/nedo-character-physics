@@ -4959,6 +4959,7 @@ def fix_preflight_issue(
     code: str,
     *,
     target: str = "",
+    allow_clear_all: bool = True,
     context: bpy.types.Context | None = None,
 ) -> dict[str, object]:
     """Run an automated 1-click fix for a structured preflight issue code and re-check."""
@@ -4967,7 +4968,15 @@ def fix_preflight_issue(
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
-        res = run_preflight_fix_and_recheck(ctx, settings, str(code), target=str(target or ""))
+        clear_all_ok = _validated_bool(allow_clear_all, "allow_clear_all")
+        try:
+            res = run_preflight_fix_and_recheck(
+                ctx, settings, str(code), target=str(target or ""), allow_clear_all=clear_all_ok
+            )
+        except TypeError as exc:
+            if "unexpected keyword argument 'allow_clear_all'" not in str(exc):
+                raise
+            res = run_preflight_fix_and_recheck(ctx, settings, str(code), target=str(target or ""))
         return _store_last_report(
             settings,
             {
@@ -5066,7 +5075,9 @@ def fix_all_preflight_issues(
                 try:
                     if has_pref and old_pref != deep_flag:
                         settings.deep_preflight = deep_flag
-                    res = fix_preflight_issue(code, target=target, context=ctx)
+                    res = fix_preflight_issue(
+                        code, target=target, allow_clear_all=destructive_ok, context=ctx
+                    )
                 finally:
                     if has_pref and old_pref != deep_flag:
                         settings.deep_preflight = old_pref
