@@ -27,6 +27,37 @@ from typing import Any, Sequence
 
 import numpy as np
 
+if __package__:
+    from .safe_npz import (
+        DEFAULT_JOB_MAX_BYTES,
+        DEFAULT_JOB_MAX_MEMBERS,
+        DEFAULT_MAX_META_JSON_BYTES,
+        open_safe_npz,
+    )
+else:
+    try:
+        from nedo_hybrid.safe_npz import (
+            DEFAULT_JOB_MAX_BYTES,
+            DEFAULT_JOB_MAX_MEMBERS,
+            DEFAULT_MAX_META_JSON_BYTES,
+            open_safe_npz,
+        )
+    except ImportError:
+        import importlib.util as _importlib_util
+
+        _safe_npz_path = Path(__file__).resolve().with_name("safe_npz.py")
+        _safe_npz_spec = _importlib_util.spec_from_file_location(
+            "_blender_nedo_safe_npz_standalone", _safe_npz_path
+        )
+        if _safe_npz_spec is None or _safe_npz_spec.loader is None:  # pragma: no cover
+            raise ImportError(f"Unable to load sibling safe_npz module from {_safe_npz_path}")
+        _safe_npz_mod = _importlib_util.module_from_spec(_safe_npz_spec)
+        _safe_npz_spec.loader.exec_module(_safe_npz_mod)
+        DEFAULT_JOB_MAX_BYTES = _safe_npz_mod.DEFAULT_JOB_MAX_BYTES
+        DEFAULT_JOB_MAX_MEMBERS = _safe_npz_mod.DEFAULT_JOB_MAX_MEMBERS
+        DEFAULT_MAX_META_JSON_BYTES = _safe_npz_mod.DEFAULT_MAX_META_JSON_BYTES
+        open_safe_npz = _safe_npz_mod.open_safe_npz
+
 try:
     from scipy.spatial import cKDTree as _cKDTree
 except Exception:  # pragma: no cover - Blender's bundled Python has no SciPy
@@ -363,11 +394,25 @@ def audit_proxy_body_divergence(
     warn_mm: float = 3.5,
     error_mm: float = 15.0,
     max_samples: int = 8,
+    rest_inside_mask: np.ndarray | None = None,
+    near_soft_mask: np.ndarray | None = None,
+    interior_depth_mm: float = 6.0,
 ) -> dict:
     """Distance of non-soft render-body vertices to the proxy surface over sampled keyframes.
 
-    ``level`` is ``"error"`` when the max distance exceeds ``error_mm``, ``"warn"`` when the p95
-    or p99 distance exceeds ``warn_mm`` and ``"ok"`` otherwise.
+    Default mode (``rest_inside_mask=None`` and ``near_soft_mask=None``): ``level`` is ``"error"``
+    when the max distance exceeds ``error_mm``, ``"warn"`` when the p95 or p99 distance exceeds
+    ``warn_mm`` and ``"ok"`` otherwise.
+
+    Real-character mode (when ``rest_inside_mask`` is supplied by ``run_deep_preflight_scene``):
+    - Interior body cavities (mouth interior, tongue, teeth, eyeballs, inner pelvic cavities) that
+      lie strictly inside the watertight outer proxy by ``> interior_depth_mm`` at frame 0 are
+      excluded *only* when the overall median rest distance is ``<= interior_depth_mm`` (so a
+      grossly shifted or mis-scaled proxy is never masked).
+    - Dynamic animation drift ``|d(v, t) - d(v, 0)|``, near-soft rest spillover (e.g. sternum /
+      thigh-rim recess dent), and whole-body ``p95`` are each enforced against ``error_mm``; thin
+      voxel-eroded extremities far from soft regions (with zero motion drift) downgrade to ``"warn"``
+      instead of falsely reporting that the proxy failed to follow body motion.
     """
     body = _check_frames(body_frames, "body_frames")
     proxy = _check_frames(proxy_frames, "proxy_frames")
@@ -382,21 +427,108 @@ def audit_proxy_body_divergence(
     if not mask.any():
         return {"ok": True, "level": "ok", "skipped": True, "p95_mm": 0.0, "p99_mm": 0.0, "max_mm": 0.0,
                 "frames_sampled": [], "per_frame": [], "message": "No non-soft vertices to compare."}
+
+    n_masked = int(mask.sum())
+    inside_arr: np.ndarray | None = None
+    if rest_inside_mask is not None:
+        inside_arr = np.asarray(rest_inside_mask, dtype=bool)
+        if inside_arr.shape != (n_masked,):
+            raise ValueError(f"rest_inside_mask must have shape ({n_masked},), got {inside_arr.shape}.")
+    near_arr: np.ndarray | None = None
+    if near_soft_mask is not None:
+        near_arr = np.asarray(near_soft_mask, dtype=bool)
+        if near_arr.shape != (n_masked,):
+            raise ValueError(f"near_soft_mask must have shape ({n_masked},), got {near_arr.shape}.")
+
     frames = _sample_indices(body.shape[0], max_samples)
-    per_frame = []
+    per_frame_raw: list[tuple[int, np.ndarray]] = []
     for t in frames:
         d = points_to_surface_distance(body[t][mask], proxy[t], faces) * 1000.0
+        per_frame_raw.append((int(t), d))
+
+    d0_all = per_frame_raw[0][1]
+    keep = np.ones(n_masked, dtype=bool)
+    interior_excluded = 0
+    if inside_arr is not None and len(d0_all) > 0 and float(np.median(d0_all)) <= float(interior_depth_mm):
+        excl = inside_arr & (d0_all > float(interior_depth_mm))
+        if excl.any() and (~excl).any():
+            keep = ~excl
+            interior_excluded = int(excl.sum())
+
+    d0 = d0_all[keep]
+    near_kept = near_arr[keep] if near_arr is not None else None
+    per_frame = []
+    motion_p95 = 0.0
+    motion_max = 0.0
+    worst_motion_frame = int(frames[0])
+    near_max = 0.0
+    for t, d_all in per_frame_raw:
+        d = d_all[keep]
+        drift = np.abs(d - d0)
+        dp95 = float(np.percentile(drift, 95))
+        dmx = float(drift.max())
+        if dp95 > motion_p95:
+            motion_p95 = dp95
+        if dmx > motion_max:
+            motion_max = dmx
+            worst_motion_frame = int(t)
+        if near_kept is not None and near_kept.any():
+            nmx = float(d[near_kept].max())
+            if nmx > near_max:
+                near_max = nmx
         per_frame.append({"frame": int(t), "p95_mm": float(np.percentile(d, 95)),
-                          "p99_mm": float(np.percentile(d, 99)), "max_mm": float(d.max())})
+                          "p99_mm": float(np.percentile(d, 99)), "max_mm": float(d.max()),
+                          "motion_drift_max_mm": dmx})
+
     p95 = max(f["p95_mm"] for f in per_frame)
     p99 = max(f["p99_mm"] for f in per_frame)
     mx = max(f["max_mm"] for f in per_frame)
-    level = "error" if mx > error_mm else ("warn" if max(p95, p99) > warn_mm else "ok")
     worst = max(per_frame, key=lambda f: f["max_mm"])["frame"]
-    msg = (f"Proxy vs non-soft body divergence p95={p95:.2f} mm, p99={p99:.2f} mm, max={mx:.2f} mm "
-           f"(worst at sampled frame {worst}); limits warn>{warn_mm} mm, error>{error_mm} mm.")
+
+    if inside_arr is not None or near_arr is not None:
+        has_near = near_kept is not None and bool(near_kept.any())
+        motion_err = motion_max > error_mm
+        near_err = has_near and (near_max > error_mm)
+        global_err = p95 > error_mm
+        if motion_err or near_err or global_err:
+            level = "error"
+        elif (motion_p95 > warn_mm) or (p95 > warn_mm) or (has_near and near_max > warn_mm):
+            level = "warn"
+        else:
+            level = "ok"
+        if level == "error":
+            if motion_err:
+                msg = (
+                    f"Proxy vs non-soft body divergence during motion: drift max={motion_max:.2f} mm "
+                    f"(p95={motion_p95:.2f} mm, worst at sampled frame {worst_motion_frame}); "
+                    f"surface p95={p95:.2f} mm, max={mx:.2f} mm; limits warn>{warn_mm} mm, error>{error_mm} mm."
+                )
+            elif near_err:
+                msg = (
+                    f"Proxy vs non-soft body divergence near soft region: near_max={near_max:.2f} mm, "
+                    f"p95={p95:.2f} mm, max={mx:.2f} mm (worst at sampled frame {worst}); "
+                    f"limits warn>{warn_mm} mm, error>{error_mm} mm."
+                )
+            else:
+                msg = (
+                    f"Proxy vs non-soft body divergence p95={p95:.2f} mm, p99={p99:.2f} mm, max={mx:.2f} mm "
+                    f"(worst at sampled frame {worst}); limits warn>{warn_mm} mm, error>{error_mm} mm."
+                )
+        else:
+            excl_note = f", {interior_excluded} interior cavity vert(s) excluded" if interior_excluded > 0 else ""
+            msg = (
+                f"Proxy rest-pose voxel fit p95={p95:.2f} mm, p99={p99:.2f} mm, max={mx:.2f} mm "
+                f"(motion drift max={motion_max:.2f} mm{excl_note}); limits warn>{warn_mm} mm, error>{error_mm} mm."
+            )
+    else:
+        level = "error" if mx > error_mm else ("warn" if max(p95, p99) > warn_mm else "ok")
+        msg = (f"Proxy vs non-soft body divergence p95={p95:.2f} mm, p99={p99:.2f} mm, max={mx:.2f} mm "
+               f"(worst at sampled frame {worst}); limits warn>{warn_mm} mm, error>{error_mm} mm.")
+
     return {"ok": level != "error", "level": level, "skipped": False, "p95_mm": p95, "p99_mm": p99,
-            "max_mm": mx, "worst_frame": int(worst), "frames_sampled": [int(t) for t in frames],
+            "max_mm": mx, "motion_drift_p95_mm": motion_p95, "motion_drift_max_mm": motion_max,
+            "near_soft_max_mm": near_max, "interior_excluded_count": interior_excluded,
+            "worst_frame": int(worst), "frames_sampled": [int(t) for t in frames],
             "per_frame": per_frame, "message": msg}
 
 
@@ -889,6 +1021,8 @@ def audit_rest_intersections(
     proxy: Any = None,
     *,
     sewn_pairs: Sequence[tuple[int, int, Any]] = (),
+    cloth_names: Sequence[str] | None = None,
+    cloth_indices: Sequence[int] | None = None,
     eps: float = 1.0e-9,
     max_report: int = 8,
 ) -> dict:
@@ -896,6 +1030,9 @@ def audit_rest_intersections(
 
     * ``cloth_cloth``: all cloths merged, self-intersections (triangles sharing a vertex or joined by
       a stitch are excluded). ``sewn_pairs`` is ``[(cloth_a, cloth_b, (K, 2) vertex pairs), ...]``.
+    * ``intra_cloth`` and ``inter_cloth`` partition that count. ``pair_summary`` records all
+      affected object pairs, their names/indices and one global/local triangle witness each.
+      Optional metadata is ordered like ``cloth_rests``; indices default to input positions.
     * ``cloth_cage``: cloth triangles vs every soft cage surface ``(verts, faces)``.
     * ``cloth_proxy``: cloth triangles vs the proxy/body collider ``(verts, faces)``.
 
@@ -907,7 +1044,13 @@ def audit_rest_intersections(
     faces = [np.asarray(f, dtype=np.int64).reshape(-1, 3) for f in cloth_faces]
     offsets = np.concatenate(([0], np.cumsum([len(r) for r in rests])))[: len(rests)].astype(np.int64)
     errors: list[str] = []
-    report: dict[str, Any] = {"cloth_cloth": 0, "cloth_cage": 0, "cloth_proxy": 0, "pairs": {}}
+    n = len(rests)
+    if cloth_names is not None and len(cloth_names) != n or cloth_indices is not None and len(cloth_indices) != n:
+        raise ValueError("Cloth metadata must have one entry per cloth.")
+    ids = list(range(n)) if cloth_indices is None else [int(i) for i in cloth_indices]
+    names = [f"cloth_{i}" for i in ids] if cloth_names is None else [str(name) for name in cloth_names]
+    report: dict[str, Any] = {"cloth_cloth": 0, "cloth_cage": 0, "cloth_proxy": 0, "pairs": {},
+                              "intra_cloth": 0, "inter_cloth": 0, "pair_summary": {"intra_cloth": [], "inter_cloth": []}}
     if not rests or sum(len(f) for f in faces) == 0:
         return {"ok": True, "skipped": True, "errors": errors, **report}
     pos = np.concatenate(rests)
@@ -922,8 +1065,35 @@ def audit_rest_intersections(
     report["cloth_cloth"] = int(len(cc))
     report["pairs"]["cloth_cloth"] = cc[:max_report].tolist()
     if len(cc):
+        # Classify the same exact, stitch-filtered hits, not the capped sample in report["pairs"].
+        ends = np.cumsum([len(f) for f in faces], dtype=np.int64)
+        starts = np.r_[0, ends[:-1]]
+        owners = np.searchsorted(ends, cc, side="right")  # also handles zero-face slots
+        groups, first, counts = np.unique(owners, axis=0, return_index=True, return_counts=True)
+        for (a, b), h, count in zip(groups, first, counts):
+            kind = "intra_cloth" if a == b else "inter_cloth"
+            report[kind] += int(count)
+            report["pair_summary"][kind].append({
+                "indices": [ids[a], ids[b]], "names": [names[a], names[b]], "count": int(count),
+                "first_global": cc[h].tolist(), "first_local": (cc[h] - starts[[a, b]]).tolist(),
+            })
+        parts = []
+        for kind, rows in report["pair_summary"].items():
+            if not rows:
+                continue
+            shown = rows[:max(1, int(max_report))]
+            labels = []
+            for row in shown:
+                a, b = row["indices"]
+                na, nb = row["names"]
+                label = f"[{a}] {na!r}" if kind == "intra_cloth" else f"[{a}] {na!r} vs [{b}] {nb!r}"
+                labels.append(f"{label} ({row['count']})")
+            if len(shown) < len(rows):
+                labels.append(f"+{len(rows) - len(shown)} other object pair(s)")
+            parts.append(f"{kind}: " + ", ".join(labels))
+        summary = "; ".join(parts)
         errors.append(f"Rest pose: {len(cc)} cloth triangle pair(s) intersect each other (first: {cc[0].tolist()}); "
-                      "the solver rejects this job. Separate or re-fit the garments.")
+                      f"{summary}. The solver rejects this job. Separate or re-fit the garments.")
     for label, targets in (("cloth_cage", [_cage_entry(c)[:2] for c in cages]),
                            ("cloth_proxy", [] if proxy is None else [_cage_entry(proxy)[:2]])):
         total = 0
@@ -992,21 +1162,39 @@ def _load_job(inbox_dir: Path) -> tuple[dict, dict[str, np.ndarray]]:
     npz_path = inbox_dir / "job.npz"
     if not npz_path.is_file():
         raise FileNotFoundError(f"job.npz not found in {inbox_dir}")
-    with np.load(npz_path, allow_pickle=False) as z:
-        cfg = json.loads(bytes(z["config_json"].tolist()).decode("utf-8"))
+    with open_safe_npz(
+        npz_path,
+        max_compressed_bytes=DEFAULT_JOB_MAX_BYTES,
+        max_uncompressed_bytes=DEFAULT_JOB_MAX_BYTES,
+        max_members=DEFAULT_JOB_MAX_MEMBERS,
+        max_member_bytes={"config_json": DEFAULT_MAX_META_JSON_BYTES},
+    ) as z:
+        if "config_json" not in z:
+            raise ValueError("job.npz missing required 'config_json' array.")
+        cfg_arr = np.asarray(z["config_json"])
+        if cfg_arr.dtype != np.uint8 or cfg_arr.ndim != 1:
+            raise ValueError(
+                f"'config_json' must be a 1-D uint8 array, "
+                f"got dtype={cfg_arr.dtype}, shape={cfg_arr.shape}"
+            )
+        cfg = json.loads(cfg_arr.tobytes().decode("utf-8"))
         arrays = {n: z[n] for n in z.files if n != "config_json"}
     if not isinstance(cfg, dict):
         raise ValueError("config_json must be a JSON object.")
     return cfg, arrays
 
 
-def _check_manifest(inbox_dir: Path, errors: list[str], warnings: list[str]) -> None:
+def _check_manifest(inbox_dir: Path, errors: list[str], warnings: list[str], *, verify_hashes: bool = True) -> None:
     mpath = inbox_dir / "manifest.json"
     if not mpath.is_file():
         warnings.append("manifest.json is missing (bundle not committed yet?).")
         return
     try:
-        data = json.loads(mpath.read_text(encoding="utf-8"))
+        with mpath.open("rb") as stream:
+            raw = stream.read(DEFAULT_MAX_META_JSON_BYTES + 1)
+        if len(raw) > DEFAULT_MAX_META_JSON_BYTES:
+            raise ValueError("manifest exceeds bounded JSON size")
+        data = json.loads(raw.decode("utf-8"))
         for ent in data["files"]:
             fp = (inbox_dir / ent["name"]).resolve()
             fp.relative_to(inbox_dir.resolve())
@@ -1014,8 +1202,11 @@ def _check_manifest(inbox_dir: Path, errors: list[str], warnings: list[str]) -> 
                 errors.append(f"manifest file missing: {ent['name']}")
             elif fp.stat().st_size != ent["size"]:
                 errors.append(f"manifest size mismatch: {ent['name']}")
-            elif hashlib.sha256(fp.read_bytes()).hexdigest() != str(ent["sha256"]).lower():
-                errors.append(f"manifest SHA-256 mismatch: {ent['name']}")
+            elif verify_hashes:
+                with fp.open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                if digest != str(ent["sha256"]).lower():
+                    errors.append(f"manifest SHA-256 mismatch: {ent['name']}")
     except Exception as exc:
         errors.append(f"manifest.json unreadable or invalid: {exc}")
 
@@ -1087,7 +1278,17 @@ def audit_exported_job_bundle(
     errors: list[str] = []
     warnings: list[str] = []
     metrics: dict[str, Any] = {}
-    cfg, arrays = _load_job(root)
+    try:
+        cfg, arrays = _load_job(root)
+    except (ValueError, OSError, EOFError) as exc:
+        # A corrupt/unsafe archive must fail closed with the public structured
+        # audit receipt. Check manifest metadata only: never hash arbitrary
+        # payloads or decompress again after the safe loader has rejected.
+        errors.append(f"job.npz rejected by safe loader: {exc}")
+        _check_manifest(root, errors, warnings, verify_hashes=False)
+        warnings.append("manifest content hashes not checked after safe NPZ rejection")
+        metrics["job_load"] = {"passed": False, "geometry_checks_run": False}
+        return {"passed": False, "errors": errors, "warnings": warnings, "metrics": metrics}
     _check_manifest(root, errors, warnings)
     _check_v060_config(cfg, arrays, errors, warnings)
 
@@ -1242,7 +1443,8 @@ def audit_exported_job_bundle(
         proxy_ent = (body_frames[0], body_faces) if body_frames is not None and body_faces is not None else None
         inter = audit_rest_intersections(
             c_rests, c_faces, [(c["verts"], c["faces"]) for c in cages if c["faces"] is not None], proxy_ent,
-            sewn_pairs=sewn)
+            sewn_pairs=sewn, cloth_indices=c_ids,
+            cloth_names=[cloths[k].get("name") or f"cloth_{k}" for k in c_ids])
         metrics["rest_intersections"] = inter
         errors.extend(inter["errors"])
     else:
@@ -1300,7 +1502,8 @@ def run_deep_preflight_scene(
     frames = f0 + _sample_indices(f1 - f0 + 1, max_samples)
     proxy, body = settings.proxy_collider, settings.body_object
     softs = list(settings.soft_items)
-    clothes = [c for c in settings.cloth_items if c.obj is not None]
+    cloth_slots = [(i, c) for i, c in enumerate(settings.cloth_items) if c.obj is not None]
+    clothes = [c for _, c in cloth_slots]
     objs = [o for o in [proxy, body, *[c.obj for c in clothes], *[s.cage_obj for s in softs],
                         *[s.target_body_obj for s in softs]] if o is not None]
     saved = disable_export_modifiers(objs)
@@ -1372,7 +1575,40 @@ def run_deep_preflight_scene(
             mask = resolve_non_soft_audit_mask(body_a[0], w, proxy_rest=proxy_a[0], collider_scope=scope,
                                                covered_mask=covered)
             if mask.any():
-                div = audit_proxy_body_divergence(body_a, proxy_a, faces, mask)
+                # Fast rest-pose interior cavity classification (only tests verts >6mm from proxy surface)
+                rest_inside: np.ndarray | None = None
+                try:
+                    from mathutils import Vector as _Vec
+                    from mathutils.bvhtree import BVHTree as _BVHTree
+                    from .proxy_collider import bvh_is_inside as _bvh_is_inside
+
+                    pts_m0 = body_a[0][mask]
+                    d0_pre = points_to_surface_distance(pts_m0, proxy_a[0], faces) * 1000.0
+                    rest_inside = np.zeros(len(pts_m0), dtype=bool)
+                    cand_in = np.flatnonzero(d0_pre > 6.0)
+                    if len(cand_in) > 0:
+                        bvh_p0 = _BVHTree.FromPolygons(
+                            [_Vec(p) for p in proxy_a[0]],
+                            [tuple(int(i) for i in f) for f in faces],
+                        )
+                        for ci in cand_in:
+                            rest_inside[ci] = bool(_bvh_is_inside(bvh_p0, _Vec(pts_m0[ci])))
+                except Exception:
+                    rest_inside = None
+
+                near_soft: np.ndarray | None = None
+                soft_pts0 = body_a[0][w > 1.0e-4]
+                if len(soft_pts0) > 0:
+                    near_soft = _min_dist(body_a[0][mask], soft_pts0) <= 0.25
+
+                div = audit_proxy_body_divergence(
+                    body_a,
+                    proxy_a,
+                    faces,
+                    mask,
+                    rest_inside_mask=rest_inside,
+                    near_soft_mask=near_soft,
+                )
                 div["collider_scope"] = scope
                 div["covered_mask_used"] = covered is not None
                 metrics["proxy_divergence"] = div
@@ -1394,6 +1630,18 @@ def run_deep_preflight_scene(
         errors.extend(st["errors"])
         warnings.extend(st["warnings"])
     # Gate 4
+    owned_cloth_proxies: list[str] = []
+    if __package__:
+        try:
+            from .cloth_proxy import RECOVERY_OP_RESTORE_CLOTH_SOURCES, is_owned_cloth_proxy
+            owned_cloth_proxies = [c.obj.name for c in clothes if is_owned_cloth_proxy(c.obj)]
+        except Exception:
+            RECOVERY_OP_RESTORE_CLOTH_SOURCES = "nedo.restore_cloth_sources"
+    else:
+        RECOVERY_OP_RESTORE_CLOTH_SOURCES = "nedo.restore_cloth_sources"
+    if owned_cloth_proxies:
+        metrics["owned_cloth_proxies"] = list(owned_cloth_proxies)
+
     metrics["cloth_pin_cage_clearance"] = {"skipped": True}
     if softs and clothes:
         masks = [(_extract_vgroup_weights(c.obj, c.pin_vgroup) > 0.0) if c.pin_vgroup and c.pin_vgroup in c.obj.vertex_groups
@@ -1402,6 +1650,9 @@ def run_deep_preflight_scene(
         stab = audit_cloth_pin_cage_clearance(
             [np.stack(cf) for cf in cloth_f], masks, rels, proxy_a,
             [(cv, tr) for cv, _i, tr in cage_rest], frame_indices=frames - f0)
+        if owned_cloth_proxies and stab.get("errors"):
+            stab["proxy_readonly"] = True
+            stab["recovery_op"] = RECOVERY_OP_RESTORE_CLOTH_SOURCES
         metrics["cloth_pin_cage_clearance"] = stab
         errors.extend(stab["errors"])
     # Gate 5: local tet quality + exact rest-pose triangle intersections
@@ -1426,9 +1677,102 @@ def run_deep_preflight_scene(
             warnings.append(f"Rest intersection check ignored cross-stitch exclusions: {exc}")
         inter = audit_rest_intersections(
             rests, cloth_tris, [(cv, tr) for cv, _i, tr in cage_rest if tr is not None], (proxy_a[0], faces),
-            sewn_pairs=sewn)
+            sewn_pairs=sewn, cloth_indices=[i for i, _ in cloth_slots], cloth_names=[c.obj.name for c in clothes])
+        if owned_cloth_proxies and inter.get("errors"):
+            inter["proxy_readonly"] = True
+            inter["recovery_op"] = RECOVERY_OP_RESTORE_CLOTH_SOURCES
         metrics["rest_intersections"] = inter
         errors.extend(inter["errors"])
     return errors, warnings, metrics
 
+
+
+def _paired_segment_distance(p0,p1,q0,q1):
+    """Exact segment/segment distance: four boundaries plus interior stationary point."""
+    u,v,w=p1-p0,q1-q0,p0-q0
+    dot=lambda a,b:np.einsum("ij,ij->i",a,b)
+    a,b,c,d,e=dot(u,u),dot(u,v),dot(v,v),dot(u,w),dot(v,w)
+    def pseg(p,x,y):
+        r=y-x;q=np.clip(dot(p-x,r)/np.maximum(dot(r,r),1.e-30),0.,1.)
+        return np.linalg.norm(p-x-q[:,None]*r,axis=1)
+    best=np.minimum.reduce((pseg(p0,q0,q1),pseg(p1,q0,q1),pseg(q0,p0,p1),pseg(q1,p0,p1)))
+    den=a*c-b*b
+    valid=den>1.e-28
+    s=np.divide(b*e-c*d,den,out=np.zeros_like(den),where=valid)
+    t=np.divide(a*e-b*d,den,out=np.zeros_like(den),where=valid)
+    good=valid&(s>=0)&(s<=1)&(t>=0)&(t<=1)
+    interior=np.linalg.norm(w+s[:,None]*u-t[:,None]*v,axis=1)
+    return np.minimum(best,np.where(good,interior,np.inf))
+
+
+def exact_mesh_clearance_gate(cloth_vertices,cloth_faces,target_vertices,target_faces,*,minimum_m,require_closed=False):
+    """Conservative threshold proof in meters: all potentially near triangles.
+
+    Includes both point-face directions, all nine edge-edge combinations and
+    exact triangle crossing. Open targets only certify local oriented-nearest
+    signs and surface separation; no closed-volume claim is made.
+    """
+    a=np.asarray(cloth_vertices,dtype=np.float64);b=np.asarray(target_vertices,dtype=np.float64)
+    f=np.asarray(cloth_faces,dtype=np.int64);g=np.asarray(target_faces,dtype=np.int64)
+    length=float(minimum_m)
+    if not np.isfinite(length) or length<=0:raise ValueError("Invalid clearance threshold.")
+    for v,t in ((a,f),(b,g)):
+        if v.ndim!=2 or v.shape[1]!=3 or not np.isfinite(v).all() or t.ndim!=2 or t.shape[1]!=3 or not len(t) or t.min()<0 or t.max()>=len(v):
+            raise ValueError("Invalid actual clearance geometry.")
+        if np.any(np.linalg.norm(np.cross(v[t[:,1]]-v[t[:,0]],v[t[:,2]]-v[t[:,0]]),axis=1)<=1.e-14):
+            raise ValueError("Degenerate actual clearance triangle.")
+    edges=np.concatenate((g[:,[0,1]],g[:,[1,2]],g[:,[2,0]]))
+    canonical=np.sort(edges,axis=1);_,inv,counts=np.unique(canonical,axis=0,return_inverse=True,return_counts=True)
+    direction=np.where(edges[:,0]<edges[:,1],1,-1)
+    closed=bool(np.all(counts==2) and not np.any(np.bincount(inv,weights=direction)))
+    if require_closed and not closed:
+        raise ValueError("A soft cage must be a closed consistently oriented target for signed clearance.")
+    if closed:
+        inside=winding_inside(a,b,g)
+        sign_scope="closed oriented target winding"
+        if np.any(inside):
+            return {"passed":False,"minimum_m":length,"target_closed":True,"sign_scope":sign_scope,"inside_vertices":int(np.sum(inside)),"witness_vertex":int(np.flatnonzero(inside)[0])}
+    else:
+        dist,tri=nearest_triangles(a,b,g);near=dist<=max(4*length,.01)
+        t=b[g[tri[near]]]
+        if len(t):
+            normals=np.cross(t[:,1]-t[:,0],t[:,2]-t[:,0])
+            # Sign relative to the plane of the nearest actual triangle.
+            signed=np.einsum("ij,ij->i",a[near]-t[:,0],normals)/np.linalg.norm(normals,axis=1)
+            bad=signed< -1.e-7
+            if np.any(bad):
+                return {"passed":False,"minimum_m":length,"target_closed":False,
+                        "sign_scope":"open local nearest triangle only; global inside not certified",
+                        "negative_local_vertices":int(bad.sum()),"witness_vertex":int(np.flatnonzero(near)[np.flatnonzero(bad)[0]])}
+        sign_scope="open local nearest triangle only; global inside not certified"
+    origin=b.mean(axis=0);ta=(a-origin)[f];tb=(b-origin)[g]
+    lo_a,hi_a,lo_b,hi_b=ta.min(1),ta.max(1),tb.min(1),tb.max(1)
+    order=np.argsort(lo_b[:,0],kind="stable");lo=lo_b[order];hi=hi_b[order]
+    max_width=float(np.max(hi[:,0]-lo[:,0]));tested=0;best=float("inf")
+    # Expand by outward floating margin; exact distances below the threshold
+    # (including a conservative 1nm rounding allowance) fail.
+    cap=length+1.e-9
+    for i in range(len(ta)):
+        start=np.searchsorted(lo[:,0],lo_a[i,0]-max_width-cap,side="left")
+        end=np.searchsorted(lo[:,0],hi_a[i,0]+cap,side="right")
+        for pos in range(start,end,16384):
+            sel=slice(pos,min(end,pos+16384))
+            mask=np.all(hi[sel]>=lo_a[i]-cap,axis=1)&np.all(lo[sel]<=hi_a[i]+cap,axis=1)
+            ids=order[sel][mask]
+            if not len(ids):continue
+            x=np.broadcast_to(ta[i],(len(ids),3,3));y=tb[ids]
+            tested+=len(ids)
+            cross=triangle_pairs_intersect(x,y,eps=1.e-9)
+            if np.any(cross):
+                return {"passed":False,"minimum_m":length,"target_closed":closed,"sign_scope":sign_scope,"tested_pairs":tested,"distance_m":0.,"witness_faces":[i,int(ids[np.flatnonzero(cross)[0]])],"intersection":True}
+            ds=[point_triangle_distance(x[:,j],y[:,0],y[:,1],y[:,2]) for j in range(3)]
+            ds.extend(point_triangle_distance(y[:,j],x[:,0],x[:,1],x[:,2]) for j in range(3))
+            ds.extend(_paired_segment_distance(x[:,j],x[:,(j+1)%3],y[:,k],y[:,(k+1)%3]) for j in range(3) for k in range(3))
+            d=np.minimum.reduce(ds);j=int(np.argmin(d));best=min(best,float(d[j]))
+            if not np.isfinite(d).all():raise ValueError("Nonfinite mesh clearance computation.")
+            if d[j]<cap:
+                return {"passed":False,"minimum_m":length,"target_closed":closed,"sign_scope":sign_scope,"tested_pairs":tested,"distance_m":float(d[j]),"witness_faces":[i,int(ids[j])],"intersection":False}
+    return {"passed":True,"minimum_m":length,"target_closed":closed,"sign_scope":sign_scope,
+            "tested_pairs":tested,"minimum_tested_distance_m":best if np.isfinite(best) else None,
+            "certified_lower_bound_m":length}
 

@@ -4,6 +4,123 @@ All notable changes to `nedo-character-physics` (Blender extension `blender_nedo
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.2] - 2026-12-27
+
+Consolidates 11 reviewed community/automation PRs (`#2`, `#4`, `#5`, `#6`, `#9`, `#10`, `#11`, `#12`, `#13`, `#14`, `#15`, plus targeted modal/focus fixes from `#1`/`#3` preserving single-key `I`/`R`/`Space` shortcuts) together with verified Live Preview stability, multi-part garment binding, and AMD OpenCL async-transfer improvements.
+
+### Added
+- **Live GPU Preview Orientation Proof & Certified Partial Recovery (`worker/live_preview_worker.py`, `nedo_hybrid/live_assets/planar_dat.wgsl`, `volume_guard.wgsl`)**:
+  - Volume proposals now route through the existing DAT path with a continuous cubic Bernstein orientation proof (`0.18` healthy-state floor), quantized trial checks, and per-tetrahedron FP64 readback verification.
+  - Added certified discrete partial recovery: when an isolated cage faults while sibling cages remain healthy and separated, only the failed cage resets while healthy cages preserve their exact device velocity and history bytes.
+- **Multi-Part Garment Extensions & Live Preview Normal Transport (`blender_nedo/garment_roles.py`, `garment_transfer.py`, `cloth_proxy.py`, `normal_transport.py`, `preview_normal_adapter.py`)**:
+  - Added explicit `SKIN_CONFORM` and `RIGID_ACCESSORY` review roles, exact triangle-frame follower binding, and an opt-in strict `>= 2.5 mm` initial rest clearance gate against the actual body mesh and all registered soft cages.
+  - Added default-off budgeted Live Preview smooth-fan normal transport preserving original UV/non-target normals with automatic whole-target fallback on invalid input or budget exhaustion.
+- **Unified Safe `.npz` Loader & Workflow Guards (`blender_nedo/safe_npz.py`, `nedo_hybrid/safe_npz.py`, `blender_nedo/live_preview.py`, `cloth_proxy.py`, `api.py`)**:
+  - Added pure-stdlib + NumPy bounded `.npz` archive pre-screening and streaming materialization across `blender_nedo`, `nedo_hybrid`, and `worker` (defending against decompression bombs / malformed ZIP headers while keeping structured audit failures).
+  - Added unified `ensure_live_preview_stopped` auto-stop lifecycle guard across mutating, brush, prepare, import, and export entry points, plus unified cloth simulation proxy read-only guards and bilingual recovery guidance.
+  - Extended `blender_nedo.api.configure_cloth` and `configure_solver` to 100% Human <-> LLM parameter parity (`15/15` cloth and `31/31` solver properties).
+
+### Changed & Optimized
+- **AMD OpenCL Async Transfers & Safe Resident History (`amd_opencl/runtime/`, PR `#6`)**:
+  - Enabled ordered asynchronous host-device transfers, packed accepted-state/status readbacks, immutable host history snapshots, and fail-closed epoch poisoning (`source_manifest.json` 36-file SHA-256: `fd5bed6810b8e176f63d6dfa40066918942179097c2183563c9b18c832d0ee64`).
+  - Verified on real AMD Radeon RX 6650 XT (CPython 3.12.5 isolated runtime): byte-for-byte identical PC2 caches (`max/rms = 0.000000 mm`) against both prior native OpenCL and the CPU reference across two 6-frame cloth/soft-body jobs; blocking reads dropped from `405 -> 40` on the 13-ribbon fixture (final substep wall time `42.10 -> 35.94 ms` small, `199.50 -> 166.75 ms` ribbons, with run-to-run variance).
+- **Spatial Indexing & CPU Broadphase (`nedo_hybrid/sanitizer.py`, `tet_builder.py`, `cpu_reference.py`, PR `#2` & `#4`)**:
+  - Replaced unindexed linear triangle/tet scans with shared `scipy.spatial.cKDTree` indexing (with deterministic face-ID tie breaking) and batched near-boundary skinning projection.
+  - Replaced all-pairs CPU broadphase with memory-bounded NumPy 1D sort-and-sweep (`_PAIR_BATCH_CAP = 524288`) and fail-closed non-finite geometry rejection.
+- **Interactive Demo Polish (`demo_interactive/`, PR `#5`, `#10`, partial `#1`/`#3`)**:
+  - Upgraded border contrast tokens, slider hit targets, floating status pill hover/Escape/rail avoidance, and modal focus/inert guards while retaining single-key `I`/`R`/`Space` shortcuts.
+
+### Fixed
+- **AMD Rebind Routing (`blender_nedo/operators.py`, `ui.py`, PR `#11`)**: Restricted AMD verified cache rebinding strictly to active AMD OpenCL mode so switching to `GPUDOCK_DIRECT`, `FOLDER_SYNC`, or local `CUDA` no longer rejects manual job imports.
+- **Cloth Seam & Stitch Validation (`blender_nedo/cloth_controls.py`, `exporter.py`, `properties.py`, `nedo_hybrid/cloth_controls.py`, PR `#12`)**: Unified `seam_open_frame >= 0` semantics and strict positive `stitch_stiffness` validation across UI, exporter, broadphase preflight, and solver.
+
+### Verification & Roadmap Note
+- Verified on the release candidate commit: `1,098 passed` (`pytest`, `0 failed`, `108 skipped` for optional/platform-specific environments), `30/30` RX 6650 XT D3D12 WebGPU live preview parity + GPU partial recovery, real RX 6650 XT OpenCL probe + 2-job byte-exact CPU parity, `19/19` headless Blender 5.4 integration tests, and Blender CLI extension archive build/verification. (NVIDIA CUDA changes were validated on CPU/unit suites; no local CUDA GPU was available.)
+- Deferred to `v0.9.0`: 360° upper-thigh sleeves, deeper glutes, and three-backend thigh-garter skindentation remain on the `v0.9.0` roadmap pending full closed-manifold remeshing and multi-backend physical acceptance.
+
+## [0.8.1] - 2026-12-23
+
+Built on top of `v0.8.0` with **zero edits under `amd_opencl/runtime/`** (`source_manifest.json` unchanged). Focuses on real multi-part garment coupling (simulation proxy + high-res bodice + gold piping + back cords), eliminating mid-breast collapse & undercut normal artifacts across offline baking and WebGPU live preview, and hardening Pre-Flight + AMD OpenCL budget safety.
+
+### Added
+- **Multi-Part Garment Role Classification & Non-Destructive Simulation Proxy Workflow (`blender_nedo/garment_roles.py`, `cloth_proxy.py`, `cloth_proxy_effects.py`, `ring_centerline.py`, `soft_tie_transport.py`, `bake_exporter.py`, `operators.py`, `ui.py`, `i18n.py`, `api.py`)**:
+  - Classifies scene garment parts into `SIM_CLOTH`, `FOLLOWER_TRIM`, `RIGID_ACCESSORY`, `FIXED_KINEMATIC`, and `EXCLUDED_DIRTY`, protecting standalone closed-shell garments while keeping trims, piping, and hardware out of raw cloth solve slots during `smart_detect_scene`.
+  - Added `nedo.build_cloth_sim_proxy` / `api.build_cloth_sim_proxy(cloth_name, target_tris=4500)` to build a clean single-layer simulation proxy preserving exact Pin vertex positions, weights, IDs, and native Pin 1-rings before swapping slots cleanly for solving.
+  - Added `nedo.bind_cloth_followers` / `api.bind_cloth_followers(...)` to mount all visual garment layers from solved proxy/body caches in one call: rest-state `SURFACE_DEFORM` high-res visual bodice (preserving `SOLIDIFY`) with local chest/neck poke-through guard and co-rotating `_pin_frame` strain relief, 4× subsampled centerline rigid-section `RING_PC2` trim transport (piping/edges), and anchored smooth body-wrapping `SOFT_TIE_PC2` cords (`soft_tie_anchors`, zero floating cord loops).
+  - Added `nedo.restore_cloth_sources` / `api.restore_cloth_sources()`, dangling/broken proxy slot recovery guards (`allow_broken_proxy_slot_removal`), `is_running` UI locking, and Alembic/USD proxy-aware export in `bake_exporter.py`.
+- **Pure-NumPy AMD OpenCL Broadphase Budget Pre-Flight (`blender_nedo/amd_broadphase_preflight.py`, `_amd_budget_sanitize.py`, `exporter.py`)**:
+  - Adds `< 0.3 s` local preflight estimation against AMD OpenCL's 524,288 broadphase pair budget (with Policy A cage surface estimation and pool-starvation guards), flagging over-budget high-poly garments early and steering users to `build_cloth_sim_proxy`.
+- **42-Function Human <-> LLM API Parity (`blender_nedo/api.py`, `docs/AI_AGENT_GUIDE.md`)**:
+  - Expanded `blender_nedo.api.__all__` from 38 to **42** deterministic JSON-first functions by adding `smart_detect_scene`, `build_cloth_sim_proxy`, `bind_cloth_followers`, and `restore_cloth_sources`, plus `deep` and `allow_destructive` parameters on `fix_all_preflight_issues`.
+
+### Changed
+- **Re-Balanced Anatomical Layered Soft Tissue (`nedo_hybrid/tissue_field.py`)**:
+  - Eliminated the `3.8×` front-to-back stiffness cliff that caused mid-breast collapse under `ANATOMICAL_LAYERED` by tightening `base_scale` (`2.30 -> 1.22`), confining chest-wall base transition `b0/b1` to the first layer (`0.015–0.18 * char_len`), and measuring radial subcutaneous/core bands (`a0/a1`, `c0/c1`) against actual free-surface depth (`max_ds`) rather than attachment axis length (`NATURAL_SOFT` `base_scale 1.60 -> 1.10`, `ATHLETIC_FIRM` `2.80 -> 1.26`).
+- **Shared Rotation-Invariant Skin Transfer (`nedo_hybrid/skin_transfer.py`, `runner.py`, `blender_nedo/live_preview.py`, `exporter.py`)**:
+  - Unified offline baking and WebGPU live preview on a shared strain-limited `SkinPatch` with smooth transition ramps and Kabsch `det = +1` `nedo_outward_dir` bind-to-`frame_start` Armature rotation sync (`0.0000037 mm` offline/live parity).
+
+### Fixed
+- **Lower-Rear Breast Overhang Coverage & Undercut Shading Normals (`blender_nedo/soft_cage_builder.py`)**:
+  - Extended soft-cage weight coverage across the lower-rear breast belly (`37/37` previously unsimulated overhang vertices included) and compacted the boundary weight ramp.
+  - Added `repair_undercut_normals` to restore dynamic smooth shading normals on soft patches affected by inverted custom split normals (preserving original normal bytes in `"NeDO Original Split Normals"`), eliminating cleavage vertical pinch wrinkles and rear-lateral puckering.
+- **Pre-Flight Deep Preservation & Safe Auto-Fix (`blender_nedo/api.py`, `deep_preflight.py`, `express_tools.py`)**:
+  - Fixed `api.fix_all_preflight_issues` silently dropping deep preflight errors when re-checking (`deep=True` preserved) and guarded destructive `fix_soft_only` behind explicit opt-in (`allow_destructive=True`).
+  - Split `audit_rest_intersections` into object-level `intra_cloth` vs `inter_cloth` diagnostics so self-overlapping trims are separated cleanly from garment-to-garment intersections.
+
+### Verification
+- **Full Automated Matrix**: `python -m pytest -q` passed **`937 passed, 107 skipped, 36 subtests passed, 0 failed`**; **12/12** headless Blender 5.4 Alpha integration/proxy/recovery/live-preview suites passed; `scripts/build_release.py --verify-archive` and isolated Blender 5.4 install/enable/disable passed (`version == "0.8.1"`, `amd_opencl/runtime/` 0 diff).
+- **RX 6650 XT 28-Frame Multi-Part Coupled Visual Acceptance**: Real GPU solve (`gpu_verified=true`, `fallback=false`, `8 kPa ANATOMICAL_LAYERED` + 4-layer garment mount via single `api.bind_cloth_followers`) passed **217/217** playback instants: continuous teardrop side contour (`0` Y-reversed edges, `0` `>90°` flipped faces, `0` skin poke), eyelet piping outer turn `68.6° -> 22.0°` (hairpin kink resolved), cleavage/rear normal deviation `140.5°/89.4° -> 0.0012°/0.0017°`, and back cord `cap_error = 0.0000006 mm` (`0` floating front cord loops, `0` skin penetration).
+
+## [0.8.0] - 2026-12-23
+
+Built on top of `v0.7.0` (preserving all `v0.7.0` experimental Windows AMD OpenCL parity workflows and zero edits under `amd_opencl/runtime/`).
+
+### Added
+- **Anatomical Layered Soft Tissue (`nedo_hybrid/tissue_field.py`, `runner.py`, `blender_nedo/properties.py`, `exporter.py`, `ui.py`, `i18n.py`, `api.py`, `operators.py`)**:
+  - Added pure-NumPy (+ optional SciPy `cKDTree` + vectorized `_TriangleBVH`) rest-pose anatomical tissue field generator shared identically by offline baking (`nedo_hybrid/runner.py`) and live viewport preview (`nedo_hybrid/live_protocol.py`), eliminating uniform-`kPa` "jelly/water-balloon" artifacts while keeping **zero modifications** under `amd_opencl/runtime/` (SHA-256 `source_manifest.json` unchanged).
+  - Synthesizes four continuous `smoothstep` spatial influence fields in SO(3) rotation-invariant local cage coordinates—chest-wall base transition ($B_i$), subcutaneous surface fat ($A_i$), inner core ($C_i$), and upper suspension ligament support ($U_i$, anchored to evaluated spine up-axis rotated via right-handed `bl_to_nedo`)—blended in log space with coarse-mesh automatic attenuation, shared-face adjacency smoothing (capping adjacent stiffness jumps `<= 1.8×`), and bounded volume-weighted normalization preserving `vol_mean_scale = 1.0` (so `kPa` still controls global softness) and total cage mass across `density ∈ [920, 1060] kg/m³`.
+  - Exposed 4 `tissue_preset` modes (`UNIFORM` default `0` for 100% legacy `.blend` compatibility, `NATURAL_SOFT`, `ANATOMICAL_LAYERED`, `ATHLETIC_FIRM`) plus 3 collapsible `Advanced Tissue` sliders (`tissue_surface_softness = 0.60`, `tissue_core_firmness = 0.55`, `tissue_upper_support = 0.35`) with `target_body_obj`-scoped L/R mirror sync, `auto_cage_tissue_preset` applied strictly to newly created cages, UI lock while `is_running`, bilingual ZH/EN copy, `export_v070_soft_fields`, and full `blender_nedo.api` support.
+  - **Multi-Backend Mathematical & GPU Parity (`tests/test_anatomical_tissue_parity.py`)**: Decouples physical `tet_volume * tet_density / 4` (`vertex_mass`) from effective elastic volume `V_eff = s_i * V_i` under `lame_shift=True` (`λ_SNH = λ_0 + μ`); verified `V_eff` vs independent `(s_i·μ, s_i·λ_SNH)` max relative L2 error `3.190e-16` (FP64) / `2.267e-08` (FP32), exact `16.667%` (`1/6`) uniaxial compression bias guard when `lame_shift` is omitted, and real AMD Radeon RX 6650 XT (`gfx1032`) locked `tet_grad_221.cl` vs FP64 oracle max relative L2 error `2.769e-05` (`< 1e-4` gate).
+- **Real-Time Live Viewport Preview (`blender_nedo/live_preview.py`, `nedo_hybrid/live_protocol.py`, `nedo_hybrid/live_assets/`, `worker/live_preview_worker.py`, `operators.py`, `properties.py`, `ui.py`, `i18n.py`, `api.py`)**:
+  - Added 5 registered Blender operators (`nedo.start_live_preview`, `nedo.stop_live_preview`, `nedo.reset_live_preview`, `nedo.check_live_preview_env`, `nedo.live_preview_modal`), corresponding `blender_nedo.api` wrappers (`check_live_preview_env`, `start_live_preview`, `stop_live_preview`, `reset_live_preview`, `get_live_preview_status`), `SKIP_SAVE` runtime scene properties, Add-on Preferences (`live_preview_python_path`, `live_preview_backend`: `AUTO` / `D3D12` / `VULKAN` / `METAL` / `MOCK`), and Express Card 2 / Pro Step 3 launch & reset controls placed directly below One-Click Prepare.
+  - Added standalone resident WebGPU physics worker (`worker/live_preview_worker.py`) running in an isolated external Python environment (`pip install wgpu numpy scipy`, zero pollution of Blender's embedded Python) powered by vendored Apache-2.0 `tinyNeDO v2` WGSL compute shaders and 45 KB FP32 weights (`nedo_hybrid/live_assets/`). Uses zero-pickle cross-version binary IPC (`NDLP` v1 64B-aligned double-buffered `SharedMemory` + authenticated loopback TCP JSONL), automatically prefers **D3D12** on Windows AMD (`vendor_id == 0x1002`), **Vulkan** on NVIDIA/Linux, and **Metal** on macOS (plus `--backend mock` CPU test fallback), retains **1 persistent `GPUDevice`** per session with single-submit batched multi-cage stepping (`1..32` cages), A/B async staging readback, and automatic NaN/inversion recovery (`OUT_FLAG_INVERSION_RECOVERED`).
+  - Shares tetrahedral preparation (`tet_builder.build_soft_body_tets` + rest-geometry SHA-256 warm `.npz` cache, `allow_pickle=False`), `lame_parameters(..., lame_shift=True)`, `compute_tissue_field(...)`, bone-driven analytical body capsule colliders (up to 10 capsules with `>= 4 mm` rest clearance), rigid Kabsch chest-wall pin tracking, and multi-cage `relative_damping.wgsl` so preview behavior matches offline baking. Supports timeline playback, paused interactive bone dragging, live `kPa`/damping/tissue hot-updates, and timeline jump reset. *(First-release live preview covers soft bodies + dynamic skeleton pins + body capsule collisions; full two-way cloth-soft coupling remains in offline baking.)*
+  - Displays deformations non-destructively via a temporary preview mesh (`_NeDO_LivePreview_<body_name>`, `hide_render = True`, preserved materials, Eye-icon `hide_set(True)` keeping Armature Depsgraph live, fast Blender 5.4 `attributes["position"]` vector upload with Blender 4.2 fallback, zero-recursion `depsgraph_update_post` filtering), guaranteeing 100% zero-pollution cleanup across `STOP`, `Esc`, `Undo`, `Render`, file load, `unregister()`, offline Bake auto-stop, and abrupt worker crash.
+- **100% Human <-> LLM API Parity (`blender_nedo/api.py`, `operators.py`, `docs/AI_AGENT_GUIDE.md`, `tests/test_llm_api_parity.py`)**:
+  - Exported an explicit 38-function `__all__` covering every human panel workflow: self-describing `describe_capabilities()`, `refine_soft_region()`, `enter_manual_selection()`, `exit_manual_selection()`, `set_helper_visibility()`, `run_preflight()`, `fix_all_preflight_issues()`, `soft_body_only()`, `configure_solver()`, `check_environment()` (with shared recursive secret redaction across tokens/keys/passwords/URIs), `inspect_soft_cage_diagnostics()`, enriched `get_status()`, and uniform `_store_report_json` persistence across operators.
+- **Unified Edit-Mode Brush/Eraser Selection Toolbar & Direct Region Refine (`blender_nedo/ui.py`, `operators.py`, `properties.py`, `express_tools.py`, `i18n.py`)**:
+  - Added a global body Edit-Mode selection toolbar (`Add Brush (+)`, `Eraser (-)`, `Brush Size`, `Clear Selection`, `Mirror L/R`, live face counter, full-selection alert, explicit `Apply & Update` and `Cancel & Exit` via `NEDO_OT_cancel_body_edit`), direct per-region `Refine: Bust` / `Refine: Glutes` buttons (loading existing cage weights into Edit Mode for additive/subtractive fine-tuning), and a default-collapsed Pro-Mode `Advanced: Custom Collider Scope` section with full-width non-truncated action buttons.
+- **AMD OpenCL Broadphase Safety Budget (`nedo_hybrid/broadphase_budget.py`, `runner.py`, `tests/test_v070_fixes.py`)**:
+  - Added adaptive query-radius budgeting for dense multi-cage resident OpenCL solves integrated cleanly with `v0.7.0`'s normalization modes and frame-boundary checkpoints.
+- **Third-Party Attribution (`nedo_hybrid/live_assets/NOTICE`, `THIRD_PARTY_NOTICES.md`)**:
+  - Vendors minimal Apache-2.0 `tinyNeDO v2` assets from [`wrong-nebula/tinyNeDO`](https://github.com/wrong-nebula/tinyNeDO) pinned at commit `4add69b0a58375a8cace0a77036ca5d99e071dfa` alongside upstream [`zhojyu/nedo`](https://github.com/zhojyu/nedo), [`newton-physics/newton`](https://github.com/newton-physics/newton), our Apache-2.0 `relative_damping.wgsl`, and optional external `wgpu-py` (`BSD-2-Clause`).
+
+### Changed
+- **Purple Soft-Cage Overlay & Automatic Edit-Mode Suppression (`blender_nedo/express_tools.py`, `ui.py`, `i18n.py`)**:
+  - Switched soft-body cage overlays permanently to **Purple** (distinct from Blender's Orange Edit-Mode selection highlight and Cyan proxy collider) and automatically suspend/restore helper overlays while editing the character body mesh.
+- **Softness Presets, Slider Range & Upgraded Test Motions (`blender_nedo/properties.py`, `express_tools.py`)**:
+  - Added `Very Soft (2 kPa)` preset (`SOFT_2KPA`), lowered `kPa` slider `soft_min` to `1.0 kPa`, and upgraded `BOUNCE`, `TWIST`, and `JOG` test motions to duration-aware integer cycles with quadratic amplitude scaling (`<= 1.5 g`) and `AUTO_CLAMPED` handles so softness differences read clearly during Live Preview and baking.
+- **Wrapped Pre-Flight Warnings & Clean Layout (`blender_nedo/ui.py`)**:
+  - Wrapped all Pre-Flight error and warning lines (`width=34`) so diagnostics never truncate with `...`, and placed the Live Preview panel directly underneath One-Click Prepare.
+
+### Fixed
+- **Zero-Crease Soft Cages Across Auto & Pure Manual Modes (`blender_nedo/soft_cage_builder.py`, `worker/live_preview_worker.py`)**:
+  - Rebuilt mirror-pair L/R cage generation (`_detect_symmetric_lr_pair` + `mirror_source_cage`) achieving **`0.000 mm`** L/R symmetry on Bust and Glutes and eliminating cleavage gaps.
+  - Reworked `_pinned_vertex_ids` to classify curved chest-wall backing vertices via local proxy outward normals (`pdot <= -0.15` & `ndot <= -0.15`), largest connected component, and rear-depth preference with zero front/lateral skin fallback (`outer_front_pin_count = 0`), pulling `pin_y_min` significantly deeper toward the chest wall across every mode (`MONOTONIC_REMESH` `-0.0623 -> -0.0470 m`, `FOOTPRINT_REMESH` `-0.0710 -> -0.0532 m`, `RADIAL_NORMAL` `-0.0965 -> -0.0807 m`, pure manual selection `-0.0507 -> -0.0394 / -0.0414 m`).
+  - Replaced the flat Y-plane skin-weight cutoff in `build_soft_cage_from_weights` with a true 3D boundary Euclidean distance ramp (`12–22 mm`), `BVHTree.FromPolygons` point-to-pinned-surface clearance (`2–26 mm`, unconditional `<= 2 mm` zeroing), 1-ring monotone envelope (`max_env_step = 0.20`), and 8-pass constrained Laplacian smoothing (`max_skin_outside_mm = 0.0`, `max_1ring_weight_jump = 0.227–0.237`).
+  - Added cosine-feathered boundary blending (`feather_rings=4`, configurable `0..16`) + 3-pass Jacobi smoothing and midline L/R splitting to pure manual selection (`build_soft_region_from_vertices`), added read-only `inspect_cage_geometry_diagnostics(...)`, and fixed `MockTetLiveSolver` near-pin shear overshoot under deep chest-wall pins.
+- **Transient `recess_mode` State Isolation (`blender_nedo/operators.py`)**:
+  - Restored `settings.recess_mode` inside `finally:` in `NEDO_OT_express_prepare` when `BUST_AUTO` temporarily uses `FOOTPRINT_REMESH`, preventing state leakage into subsequent `AUTO_ALL` builds.
+- **Slot Focus After Auto-Build (`blender_nedo/soft_cage_builder.py`)**:
+  - Focused `settings.soft_active_index` on the first Bust slot after `_CageBuildTransaction.commit()` instead of leaving selection on the last generated Glutes slot.
+
+### Verification
+- **RX 6650 XT D3D12 Physics Parity & Speed (`tests/test_live_preview_parity.py`, `scripts/spikes/`)**:
+  - Against exact FP64 SNH implicit Euler reference (`dt=1/120`, `iters=10`, `lame_shift=True`): `UNIFORM` static sag diff `0.24%`, freq `1.12%`, rebound `0.26%`, dynamic RMS `0.101% L`; `ANATOMICAL_LAYERED` sag `0.10%`, freq `1.85%`, rebound `0.15%`, dynamic RMS `0.111% L` (`0` inversions, `0` NaNs). Standalone 1,024-vert / 4,550-tet 6:1 cage + 8 capsules steps at `P50 = 3.06 ms / P95 = 3.49 ms` on D3D12; Blender 5.4 `attributes["position"]` display overhead measures `P50 = 1.13 ms / P95 = 2.14 ms` on a 31,324-vert body.
+- **RoastDuck D3D12 4.0 kPa Zero-Crease & Full Test Matrix**:
+  - Pure manual selection: `static_sag = 24.95 mm`, `inverted_tets = 0`, `min_j = 0.5834`, smooth teardrop profile. `BUST_AUTO` (`FOOTPRINT_REMESH`): `static_sag = 23.80 mm`, BOUNCE peak `29.37 mm`, `inverted_tets = 0`, `min_j = 0.45`, `outer_front_pin_count = 0`, `0.000 mm` L/R symmetry.
+  - Full CPU/GPU/AMD parity `pytest -W error`, all Blender 5.4 headless integration & live-preview lifecycle suites, 13/13 pure headless LLM API E2E calls, and `scripts/build_release.py --verify-archive dist/blender_nedo-0.8.0.zip` verified green.
+
 ## [0.7.0] - 2026-12-18
 
 This release includes the Express workflow changes already recorded under 0.6.2.

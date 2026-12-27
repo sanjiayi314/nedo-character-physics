@@ -148,9 +148,10 @@ def completed(modules, monkeypatch, tmp_path):
               profile=profile,c=c,t=t,receipt=receipt,prefs=prefs,importer=importer)
 
 
-def invoke(d, *, explicit=""):
+def invoke(d, *, explicit="", verified=False):
     op=d.ops.NEDO_OT_import_result()
     op.job_dir=explicit
+    op.verified_amd_rebind=verified
     op.report=mock.Mock()
     return op.execute(d.context), json.loads(d.s.last_report_json)
 
@@ -167,7 +168,7 @@ def test_actual_import_entry_restores_only_removed_slot_in_original_order(comple
     d.prefs.local_device="AUTO"
     d.prefs.amd_opencl_enabled=False
     d.s.normalization_mode="UNIFIED" # current preference cannot change this already signed output
-    result, report=invoke(d)
+    result, report=invoke(d, verified=True)
     assert result=={"FINISHED"} and report["manual_amd_rebind"] is True and report["job_id"]==d.job.job_id
     assert report["worker_started"] is False and report["newly_bound_caches"]==1 and report["verified_cache_count"]==3
     assert report["normalization_mode"]=="per_cage"
@@ -176,7 +177,7 @@ def test_actual_import_entry_restores_only_removed_slot_in_original_order(comple
     assert Path(restored.filepath)==d.cache/"soft_0_body.pc2"
     assert restored.factor==retained.factor==.375
     assert restored.show_viewport and restored.show_render and not restored.invert_vertex_group
-    assert invoke(d)[1]["newly_bound_caches"]==0
+    assert invoke(d, verified=True)[1]["newly_bound_caches"]==0
 
 
 @pytest.mark.parametrize("kind", ["missing_ticket","forged_ticket","explicit","deleted_cache","changed_cache","changed_input",
@@ -366,6 +367,177 @@ def test_unc_cache_root_refused_before_adding_or_probing_root(completed, monkeyp
     touched.assert_not_called()
 
 
+@pytest.mark.parametrize(("execution_mode", "local_device"), [
+    ("GPUDOCK_DIRECT", "AMD_OPENCL"),
+    ("FOLDER_SYNC", "AMD_OPENCL"),
+    ("LOCAL_SOLVE", "CUDA"),
+])
+def test_non_amd_modes_allow_explicit_ordinary_outbox_with_residual_amd_claim(
+    completed, monkeypatch, tmp_path, execution_mode, local_device,
+):
+    d = completed
+    assert d.rebind.scene_claim(d.sc, d.s.active_job_id) is not None
+    external = tmp_path / "external" / "outbox" / "ordinary_job_01"
+    external.mkdir(parents=True)
+    jwrite(external / "run_identity.json", {"mode": "cuda_hybrid"})
+    jwrite(external / "status.json", {"job_id": "ordinary_job_01", "state": "done", "progress": 1.0})
+
+    d.s.execution_mode = execution_mode
+    d.prefs.local_device = local_device
+    monkeypatch.setattr(d.ops.bpy.path, "abspath", lambda raw: raw)
+    ordinary_import = mock.Mock(return_value=["panel"])
+    monkeypatch.setattr(d.ops, "import_job_result", ordinary_import)
+    monkeypatch.setattr(d.importer, "refresh_visual_followers", mock.Mock(return_value={}))
+
+    result, report = invoke(d, explicit=str(external))
+    assert result == {"FINISHED"}
+    assert report["ok"] is True
+    assert report["outbox_dir"] == str(external.resolve())
+    assert report["attached"] == ["panel"]
+    ordinary_import.assert_called_once_with(d.context, d.s, external.resolve())
+
+
+@pytest.mark.parametrize(("execution_mode", "local_device"), [
+    ("GPUDOCK_DIRECT", "AMD_OPENCL"),
+    ("FOLDER_SYNC", "AMD_OPENCL"),
+    ("LOCAL_SOLVE", "CUDA"),
+])
+@pytest.mark.parametrize("marker_kind", ["scene_claim", "receipt", "run_identity", "status_checkpoint"])
+def test_non_amd_modes_still_reject_amd_outbox_via_ordinary_guard(
+    completed, monkeypatch, tmp_path, execution_mode, local_device, marker_kind,
+):
+    d = completed
+    if marker_kind == "scene_claim":
+        amd_outbox = tmp_path / "external" / "outbox" / d.job.job_id
+        amd_outbox.mkdir(parents=True)
+    else:
+        amd_outbox = tmp_path / "external" / "outbox" / f"other_{marker_kind}"
+        amd_outbox.mkdir(parents=True)
+        if marker_kind == "receipt":
+            (amd_outbox / d.client.RECEIPT_FILENAME).write_text("{}", encoding="utf-8")
+        elif marker_kind == "run_identity":
+            jwrite(amd_outbox / "run_identity.json", {"mode": "amd_opencl_native"})
+        elif marker_kind == "status_checkpoint":
+            jwrite(amd_outbox / "status.json", {"checkpoint": {"schema": "nedo-amd-opencl-checkpoint-1"}})
+
+    d.s.execution_mode = execution_mode
+    d.prefs.local_device = local_device
+    monkeypatch.setattr(d.ops.bpy.path, "abspath", lambda raw: raw)
+    ordinary_import = mock.Mock(side_effect=AssertionError("AMD outbox must not reach ordinary import"))
+    monkeypatch.setattr(d.ops, "import_job_result", ordinary_import)
+
+    result, report = invoke(d, explicit=str(amd_outbox))
+    assert result == {"CANCELLED"}
+    assert report["ok"] is False
+    assert "AMD cache folders cannot self-authorize" in report["error"]
+    ordinary_import.assert_not_called()
+
+
+@pytest.mark.parametrize("ui_mode", ["EXPRESS", "PRO"])
+@pytest.mark.parametrize(("execution_mode", "local_device", "expect_rebind_btn"), [
+    ("LOCAL_SOLVE", "AMD_OPENCL", True),
+    ("LOCAL_SOLVE", "CUDA", False),
+    ("LOCAL_SOLVE", "AUTO", False),
+    ("LOCAL_SOLVE", "CPU", False),
+    ("GPUDOCK_DIRECT", "AMD_OPENCL", False),
+    ("FOLDER_SYNC", "AMD_OPENCL", False),
+])
+def test_ui_import_button_label_tracks_active_amd_mode_only(
+    completed, monkeypatch, ui_mode, execution_mode, local_device, expect_rebind_btn,
+):
+    d = completed
+    ui = importlib.import_module(d.ops.__package__ + ".ui")
+    monkeypatch.setattr(ui, "tr", lambda _ctx, key: key)
+    monkeypatch.setattr(ui, "get_addon_preferences", lambda _ctx: d.prefs)
+    monkeypatch.setattr(ui, "opencl_status", lambda _prefs: NS(state="ready", ready=True, message="ok"))
+    monkeypatch.setattr(ui, "_draw_helper_visibility_row", lambda *_a, **_k: None)
+    monkeypatch.setattr(ui, "_draw_live_preview_controls", lambda *_a, **_k: None)
+    monkeypatch.setattr(ui, "_draw_cloth_proxy_tools", lambda *_a, **_k: None)
+    monkeypatch.setattr(ui, "_draw_cloth_triage", lambda *_a, **_k: None)
+    monkeypatch.setattr(ui, "_draw_preflight_issues", lambda *_a, **_k: None)
+    monkeypatch.setattr(ui, "_draw_wrapped_label", lambda *_a, **_k: None)
+
+    class FakeLayout:
+        def __init__(self, ops_log=None):
+            self.ops_log = ops_log if ops_log is not None else []
+            self.enabled = True
+            self.scale_x = 1.0
+            self.scale_y = 1.0
+
+        def box(self):
+            return FakeLayout(self.ops_log)
+
+        def row(self, **_kw):
+            return FakeLayout(self.ops_log)
+
+        def column(self, **_kw):
+            return FakeLayout(self.ops_log)
+
+        def label(self, **_kw):
+            return None
+
+        def prop(self, *_a, **_kw):
+            return None
+
+        def prop_search(self, *_a, **_kw):
+            return None
+
+        def separator(self, **_kw):
+            return None
+
+        def template_list(self, *_a, **_kw):
+            return None
+
+        def operator(self, name, **kw):
+            self.ops_log.append((name, kw.get("text", "")))
+            return NS()
+
+    d.prefs.local_device = local_device
+    ui_settings = NS(
+        ui_mode=ui_mode,
+        ui_language="EN",
+        execution_mode=execution_mode,
+        active_job_id=d.job.job_id,
+        is_running=False,
+        progress=0.0,
+        status_text="",
+        last_preflight_summary="",
+        last_preflight_ok=True,
+        last_preflight_issues_json="",
+        gpudock_status_text="",
+        local_status_text="",
+        local_env_ready=False,
+        body_object=None,
+        proxy_collider=None,
+        proxy_collider_scope="FULL",
+        auto_cage_region="BUST",
+        soft_items=[],
+        soft_active_index=-1,
+        cloth_items=[],
+        cloth_active_index=-1,
+        cross_stitch_items=[],
+        cross_stitch_active_index=-1,
+        show_advanced_solver=False,
+        show_advanced_setup=False,
+        show_advanced_items=False,
+        show_status_details=False,
+        draft_mode=False,
+        deep_preflight=False,
+        soft_cache_influence=1.0,
+    )
+    scene = Scene(d.sc)
+    scene.nedo_settings = ui_settings
+    ctx = NS(scene=scene)
+
+    layout = FakeLayout()
+    panel = ui.NEDO_PT_main()
+    panel.layout = layout
+    panel.draw(ctx)
+
+    import_calls = [text for op_name, text in layout.ops_log if op_name == "nedo.import_result"]
+    assert import_calls == (["btn_rebind_amd"] if expect_rebind_btn else ["btn_import", "btn_rebind_amd"])
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows user-scope DPAPI")
 def test_windows_dpapi_memory_roundtrip_never_reads_or_writes_profile(modules):
     _,ops,_,_=modules
@@ -376,3 +548,16 @@ def test_windows_dpapi_memory_roundtrip_never_reads_or_writes_profile(modules):
     with pytest.raises(ValueError):
         r._dpapi(wrapped[:-1]+bytes([wrapped[-1]^1]),False)
 
+
+
+def test_auto_import_does_not_implicitly_rebind_but_explicit_verified_does(completed, monkeypatch):
+    d=completed
+    d.prefs.local_device="AUTO"
+    ordinary=mock.Mock(side_effect=ValueError("ordinary import route"))
+    auth=mock.Mock(side_effect=AssertionError("ordinary AUTO must never authenticate AMD"))
+    monkeypatch.setattr(d.ops, "_require_ordinary_outbox", ordinary)
+    monkeypatch.setattr(d.ops.amd_rebind, "authenticate_rebind", auth)
+    result,report=invoke(d,explicit=str(d.cache))
+    assert result=={"CANCELLED"} and ordinary.called and not auth.called
+    assert d.ops.amd_rebind.use_verified_rebind("LOCAL_SOLVE","AUTO")==False
+    assert d.ops.amd_rebind.use_verified_rebind("LOCAL_SOLVE","AUTO",verified_request=True)==True
