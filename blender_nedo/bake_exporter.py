@@ -165,6 +165,13 @@ def export_baked_cache(
     fmt = str(export_format or "ALEMBIC").upper().strip()
     out_path = _normalize_export_path(filepath, fmt)
 
+    from .live_preview import ensure_live_preview_stopped  # noqa: PLC0415
+
+    lp_guard = ensure_live_preview_stopped(context, reason="export_baked_cache")
+    if not lp_guard.get("ok", False):
+        err_detail = lp_guard.get("cleanup_errors") or lp_guard.get("error") or "unknown error"
+        raise RuntimeError(f"Baked export blocked: failed to clean up Live Preview cleanly ({err_detail}).")
+
     targets = collect_baked_export_objects(context, settings, include_uncached=include_uncached)
     if not targets:
         raise ValueError(

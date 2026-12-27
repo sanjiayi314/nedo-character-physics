@@ -241,6 +241,12 @@ def _iter_settings_helpers(settings) -> list[tuple[bpy.types.Object, str]]:
 
 def suspend_helpers_for_body_edit(context: bpy.types.Context, settings) -> int:
     """Temporarily hide visible helper meshes while editing the body, preserving the initial visibility snapshot."""
+    from .live_preview import ensure_live_preview_stopped  # noqa: PLC0415
+
+    lp_guard = ensure_live_preview_stopped(context, reason="suspend_helpers_for_body_edit")
+    if not lp_guard.get("ok", False):
+        err_detail = lp_guard.get("cleanup_errors") or lp_guard.get("error") or "unknown error"
+        raise RuntimeError(f"Body edit blocked: failed to clean up Live Preview cleanly ({err_detail}).")
     if settings is None:
         return 0
     preserve_snapshot = bool(_EDIT_SUSPENDED_HELPER_NAMES)
@@ -1942,6 +1948,13 @@ def apply_test_motion(
         raise ValueError("frame_end must be greater than frame_start.")
     _require_mesh(body_obj, "body_obj")
 
+    from .live_preview import ensure_live_preview_stopped  # noqa: PLC0415
+
+    lp_guard = ensure_live_preview_stopped(context, reason="apply_test_motion")
+    if not lp_guard.get("ok", False):
+        err_detail = lp_guard.get("cleanup_errors") or lp_guard.get("error") or "unknown error"
+        raise RuntimeError(f"Apply test motion blocked: failed to clean up Live Preview cleanly ({err_detail}).")
+
     target = _motion_target(body_obj)
     ensure_object_mode(context, [body_obj, target])
     scene = context.scene
@@ -2305,6 +2318,12 @@ def _restore_single_motion_target(context: bpy.types.Context, target: bpy.types.
 
 def clear_test_motion(context: bpy.types.Context, body_obj: bpy.types.Object | None) -> dict[str, object]:
     """Remove the scene's tracked NeDO-owned test motion without ever touching duplicated character copies."""
+    from .live_preview import ensure_live_preview_stopped  # noqa: PLC0415
+
+    lp_guard = ensure_live_preview_stopped(context, reason="clear_test_motion")
+    if not lp_guard.get("ok", False):
+        err_detail = lp_guard.get("cleanup_errors") or lp_guard.get("error") or "unknown error"
+        raise RuntimeError(f"Clear test motion blocked: failed to clean up Live Preview cleanly ({err_detail}).")
     settings = getattr(context.scene, "nedo_settings", None)
     active_target = getattr(settings, "test_motion_target_obj", None) if settings is not None else None
     candidates: list[bpy.types.Object] = []
@@ -2464,6 +2483,30 @@ def _rebuild_proxy_only(context: bpy.types.Context, settings, body: bpy.types.Ob
     )
     settings.proxy_collider = proxy
     return {"method": "create_watertight_proxy", "proxy": proxy.name}
+
+
+def preflight_proxy_refusal(context, settings, code, target=""):
+    """Pure ownership check for UI/API entrypoints before stopping preview."""
+    from .cloth_proxy import guard_owned_cloth_mutation, owned_proxy_state
+    if not owned_proxy_state(context.scene):
+        return None
+    code = str(code).strip().upper()
+    if code not in {"PRE_ARMATURE_TOPO_MOD", "CLOTH_NON_MANIFOLD", "CLOTH_UNRIGGED_PIN",
+                    "CLOTH_CAGE_INTERSECT", "CLOTH_PIN_STAB"}:
+        return None
+    cloths = [it.obj for it in getattr(settings, "cloth_items", ()) if it.obj is not None]
+    if target:
+        obj = context.scene.objects.get(str(target))
+        if obj is None:
+            return {"ok": False, "error": f"Target {target!r} no longer exists in the active scene."}
+        scope = [obj]
+    else:
+        scope = cloths
+    refusal = guard_owned_cloth_mutation(context, settings, targets=scope,
+        block_on_orphan_receipt=code != "PRE_ARMATURE_TOPO_MOD")
+    if refusal:
+        return {"ok": False, **refusal}
+    return None
 
 
 def apply_preflight_fix(context: bpy.types.Context, settings, code: str, target: str = "") -> dict[str, object]:
@@ -2860,6 +2903,12 @@ def render_preview_mp4(
     scene, r = context.scene, context.scene.render
     if settings is None or settings.body_object is None:
         raise ValueError("Assign a Body Object first.")
+    from .live_preview import ensure_live_preview_stopped  # noqa: PLC0415
+
+    lp_guard = ensure_live_preview_stopped(context, reason="render_preview_mp4")
+    if not lp_guard.get("ok", False):
+        err_detail = lp_guard.get("cleanup_errors") or lp_guard.get("error") or "unknown error"
+        raise RuntimeError(f"Preview MP4 render blocked: failed to clean up Live Preview cleanly ({err_detail}).")
     raw_path = bpy.path.abspath(str(filepath))
     out_path = Path(raw_path).expanduser().resolve()
     if out_path.suffix.lower() != ".mp4":

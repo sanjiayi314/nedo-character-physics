@@ -1,4 +1,4 @@
-# NeDO Character Physics (`nedo-character-physics` v0.8.1)
+# NeDO Character Physics (`nedo-character-physics` v0.8.2)
 
 > **AMD 本地解算预览（`v0.7.0` 起）**：仅针对 [安装指南](docs/amd_opencl_setup.md) 列出的 Windows 10 x64 + RX 6650 XT 配置，默认关闭；支持落地摩擦、Z/XY 弹性钉、逐笼重力、双域/统一归一化、特定缝线附着 CLI、帧边界暂停续算及已验证缓存手动重挂。其他显卡、系统和驱动未验证，NVIDIA CUDA 与 Colab 路线保持独立不受影响。
 
@@ -39,7 +39,7 @@
 
 在 3D 视口按 **`N`** 打开 **`NeDO Physics`** 标签页。默认进入 **简易模式（4 张引导卡片）**，顶部支持一键切换 **`[ 简易 | 专业 ]`** 与 **`[ 中文 | English ]`**；界面内直接集成**紫色**软体笼与**青色**代理独立显隐、解剖级组织分布、编辑模式**微调画笔**以及 **`▶ 实时预览`**。
 
-![NeDO Character Physics v0.8.1 中文简易模式面板](docs/images/ui_panel_zh.png)
+![NeDO Character Physics v0.8.2 中文简易模式面板](docs/images/ui_panel_zh.png)
 
 ---
 
@@ -47,21 +47,21 @@
 
 无需克隆仓库，支持 Windows / macOS / Linux 上的 **Blender 4.2 LTS – 5.x**。
 
-1. 前往 [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases) 下载最新版 `blender_nedo-0.8.1.zip`。
-2. 在 Blender 中打开 **`编辑 > 偏好设置 > 获取扩展（Edit > Preferences > Get Extensions）`**，点击右上角下拉菜单选择 **`从磁盘安装...（Install from Disk...）`**，选中 `blender_nedo-0.8.1.zip`。
+1. 前往 [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases) 下载最新版 `blender_nedo-0.8.2.zip`。
+2. 在 Blender 中打开 **`编辑 > 偏好设置 > 获取扩展（Edit > Preferences > Get Extensions）`**，点击右上角下拉菜单选择 **`从磁盘安装...（Install from Disk...）`**，选中 `blender_nedo-0.8.2.zip`。
 3. 或使用命令行一键安装并启用：
 
    - **Windows (PowerShell)**：
      ```powershell
-     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.8.1.zip
+     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.8.2.zip
      ```
    - **macOS**：
      ```bash
-     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.8.1.zip
+     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.8.2.zip
      ```
    - **Linux**：
      ```bash
-     blender --command extension install-file -r user_default --enable blender_nedo-0.8.1.zip
+     blender --command extension install-file -r user_default --enable blender_nedo-0.8.2.zip
      ```
 
 ---
@@ -184,6 +184,15 @@ diag = nedo.api.inspect_soft_cage_diagnostics()
 
 ---
 
+## `v0.8.2` 核心亮点
+
+- **AMD OpenCL 异步传输与字节级奇偶验证（`amd_opencl/runtime/`，PR `#6`）**：合入有序异步主从传输、打包状态回读、不可变常驻历史快照与失效闭环（36 文件 `source_manifest.json` SHA `fd5bed68…`），RX 6650 XT 实机两组历史布料+软体任务与 CPU 参考 `0.000000 mm` 逐字节一致（13 片丝带阻塞读由 `405` 降至 `40`）。
+- **实时预览稳定性加固与保守局部回滚（`worker/live_preview_worker.py`、`planar_dat.wgsl`、`volume_guard.wgsl`）**：体积保护并入 DAT 路径与连续三次 Bernstein `0.18` 朝向证明，单笼故障时仅重置坏笼并逐字节保留健康笼设备速度与历史（`30/30` RX 6650 XT WebGPU 回归全绿）；新增默认关闭的限预算平滑法线传输（`normal_transport.py`）。
+- **全流程守卫、安全与性能优化（PR `#2`、`#4`、`#9`、`#11`–`#15`）**：
+  - 统一有界 `.npz` 安全流式加载（`safe_npz.py`，防压缩炸弹）、`ensure_live_preview_stopped` 实时预览自动停机守卫、统一布料代理只读保护、AMD 重挂路由严格限域、`seam_open_frame >= 0` 与正数 `stitch_stiffness` 校验，以及 `configure_cloth`/`configure_solver` 100% 人类↔LLM API 对齐；
+  - 共享 `cKDTree` 空间索引与批处理蒙皮边界投影、NumPy 1D 排序扫掠 CPU 宽相，新增可选 `SKIN_CONFORM`/`RIGID_ACCESSORY` 精确三角标架跟随与 `>= 2.5 mm` Body+全笼初始净空门禁；
+  - 验收：`1,098` 条 pytest + `30/30` RX 6650 XT WebGPU + 真实 RX 6650 XT OpenCL 奇偶 + `19/19` Blender 5.4 无头集成测试全绿（`0` 失败）。
+
 ## `v0.8.1` 核心亮点
 
 - **多部件复杂服装代理与分层视觉跟随（`blender_nedo/garment_roles.py`、`cloth_proxy.py`、`cloth_proxy_effects.py`、`ring_centerline.py`、`soft_tie_transport.py`、`bake_exporter.py`）**：
@@ -282,7 +291,7 @@ python scripts/build_release.py --output-dir dist
 python scripts/build_release.py --output-dir dist --blender /path/to/blender
 ```
 
-随后通过偏好设置或 `--command extension install-file` 安装 `dist/blender_nedo-0.8.1.zip`。
+随后通过偏好设置或 `--command extension install-file` 安装 `dist/blender_nedo-0.8.2.zip`。
 
 ---
 
@@ -291,7 +300,7 @@ python scripts/build_release.py --output-dir dist --blender /path/to/blender
 ```text
 nedo-character-physics/
 ├── blender_nedo/                  # 零外部依赖 Blender 4.2–5.x 扩展插件（内部扩展 ID: blender_nedo）
-│   ├── blender_manifest.toml      # 扩展清单（v0.8.1, blender_version_min = "4.2.0"）
+│   ├── blender_manifest.toml      # 扩展清单（v0.8.2, blender_version_min = "4.2.0"）
 │   ├── properties.py              # 场景与软体属性（简易/专业、kPa、组织分层与实时预览状态）
 │   ├── ui.py / i18n.py            # 简易模式、编辑模式笔刷工具条与四步专业中英双语 N-Panel
 │   ├── express_tools.py           # 自动识别分诊、紫色辅助覆盖、避笼 Auto-Pin、拆部件、动作与 MP4

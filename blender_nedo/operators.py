@@ -84,6 +84,7 @@ from .i18n import tr
 from .importer import clear_nedo_caches, import_job_result, rebind_verified_amd_caches
 from .live_preview import (
     check_live_preview_environment,
+    ensure_live_preview_stopped,
     get_live_preview_session,
     is_live_preview_active,
     register_live_preview_persistent_handlers,
@@ -1610,6 +1611,37 @@ def _resolve_active_work_dir(context: bpy.types.Context, settings) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _accept_live_preview_guard(
+    op: bpy.types.Operator,
+    settings,
+    guard: dict[str, Any],
+    action_label: str,
+) -> bool:
+    """Validate an ``ensure_live_preview_stopped`` result for a Blender Operator.
+
+    Reports an error and stores a failure JSON report when cleanup failed; reports
+    an INFO message when Live Preview was automatically stopped.
+    """
+    if not guard.get("ok", False):
+        err_detail = guard.get("cleanup_errors") or guard.get("error") or "unknown error"
+        err_msg = f"{action_label} blocked: failed to clean up Live Preview cleanly ({err_detail})."
+        if settings is not None:
+            _store_report_json(
+                settings,
+                {
+                    "op": getattr(op, "bl_idname", ""),
+                    "ok": False,
+                    "error": err_msg,
+                    "cleanup_errors": list(guard.get("cleanup_errors") or []),
+                },
+            )
+        op.report({"ERROR"}, err_msg)
+        return False
+    if guard.get("was_active", False):
+        op.report({"INFO"}, f"Stopped Live Preview before {action_label}.")
+    return True
+
+
 class NEDO_OT_cloth_add(bpy.types.Operator):
     bl_idname = "nedo.cloth_add"
     bl_label = "Add Cloth Item"
@@ -1618,6 +1650,9 @@ class NEDO_OT_cloth_add(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="cloth_add")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Add Cloth Item"):
+            return {"CANCELLED"}
         item = settings.cloth_items.add()
         active = context.active_object
         if active is not None and active.type == "MESH":
@@ -1708,6 +1743,9 @@ class NEDO_OT_cloth_remove(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="cloth_remove")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Remove Cloth Item"):
+            return {"CANCELLED"}
         idx = settings.cloth_active_index
         removed = False
         if 0 <= idx < len(settings.cloth_items):
@@ -1756,6 +1794,9 @@ class NEDO_OT_soft_add(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="soft_add")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Add Soft-Body Cage"):
+            return {"CANCELLED"}
         item = settings.soft_items.add()
         if settings.body_object is not None:
             item.target_body_obj = settings.body_object
@@ -1784,6 +1825,9 @@ class NEDO_OT_soft_remove(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="soft_remove")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Remove Soft-Body Cage"):
+            return {"CANCELLED"}
         idx = settings.soft_active_index
         removed = False
         if 0 <= idx < len(settings.soft_items):
@@ -1811,6 +1855,11 @@ class NEDO_OT_cross_stitch_add(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
+        if _reject_if_owned_cloth_mutation(self, context, settings, require_clean_scene=True):
+            return {"CANCELLED"}
+        lp_guard = ensure_live_preview_stopped(context, reason="cross_stitch_add")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Add Cross-Cloth Stitch"):
+            return {"CANCELLED"}
         n_cloth = len(settings.cloth_items)
         item = settings.cross_stitch_items.add()
         if n_cloth >= 2:
@@ -1843,6 +1892,9 @@ class NEDO_OT_cross_stitch_remove(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="cross_stitch_remove")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Remove Cross-Cloth Stitch"):
+            return {"CANCELLED"}
         idx = settings.cross_stitch_active_index
         removed = False
         if 0 <= idx < len(settings.cross_stitch_items):
@@ -1873,6 +1925,9 @@ class NEDO_OT_sync_rigid_cores(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="sync_rigid_cores")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Sync Rigid Cores"):
+            return {"CANCELLED"}
         body = settings.body_object
         proxy = settings.proxy_collider
         if body is None or proxy is None:
@@ -2158,6 +2213,10 @@ class NEDO_OT_build_cloth_sim_proxy(bpy.types.Operator):
 
     def execute(self, context):
         from .api import build_cloth_sim_proxy
+        settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="build_cloth_sim_proxy")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Build Cloth Simulation Proxy"):
+            return {"CANCELLED"}
         try:
             res = build_cloth_sim_proxy(_active_cloth_name(context, self.cloth_name), target_tris=self.target_tris, context=context)
             if not res.get("ok"): raise ValueError(res.get("error", "Proxy build failed."))
@@ -2184,6 +2243,10 @@ class NEDO_OT_bind_cloth_followers(bpy.types.Operator):
 
     def execute(self, context):
         from .api import bind_cloth_followers
+        settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="bind_cloth_followers")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Bind Garment Followers"):
+            return {"CANCELLED"}
         names = lambda val: tuple(x.strip() for x in val.split(";") if x.strip())
         try:
             res = bind_cloth_followers(_active_cloth_name(context,self.cloth_name), names(self.followers), context=context,
@@ -2201,6 +2264,10 @@ class NEDO_OT_restore_cloth_sources(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
     def execute(self, context):
         from .api import restore_cloth_sources
+        settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="restore_cloth_sources")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Restore Garment Sources"):
+            return {"CANCELLED"}
         try:
             restore_cloth_sources(context=context)
             return {"FINISHED"}
@@ -2217,7 +2284,7 @@ def _classified_with_triage(row, measured):
     result["diagnostics"] = diag
     if count and "rest_self_intersection" not in result.get("role_reasons", ()):
         result["role_reasons"] = [*result.get("role_reasons", ()), "rest_self_intersection"]
-    if count and result["garment_role"] != "FIXED_KINEMATIC" and result["nominal_role"] in ("FOLLOWER_TRIM","RIGID_ACCESSORY"):
+    if count and result["garment_role"] != "FIXED_KINEMATIC" and result["nominal_role"] in ("FOLLOWER_TRIM","RIGID_ACCESSORY","SKIN_CONFORM"):
         result["garment_role"] = "EXCLUDED_DIRTY"
     return result
 
@@ -2241,6 +2308,9 @@ class NEDO_OT_smart_detect_scene(bpy.types.Operator):
         from .api import inspect_scene  # noqa: PLC0415
 
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="smart_detect_scene")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Auto-Detect Character"):
+            return {"CANCELLED"}
         info = inspect_scene(context)
         body_cands = info.get("candidate_bodies") or []
         if settings.body_object is None and body_cands:
@@ -2521,6 +2591,9 @@ class NEDO_OT_set_selection_brush(bpy.types.Operator):
     def execute(self, context: bpy.types.Context) -> set[str]:
         op_id = getattr(self, "bl_idname", "nedo.set_selection_brush")
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="set_selection_brush")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Selection Brush"):
+            return {"CANCELLED"}
         body = settings.body_object
         if body is None or body.type != "MESH":
             _store_report_json(
@@ -2678,6 +2751,9 @@ class NEDO_OT_mirror_body_selection(bpy.types.Operator):
     def execute(self, context: bpy.types.Context) -> set[str]:
         op_id = getattr(self, "bl_idname", "nedo.mirror_body_selection")
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="mirror_body_selection")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Mirror Body Selection"):
+            return {"CANCELLED"}
         body = settings.body_object
         if body is None or body.type != "MESH":
             _store_report_json(
@@ -2785,6 +2861,9 @@ class NEDO_OT_load_soft_selection(bpy.types.Operator):
     def execute(self, context: bpy.types.Context) -> set[str]:
         op_id = getattr(self, "bl_idname", "nedo.load_soft_selection")
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="load_soft_selection")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Load Soft Selection"):
+            return {"CANCELLED"}
         body = settings.body_object
         if body is None or body.type != "MESH" or body.data is None:
             _store_report_json(
@@ -3124,6 +3203,9 @@ class NEDO_OT_clear_body_selection(bpy.types.Operator):
     def execute(self, context: bpy.types.Context) -> set[str]:
         op_id = getattr(self, "bl_idname", "nedo.clear_body_selection")
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="clear_body_selection")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Clear Body Selection"):
+            return {"CANCELLED"}
         body = settings.body_object
         if body is None or body.type != "MESH" or body.data is None:
             _store_report_json(
@@ -3175,6 +3257,9 @@ class NEDO_OT_toggle_body_edit_mode(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="toggle_body_edit_mode")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Body Edit Mode"):
+            return {"CANCELLED"}
         body_obj = settings.body_object
         if body_obj is None or body_obj.type != "MESH":
             _store_report_json(
@@ -3246,6 +3331,9 @@ class NEDO_OT_cancel_body_edit(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="cancel_body_edit")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Cancel Body Edit"):
+            return {"CANCELLED"}
         body_obj = settings.body_object
         try:
             if body_obj is not None and body_obj.type == "MESH":
@@ -3301,6 +3389,9 @@ class NEDO_OT_set_collider_from_selection(bpy.types.Operator):
         import numpy as np  # noqa: PLC0415
 
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="set_collider_from_selection")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Set Collider From Selection"):
+            return {"CANCELLED"}
         body_obj = settings.body_object
         if body_obj is None or body_obj.type != "MESH":
             _store_report_json(
@@ -3451,6 +3542,9 @@ class NEDO_OT_build_soft_from_selection(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="build_soft_from_selection")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Build Soft Cage from Selection"):
+            return {"CANCELLED"}
         body_obj = settings.body_object
         if body_obj is None or body_obj.type != "MESH":
             _store_report_json(
@@ -3538,6 +3632,9 @@ class NEDO_OT_generate_proxy(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="generate_proxy")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Generate Proxy Collider"):
+            return {"CANCELLED"}
         if settings.body_object is None:
             _store_report_json(
                 settings,
@@ -3589,6 +3686,9 @@ class NEDO_OT_auto_build_soft_cages(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="auto_build_soft_cages")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Auto-Build Soft Cages"):
+            return {"CANCELLED"}
         if settings.body_object is None:
             _store_report_json(
                 settings,
@@ -3686,6 +3786,9 @@ class NEDO_OT_clear_cloth_penetration(bpy.types.Operator):
 
         if _reject_if_owned_cloth_mutation(self, context, settings, targets=targets):
             return {"CANCELLED"}
+        lp_guard = ensure_live_preview_stopped(context, reason="clear_cloth_penetration")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Clear Cloth Penetration"):
+            return {"CANCELLED"}
 
         ensure_object_mode(
             context,
@@ -3764,6 +3867,9 @@ class NEDO_OT_repair_cloth_manifold(bpy.types.Operator):
             return {"CANCELLED"}
 
         if _reject_if_owned_cloth_mutation(self, context, settings, targets=targets):
+            return {"CANCELLED"}
+        lp_guard = ensure_live_preview_stopped(context, reason="repair_cloth_manifold")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Repair Cloth Manifold"):
             return {"CANCELLED"}
 
         ensure_object_mode(context, targets)
@@ -3903,21 +4009,9 @@ class NEDO_OT_submit_solve(bpy.types.Operator):
                                           "error": ownership_issue.message, "issues": payload})
             self.report({"ERROR"}, ownership_issue.message)
             return {"CANCELLED"}
-        lp_session = get_live_preview_session()
-        if is_live_preview_active() or lp_session._pending_cleanup:
-            lp_stop = stop_live_preview_session(reason="submit_solve")
-            if not lp_stop.get("ok", False):
-                err_msg = (
-                    "Offline Bake blocked: failed to clean up Live Preview cleanly "
-                    f"({lp_stop.get('cleanup_errors') or lp_stop.get('error') or 'unknown error'})."
-                )
-                _store_report_json(
-                    settings,
-                    {"op": self.bl_idname, "ok": False, "error": err_msg, "cleanup_errors": lp_stop.get("cleanup_errors", [])},
-                )
-                self.report({"ERROR"}, err_msg)
-                return {"CANCELLED"}
-            self.report({"INFO"}, "Stopped Live Preview before starting offline NeDO Bake.")
+        lp_guard = ensure_live_preview_stopped(context, reason="submit_solve")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Offline Bake"):
+            return {"CANCELLED"}
         mode = str(settings.execution_mode)
         is_direct = mode == "GPUDOCK_DIRECT"
         is_local = mode == "LOCAL_SOLVE"
@@ -4241,13 +4335,23 @@ class NEDO_OT_import_result(bpy.types.Operator):
         default="",
     )
 
+    verified_amd_rebind: BoolProperty(
+        name="Rebind Previously Verified AMD Caches",
+        description="Explicitly restore this scene's authenticated AMD cache without changing the active device",
+        default=False,
+    )
+
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="import_result")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Import Result"):
+            return {"CANCELLED"}
         explicit = (self.job_dir or "").strip()
-        native_selected = (settings.execution_mode == "LOCAL_SOLVE" and
-                           selected_local_device(get_addon_preferences(context)) == AMD_OPENCL_DEVICE)
-        has_native_claim = amd_rebind.scene_claim(context.scene, getattr(settings, "active_job_id", "")) is not None
-        if native_selected or has_native_claim:
+        selected_device = selected_local_device(get_addon_preferences(context))
+        if amd_rebind.use_verified_rebind(
+            settings.execution_mode, selected_device,
+            verified_request=bool(getattr(self, "verified_amd_rebind", False)),
+        ):
             try:
                 if explicit:
                     raise ValueError("AMD rebind uses only this scene's verified completed job. Do not choose an outbox folder.")
@@ -4335,6 +4439,9 @@ class NEDO_OT_clear_caches(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="clear_caches")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Clear NeDO Caches"):
+            return {"CANCELLED"}
         try:
             removed = clear_nedo_caches(context, settings)
         except Exception as exc:
@@ -4387,6 +4494,9 @@ class NEDO_OT_export_alembic(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="export_alembic")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Export Alembic"):
+            return {"CANCELLED"}
         target_path = self.filepath or default_export_filepath(context, settings, ".abc")
         try:
             res = export_baked_cache(
@@ -4449,6 +4559,9 @@ class NEDO_OT_export_usd(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="export_usd")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Export USD"):
+            return {"CANCELLED"}
         target_path = self.filepath or default_export_filepath(context, settings, ".usd")
         try:
             res = export_baked_cache(
@@ -4494,9 +4607,18 @@ class NEDO_OT_fix_preflight_issue(bpy.types.Operator):
         return self.execute(context)
 
     def execute(self, context: bpy.types.Context) -> set[str]:
-        from .express_tools import run_preflight_fix_and_recheck  # noqa: PLC0415
+        from .express_tools import run_preflight_fix_and_recheck, preflight_proxy_refusal  # noqa: PLC0415
 
         settings = context.scene.nedo_settings
+        refusal = preflight_proxy_refusal(context, settings, self.code, self.target)
+        if refusal:
+            settings.status_text = str(refusal["error"])
+            _store_report_json(settings, {"op": self.bl_idname, "code": self.code, **refusal})
+            self.report({"ERROR"}, settings.status_text)
+            return {"CANCELLED"}
+        lp_guard = ensure_live_preview_stopped(context, reason="fix_preflight_issue")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Fix Pre-Flight Issue"):
+            return {"CANCELLED"}
         try:
             res = run_preflight_fix_and_recheck(context, settings, self.code, target=self.target)
         except Exception as exc:
@@ -4574,6 +4696,9 @@ class NEDO_OT_auto_pin_cloth(bpy.types.Operator):
 
         if _reject_if_owned_cloth_mutation(self, context, settings, targets=[c_obj]):
             return {"CANCELLED"}
+        lp_guard = ensure_live_preview_stopped(context, reason="auto_pin_cloth")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Auto-Pin Cloth"):
+            return {"CANCELLED"}
 
         new_expand = max(0, min(6, int(c_item.express_pin_expand) + int(self.expand_delta)))
 
@@ -4629,6 +4754,9 @@ class NEDO_OT_apply_test_motion(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="apply_test_motion")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Apply Test Motion"):
+            return {"CANCELLED"}
         if settings.body_object is None or settings.body_object.type != "MESH":
             _store_report_json(
                 settings,
@@ -4667,6 +4795,9 @@ class NEDO_OT_clear_test_motion(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="clear_test_motion")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Clear Test Motion"):
+            return {"CANCELLED"}
         try:
             res = clear_test_motion(context, settings.body_object)
         except Exception as exc:
@@ -4705,6 +4836,9 @@ class NEDO_OT_express_prepare(bpy.types.Operator):
 
         settings = context.scene.nedo_settings
         if _reject_if_owned_cloth_mutation(self, context, settings, require_clean_scene=True):
+            return {"CANCELLED"}
+        lp_guard = ensure_live_preview_stopped(context, reason="express_prepare")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "One-Click Prepare"):
             return {"CANCELLED"}
 
         # 1. Auto-detect body & recommended clothes if body is missing
@@ -4930,7 +5064,7 @@ class NEDO_OT_express_prepare(bpy.types.Operator):
                 "soft_fallback_reason": soft_fallback_reason,
                 "clothes": len(cloth_objs),
                 "unsuitable_clothes": unsuitable_names,
-                **{k:detected.get(k, []) for k in ("classified_garments","follower_candidates","follow_review_candidates")},
+                **{k:detected.get(k, []) for k in ("classified_garments","follower_candidates","follow_review_candidates","skin_conform_candidates","rigid_accessory_candidates","attachment_review_candidates")},
                 "cloth_triage": triage_results,
                 "per_cloth_errors": per_cloth_errors,
                 "issues": [it.to_dict() for it in issues],
@@ -4963,6 +5097,9 @@ class NEDO_OT_express_soft_only(bpy.types.Operator):
     def execute(self, context: bpy.types.Context) -> set[str]:
         op_id = getattr(self, "bl_idname", "nedo.express_soft_only")
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="express_soft_only")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Soft-Body Only"):
+            return {"CANCELLED"}
         refusal = _cloth_layout_guard(context, settings)
         if refusal:
             settings.status_text = refusal
@@ -5044,6 +5181,9 @@ class NEDO_OT_split_cloth_islands(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="split_cloth_islands")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Split Cloth Islands"):
+            return {"CANCELLED"}
         c_obj: bpy.types.Object | None = None
         if self.target:
             c_obj = bpy.data.objects.get(self.target)
@@ -5143,6 +5283,9 @@ class NEDO_OT_export_preview_mp4(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
+        lp_guard = ensure_live_preview_stopped(context, reason="export_preview_mp4")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "Export Preview MP4"):
+            return {"CANCELLED"}
         target_path = self.filepath or default_export_filepath(context, settings, ".mp4")
         try:
             res = render_preview_mp4(

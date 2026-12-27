@@ -539,7 +539,8 @@ def test_four_cloth_operators_blocked_when_proxy_active_and_work_after_restore(a
 def test_apply_preflight_fix_guards_five_cloth_branches_and_allows_body_topo(addon, monkeypatch):
     et = addon.express_tools
     b = _build_proxy_scene(addon, active_proxy=True)
-    b.cloth_slot.pin_vgroup = et.PIN_VGROUP_DEFAULT
+    # Keep the originally authenticated Pin group while testing refusal.
+    assert b.cloth_slot.pin_vgroup == "Pin"
 
     spy_move = Mock(return_value={"moved": ["Subsurf"]})
     spy_manifold = Mock(return_value={"non_manifold_before": 1, "non_manifold_after": 0, "verts_added": 1})
@@ -594,6 +595,13 @@ def test_apply_preflight_fix_guards_five_cloth_branches_and_allows_body_topo(add
 
     # After restoring cloth sources, all 5 branches succeed
     _restore_fake_proxy(b)
+    # Re-pin is valid only for the generated group; after restoration
+    # the source is explicitly editable again.
+    b.high.vertex_groups.append(NS(name=et.PIN_VGROUP_DEFAULT, index=1))
+    b.high.data.vertices[0].groups.append(NS(group=1, weight=1.0))
+    b.cloth_slot.pin_vgroup = et.PIN_VGROUP_DEFAULT
+    assert b.high.vertex_groups.get(et.PIN_VGROUP_DEFAULT) is not None
+    assert b.cp._weights(b.high, et.PIN_VGROUP_DEFAULT)[0] == 1.0
     for code in (
         "PRE_ARMATURE_TOPO_MOD",
         "CLOTH_NON_MANIFOLD",
@@ -790,3 +798,19 @@ def test_ui_preflight_draws_restore_button_instead_of_autofix_for_proxy_issues(a
         )
         ui._draw_preflight_issues(layout, NS(), st)
         assert layout.ops == [("nedo.restore_cloth_sources", not running)]
+
+
+def test_owned_anchor_semantics_refuse_before_live_stop_and_direct_rna_export(addon, monkeypatch):
+    b = _build_proxy_scene(addon, active_proxy=True)
+    spy = Mock(return_value={"ok": True, "was_active": True})
+    monkeypatch.setattr(addon.api, "ensure_live_preview_stopped", spy)
+    for field in ("pin_vgroup", "shrink_group", "seam_group_a", "seam_group_b"):
+        with pytest.raises(ValueError, match="nedo.restore_cloth_sources"):
+            addon.api.configure_cloth("Dress_Proxy", context=b.ctx, **{field:"NewGroup"})
+    refused = addon.api.fix_preflight_issue("CLOTH_NON_MANIFOLD", target="Dress_Proxy", context=b.ctx)
+    assert not refused["ok"] and refused["recovery_op"] == "nedo.restore_cloth_sources"
+    assert spy.call_count == 0
+    b.cp.assert_owned_solver_receipts(b.ctx, b.settings)
+    b.cloth_slot.pin_vgroup = "NeDO_AutoPin"
+    with pytest.raises(ValueError, match="Pin group changed"):
+        b.cp.assert_owned_solver_receipts(b.ctx, b.settings)

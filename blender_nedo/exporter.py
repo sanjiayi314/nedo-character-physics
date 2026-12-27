@@ -20,7 +20,7 @@ import bmesh
 import bpy
 import numpy as np
 
-from .cloth_controls import export_cloth_controls, export_solver_controls
+from .cloth_controls import export_cloth_controls, export_solver_controls, _has_seam_config
 from .deep_preflight import gravity_sag_warning
 from .proxy_collider import (
     TOPOLOGY_CHANGING_MODIFIER_TYPES,
@@ -1467,8 +1467,30 @@ def _check_v060_settings(settings, errors: list[str], warnings: list[str]) -> No
             if len(counts) == 2 and counts[0] == counts[1] > 0:
                 stiffnesses.add(stiffness)
 
-    if stiffnesses and any(getattr(c, "seam_group_a", "") and getattr(c, "seam_group_b", "") for c in cloth_items):
-        stiffnesses.add(float(getattr(settings, "stitch_stiffness", 1000.0)))
+    try:
+        has_seam = any(_has_seam_config(c) for c in cloth_items)
+    except ValueError as exc:
+        errors.append(str(exc))
+        has_seam = False
+    seam_stiffness = None
+    if has_seam:
+        try:
+            seam_stiffness = _finite_float(
+                getattr(settings, "stitch_stiffness", 1000.0),
+                "stitch_stiffness",
+                positive=True,
+            )
+            if seam_stiffness < 1:
+                raise ValueError("stitch_stiffness must be finite and >= 1")
+        except ValueError as exc:
+            errors.append(str(exc))
+
+    if (
+        stiffnesses
+        and seam_stiffness is not None
+        and any(getattr(c, "seam_group_a", "") and getattr(c, "seam_group_b", "") for c in cloth_items)
+    ):
+        stiffnesses.add(seam_stiffness)
     if len(stiffnesses) > 1:
         warnings.append(
             "Mixed stitch stiffness values are configured. StitchEnergy uses a single stiffness "
