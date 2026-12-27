@@ -1735,6 +1735,26 @@ def _reject_if_owned_cloth_mutation(
     return True
 
 
+def _remove_cloth_slot(settings, idx):
+    """Remove one guarded slot, dropping or renumbering its stitch references."""
+    settings.cloth_items.remove(idx)
+    settings.cloth_active_index = max(0, min(idx, len(settings.cloth_items) - 1))
+    stitches = settings.cross_stitch_items
+    active_stitch = getattr(settings, "cross_stitch_active_index", 0)
+    for stitch_idx in reversed(range(len(stitches))):
+        stitch = stitches[stitch_idx]
+        if idx in (stitch.cloth_a_index, stitch.cloth_b_index):
+            stitches.remove(stitch_idx)
+            if stitch_idx < active_stitch:
+                active_stitch -= 1
+            continue
+        if stitch.cloth_a_index > idx:
+            stitch.cloth_a_index -= 1
+        if stitch.cloth_b_index > idx:
+            stitch.cloth_b_index -= 1
+    settings.cross_stitch_active_index = max(0, min(active_stitch, len(stitches) - 1))
+
+
 class NEDO_OT_cloth_remove(bpy.types.Operator):
     bl_idname = "nedo.cloth_remove"
     bl_label = "Remove Cloth Item"
@@ -1756,22 +1776,7 @@ class NEDO_OT_cloth_remove(bpy.types.Operator):
                                               "error": refusal, "recovery_op": "nedo.restore_cloth_sources"})
                 self.report({"ERROR"}, refusal)
                 return {"CANCELLED"}
-            settings.cloth_items.remove(idx)
-            settings.cloth_active_index = max(0, min(idx, len(settings.cloth_items) - 1))
-            stitches = settings.cross_stitch_items
-            active_stitch = settings.cross_stitch_active_index
-            for stitch_idx in reversed(range(len(stitches))):
-                stitch = stitches[stitch_idx]
-                if idx in (stitch.cloth_a_index, stitch.cloth_b_index):
-                    stitches.remove(stitch_idx)
-                    if stitch_idx < active_stitch:
-                        active_stitch -= 1
-                    continue
-                if stitch.cloth_a_index > idx:
-                    stitch.cloth_a_index -= 1
-                if stitch.cloth_b_index > idx:
-                    stitch.cloth_b_index -= 1
-            settings.cross_stitch_active_index = max(0, min(active_stitch, len(stitches) - 1))
+            _remove_cloth_slot(settings, idx)
             removed = True
         _store_report_json(
             settings,
@@ -4601,8 +4606,12 @@ class NEDO_OT_fix_preflight_issue(bpy.types.Operator):
     code: StringProperty(name="Issue Code", default="")
     target: StringProperty(name="Target Object", default="")
 
+    allow_destructive: BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})
+
     def invoke(self, context, event):
-        if self.code == "CLOTH_SELF_INTERSECT":
+        if self.code.strip().upper() == "CLOTH_SELF_INTERSECT":
+            # Blender calls execute only after the user accepts this confirmation.
+            self.allow_destructive = True
             return context.window_manager.invoke_confirm(self, event)
         return self.execute(context)
 
@@ -4610,7 +4619,8 @@ class NEDO_OT_fix_preflight_issue(bpy.types.Operator):
         from .express_tools import run_preflight_fix_and_recheck, preflight_proxy_refusal  # noqa: PLC0415
 
         settings = context.scene.nedo_settings
-        refusal = preflight_proxy_refusal(context, settings, self.code, self.target)
+        refusal = preflight_proxy_refusal(context, settings, self.code, self.target,
+                                          allow_destructive=self.allow_destructive)
         if refusal:
             settings.status_text = str(refusal["error"])
             _store_report_json(settings, {"op": self.bl_idname, "code": self.code, **refusal})
@@ -4620,7 +4630,8 @@ class NEDO_OT_fix_preflight_issue(bpy.types.Operator):
         if not _accept_live_preview_guard(self, settings, lp_guard, "Fix Pre-Flight Issue"):
             return {"CANCELLED"}
         try:
-            res = run_preflight_fix_and_recheck(context, settings, self.code, target=self.target)
+            res = run_preflight_fix_and_recheck(context, settings, self.code, target=self.target,
+                                                allow_destructive=self.allow_destructive)
         except Exception as exc:
             _store_report_json(
                 settings,

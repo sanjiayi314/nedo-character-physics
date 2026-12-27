@@ -1014,7 +1014,7 @@ _API_FUNCTION_CATALOG: dict[str, dict[str, object]] = {
     "fix_preflight_issue": {
         "category": "validation",
         "purpose": "Apply the automated 1-click fix for one preflight issue code + optional target and re-check.",
-        "key_args": ["code", "target", "context"],
+        "key_args": ["code", "target", "context", "allow_destructive"],
     },
     "fix_all_preflight_issues": {
         "category": "validation",
@@ -5287,6 +5287,7 @@ def fix_preflight_issue(
     code: str,
     *,
     target: str = "",
+    allow_destructive: bool = False,
     context: bpy.types.Context | None = None,
 ) -> dict[str, object]:
     """Run an automated 1-click fix for a structured preflight issue code and re-check."""
@@ -5295,12 +5296,14 @@ def fix_preflight_issue(
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
-        refusal = preflight_proxy_refusal(ctx, settings, code, target)
+        destructive_ok = _validated_bool(allow_destructive, "allow_destructive")
+        flags = {"allow_destructive": destructive_ok} if str(code).strip().upper() == "CLOTH_SELF_INTERSECT" else {}
+        refusal = preflight_proxy_refusal(ctx, settings, code, target, **flags)
         if refusal:
             return _store_last_report(settings, {"op": "api.fix_preflight_issue", **refusal})
         lp_guard = ensure_live_preview_stopped(ctx, reason="api.fix_preflight_issue")
         _require_live_preview_stopped_ok("fix_preflight_issue", lp_guard)
-        res = run_preflight_fix_and_recheck(ctx, settings, str(code), target=str(target or ""))
+        res = run_preflight_fix_and_recheck(ctx, settings, str(code), target=str(target or ""), **flags)
         return _store_last_report(
             settings,
             {
@@ -5399,7 +5402,7 @@ def fix_all_preflight_issues(
                     continue
                 if not (bool(it.get("can_auto_fix", False)) and code):
                     continue
-                if not destructive_ok and (code in _DESTRUCTIVE_FIX_CODES or it.get("fix_label_key") == "fix_soft_only"):
+                if not destructive_ok and (code in _DESTRUCTIVE_FIX_CODES or it.get("fix_label_key") in {"fix_soft_only", "fix_remove_cloth"}):
                     skipped.setdefault(pair, {"code": code, "target": target,
                                               "reason": "destructive_fix_requires_opt_in"})
                     continue
@@ -5418,7 +5421,8 @@ def fix_all_preflight_issues(
                 try:
                     if has_pref and old_pref != deep_flag:
                         settings.deep_preflight = deep_flag
-                    res = fix_preflight_issue(code, target=target, context=ctx)
+                    flags = {"allow_destructive": destructive_ok} if code in _DESTRUCTIVE_FIX_CODES else {}
+                    res = fix_preflight_issue(code, target=target, context=ctx, **flags)
                 finally:
                     if has_pref and old_pref != deep_flag:
                         settings.deep_preflight = old_pref

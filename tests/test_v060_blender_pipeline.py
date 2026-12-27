@@ -1073,7 +1073,7 @@ def test_exact_triangle_intersections_find_crossings_coplanar_and_respect_exclus
     assert len(dp.find_triangle_intersections(verts, shared)) == 0
     assert len(dp.find_triangle_intersections(verts, np.array([[0, 1, 2], [3, 4, 5]]))) == 1  # self-test, once
     sewn = np.array([[0, 3]])  # vertex 0 of A is stitched to vertex 0 of B
-    assert len(dp.find_triangle_intersections(verts, faces_a, faces_b, sewn_pairs=sewn)) == 0
+    assert len(dp.find_triangle_intersections(verts, faces_a, faces_b, sewn_pairs=sewn)) == 1  # not coincident
 
     rep = dp.audit_rest_intersections([verts[:3], verts[3:]], [np.array([[0, 1, 2]]), np.array([[0, 1, 2]])])
     assert not rep["ok"] and rep["cloth_cloth"] == 1 and "intersect" in rep["errors"][0]
@@ -1081,7 +1081,7 @@ def test_exact_triangle_intersections_find_crossings_coplanar_and_respect_exclus
     assert ok["ok"] and ok["cloth_cloth"] == 0
     stitched = dp.audit_rest_intersections([verts[:3], verts[3:]], [np.array([[0, 1, 2]])] * 2,
                                            sewn_pairs=[(0, 1, [[0, 0]])])
-    assert stitched["ok"]
+    assert not stitched["ok"] and stitched["cloth_cloth"] == 1
     cage = (verts[3:], np.array([[0, 1, 2]]))
     hit = dp.audit_rest_intersections([verts[:3]], [np.array([[0, 1, 2]])], [cage])
     assert not hit["ok"] and hit["cloth_cage"] == 1 and "soft cage 0" in hit["errors"][0]
