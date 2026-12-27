@@ -8,6 +8,15 @@ import math
 import numpy as np
 
 
+def _seam_opening(raw):
+    """None/-1 means closed; zero and positive integer frames are real events."""
+    if raw is None:
+        return -1
+    if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, (int, np.integer)) or raw < -1:
+        raise ValueError("seam_open_frame must be -1, None, or a nonnegative integer")
+    return int(raw)
+
+
 def _weights(obj, name):
     if not name or name not in obj.vertex_groups:
         raise ValueError(f"Cloth '{obj.name}' requires an existing vertex group, got {name!r}.")
@@ -57,12 +66,21 @@ def export_cloth_controls(item, obj, k, arrays, frame_start, num_frames):
 
     a = getattr(item, "seam_group_a", "")
     b = getattr(item, "seam_group_b", "")
-    opening = int(getattr(item, "seam_open_frame", -1))
-    if a or b or opening > 0:
+    opening = _seam_opening(getattr(item, "seam_open_frame", -1))
+    if a or b or opening >= 0:
         sides = [np.flatnonzero(_weights(obj, group) > 0) for group in (a, b)]
         result["seam_pairs"] = _pair_seam(arrays[f"cloth_{k}_rest"], *sides)
-        result["seam_open_frame"] = max(0, opening - frame_start) if opening > 0 else None
+        result["seam_open_frame"] = max(0, opening - frame_start) if opening >= 0 else None
     return result
+
+
+def _has_seam_config(item) -> bool:
+    opening = _seam_opening(getattr(item, "seam_open_frame", -1))
+    return bool(
+        getattr(item, "seam_group_a", "")
+        or getattr(item, "seam_group_b", "")
+        or opening >= 0
+    )
 
 
 def export_solver_controls(settings):
@@ -75,9 +93,9 @@ def export_solver_controls(settings):
             raise ValueError("Ground height and friction must be finite, with nonnegative friction.")
         # Blender world Z maps one-to-one to NeDO world Y (metres).
         result.update(ground_enabled=True, ground_z=height, ground_friction=mu)
-    if any(getattr(c, "seam_group_a", "") for c in getattr(settings, "cloth_items", ())):
+    if any(_has_seam_config(c) for c in getattr(settings, "cloth_items", ())):
         k = float(getattr(settings, "stitch_stiffness", 1000.0))
-        if not math.isfinite(k) or k <= 0:
-            raise ValueError("Stitch stiffness must be finite and positive.")
+        if not math.isfinite(k) or k < 1:
+            raise ValueError("Stitch stiffness must be finite and >= 1.")
         result["stitch_stiffness"] = k
     return result
