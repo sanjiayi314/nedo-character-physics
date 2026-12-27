@@ -15,6 +15,8 @@ import opencl_resident_fp32 as cl
 
 WRITE=cl.bind("clEnqueueWriteBuffer",cl.i,cl.p,cl.p,cl.ui,cl.n,cl.n,cl.p,cl.ui,cl.pp,cl.pp)
 FINISH=cl.bind("clFinish",cl.i,cl.p)
+# A failed drain cannot safely free host staging; quarantine until retry/process exit.
+_FAILED_DRAINS=[]
 
 @dataclass(frozen=True)
 class Buffer:
@@ -239,14 +241,23 @@ class Arena:
                 "recorded_command_buffers":False,"cpu_fallback":False}
     def close(self):
         self._boundary("close")
-        if (self._write_inflight or self._read_inflight) and hasattr(self,"queue"):
-            cl.ok(FINISH(self.queue),"finish")
-            self._write_inflight.clear()
-            self._read_inflight.clear()
-        for label,ptr in reversed(self.resources):
-            cl.ok(cl.releases[label](ptr),"release "+label)
+        try:
+            if (self._write_inflight or self._read_inflight) and hasattr(self,"queue"):
+                cl.ok(FINISH(self.queue),"finish")
+                self._write_inflight.clear()
+                self._read_inflight.clear()
+            # Successful releases are removed immediately, so a later retry
+            # cannot double-release a handle after a partial cleanup failure.
+            while self.resources:
+                label,ptr=self.resources[-1]
+                cl.ok(cl.releases[label](ptr),"release "+label)
+                self.resources.pop()
+        except BaseException:
+            if self not in _FAILED_DRAINS:_FAILED_DRAINS.append(self)
+            raise
         self._write_stage.clear()
         self._read_stage.clear()
+        if self in _FAILED_DRAINS:_FAILED_DRAINS.remove(self)
         self.closed=True
     def __enter__(self): return self
     def __exit__(self,t,e,tb): self.close()

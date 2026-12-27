@@ -387,7 +387,7 @@ class BroadStage:
         if not self._trusted:
             raise RuntimeError("Broad-phase enqueue or rebinding failed; discard the substep")
         status = BroadStatus(int(flags), int(peak_vt), int(peak_ee))
-        if status.flags or status.peak_vt < 0 or status.peak_ee < 0:
+        if status.flags or not (0 <= status.peak_vt <= self.vt_capacity and 0 <= status.peak_ee <= self.ee_capacity):
             raise BroadFault(status)
         return status
 

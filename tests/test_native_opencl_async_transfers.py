@@ -466,11 +466,11 @@ def test_native_dat_begin_omits_redundant_refresh_write(monkeypatch):
         drv.write_calls.clear()
         dat.begin()
         written_names = [c["name"] for c in drv.write_calls]
-        assert written_names == ["dat/fault"]
-        assert "dat/refresh" not in written_names
-
+        assert written_names == ["dat/refresh","dat/fault"]
+        # Standalone boundary preserves the old refresh initialization.
+        # Only the closed packed Epoch knows j=0 projects before choose().
         drv.write_calls.clear()
-        dat.begin(clear_fault=False)
+        dat.begin(clear_fault=False,clear_refresh=False)
         assert drv.write_calls == []
 
 
@@ -571,7 +571,7 @@ def test_epoch_packed_status_faults_fail_closed(monkeypatch, stage, exc_cls, mat
             ep.substep(x, x, x, None, None, None, (), read_history=False)
 
 
-def test_bridge_lazy_history_across_step_many_and_checkpoints(monkeypatch):
+def test_bridge_concrete_history_snapshots_resident_upload_and_failure(monkeypatch):
     drv, mods = _load_runtime(monkeypatch)
     Epoch = mods["native_epoch"].Epoch
     bridge_mod = mods["solver_bridge"]
@@ -623,89 +623,116 @@ def test_bridge_lazy_history_across_step_many_and_checkpoints(monkeypatch):
         )
         return bridge, solver, x, h
 
-    # 1. Run 2 frames x 5 substeps with lazy resident history
+    # Public snapshots are eager in the SAME one blocking batch; only unchanged
+    # history H2D is removed. Keep real old snapshots across subsequent steps.
     bridge, solver, x, h = make_bridge_and_state()
-    state = SimpleNamespace(positions=x.clone(), history=h)
-    hist_bufs = {"native/opt/hgrad", "native/opt/hupdate", "native/opt/logscale"}
-
-    for frame in range(2):
-        for s_idx in range(5):
-            # Emulate CpuReferenceSolver.step shape check without triggering readback
-            ls_shape = getattr(state.history, "_resident_log_scale_shape", None)
-            if ls_shape is None:
-                ls_shape = tuple(state.history.log_scale.shape)
-            assert ls_shape == (1, 1, 3)
-
-            if frame > 0 or s_idx > 0:
-                drv.write_calls.clear()
-                drv.read_calls.clear()
-            pos, nh, _ = bridge.substep(
-                solver, state.positions, state.positions, state.positions,
-                state.history, None, None, None, need_snapshot=False,
-            )
-            state.positions = pos
-            state.history = nh
-            if frame > 0 or s_idx > 0:
-                # 0 history transfers between consecutive substeps (even across frames!)
-                assert not (hist_bufs & {c["name"] for c in drv.write_calls})
-                assert not (hist_bufs & {c["name"] for c in drv.read_calls})
-
-    ep = bridge.last["epoch"]
-    assert ep.a.total["blocking_sync"] == 10  # 1 per substep for 10 substeps
-
-    # Frame boundary checkpoint / diagnostics readback flushes lazily ONCE
+    state=SimpleNamespace(positions=x.clone(),history=h)
+    hist_bufs={"native/opt/hgrad","native/opt/hupdate","native/opt/logscale"}
+    retained=[]
+    for i in range(10):
+        drv.write_calls.clear();drv.read_calls.clear()
+        pos,nh,_=bridge.substep(solver,state.positions,state.positions,state.positions,
+                                state.history,None,None,None)
+        assert isinstance(nh,FakeHistory)
+        assert hist_bufs.issubset({c["name"] for c in drv.read_calls})
+        assert [c["blocking"] for c in drv.read_calls].count(1)==1
+        if i:assert not (hist_bufs & {c["name"] for c in drv.write_calls})
+        retained.append((nh,nh.last_gradient.clone(),nh.last_update.clone(),nh.log_scale.clone()))
+        state.positions,state.history=pos,nh
+    ep=bridge.last["epoch"]
+    assert ep.a.total["blocking_sync"]==10
+    # Old, externally retained concrete histories are still independently valid.
+    for old,g,u,saved_scale in retained:
+        assert torch.equal(old.last_gradient,g)
+        assert torch.equal(old.last_update,u)
+        assert torch.equal(old.log_scale,saved_scale)
     drv.read_calls.clear()
-    lg = state.history.last_gradient
-    lu = state.history.last_update
-    ls = state.history.log_scale
-    assert lg.shape == (1, 12, 3) and lu.shape == (1, 12, 3) and ls.shape == (1, 1, 3)
-    assert [c["blocking"] for c in drv.read_calls].count(1) == 1
-    assert ep.a.total["blocking_sync"] == 11
-
-    # Subsequent read-only substep does NOT re-upload materialized but unmutated history
+    assert bridge.flush_history(state) is state.history
+    assert drv.read_calls==[]
+    # No-op version bump does not force upload; real numpy alias mutation does,
+    # even though the ordinary torch mutation counter didn't change.
+    state.history.log_scale.add_(0.0)
     drv.write_calls.clear()
-    pos, nh, _ = bridge.substep(
-        solver, state.positions, state.positions, state.positions,
-        state.history, None, None, None, need_snapshot=False,
-    )
+    pos,nh,_=bridge.substep(solver,state.positions,state.positions,state.positions,state.history,None,None,None)
     assert not (hist_bufs & {c["name"] for c in drv.write_calls})
-    state.positions, state.history = pos, nh
-
-    # Mutating materialized history on CPU DOES trigger re-upload on next substep
-    state.history.log_scale.add_(0.0)  # bumps tensor._version
+    state.positions,state.history=pos,nh
+    ver=nh.log_scale._version
+    nh.log_scale.numpy()[0,0,0]+=.125
+    assert nh.log_scale._version==ver
     drv.write_calls.clear()
-    pos, nh, _ = bridge.substep(
-        solver, state.positions, state.positions, state.positions,
-        state.history, None, None, None, need_snapshot=False,
-    )
+    pos,nh,_=bridge.substep(solver,state.positions,state.positions,state.positions,state.history,None,None,None)
     assert hist_bufs.issubset({c["name"] for c in drv.write_calls})
-    state.positions, state.history = pos, nh
-
-    # Closing the bridge flushes pending unmaterialized lazy history before releasing OpenCL buffers
-    assert state.history._cached is None
+    state.positions,state.history=pos,nh
     bridge.close()
-    assert state.history._cached is not None
     assert torch.isfinite(state.history.log_scale).all()
-    assert torch.isfinite(state.history.last_gradient).all()
-    assert torch.isfinite(state.history.last_update).all()
-
-    # 2. Verify bitwise FP32 equivalence against eager history round-trip every substep
-    bridge_eager, solver_eager, x_eager, h_eager = make_bridge_and_state()
-    pos_e = x_eager.clone()
-    hist_e = h_eager
-    for _ in range(12):
-        pos_e, hist_e, _ = bridge_eager.substep(
-            solver_eager, pos_e, pos_e, pos_e, hist_e, None, None, None, need_snapshot=False,
-        )
-        # Force full concrete CPU History round-trip every substep
-        hist_e = FakeHistory(
-            hist_e.last_gradient.clone(),
-            hist_e.last_update.clone(),
-            hist_e.log_scale.clone(),
-        )
+    # Exact oracle: deliberately force H2D every substep, including same mutation.
+    bridge_eager,solver_eager,x_eager,h_eager=make_bridge_and_state()
+    pos_e=x_eager.clone();hist_e=h_eager
+    for i in range(12):
+        if i==11:hist_e.log_scale.numpy()[0,0,0]+=.125
+        if bridge_eager.last is not None:bridge_eager.last.pop("resident_history_bytes",None)
+        pos_e,hist_e,_=bridge_eager.substep(solver_eager,pos_e,pos_e,pos_e,hist_e,None,None,None)
     bridge_eager.close()
+    assert torch.equal(state.positions,pos_e)
+    assert torch.equal(state.history.last_gradient,hist_e.last_gradient)
+    assert torch.equal(state.history.last_update,hist_e.last_update)
+    assert torch.equal(state.history.log_scale,hist_e.log_scale)
+    # Cancellation AFTER GPU completion but BEFORE publication poisons the
+    # resident epoch and cannot modify the retained input history.
+    bridge,solver,x,h=make_bridge_and_state()
+    pos,prior,_=bridge.substep(solver,x,x,x,h,None,None,None)
+    keep=prior.log_scale.clone()
+    calls=[]
+    def cancel():
+        calls.append(1)
+        if len(calls)==2:raise RuntimeError("cancel after actual device boundary")
+    bridge.cancel_check=cancel
+    with pytest.raises(RuntimeError,match="cancel after"):
+        bridge.substep(solver,pos,pos,pos,prior,None,None,None)
+    assert not bridge.last["epoch"].clean
+    assert not bridge.last["epoch"].opt.history_resident
+    assert "resident_history_bytes" not in bridge.last
+    assert torch.equal(prior.log_scale,keep)
+    bridge.cancel_check=None
+    with pytest.raises(RuntimeError,match="Discard poisoned epoch"):
+        bridge.substep(solver,pos,pos,pos,prior,None,None,None)
+    bridge.close()
 
-    assert torch.equal(state.positions, pos_e)
-    assert torch.equal(state.history.last_gradient, hist_e.last_gradient)
-    assert torch.equal(state.history.last_update, hist_e.last_update)
-    assert torch.equal(state.history.log_scale, hist_e.log_scale)
+
+def test_failed_async_drain_quarantines_live_staging(monkeypatch):
+    drv,mods=_load_runtime(monkeypatch)
+    ar=mods["arena"]
+    a=ar.Arena(max_bytes=8<<20,adapter=_adapter())
+    buf=a.reserve("pending_write",16)
+    a.write(buf,b"x"*16)
+    actual=ar.FINISH
+    monkeypatch.setattr(ar,"FINISH",lambda q:-5)
+    with pytest.raises(RuntimeError):a.close()
+    assert a in ar._FAILED_DRAINS and not a.closed
+    assert "pending_write" in a._write_stage and a._write_inflight
+    assert not drv.released
+    monkeypatch.setattr(ar,"FINISH",actual)
+    a.close()
+    assert a.closed and a not in ar._FAILED_DRAINS and not a._write_stage
+
+
+@pytest.mark.parametrize("bad_counts", [(-1,0),(9,0),(0,9)])
+def test_packed_status_rejects_out_of_range_counts(monkeypatch,bad_counts):
+    drv,mods=_load_runtime(monkeypatch)
+    spec=_make_epoch_spec(mods,with_ground=False,n=12,body_count=0,iterations=1)
+    # Explicit values relative to actual certified catalogue capacity.
+    counts=(bad_counts[0] if bad_counts[0]<=0 else spec.broad.vt_capacity+1,
+            bad_counts[1] if bad_counts[1]<=0 else spec.broad.ee_capacity+1)
+    execute=drv._exec_kernel
+    def corrupted(name,count,args):
+        execute(name,count,args)
+        if name=="pack_substep_status":
+            handle=args[7];words=list(struct.unpack("<IIiiiIiiI",drv.buffers[handle]))
+            words[6],words[7]=counts
+            drv.buffers[handle][:]=struct.pack("<IIiiiIiiI",*words)
+    drv._exec_kernel=corrupted
+    with mods["native_epoch"].Epoch(spec,adapter=_adapter()) as ep:
+        x=np.full((12,3),.1,dtype=F);h=np.zeros_like(x);scale=np.full((1,3),-8,dtype=F)
+        with pytest.raises(FloatingPointError,match="Invalid packed OpenCL pair counts"):
+            ep.substep(x,x,x,h,h,scale,())
+        assert not ep.clean

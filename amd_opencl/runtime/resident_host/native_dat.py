@@ -117,7 +117,8 @@ class NativeDAT:
         self.choice=arena.reserve(tag+"initial_choice",12*n)
     def qi(self,v):return self.S(C.c_int32,int(v))
     def qf(self,v):return self.S(C.c_float,float(v))
-    def begin(self,*,clear_fault=True):
+    def begin(self,*,clear_fault=True,clear_refresh=True):
+        if clear_refresh:self.a.write(self.refresh,bytes(8))
         if clear_fault:
             self.a.write(self.fault,bytes(4))
             if self.ground is not None:self.ground.begin()

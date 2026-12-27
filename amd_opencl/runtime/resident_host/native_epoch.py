@@ -163,7 +163,7 @@ class Epoch:
         if attachment_targets is not None:amendments["attachment_targets"]=attachment_targets
         if self._packed_io:
             self.force.begin_inputs(planes,changed_metric=dm,**amendments)
-            self.dat.begin(clear_fault=False)
+            self.dat.begin(clear_fault=False,clear_refresh=False)
             self.opt.begin(hgrad,hupdate,hscale,clear_err=False)
         else:
             self.force.begin(planes,changed_metric=dm,**amendments)
@@ -235,6 +235,8 @@ class Epoch:
             if not (np.isfinite(fraction).all() and np.all((0<=fraction)&(fraction<=1))):
                 raise FloatingPointError("Unsupported truncation state")
             counts=(int(count_vt),int(count_ee))
+            if not (0<=counts[0]<=s.broad.vt_capacity and 0<=counts[1]<=s.broad.ee_capacity):
+                raise FloatingPointError("Invalid packed OpenCL pair counts")
             reference=ref_req.as_array("<f4",(n,3)) if ref_req is not None else None
         else:
             self.dat.check();self.force.check()
@@ -246,6 +248,8 @@ class Epoch:
             if not (np.isfinite(fraction).all() and np.all((0<=fraction)&(fraction<=1))):
                 raise FloatingPointError("Unsupported truncation state")
             counts=tuple(int(k) for k in np.frombuffer(a.read(self.broad.counts),dtype="<i4"))
+            if len(counts)!=2 or not (0<=counts[0]<=s.broad.vt_capacity and 0<=counts[1]<=s.broad.ee_capacity):
+                raise FloatingPointError("Invalid OpenCL pair counts")
             reference=None
             if want_reference:
                 reference=np.frombuffer(a.read(self.broad.reference),dtype="<f4").copy().reshape(n,3)
