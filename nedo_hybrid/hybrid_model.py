@@ -659,6 +659,180 @@ def _short_tet_keys(geometry, info, radius):
                  for keys in (vt, ee))
 
 
+def _local_tet_cage_filter_keys(
+    geometry,
+    info: HybridDomainInfo,
+    *,
+    surface_rings: int,
+    max_keys: int = 8_000_000,
+):
+    """Build strictly same-cage surface-ring VT/EE exclusion keys for tetrahedral cages.
+
+    Invariants guaranteed by construction:
+    - NEVER excludes any cloth-cloth pair.
+    - NEVER excludes any cloth-cage pair.
+    - NEVER excludes any inter-cage pair (cage_a != cage_b).
+    - Only pairs surface primitives belonging to the exact same soft-body cage within
+      ``surface_rings`` hops along that cage's boundary surface graph.
+    """
+    rings = int(surface_rings)
+    if rings <= 0 or info.num_tet_boundary_faces == 0 or info.num_tet_boundary_edges == 0:
+        return None
+    if info.tet_cage_ids is None:
+        raise ValueError("tet_self_filter_rings requires tet_cage_ids")
+
+    nc = int(info.num_cloth_verts)
+    ncf = int(info.num_cloth_faces)
+    nce = int(info.num_cloth_edges)
+    n_total = int(len(geometry["rest"]))
+    nf_total = int(len(geometry["faces"]))
+    ne_total = int(len(geometry["edges"]))
+
+    tet_faces = geometry["faces"][ncf:].detach().cpu().numpy().astype(np.int64, copy=False)
+    tet_edges = geometry["edges"][nce:].detach().cpu().numpy().astype(np.int64, copy=False)
+    cages = info.tet_cage_ids.detach().cpu().numpy().astype(np.int64, copy=False)
+    nf_tet = int(len(tet_faces))
+    ne_tet = int(len(tet_edges))
+    if nf_tet == 0 or ne_tet == 0:
+        return None
+
+    # Keep ONLY boundary edges whose two endpoints belong to the exact same cage
+    ea, eb = tet_edges[:, 0], tet_edges[:, 1]
+    same_cage_edge = (ea >= nc) & (eb >= nc) & (cages[ea - nc] == cages[eb - nc])
+    if not np.any(same_cage_edge):
+        return None
+    se = tet_edges[same_cage_edge]
+
+    # Collect unique tet surface vertices and compact to [0..ns_tet) for fast sparse math
+    surf_v = np.unique(tet_faces.reshape(-1))
+    surf_v = surf_v[surf_v >= nc]
+    ns_tet = int(len(surf_v))
+    if ns_tet == 0:
+        return None
+    v_to_local = np.full(n_total, -1, dtype=np.int64)
+    v_to_local[surf_v] = np.arange(ns_tet, dtype=np.int64)
+
+    u_loc = v_to_local[se[:, 0]]
+    v_loc = v_to_local[se[:, 1]]
+    valid_se = (u_loc >= 0) & (v_loc >= 0)
+    u_loc = u_loc[valid_se]
+    v_loc = v_loc[valid_se]
+
+    if _sp_sparse is not None:
+        ones_e = np.ones(len(u_loc), dtype=np.bool_)
+        diag = np.arange(ns_tet, dtype=np.int64)
+        adj = _sp_sparse.csr_matrix(
+            (
+                np.concatenate([ones_e, ones_e, np.ones(ns_tet, dtype=np.bool_)]),
+                (
+                    np.concatenate([u_loc, v_loc, diag]),
+                    np.concatenate([v_loc, u_loc, diag]),
+                ),
+            ),
+            shape=(ns_tet, ns_tet),
+            dtype=np.bool_,
+        )
+        # Binary exponentiation: (I + A)^rings stays strictly within each cage's connected surface
+        reach = _sp_sparse.eye(ns_tet, format="csr", dtype=np.bool_)
+        base = adj
+        rem = rings
+        while rem > 0:
+            if rem & 1:
+                reach = (reach @ base).astype(np.bool_)
+            rem >>= 1
+            if rem > 0:
+                base = (base @ base).astype(np.bool_)
+        reach.sum_duplicates()
+
+        # Vertex-to-tet-face incidence (ns_tet x nf_tet)
+        f_vloc = v_to_local[tet_faces.reshape(-1)]
+        f_ids = np.repeat(np.arange(nf_tet, dtype=np.int64), 3)
+        vf = _sp_sparse.csr_matrix(
+            (np.ones(len(f_ids), dtype=np.bool_), (f_vloc, f_ids)),
+            shape=(ns_tet, nf_tet),
+            dtype=np.bool_,
+        )
+        vt_mat = (reach @ vf).tocoo()
+        if int(vt_mat.nnz) > max_keys:
+            raise ValueError(f"tet_self_filter_rings VT keys ({vt_mat.nnz}) exceeded budget {max_keys}")
+        vt_v_global = surf_v[vt_mat.row.astype(np.int64)]
+        vt_f_global = vt_mat.col.astype(np.int64) + ncf
+        vt_keys = np.unique(vt_v_global * nf_total + vt_f_global)
+
+        # Vertex-to-tet-edge incidence (ns_tet x ne_tet)
+        e_vloc = v_to_local[tet_edges.reshape(-1)]
+        e_ids = np.repeat(np.arange(ne_tet, dtype=np.int64), 2)
+        ve = _sp_sparse.csr_matrix(
+            (np.ones(len(e_ids), dtype=np.bool_), (e_vloc, e_ids)),
+            shape=(ns_tet, ne_tet),
+            dtype=np.bool_,
+        )
+        ee_mat = (ve.T @ reach @ ve).tocoo()
+        # Exclude diagonal (e_a == e_b); keep both (ea, eb) and (eb, ea) to match contact_filter_keys
+        off_diag = ee_mat.row != ee_mat.col
+        nnz_ee = int(np.count_nonzero(off_diag))
+        if nnz_ee > max_keys:
+            raise ValueError(f"tet_self_filter_rings EE keys ({nnz_ee}) exceeded budget {max_keys}")
+        ea_global = ee_mat.row[off_diag].astype(np.int64) + nce
+        eb_global = ee_mat.col[off_diag].astype(np.int64) + nce
+        ee_keys = np.unique(ea_global * ne_total + eb_global)
+    else:
+        # Pure-Python bounded BFS fallback when scipy is unavailable
+        adj_list: list[list[int]] = [[] for _ in range(ns_tet)]
+        for a_i, b_i in zip(u_loc.tolist(), v_loc.tolist()):
+            adj_list[a_i].append(b_i)
+            adj_list[b_i].append(a_i)
+        v_faces: list[list[int]] = [[] for _ in range(ns_tet)]
+        for fi, tri in enumerate(tet_faces.tolist()):
+            for gv in tri:
+                lv = int(v_to_local[gv])
+                if lv >= 0:
+                    v_faces[lv].append(fi + ncf)
+        v_edges: list[list[int]] = [[] for _ in range(ns_tet)]
+        for ei, (ga, gb) in enumerate(tet_edges.tolist()):
+            for gv in (ga, gb):
+                lv = int(v_to_local[gv])
+                if lv >= 0:
+                    v_edges[lv].append(ei + nce)
+
+        vt_list: list[int] = []
+        ee_list: list[int] = []
+        for s_loc in range(ns_tet):
+            seen = {s_loc}
+            frontier = {s_loc}
+            for _ in range(rings):
+                nxt: set[int] = set()
+                for cur in frontier:
+                    for nb in adj_list[cur]:
+                        if nb not in seen:
+                            seen.add(nb)
+                            nxt.add(nb)
+                frontier = nxt
+                if not frontier:
+                    break
+            gv_s = int(surf_v[s_loc])
+            f_hit: set[int] = set()
+            e_hit: set[int] = set()
+            for nb in seen:
+                f_hit.update(v_faces[nb])
+                e_hit.update(v_edges[nb])
+            if len(vt_list) + len(f_hit) > max_keys:
+                raise ValueError(f"tet_self_filter_rings VT keys exceeded budget {max_keys}")
+            vt_list.extend(gv_s * nf_total + fg for fg in f_hit)
+            for ea_g in v_edges[s_loc]:
+                if len(ee_list) + len(e_hit) > max_keys:
+                    raise ValueError(f"tet_self_filter_rings EE keys exceeded budget {max_keys}")
+                ee_list.extend(ea_g * ne_total + eb_g for eb_g in e_hit if eb_g != ea_g)
+        vt_keys = np.unique(np.asarray(vt_list, dtype=np.int64))
+        ee_keys = np.unique(np.asarray(ee_list, dtype=np.int64))
+
+    dev = geometry["rest"].device
+    return (
+        torch.as_tensor(vt_keys, dtype=torch.long, device=dev),
+        torch.as_tensor(ee_keys, dtype=torch.long, device=dev),
+    )
+
+
 def _merge_short_tet_keys(vt, ee, extra):
     if extra is None:
         return vt, ee
@@ -696,6 +870,7 @@ class HybridModelBuilder:
         *,
         filter_rings: int = 2,
         short_tet_contact_filter: bool = False,
+        tet_self_filter_rings: int | None = None,
         global_friction: float | None = None,
     ) -> tuple[Model, HybridDomainInfo]:
         cloth_material = cloth_material or Material()
@@ -748,6 +923,17 @@ class HybridModelBuilder:
             vt_filter, ee_filter = _merge_short_tet_keys(base_vt, base_ee, extra)
             if extra is not None:
                 added_counts = (int(len(vt_filter) - len(base_vt)), int(len(ee_filter) - len(base_ee)))
+        if tet_self_filter_rings is not None and int(tet_self_filter_rings) > int(filter_rings):
+            cage_extra = _local_tet_cage_filter_keys(
+                geometry, domain_info, surface_rings=int(tet_self_filter_rings)
+            )
+            if cage_extra is not None:
+                vt_filter, ee_filter = _merge_short_tet_keys(vt_filter, ee_filter, cage_extra)
+                extra = (
+                    cage_extra
+                    if extra is None
+                    else _merge_short_tet_keys(extra[0], extra[1], cage_extra)
+                )
         if extra is not None or added_counts != (0, 0):
             domain_info = replace(domain_info, short_tet_keys=extra, short_tet_added_counts=added_counts)
 
@@ -836,6 +1022,7 @@ class HybridModelBuilder:
         *,
         filter_rings: int = 2,
         short_tet_contact_filter: bool = False,
+        tet_self_filter_rings: int | None = None,
         global_friction: float | None = None,
     ) -> Model:
         model, _ = self.build_with_info(
@@ -844,6 +1031,7 @@ class HybridModelBuilder:
             config=config,
             filter_rings=filter_rings,
             short_tet_contact_filter=short_tet_contact_filter,
+            tet_self_filter_rings=tet_self_filter_rings,
             global_friction=global_friction,
         )
         return model
