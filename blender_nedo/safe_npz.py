@@ -25,12 +25,14 @@ Defends against CWE-409 decompression bombs and forged ZIP headers using a singl
 
 from __future__ import annotations
 
+import hashlib
+import io
 import math
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import stat
 import struct
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 import zipfile
 import zlib
 
@@ -216,6 +218,7 @@ def _bounded_central(fh: Any, size: int, max_members: int) -> tuple[int, int]:
 def _screen_open_handle(
     fh: Any, *, max_compressed_bytes: int, max_uncompressed_bytes: int,
     max_members: int, max_member_bytes: int | Mapping[str, int] | None = None,
+    payload_name_ok: Callable[[str], bool] | None = None,
 ) -> tuple[zipfile.ZipFile, dict[str, int], int, tuple[int, int, int, int, int]]:
     max_comp = _require_positive_int(max_compressed_bytes, "max_compressed_bytes")
     max_uncomp = _require_positive_int(max_uncompressed_bytes, "max_uncompressed_bytes")
@@ -238,9 +241,16 @@ def _screen_open_handle(
         for info in infos:
             name = info.orig_filename
             validate_relative_member_name(name)
-            if name != info.filename or not name.endswith(".npy"):
-                raise ValueError(f"Unexpected non-.npy archive member or noncanonical name: {name!r}")
-            key = name[:-4]
+            if name != info.filename:
+                raise ValueError(f"Noncanonical ZIP member name: {name!r}")
+            if payload_name_ok is None:
+                if not name.endswith(".npy"):
+                    raise ValueError(f"Unexpected non-.npy archive member: {name!r}")
+                key = name[:-4]
+            else:
+                if not payload_name_ok(name):
+                    raise ValueError(f"Unexpected ZIP payload member: {name!r}")
+                key = name
             if key in declared_sizes:
                 raise ValueError(f"Duplicate NPZ archive member: {name!r}")
             if info.flag_bits & 1 or info.compress_type not in _ALLOWED_COMPRESS_TYPES:
@@ -376,7 +386,8 @@ class _RawZipMemberStream:
     It never emits more than the remaining declared/budget allowance (plus one
     detecting overflow); read requests are internally chunked.
     """
-    def __init__(self, fh: Any, info: zipfile.ZipInfo, start: int, end: int) -> None:
+    def __init__(self, fh: Any, info: zipfile.ZipInfo, start: int, end: int, *, compressed_hash=None) -> None:
+        self.compressed_hash = compressed_hash
         self.fh, self.info = fh, info
         self.remaining = end-start
         self.pending = b""
@@ -391,6 +402,8 @@ class _RawZipMemberStream:
         if self.decomp is None:
             chunk = _exact_read(self.fh, min(limit, self.remaining), "stored ZIP payload")
             self.remaining -= len(chunk)
+            if self.compressed_hash is not None:
+                self.compressed_hash.update(chunk)
             done = self.remaining == 0
         else:
             chunk = b""
@@ -398,6 +411,8 @@ class _RawZipMemberStream:
                 if not self.pending and self.remaining:
                     n = min(self.remaining, _READ_CHUNK_BYTES)
                     self.pending = _exact_read(self.fh, n, "deflated ZIP payload")
+                    if self.compressed_hash is not None:
+                        self.compressed_hash.update(self.pending)
                     self.remaining -= n
                 if not self.pending and not self.remaining and not self.decomp.eof:
                     # A max-length call may leave internal output even after
@@ -546,13 +561,25 @@ def _read_npy_header(
     max_header_size: int,
 ) -> tuple[tuple[int, ...], bool, np.dtype[Any]]:
     version = np.lib.format.read_magic(stream)
-    if version == (1, 0):
-        return np.lib.format.read_array_header_1_0(stream, max_header_size=max_header_size)
-    if version == (2, 0):
-        return np.lib.format.read_array_header_2_0(stream, max_header_size=max_header_size)
+    if version not in {(1, 0), (2, 0), (3, 0)}:
+        raise ValueError(f"Unsupported NPY format version {version!r}")
+    width = 2 if version == (1, 0) else 4
+    size_bytes = _exact_read(stream, width, "NPY header length")
+    size = int.from_bytes(size_bytes, "little")
+    if size > max_header_size:
+        raise ValueError(f"NPY header length {size} exceeds max_header_size={max_header_size}")
+    header = io.BytesIO(size_bytes + _exact_read(stream, size, "NPY header"))
     if version == (3, 0):
-        return np.lib.format._read_array_header(stream, version, max_header_size=max_header_size)
-    raise ValueError(f"Unsupported NPY format version {version!r}")
+        # NumPy has no public v3 header-only reader. Reuse its own UTF-8
+        # parser, which moved out of the public module in NumPy 2.x.
+        try:
+            from numpy.lib._format_impl import _read_array_header
+        except ImportError:  # NumPy 1.x
+            from numpy.lib.format import _read_array_header
+        return _read_array_header(header, version, max_header_size=max_header_size)
+    reader = (np.lib.format.read_array_header_1_0 if width == 2
+              else np.lib.format.read_array_header_2_0)
+    return reader(header, max_header_size=max_header_size)
 
 
 def _read_bounded_npy_member(
@@ -563,7 +590,9 @@ def _read_bounded_npy_member(
     declared_size: int,
     budget: _ByteBudget,
     max_header_size: int,
-) -> np.ndarray:
+    headers_only: bool = False,
+    expected: tuple[np.dtype, int] | None = None,
+) -> np.ndarray | None:
     name = info.filename
     try:
         raw = _RawZipMemberStream(fh, info, *extent)
@@ -600,16 +629,24 @@ def _read_bounded_npy_member(
             raise ValueError(f"NPY element/stride extent exceeds bounded allocation in {name!r}")
         expected_data_bytes = math.prod(shape) * int(dtype.itemsize)
 
-        if header_len + expected_data_bytes > declared_size:
+        if header_len + expected_data_bytes != declared_size:
             raise ValueError(
                 f"NPY payload size ({header_len + expected_data_bytes} bytes) in {name!r} "
-                f"exceeds declared ZIP file_size={declared_size}"
+                f"does not match declared ZIP file_size={declared_size}"
             )
         if budget.total_read + expected_data_bytes > budget.max_total:
             raise ValueError(
                 f"NPY payload size ({expected_data_bytes} bytes) in {name!r} "
                 f"exceeds remaining uncompressed budget ({budget.remaining} bytes)"
             )
+
+        if expected is not None and (dtype != expected[0] or len(shape) != expected[1]):
+            raise ValueError(
+                f"{name!r} must be a {expected[1]}-D {expected[0]} array, "
+                f"got dtype={dtype}, shape={shape}"
+            )
+        if headers_only:
+            return None
 
         arr = np.lib.format.read_array(
             _PrefixStream(header_bytes, bounded),
@@ -629,6 +666,76 @@ def _read_bounded_npy_member(
         return arr
     except (zipfile.BadZipFile, zlib.error, EOFError, OverflowError) as exc:
         raise ValueError(f"Invalid or corrupted NPZ member {name!r}: {exc}") from exc
+
+
+def _checked_extents(fh, infos, central):
+    order = sorted(infos, key=lambda info: info.header_offset)
+    return {info.filename: _member_data_extent(
+        fh, info, order[i+1].header_offset if i+1 < len(order) else central
+    ) for i, info in enumerate(order)}
+
+
+class BoundedZipPayloads:
+    """Index a ZIP of opaque members once and extract each with bounded reads.
+
+    The cache namespace identifies the exact source bytes. The single initial
+    pass hashes the complete sealed descriptor and each compressed payload.
+    Subsequent reads use only that frozen directory, check file identity, and
+    verify the selected compressed span as well as its true output size/CRC.
+    No handle remains open between calls and other payloads are not rehashed.
+    """
+    def __init__(self, path, *, name_ok, max_compressed_bytes, max_uncompressed_bytes,
+                 max_members):
+        self.path = Path(path)
+        with self.path.open("rb") as fh:
+            zf, sizes, central, self._seal = _screen_open_handle(
+                fh, max_compressed_bytes=max_compressed_bytes,
+                max_uncompressed_bytes=max_uncompressed_bytes, max_members=max_members,
+                payload_name_ok=name_ok)
+            with zf:
+                self._infos = {i.filename: i for i in zf.infolist()}
+                self._extents = _checked_extents(fh, self._infos.values(), central)
+            self._member_digests = {}
+            entire = hashlib.sha256()
+            fh.seek(0)
+
+            def hash_until(stop, member=None):
+                while fh.tell() < stop:
+                    buf = _exact_read(fh, min(_READ_CHUNK_BYTES, stop-fh.tell()), "ZIP snapshot")
+                    entire.update(buf)
+                    if member is not None:
+                        member.update(buf)
+
+            for name, (start, end) in self._extents.items():
+                hash_until(start)
+                part = hashlib.sha256()
+                hash_until(end, part)
+                self._member_digests[name] = part.digest()
+            hash_until(self._seal[2])
+            if _file_seal(fh) != self._seal:
+                raise ValueError("ZIP changed during snapshot")
+            self.sha256 = entire.hexdigest()
+            self.names = frozenset(sizes)
+
+    def stream(self, name, sink=None):
+        """Return the verified content digest; only write to unpublished sinks."""
+        info = self._infos[name]
+        compressed, content = hashlib.sha256(), hashlib.sha256()
+        with self.path.open("rb") as fh:
+            if _file_seal(fh) != self._seal:
+                raise ValueError("Baseline archive changed since indexing")
+            raw = _RawZipMemberStream(fh, info, *self._extents[name], compressed_hash=compressed)
+            try:
+                while chunk := raw.read(_READ_CHUNK_BYTES):
+                    content.update(chunk)
+                    if sink is not None:
+                        sink.write(chunk)
+            except (zlib.error, EOFError) as exc:
+                raise ValueError(f"Invalid ZIP payload: {name!r}") from exc
+            if (not raw.finished or compressed.digest() != self._member_digests[name]
+                    or _file_seal(fh) != self._seal):
+                raise ValueError("Baseline archive changed while reading")
+        return content.hexdigest()
 
 
 class SafeNpzArchive:
@@ -657,11 +764,8 @@ class SafeNpzArchive:
             self._budget = _ByteBudget(max_uncompressed_bytes)
             self._infos = {info.filename[:-4]: info for info in self._zf.infolist()}
             self._files = list(self._declared_sizes)
-            order = sorted(self._infos.values(), key=lambda info: info.header_offset)
-            self._extents = {}
-            for i, info in enumerate(order):
-                upper = order[i+1].header_offset if i+1 < len(order) else central
-                self._extents[info.filename[:-4]] = _member_data_extent(self._fh, info, upper)
+            self._extents = {name[:-4]: extent for name, extent in
+                             _checked_extents(self._fh, self._infos.values(), central).items()}
             if _file_seal(self._fh) != self._seal:
                 raise ValueError("NPZ file changed during local-header verification")
         except BaseException:
@@ -674,6 +778,19 @@ class SafeNpzArchive:
 
     def __contains__(self, key: object) -> bool:
         return isinstance(key, str) and key in self._infos
+
+    def check_headers(self, expected=None) -> None:
+        """Check every member before allocating job arrays, on the same descriptor."""
+        if self._zf is None or _file_seal(self._fh) != self._seal:
+            raise ValueError("NPZ archive closed or changed")
+        budget = _ByteBudget(self._budget.max_total)
+        for key, info in self._infos.items():
+            _read_bounded_npy_member(
+                self._fh, info, self._extents[key], declared_size=self._declared_sizes[key],
+                budget=budget, max_header_size=self._max_header_size, headers_only=True,
+                expected=(expected or {}).get(key))
+        if _file_seal(self._fh) != self._seal:
+            raise ValueError("NPZ file changed during header checks")
 
     def __getitem__(self, key: str) -> np.ndarray:
         if self._zf is None:
