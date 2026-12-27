@@ -550,6 +550,130 @@ def compute_thin_follower_frames(
     return out, info
 
 
+
+# Stable, source-triangle frame transport for new explicit visual roles.
+def _triangle_frames(vertices, triangles):
+    v = np.asarray(vertices, dtype=np.float64)
+    t = np.asarray(triangles, dtype=np.int64)
+    if v.ndim != 2 or v.shape[1] != 3 or t.ndim != 2 or t.shape[1] != 3 or not len(t) or t.min() < 0 or t.max() >= len(v) or not np.isfinite(v).all():
+        raise ValueError("Invalid parent triangle geometry.")
+    a, b, c = v[t].transpose(1, 0, 2)
+    x = b-a
+    z = np.cross(x, c-a)
+    lx, lz = np.linalg.norm(x, axis=1), np.linalg.norm(z, axis=1)
+    if np.any(lx <= 1.e-9) or np.any(lz <= 1.e-14):
+        raise ValueError("Degenerate parent triangle frame.")
+    x /= lx[:, None]
+    z /= lz[:, None]
+    y = np.cross(z, x)
+    return a, b, c, np.stack((x,y,z), axis=-1)
+
+
+def _nearest_barycentric(point, tri):
+    """Exact closest point on nondegenerate triangle, including vertices/edges."""
+    a,b,c = tri
+    e, f = b-a, c-a
+    d = point-a
+    g00,g01,g11 = e@e,e@f,f@f
+    den = g00*g11-g01*g01
+    if not np.isfinite(den) or den <= 1.e-28:
+        raise ValueError("Degenerate parent triangle.")
+    u,v = (g11*(d@e)-g01*(d@f))/den, (g00*(d@f)-g01*(d@e))/den
+    if u >= 0 and v >= 0 and u+v <= 1:
+        return np.array([1-u-v,u,v])
+    candidates=[]
+    for i,j in ((0,1),(1,2),(2,0)):
+        vec=tri[j]-tri[i]
+        length=vec@vec
+        if length <= 1.e-18: raise ValueError("Degenerate parent edge.")
+        s=float(np.clip((point-tri[i])@vec/length,0,1))
+        w=np.zeros(3); w[i],w[j]=1-s,s
+        candidates.append(w)
+    return min(candidates,key=lambda w:float(np.sum((w@tri-point)**2)))
+
+
+def _choose_parent(point, vertices, triangles, face_ids, max_distance, ambiguity):
+    ids=np.unique(np.asarray(face_ids,dtype=np.int64))
+    if not len(ids) or ids.min()<0 or ids.max()>=len(triangles):
+        raise ValueError("No admissible actual parent triangle.")
+    scored=[]
+    for i in ids:
+        tri=vertices[triangles[i]]
+        w=_nearest_barycentric(point,tri)
+        q=w@tri
+        scored.append((float(np.linalg.norm(point-q)),int(i),w,q))
+    scored.sort(key=lambda x:(x[0],x[1]))
+    dist, fid, w, q=scored[0]
+    if dist>max_distance:
+        raise ValueError(f"Parent anchor is {dist*1000:.3f} mm away (> {max_distance*1000:.3f}).")
+    _,_,_,frame=_triangle_frames(vertices,triangles[[fid]])
+    for dist2,fid2,_,q2 in scored[1:]:
+        if dist2>dist+ambiguity: break
+        # Coincident anchors on the same smooth shared edge are the same
+        # physical attachment, not a second competing layer. Every other tie
+        # (opposed sheets, disjoint surfaces, different anchor locations) fails.
+        _,_,_,f2=_triangle_frames(vertices,triangles[[fid2]])
+        if (len(np.intersect1d(triangles[fid],triangles[fid2]))<2 or
+            np.linalg.norm(q2-q)>1.e-7 or float(frame[0,:,2]@f2[0,:,2])<.95):
+            raise ValueError("Ambiguous nearest actual parent triangle; choose an explicit material anchor.")
+    return fid,w,q,frame[0],dist
+
+
+def build_triangle_frame_binding(parent_rest, parent_triangles, source_rest, *,
+                                 rigid_anchor=None, candidate_faces=None,
+                                 max_distance_m=.02, ambiguity_m=.00005):
+    """Pure geometry. One rigid frame for an accessory, or one true triangle per skin vertex.
+
+    All coordinates are world meters. candidate_faces is an optional callback
+    returning the complete nearest-distance neighborhood; Blender uses its
+    BVH's find_nearest_range, pure CPU tests exhaustively search all faces.
+    """
+    import hashlib
+    v=np.asarray(parent_rest,dtype=np.float64)
+    t=np.asarray(parent_triangles,dtype=np.int64)
+    s=np.asarray(source_rest,dtype=np.float64)
+    if (v.ndim!=2 or v.shape[1]!=3 or t.ndim!=2 or t.shape[1]!=3 or not len(t) or
+        t.min()<0 or t.max()>=len(v) or s.ndim!=2 or s.shape[1]!=3 or not len(s) or
+        not np.isfinite(v).all() or not np.isfinite(s).all() or
+        not 0<max_distance_m<=.1 or not 0<ambiguity_m<=.001):
+        raise ValueError("Invalid frame binding source or metric limits.")
+    points=np.asarray(rigid_anchor,dtype=np.float64).reshape(1,3) if rigid_anchor is not None else s
+    if not np.isfinite(points).all(): raise ValueError("Nonfinite anchor.")
+    fids=[]; weights=[]; centers=[]; frames=[]; distances=[]
+    for point in points:
+        ids=np.arange(len(t)) if candidate_faces is None else candidate_faces(point, max_distance_m, ambiguity_m)
+        fid,w,q,b,dist=_choose_parent(point,v,t,ids,max_distance_m,ambiguity_m)
+        fids.append(fid);weights.append(w);centers.append(q);frames.append(b);distances.append(dist)
+    centers=np.asarray(centers);frames=np.asarray(frames)
+    offset=np.einsum("nji,nj->ni",frames,s-centers) if rigid_anchor is None else (s-centers[0])@frames[0]
+    binding={"parent_count":len(v),"topology_sha256":hashlib.sha256(np.ascontiguousarray(t,dtype="<i8").tobytes()).hexdigest(),
+             "face_ids":np.asarray(fids,dtype=np.int64),"parent_vertices":t[fids].copy(),"bary":np.asarray(weights),
+             "offset":offset,"rigid":rigid_anchor is not None,"max_anchor_distance_m":max(distances)}
+    restored=apply_triangle_frame_binding(binding,v,t)
+    error=float(np.linalg.norm(restored-s,axis=1).max())
+    if error>2.e-8: raise ValueError("Actual rest frame reconstruction failed.")
+    binding["rest_error_m"]=error
+    return binding
+
+
+def apply_triangle_frame_binding(binding, parent_positions, parent_triangles):
+    import hashlib
+    v=np.asarray(parent_positions,dtype=np.float64)
+    t=np.asarray(parent_triangles,dtype=np.int64)
+    if (len(v)!=binding["parent_count"] or hashlib.sha256(np.ascontiguousarray(t,dtype="<i8").tobytes()).hexdigest()!=binding["topology_sha256"]
+        or not np.array_equal(t[binding["face_ids"]],binding["parent_vertices"])):
+        raise ValueError("Parent triangle topology or identity changed during visual transport.")
+    a,b,c,frame=_triangle_frames(v,binding["parent_vertices"])
+    bary=binding["bary"]
+    if np.any(bary<0) or np.max(np.abs(bary.sum(axis=1)-1))>1.e-8:
+        raise ValueError("Nonphysical attachment barycentrics.")
+    center=a*bary[:,0,None]+b*bary[:,1,None]+c*bary[:,2,None]
+    offsets=binding["offset"]
+    result=(center[0]+offsets@frame[0].T if binding["rigid"] else
+            center+np.einsum("nij,nj->ni",frame,offsets))
+    if not np.isfinite(result).all(): raise ValueError("Nonfinite frame transport.")
+    return result
+
 # ---------------------------------------------------------------------------
 # PC2 writing (pure)
 # ---------------------------------------------------------------------------
@@ -734,3 +858,139 @@ def attach_thin_follower_pc2(
     info["frame_start"] = f0
     info["frame_end"] = f1
     return info
+
+def _eval_world_triangles(obj, depsgraph, unit=1.0):
+    ev=obj.evaluated_get(depsgraph)
+    mesh=ev.to_mesh()
+    try:
+        mesh.calc_loop_triangles()
+        v=np.empty((len(mesh.vertices),3),dtype=np.float32)
+        t=np.empty((len(mesh.loop_triangles),3),dtype=np.int32)
+        mesh.vertices.foreach_get("co",v.ravel());mesh.loop_triangles.foreach_get("vertices",t.ravel())
+        mw=np.asarray(ev.matrix_world,dtype=np.float64)
+        return (v.astype(np.float64)@mw[:3,:3].T+mw[:3,3])*unit,t,np.linalg.inv(mw)
+    finally:
+        ev.to_mesh_clear()
+
+
+def bake_triangle_frame_pc2(scene, parent, garment, body, out_pc2_path, *,
+                            context, frame_start, frame_end, mod_name,
+                            rigid=False, anchor_vertex_group=None):
+    """Actual evaluated source/parent PC2; never changes source geometry or solver slots.
+
+    Frame-by-frame topology/attachment proof and BODY intersections are scoped
+    to this visual follower (not a physical clothing release). The caller's
+    owned transaction handles modifier/file receipts and rollback.
+    """
+    if bpy is None: raise RuntimeError("Blender required for an actual frame cache.")
+    from mathutils.bvhtree import BVHTree
+    from .proxy_collider import disable_export_modifiers, restore_modifiers
+    from .importer import attach_pc2_mesh_cache
+    from .deep_preflight import find_triangle_intersections
+    import hashlib
+    if parent in (None,garment) or body in (None,garment):
+        raise ValueError("Choose independent actual parent and body meshes.")
+    unit=float(scene.unit_settings.scale_length)
+    if not np.isfinite(unit) or unit<=0: raise ValueError("Invalid scene scale.")
+    f0,f1=int(frame_start),int(frame_end)
+    if f1<f0: raise ValueError("Invalid follower cache frame range.")
+    points=len(garment.data.vertices)
+    if not points or (f1-f0+1)*points*3*4>512*1024*1024:
+        raise ValueError("Visual follower cache allocation exceeds 512 MiB.")
+    original_frame,original_sub=scene.frame_current,scene.frame_subframe
+    flags=disable_export_modifiers([garment])
+    original_arms=[(m,m.show_viewport,m.show_render) for m in garment.modifiers if m.type=="ARMATURE"]
+    path=Path(out_pc2_path)
+    had_mod=garment.modifiers.get(mod_name)
+    if had_mod or path.exists():
+        restore_modifiers(flags)
+        raise ValueError("Visual frame cache ownership collision.")
+    binding=None; output=np.empty((f1-f0+1,points,3),dtype=np.float32); body_checks=0;display_checks=0;max_rest_error=0.
+    def verify_body(v,t,dg,frame):
+        bv,bt,_=_eval_world_triangles(body,dg,unit)
+        pairs=find_triangle_intersections(np.concatenate((v,bv)),t,bt+len(v),max_pairs=1)
+        if len(pairs):
+            raise ValueError(f"{garment.name}: actual body crossing at F{frame} (face {int(pairs[0,0])}); cache rejected.")
+    try:
+        for k,frame in enumerate(range(f0,f1+1)):
+            scene.frame_set(frame);context.view_layer.update();dg=context.evaluated_depsgraph_get()
+            pv,pt,pinv=_eval_world_triangles(parent,dg,unit)
+            gv,gt,ginv=_eval_world_triangles(garment,dg,unit)
+            if len(gv)!=points:
+                raise ValueError("Follower unthickened base topology changed.")
+            if binding is None:
+                source_faces=gt.copy()
+                tree=BVHTree.FromPolygons(pv.tolist(),pt.tolist(),all_triangles=True)
+                if not len(pt): raise ValueError("Parent has no actual triangles.")
+                mid=None
+                if not rigid:
+                    # Body-local X partition from actual coordinates, not
+                    # object names or global world axes. Do not cross midline.
+                    parent_local=pv@pinv[:3,:3].T+pinv[:3,3]*unit
+                    mid=.5*(parent_local[:,0].min()+parent_local[:,0].max())
+                def candidates(point,cap,ambiguity):
+                    hit=tree.find_nearest(tuple(point),cap)
+                    if hit[0] is None: raise ValueError("No actual parent surface within anchor radius.")
+                    near=tree.find_nearest_range(tuple(point),min(cap,float(hit[3])+ambiguity+1.e-7))
+                    ids=np.asarray([int(h[2]) for h in near if h[2] is not None],dtype=np.int64)
+                    if mid is not None:
+                        x=float((point@pinv[:3,:3].T+pinv[:3,3]*unit)[0]-mid)
+                        if abs(x)<.002: raise ValueError("Body follower lies on ambiguous body midline.")
+                        side=1 if x>0 else -1
+                        ids=ids[np.all(side*(parent_local[pt[ids],0]-mid)>0,axis=1)]
+                    if not len(ids): raise ValueError("Nearest actual body parent failed same-side binding.")
+                    return ids
+                anchor=None
+                if rigid:
+                    if anchor_vertex_group:
+                        group=garment.vertex_groups.get(anchor_vertex_group)
+                        if group is None: raise ValueError("Missing rigid accessory anchor vertex group.")
+                        w=np.array([next((e.weight for e in v.groups if e.group==group.index),0.) for v in garment.data.vertices])
+                        if w.sum()<=0: raise ValueError("Empty rigid accessory anchor vertex group.")
+                        anchor=np.average(gv,axis=0,weights=w)
+                    else:
+                        measured=[]
+                        for j,v in enumerate(gv):
+                            hit=tree.find_nearest(tuple(v),.02)
+                            if hit[0] is not None: measured.append((float(hit[3]),j))
+                        if not measured: raise ValueError("Rigid accessory has no near parent attachment.")
+                        measured.sort();dist,i=measured[0];anchor=gv[i]
+                        if any(np.linalg.norm(gv[j]-anchor)>.002 for d,j in measured[1:] if d<=dist+.00005):
+                            raise ValueError("Multiple separated rigid attachment locations; nominate anchor_vertex_group.")
+                binding=build_triangle_frame_binding(pv,pt,gv,rigid_anchor=anchor,candidate_faces=candidates,
+                                                     max_distance_m=.02 if rigid else .015)
+                max_rest_error=binding["rest_error_m"]
+            elif not np.array_equal(gt,source_faces):
+                raise ValueError("Follower source face identity changed.")
+            v=apply_triangle_frame_binding(binding,pv,pt)
+            verify_body(v,source_faces,dg,frame);body_checks+=1
+            output[k]=(v/unit)@ginv[:3,:3].T+ginv[:3,3]
+        restore_modifiers(flags);flags=[]
+        write_pc2(path,output,start_frame=float(f0))
+        attach_pc2_mesh_cache(context,garment,path,mod_name=mod_name,frame_start=float(f0))
+        for m,_,_ in original_arms:m.show_viewport=m.show_render=False
+        # Independently check actual visible postmodifier vertices/triangles,
+        # not the ideal base cache. No hidden-geometry substitution.
+        for frame in range(f0,f1+1):
+            scene.frame_set(frame);context.view_layer.update();dg=context.evaluated_depsgraph_get()
+            v,t,_=_eval_world_triangles(garment,dg,unit)
+            verify_body(v,t,dg,frame);display_checks+=1
+        return {"file":str(path),"modifier":mod_name,"frame_start":f0,"frame_end":f1,
+                "parent":parent.name,"parent_topology_sha256":binding["topology_sha256"],
+                "anchor_count":len(binding["face_ids"]),
+                "anchor_face_ids":binding["face_ids"].tolist() if rigid else None,
+                "anchor_vertex_ids":binding["parent_vertices"].tolist() if rigid else None,
+                "anchor_index_sha256":hashlib.sha256(binding["face_ids"].astype("<i8").tobytes()+binding["parent_vertices"].astype("<i8").tobytes()).hexdigest(),
+                "bary_sha256":hashlib.sha256(binding["bary"].astype("<f8").tobytes()).hexdigest(),
+                "max_anchor_distance_m":binding["max_anchor_distance_m"],"rest_reconstruction_error_m":max_rest_error,
+                "base_body_checked_frames":body_checks,"visible_body_checked_frames":display_checks,
+                "body_crossing_pairs":0,"rigid":bool(rigid)}
+    except Exception:
+        m=garment.modifiers.get(mod_name)
+        if m is not None:garment.modifiers.remove(m)
+        if path.is_file():path.unlink()
+        for m,sv,sr in original_arms:m.show_viewport,m.show_render=sv,sr
+        raise
+    finally:
+        if flags:restore_modifiers(flags)
+        scene.frame_set(original_frame,subframe=original_sub);context.view_layer.update()

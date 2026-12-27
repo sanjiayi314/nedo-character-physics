@@ -4,8 +4,8 @@
 Pure stdlib + NumPy ONLY — importable identically inside Blender's embedded
 Python and external CPU/GPU worker interpreters.
 
-Defends against CWE-409 decompression bombs and forged ZIP headers:
-- Pre-screens ``zipfile.ZipFile.infolist()`` before any decompression:
+Defends against CWE-409 decompression bombs and forged ZIP headers using a single file handle and bounded raw ZIP stream:
+- Pre-screens bounded EOCD/central records before ``zipfile.ZipFile.infolist()`` before any decompression:
   - compressed file size in ``(0, max_compressed_bytes]``;
   - member count in ``[1, max_members]``;
   - safe relative ``.npy`` filenames with no duplicates;
@@ -29,6 +29,7 @@ import math
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import stat
+import struct
 from typing import Any, Mapping
 import zipfile
 import zlib
@@ -45,6 +46,8 @@ _ALLOWED_COMPRESS_TYPES: frozenset[int] = frozenset(
     {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
 )
 _READ_CHUNK_BYTES: int = 64 * 1024
+_MAX_CENTRAL_BYTES = 8 * 1024 * 1024
+_MAX_ZIP64_EXT_BYTES = 1024 * 1024
 
 
 def _require_positive_int(value: int, name: str) -> int:
@@ -66,6 +69,8 @@ def validate_relative_member_name(name: str) -> PurePosixPath:
     if win_path.is_absolute() or win_path.drive or win_path.root:
         raise ValueError(f"Absolute or drive-qualified NPZ member path not permitted: {name!r}")
 
+    if any(p in {"", ".", ".."} for p in name.split("/")):
+        raise ValueError(f"Unsafe path component in NPZ member filename {name!r}")
     posix = PurePosixPath(name)
     if posix.is_absolute() or not posix.parts:
         raise ValueError(f"Invalid relative NPZ member path: {name!r}")
@@ -98,93 +103,184 @@ def _normalize_max_member_bytes(
     )
 
 
-def validate_npz_archive(
-    path: str | os.PathLike[str],
-    *,
-    max_compressed_bytes: int,
-    max_uncompressed_bytes: int,
-    max_members: int,
-    max_member_bytes: int | Mapping[str, int] | None = None,
-) -> dict[str, int]:
-    """Pre-screen an ``.npz`` ZIP directory before any decompression occurs.
+def _exact_read(fh: Any, count: int, label: str) -> bytes:
+    if count < 0:
+        raise ValueError(f"Negative byte count for {label}")
+    data = fh.read(count)
+    if len(data) != count:
+        raise ValueError(f"Truncated {label}")
+    return data
 
-    Returns a mapping ``{array_key: declared_uncompressed_bytes}`` in archive order.
+
+def _file_seal(fh: Any) -> tuple[int, int, int, int, int]:
+    st = os.fstat(fh.fileno())
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("NPZ must be a regular file")
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _bounded_central(fh: Any, size: int, max_members: int) -> tuple[int, int]:
+    """Preflight actual central-directory records *before* zipfile allocates objects.
+
+    Single-disk normal ZIP and ZIP64 (including the ordinary NumPy local ZIP64
+    extent) supported. Standard ZIP prefix is handled like zipfile. Multi-disk,
+    ZIP64 prepended data/unknown extensions are rejected rather than bypassing.
     """
+    tail_n = min(size, 22 + 65535)
+    fh.seek(size - tail_n)
+    tail = _exact_read(fh, tail_n, "ZIP tail")
+    i = len(tail)
+    while True:
+        i = tail.rfind(b"PK\x05\x06", 0, i)
+        if i < 0:
+            raise ValueError("Missing ZIP end-of-central-directory")
+        if i + 22 <= len(tail):
+            vals = struct.unpack_from("<4s4H2IH", tail, i)
+            if i + 22 + vals[-1] == len(tail):
+                break
+    _, disk, cd_disk, on_disk, count, cd_size, cd_offset, _ = vals
+    eocd = size - tail_n + i
+    central_end = eocd
+    sentinel = (disk == 0xffff or cd_disk == 0xffff or on_disk == 0xffff or
+                count == 0xffff or cd_size == 0xffffffff or cd_offset == 0xffffffff)
+    # ZIP64 locator may exist even when EOCD fields are not saturated.
+    locator = None
+    if eocd >= 20:
+        fh.seek(eocd - 20)
+        value = _exact_read(fh, 20, "ZIP64 locator candidate")
+        if value[:4] == b"PK\x06\x07":
+            locator = struct.unpack("<4sIQI", value)
+    if locator is not None:
+        _, loc_disk, z64_off, disks = locator
+        if loc_disk != 0 or disks != 1 or z64_off > eocd - 20 - 56:
+            raise ValueError("Invalid/multi-disk ZIP64 locator")
+        fh.seek(z64_off)
+        rec = struct.unpack("<4sQ2H2I4Q", _exact_read(fh, 56, "ZIP64 record"))
+        sig, rec_size, _, _, disk64, cd_disk64, n_disk64, n64, size64, offset64 = rec
+        if (sig != b"PK\x06\x06" or rec_size < 44 or rec_size > 44 + _MAX_ZIP64_EXT_BYTES
+                or z64_off + 12 + rec_size != eocd - 20
+                or disk64 != 0 or cd_disk64 != 0 or n_disk64 != n64):
+            raise ValueError("Invalid ZIP64 record/extent")
+        if ((disk not in (0, 0xffff)) or (cd_disk not in (0, 0xffff))
+                or on_disk not in (0xffff, n_disk64) or count not in (0xffff, n64)
+                or cd_size not in (0xffffffff, size64) or cd_offset not in (0xffffffff, offset64)):
+            raise ValueError("ZIP64/EOCD disagree")
+        # Python zipfile itself assumes the normal 56-byte ZIP64 EOCD layout.
+        # Reject unknown extensible data to keep the verified and consumed directories identical.
+        if rec_size != 44:
+            raise ValueError("Unsupported ZIP64 extensible data")
+        count, cd_size, cd_offset, central_end = n64, size64, offset64, z64_off
+        if cd_offset + cd_size != central_end:
+            raise ValueError("ZIP64 central offset mismatch")
+    elif sentinel:
+        raise ValueError("ZIP64 sentinel without locator")
+    elif disk != 0 or cd_disk != 0 or on_disk != count:
+        raise ValueError("Multi-disk ZIP archives are not supported")
+    if not 1 <= count <= max_members:
+        raise ValueError(f"NPZ archive member count {count} outside max_members={max_members}")
+    if cd_size < 46 * count or cd_size > _MAX_CENTRAL_BYTES or cd_size > central_end:
+        raise ValueError("NPZ central directory extent exceeds bounded metadata budget")
+    start = central_end - cd_size
+    if cd_offset > start:
+        raise ValueError("Invalid ZIP central directory offset")
+    fh.seek(start)
+    actual = 0
+    while fh.tell() < central_end:
+        if actual >= max_members or central_end - fh.tell() < 46:
+            raise ValueError("NPZ central directory actual member count/extent exceeds limit")
+        raw = _exact_read(fh, 46, "ZIP central record")
+        if raw[:4] != b"PK\x01\x02":
+            raise ValueError("Malformed ZIP central record")
+        flags, method = struct.unpack_from("<HH", raw, 8)
+        namelen, extra_len, comment_len, disk_start = struct.unpack_from("<4H", raw, 28)
+        if (not namelen or namelen > 4096 or extra_len + comment_len > 131070
+                or disk_start not in (0, 0xffff)
+                or fh.tell() + namelen + extra_len + comment_len > central_end):
+            raise ValueError("Invalid/bounded ZIP central member fields")
+        name = _exact_read(fh, namelen, "ZIP central filename")
+        try:
+            validate_relative_member_name(name.decode("utf-8" if flags & 0x800 else "cp437"))
+        except UnicodeError as exc:
+            raise ValueError("Invalid ZIP filename encoding") from exc
+        if flags & 1:
+            raise ValueError("Encrypted ZIP member is forbidden")
+        if method not in _ALLOWED_COMPRESS_TYPES:
+            raise ValueError(f"Unsupported ZIP compression type {method}")
+        fh.seek(extra_len + comment_len, os.SEEK_CUR)
+        actual += 1
+    if fh.tell() != central_end or actual != count:
+        raise ValueError(f"ZIP central record count mismatch: actual={actual}, declared={count}")
+    return start, actual
+
+
+def _screen_open_handle(
+    fh: Any, *, max_compressed_bytes: int, max_uncompressed_bytes: int,
+    max_members: int, max_member_bytes: int | Mapping[str, int] | None = None,
+) -> tuple[zipfile.ZipFile, dict[str, int], int, tuple[int, int, int, int, int]]:
     max_comp = _require_positive_int(max_compressed_bytes, "max_compressed_bytes")
     max_uncomp = _require_positive_int(max_uncompressed_bytes, "max_uncompressed_bytes")
     max_mem = _require_positive_int(max_members, "max_members")
     global_member_cap, per_key_caps = _normalize_max_member_bytes(max_member_bytes)
-
-    in_path = Path(path)
-    if not in_path.is_file():
-        raise FileNotFoundError(f"NPZ file not found: {in_path}")
-
-    compressed_size = int(in_path.stat().st_size)
-    if compressed_size <= 0 or compressed_size > max_comp:
-        raise ValueError(
-            f"NPZ compressed size {compressed_size} bytes outside valid bounds "
-            f"(0, {max_comp}] (max_bytes={max_comp}): {in_path}"
-        )
-
-    declared_sizes: dict[str, int] = {}
-    seen_names: set[str] = set()
-    total_uncompressed = 0
-
+    seal = _file_seal(fh)
+    size = seal[2]
+    if not 0 < size <= max_comp:
+        raise ValueError(f"NPZ compressed size {size} bytes exceeds max_bytes={max_comp}")
+    central, count = _bounded_central(fh, size, max_mem)
+    zf = None
     try:
-        with zipfile.ZipFile(in_path, "r") as zf:
-            infos = zf.infolist()
-            if not infos:
-                raise ValueError(f"NPZ archive is empty: {in_path}")
-            if len(infos) > max_mem:
-                raise ValueError(
-                    f"NPZ archive has {len(infos)} members, exceeding max_members={max_mem}: {in_path}"
-                )
+        zf = zipfile.ZipFile(fh, "r")
+        infos = zf.infolist()
+        if len(infos) != count or zf.start_dir != central:
+            raise ValueError("ZipFile central directory disagrees with bounded preflight")
+        declared_sizes: dict[str, int] = {}
+        offsets = set()
+        total = 0
+        for info in infos:
+            name = info.orig_filename
+            validate_relative_member_name(name)
+            if name != info.filename or not name.endswith(".npy"):
+                raise ValueError(f"Unexpected non-.npy archive member or noncanonical name: {name!r}")
+            key = name[:-4]
+            if key in declared_sizes:
+                raise ValueError(f"Duplicate NPZ archive member: {name!r}")
+            if info.flag_bits & 1 or info.compress_type not in _ALLOWED_COMPRESS_TYPES:
+                raise ValueError(f"Encrypted/unsupported ZIP member: {name!r}")
+            if stat.S_IFMT(info.external_attr >> 16) not in (0, stat.S_IFREG):
+                raise ValueError(f"Non-regular ZIP member: {name!r}")
+            if (info.header_offset in offsets or not 0 <= info.header_offset < central
+                    or info.file_size < 0 or not 0 <= info.compress_size <= size):
+                raise ValueError(f"Invalid ZIP member extent: {name!r}")
+            offsets.add(info.header_offset)
+            member_cap = per_key_caps.get(key, global_member_cap)
+            if member_cap is not None and info.file_size > member_cap:
+                raise ValueError(f"NPZ member {name!r} declared size exceeds max_member_bytes={member_cap}")
+            total += info.file_size
+            if total > max_uncomp:
+                raise ValueError(f"Uncompressed NPZ payload exceeds max_uncompressed_bytes={max_uncomp} (max_bytes={max_uncomp})")
+            declared_sizes[key] = info.file_size
+        if _file_seal(fh) != seal:
+            raise ValueError("NPZ file changed during pre-screening")
+        return zf, declared_sizes, central, seal
+    except BaseException as exc:
+        if zf is not None:
+            zf.close()
+        if isinstance(exc, zipfile.BadZipFile):
+            raise ValueError(f"Invalid NPZ/ZIP archive: {exc}") from exc
+        raise
 
-            for info in infos:
-                name = info.filename
-                validate_relative_member_name(name)
-                if not name.endswith(".npy"):
-                    raise ValueError(f"Unexpected non-.npy archive member: {name!r}")
-                if name in seen_names:
-                    raise ValueError(f"Duplicate NPZ archive member: {name!r}")
-                seen_names.add(name)
 
-                if info.flag_bits & 1:
-                    raise ValueError(f"Encrypted NPZ archive member is forbidden: {name!r}")
-                if info.compress_type not in _ALLOWED_COMPRESS_TYPES:
-                    raise ValueError(
-                        f"Unsupported ZIP compression type {info.compress_type} for member {name!r}"
-                    )
-                mode = stat.S_IFMT(info.external_attr >> 16)
-                if mode not in (0, stat.S_IFREG):
-                    raise ValueError(
-                        f"Non-regular file attribute (0o{mode:o}) in NPZ member {name!r}"
-                    )
-
-                member_size = int(info.file_size)
-                if member_size < 0:
-                    raise ValueError(f"Negative declared file_size for NPZ member {name!r}")
-
-                key = name[:-4]
-                member_cap = per_key_caps.get(key, global_member_cap)
-                if member_cap is not None and member_size > member_cap:
-                    raise ValueError(
-                        f"NPZ member {name!r} declared size {member_size} bytes exceeds "
-                        f"max_member_bytes={member_cap}: {in_path}"
-                    )
-
-                total_uncompressed += member_size
-                if total_uncompressed > max_uncomp:
-                    raise ValueError(
-                        f"Uncompressed NPZ payload ({total_uncompressed} bytes) exceeds "
-                        f"max_uncompressed_bytes={max_uncomp} (max_bytes={max_uncomp}): {in_path}"
-                    )
-
-                declared_sizes[key] = member_size
-    except zipfile.BadZipFile as exc:
-        raise ValueError(f"Invalid NPZ/ZIP archive {in_path}: {exc}") from exc
-
-    return declared_sizes
+def validate_npz_archive(
+    path: str | os.PathLike[str], *, max_compressed_bytes: int,
+    max_uncompressed_bytes: int, max_members: int,
+    max_member_bytes: int | Mapping[str, int] | None = None,
+) -> dict[str, int]:
+    with open(path, "rb") as fh:
+        zf, sizes, _, _seal = _screen_open_handle(
+            fh, max_compressed_bytes=max_compressed_bytes, max_uncompressed_bytes=max_uncompressed_bytes,
+            max_members=max_members, max_member_bytes=max_member_bytes,
+        )
+        with zf:
+            return sizes
 
 
 class _ByteBudget:
@@ -207,6 +303,137 @@ class _ByteBudget:
                 f"Decompressed NPZ bytes ({self.total_read}) exceed "
                 f"max_uncompressed_bytes={self.max_total} while reading {member_name!r}"
             )
+
+
+
+def _zip64_local_sizes(extra: bytes, uncomp: int, comp: int) -> tuple[int, int]:
+    i = 0
+    while i < len(extra):
+        if i + 4 > len(extra):
+            raise ValueError("Truncated ZIP local extra field")
+        tag, n = struct.unpack_from("<HH", extra, i)
+        i += 4
+        if i + n > len(extra):
+            raise ValueError("Truncated ZIP local extra payload")
+        if tag == 1:
+            j = i
+            if uncomp == 0xffffffff:
+                if j + 8 > i+n: raise ValueError("Missing ZIP64 local uncompressed size")
+                uncomp = struct.unpack_from("<Q", extra, j)[0]
+                j += 8
+            if comp == 0xffffffff:
+                if j + 8 > i+n: raise ValueError("Missing ZIP64 local compressed size")
+                comp = struct.unpack_from("<Q", extra, j)[0]
+        i += n
+    return uncomp, comp
+
+
+def _member_data_extent(fh: Any, info: zipfile.ZipInfo, upper: int) -> tuple[int, int]:
+    fh.seek(info.header_offset)
+    header = struct.unpack("<4s5H3I2H", _exact_read(fh, 30, "ZIP local header"))
+    sig, _, flags, method, _, _, crc, comp, uncomp, nlen, xlen = header
+    if (sig != b"PK\x03\x04" or flags != info.flag_bits or method != info.compress_type
+            or not nlen or nlen > 4096 or fh.tell()+nlen+xlen > upper):
+        raise ValueError(f"ZIP local header mismatch for {info.filename!r}")
+    name = _exact_read(fh, nlen, "ZIP local filename").decode("utf-8" if flags & 0x800 else "cp437")
+    if name != info.orig_filename:
+        raise ValueError(f"ZIP local filename mismatch for {info.filename!r}")
+    extra = _exact_read(fh, xlen, "ZIP local extra")
+    wide = comp == 0xffffffff or uncomp == 0xffffffff
+    start = fh.tell()
+    end = start + info.compress_size
+    if end > upper:
+        raise ValueError(f"ZIP member compressed data overlaps following record: {info.filename!r}")
+    if not flags & 8:
+        uncomp, comp = _zip64_local_sizes(extra, uncomp, comp)
+        if (crc, comp, uncomp) != (info.CRC, info.compress_size, info.file_size):
+            raise ValueError(f"ZIP local sizes/CRC mismatch for {info.filename!r}")
+    else:
+        # Descriptor may be signatureless, or carry the optional PK0708
+        # signature. 32-bit and ZIP64 widths supported without reading beyond
+        # the next local header/central directory.
+        fh.seek(end)
+        probe = fh.read(min(24, upper-end))
+        matched = False
+        for skip in (0, 4):
+            if skip and probe[:4] != b"PK\x07\x08": continue
+            for fmt in (("<IQQ",) if wide else ("<III", "<IQQ")):
+                need = struct.calcsize(fmt)
+                if len(probe) >= skip + need and struct.unpack_from(fmt, probe, skip) == (info.CRC, info.compress_size, info.file_size):
+                    matched = True
+        if not matched:
+            raise ValueError(f"Invalid ZIP data descriptor for {info.filename!r}")
+    if method == zipfile.ZIP_STORED and info.compress_size != info.file_size:
+        raise ValueError("Stored ZIP member size mismatch")
+    return start, end
+
+
+class _RawZipMemberStream:
+    """Deflate parser bounded by *actual* produced bytes and exact compressed span.
+
+    ZipExtFile truncates at declared size; this reader verifies raw deflate EOF,
+    consumes the precise compressed span, forbids unused_data, and verifies CRC.
+    It never emits more than the remaining declared/budget allowance (plus one
+    detecting overflow); read requests are internally chunked.
+    """
+    def __init__(self, fh: Any, info: zipfile.ZipInfo, start: int, end: int) -> None:
+        self.fh, self.info = fh, info
+        self.remaining = end-start
+        self.pending = b""
+        self.count = 0
+        self.crc = 0
+        self.finished = False
+        self.decomp = zlib.decompressobj(-15) if info.compress_type == zipfile.ZIP_DEFLATED else None
+        fh.seek(start)
+
+    def _pull(self, limit: int) -> bytes:
+        if self.finished: return b""
+        if self.decomp is None:
+            chunk = _exact_read(self.fh, min(limit, self.remaining), "stored ZIP payload")
+            self.remaining -= len(chunk)
+            done = self.remaining == 0
+        else:
+            chunk = b""
+            while not chunk:
+                if not self.pending and self.remaining:
+                    n = min(self.remaining, _READ_CHUNK_BYTES)
+                    self.pending = _exact_read(self.fh, n, "deflated ZIP payload")
+                    self.remaining -= n
+                if not self.pending and not self.remaining and not self.decomp.eof:
+                    # A max-length call may leave internal output even after
+                    # the input was exhausted. Drain one bounded call.
+                    chunk = self.decomp.decompress(b"", limit)
+                    if not chunk and not self.decomp.eof:
+                        raise ValueError(f"Truncated deflate stream for {self.info.filename!r}")
+                else:
+                    chunk = self.decomp.decompress(self.pending, limit)
+                self.pending = self.decomp.unconsumed_tail
+                if self.decomp.unused_data or (self.decomp.eof and (self.pending or self.remaining)):
+                    raise ValueError(f"Trailing bytes after raw deflate EOF in {self.info.filename!r}")
+                if self.decomp.eof: break
+            done = self.decomp.eof
+        self.count += len(chunk)
+        if self.count > self.info.file_size:
+            raise ValueError(f"Actual decompressed bytes exceed declared file_size for {self.info.filename!r}")
+        self.crc = zlib.crc32(chunk, self.crc)
+        if done:
+            if self.count != self.info.file_size or self.crc != self.info.CRC:
+                raise ValueError(f"ZIP raw payload length/CRC mismatch for {self.info.filename!r}")
+            self.finished = True
+        return chunk
+
+    def read(self, size: int = -1) -> bytes:
+        if size == 0: return b""
+        if size < 0: size = self.info.file_size-self.count+1
+        chunks = []
+        left = size
+        while left > 0 and not self.finished:
+            limit = min(left, _READ_CHUNK_BYTES, self.info.file_size-self.count+1)
+            chunk = self._pull(limit)
+            if not chunk: break
+            chunks.append(chunk)
+            left -= len(chunk)
+        return b"".join(chunks)
 
 
 class _BoundedZipMemberStream:
@@ -329,8 +556,9 @@ def _read_npy_header(
 
 
 def _read_bounded_npy_member(
-    zf: zipfile.ZipFile,
+    fh: Any,
     info: zipfile.ZipInfo,
+    extent: tuple[int, int],
     *,
     declared_size: int,
     budget: _ByteBudget,
@@ -338,57 +566,67 @@ def _read_bounded_npy_member(
 ) -> np.ndarray:
     name = info.filename
     try:
-        with zf.open(info, "r") as raw:
-            bounded = _BoundedZipMemberStream(
-                raw,
-                member_limit=declared_size,
-                budget=budget,
-                member_name=name,
+        raw = _RawZipMemberStream(fh, info, *extent)
+        bounded = _BoundedZipMemberStream(
+            raw,
+            member_limit=declared_size,
+            budget=budget,
+            member_name=name,
+        )
+        # NPY header preamble (magic + version + header_len) is <= 12 bytes.
+        rec = _RecordingStream(bounded, max_record_bytes=max_header_size + 64)
+        shape, _fortran_order, dtype = _read_npy_header(rec, max_header_size=max_header_size)
+
+        if dtype.hasobject or dtype.itemsize <= 0:
+            raise ValueError(
+                f"Forbidden object-dtype or zero-width array in NPZ member {name!r} (allow_pickle=False)"
             )
-            # NPY header preamble (magic + version + header_len) is <= 12 bytes.
-            rec = _RecordingStream(bounded, max_record_bytes=max_header_size + 64)
-            shape, _fortran_order, dtype = _read_npy_header(rec, max_header_size=max_header_size)
+        if not isinstance(shape, tuple) or any(
+            not isinstance(dim, int) or isinstance(dim, bool) or dim < 0 for dim in shape
+        ):
+            raise ValueError(f"Invalid NPY array shape {shape!r} in member {name!r}")
 
-            if dtype == object or dtype.hasobject:
-                raise ValueError(
-                    f"Forbidden object-dtype array in NPZ member {name!r} (allow_pickle=False)"
-                )
-            if not isinstance(shape, tuple) or any(
-                not isinstance(dim, int) or isinstance(dim, bool) or dim < 0 for dim in shape
-            ):
-                raise ValueError(f"Invalid NPY array shape {shape!r} in member {name!r}")
+        header_bytes = bytes(rec.recorded)
+        header_len = len(header_bytes)
+        # Bound dimension rank, individual zero-shape axes, element
+        # count and dtype itemsize before NumPy's intp/stride arithmetic.
+        intp_max = int(np.iinfo(np.intp).max)
+        rank_max = int(getattr(np, "MAXDIMS", 64))
+        elem_max = min(intp_max, budget.max_total // int(dtype.itemsize))
+        if len(shape) > rank_max or any(dim > max(1, elem_max) for dim in shape):
+            raise ValueError(f"NPY rank or individual dimension exceeds bounded allocation in {name!r}")
+        nonzero_product = math.prod(max(1, dim) for dim in shape)
+        if nonzero_product > max(1, elem_max):
+            raise ValueError(f"NPY element/stride extent exceeds bounded allocation in {name!r}")
+        expected_data_bytes = math.prod(shape) * int(dtype.itemsize)
 
-            header_bytes = bytes(rec.recorded)
-            header_len = len(header_bytes)
-            expected_data_bytes = math.prod(shape) * int(dtype.itemsize)
-
-            if header_len + expected_data_bytes > declared_size:
-                raise ValueError(
-                    f"NPY payload size ({header_len + expected_data_bytes} bytes) in {name!r} "
-                    f"exceeds declared ZIP file_size={declared_size}"
-                )
-            if budget.total_read + expected_data_bytes > budget.max_total:
-                raise ValueError(
-                    f"NPY payload size ({expected_data_bytes} bytes) in {name!r} "
-                    f"exceeds remaining uncompressed budget ({budget.remaining} bytes)"
-                )
-
-            arr = np.lib.format.read_array(
-                _PrefixStream(header_bytes, bounded),
-                allow_pickle=False,
-                max_header_size=max_header_size,
+        if header_len + expected_data_bytes > declared_size:
+            raise ValueError(
+                f"NPY payload size ({header_len + expected_data_bytes} bytes) in {name!r} "
+                f"exceeds declared ZIP file_size={declared_size}"
             )
-            if arr.dtype == object or arr.dtype.hasobject:
-                raise ValueError(
-                    f"Forbidden object-dtype array in NPZ member {name!r} (allow_pickle=False)"
-                )
+        if budget.total_read + expected_data_bytes > budget.max_total:
+            raise ValueError(
+                f"NPY payload size ({expected_data_bytes} bytes) in {name!r} "
+                f"exceeds remaining uncompressed budget ({budget.remaining} bytes)"
+            )
 
-            # Confirm there is no unconsumed / forged trailing decompressed stream.
-            if bounded.read(1):
-                raise ValueError(
-                    f"Unexpected trailing bytes after NPY payload in NPZ member {name!r}"
-                )
-            return arr
+        arr = np.lib.format.read_array(
+            _PrefixStream(header_bytes, bounded),
+            allow_pickle=False,
+            max_header_size=max_header_size,
+        )
+        if arr.dtype == object or arr.dtype.hasobject:
+            raise ValueError(
+                f"Forbidden object-dtype or zero-width array in NPZ member {name!r} (allow_pickle=False)"
+            )
+
+        # Confirm there is no unconsumed / forged trailing decompressed stream.
+        if bounded.read(1):
+            raise ValueError(
+                f"Unexpected trailing bytes after NPY payload in NPZ member {name!r}"
+            )
+        return arr
     except (zipfile.BadZipFile, zlib.error, EOFError, OverflowError) as exc:
         raise ValueError(f"Invalid or corrupted NPZ member {name!r}: {exc}") from exc
 
@@ -408,19 +646,27 @@ class SafeNpzArchive:
     ) -> None:
         self._path = Path(path)
         self._max_header_size = _require_positive_int(max_header_size, "max_header_size")
-        self._declared_sizes = validate_npz_archive(
-            self._path,
-            max_compressed_bytes=max_compressed_bytes,
-            max_uncompressed_bytes=max_uncompressed_bytes,
-            max_members=max_members,
-            max_member_bytes=max_member_bytes,
-        )
-        self._budget = _ByteBudget(max_uncompressed_bytes)
-        self._zf: zipfile.ZipFile | None = zipfile.ZipFile(self._path, "r")
-        self._infos: dict[str, zipfile.ZipInfo] = {
-            info.filename[:-4]: info for info in self._zf.infolist()
-        }
-        self._files: list[str] = list(self._declared_sizes.keys())
+        self._fh = open(self._path, "rb")
+        self._zf: zipfile.ZipFile | None = None
+        try:
+            self._zf, self._declared_sizes, central, self._seal = _screen_open_handle(
+                self._fh, max_compressed_bytes=max_compressed_bytes,
+                max_uncompressed_bytes=max_uncompressed_bytes, max_members=max_members,
+                max_member_bytes=max_member_bytes,
+            )
+            self._budget = _ByteBudget(max_uncompressed_bytes)
+            self._infos = {info.filename[:-4]: info for info in self._zf.infolist()}
+            self._files = list(self._declared_sizes)
+            order = sorted(self._infos.values(), key=lambda info: info.header_offset)
+            self._extents = {}
+            for i, info in enumerate(order):
+                upper = order[i+1].header_offset if i+1 < len(order) else central
+                self._extents[info.filename[:-4]] = _member_data_extent(self._fh, info, upper)
+            if _file_seal(self._fh) != self._seal:
+                raise ValueError("NPZ file changed during local-header verification")
+        except BaseException:
+            self.close()
+            raise
 
     @property
     def files(self) -> list[str]:
@@ -434,13 +680,19 @@ class SafeNpzArchive:
             raise ValueError("SafeNpzArchive is closed")
         if key not in self._infos:
             raise KeyError(f"{key!r} is not a file in the archive")
-        return _read_bounded_npy_member(
-            self._zf,
+        if _file_seal(self._fh) != self._seal:
+            raise ValueError("NPZ file changed since pre-screening")
+        arr = _read_bounded_npy_member(
+            self._fh,
             self._infos[key],
+            self._extents[key],
             declared_size=self._declared_sizes[key],
             budget=self._budget,
             max_header_size=self._max_header_size,
         )
+        if _file_seal(self._fh) != self._seal:
+            raise ValueError("NPZ file changed while reading")
+        return arr
 
     def get(self, key: str, default: Any = None) -> Any:
         if key not in self._infos:
@@ -451,6 +703,8 @@ class SafeNpzArchive:
         if self._zf is not None:
             self._zf.close()
             self._zf = None
+        if not self._fh.closed:
+            self._fh.close()
 
     def __enter__(self) -> SafeNpzArchive:
         return self

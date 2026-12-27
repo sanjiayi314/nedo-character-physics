@@ -396,6 +396,16 @@ def test_validate_npz_archive_member_count_and_metadata_guards(tmp_path: Path) -
         bad_path = tmp_path / f"bad_{abs(hash(bad_name))}.npz"
         with zipfile.ZipFile(bad_path, "w", compression=zipfile.ZIP_STORED) as zf:
             zf.writestr(bad_name, tiny_bytes)
+        # zipfile normalizes native Windows separators on write. Make the
+        # archive's actual local and central names malicious so the original
+        # rejection assertion exercises the same raw backslash on all OSes.
+        if "\\" in bad_name:
+            raw = bad_path.read_bytes()
+            native_name = bad_name.replace("\\", "/").encode("ascii")
+            malicious_name = bad_name.encode("ascii")
+            if native_name in raw:
+                assert raw.count(native_name) == 2
+                bad_path.write_bytes(raw.replace(native_name, malicious_name))
         with pytest.raises(ValueError, match=pattern):
             validate_npz_archive(
                 bad_path,
@@ -582,4 +592,3 @@ def test_deep_preflight_standalone_import_without_package_or_nedo_hybrid(tmp_pat
     finally:
         sys.meta_path.remove(blocker)
         sys.modules.update(saved_modules)
-
