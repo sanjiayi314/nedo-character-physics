@@ -22,11 +22,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import amd_opencl_client as native
-from .safe_npz import (
-    DEFAULT_JOB_MAX_BYTES,
-    DEFAULT_JOB_MAX_MEMBERS,
-    open_safe_npz,
-)
 
 SCHEMA = "nedo-opencl-local-completion-v2"
 SCENE_KEY = "_nedo_amd_verified_completion"
@@ -152,22 +147,13 @@ def _manifest(root, job_id, expected=None):
     return digest, m, entries
 
 
-def _job_config(path):
-    # Read only its bounded uint8 config, with no model arrays loaded.
-    with open_safe_npz(
-        path,
-        max_compressed_bytes=DEFAULT_JOB_MAX_BYTES,
-        max_uncompressed_bytes=DEFAULT_JOB_MAX_BYTES,
-        max_members=DEFAULT_JOB_MAX_MEMBERS,
-        max_member_bytes={"config_json": MAX_JSON},
-    ) as npz:
-        _need("config_json" in npz, "Missing bounded original job configuration.")
-        arr = npz["config_json"]
-    _need(
-        arr.dtype.str == "|u1" and arr.ndim == 1 and 0 < arr.size <= MAX_JSON,
-        "Invalid original job configuration layout.",
-    )
-    return _json(arr.tobytes())
+def _job_config(path, expected_sha256=None):
+    from .safe_npz import open_job_npz_raw, uint8_npy_payload
+    with open_job_npz_raw(path, MAX_JSON) as archive:
+        if expected_sha256 is not None:
+            archive.verify_digest(expected_sha256)
+        raw = archive.read_member_bytes("config_json", MAX_JSON)
+    return _json(uint8_npy_payload(raw))
 
 
 def _array_digest(collection, name, fmt, count):
@@ -263,7 +249,7 @@ def capture_submission(scene_snapshot, inbox):
     m_sha, _, files = _manifest(inbox, job_id)
     _need("job.npz" in files and _small(_file(inbox, "ready.flag"), 128).decode("ascii").strip() == job_id,
           "AMD submission was not committed.")
-    _assert_config(_job_config(_file(inbox, "job.npz")), scene_snapshot, job_id)
+    _assert_config(_job_config(_file(inbox, "job.npz"), files["job.npz"]["sha256"]), scene_snapshot, job_id)
     return {"scene": scene_snapshot, "inbox_manifest_sha256": m_sha, "input_sha256": files["job.npz"]["sha256"]}
 
 
@@ -366,7 +352,7 @@ def _result(job, outbox, pending, manifest_sha):
     _need(pending["input_sha256"] == in_files["job.npz"]["sha256"] and
           _small(_file(job.inbox, "ready.flag"), 128).decode("ascii").strip() == job.job_id,
           "Original submitted AMD input changed.")
-    cfg = _job_config(_file(job.inbox, "job.npz"))
+    cfg = _job_config(_file(job.inbox, "job.npz"), in_files["job.npz"]["sha256"])
     _assert_config(cfg, pending["scene"], job.job_id)
     result_sha, manifest, files = _manifest(outbox, job.job_id, manifest_sha)
     _need({native.RECEIPT_FILENAME, "run_identity.json", "metrics.json"} <= files.keys(),

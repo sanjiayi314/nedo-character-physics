@@ -4,6 +4,39 @@ All notable changes to `nedo-character-physics` (Blender extension `blender_nedo
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.3] - 2026-12-28
+
+Consolidates all 13 reviewed PRs (`#16`–`#28`) on top of `v0.8.2` with **zero changes under `amd_opencl/runtime/`** (`source_manifest.json` unchanged). Delivers faster skinning and broadphase preflight, structured sidebar follower binding, Express Colab warm-runtime lifecycle closure, custom soft-cage UX fixes, unified bounded archive security, and accurate cloth-control preflight semantics.
+
+### Added
+- **Structured Sidebar Follower Binding & Smart-Detect Prefill (`blender_nedo/ui.py`, `properties.py`, `operators.py`, `express_tools.py`, `i18n.py`, PR `#26`)**:
+  - Added structured sidebar lists and add/remove operators for `SKIN_CONFORM`, `RIGID_ACCESSORY`, and `SOFT_TIE` followers plus a 1-click smart-detect candidate prefill operator (`NEDO_OT_prefill_detected_followers`) that populates verified scene candidates without auto-binding or overriding user choices.
+- **Express Mode Colab Warm-Runtime Closure (`blender_nedo/gpudock_client.py`, `operators.py`, `ui.py`, `i18n.py`, `worker/gpudock_bridge.py`, PR `#25`)**:
+  - Surfaced Colab warm-runtime status, reuse, and explicit clear/release controls directly in Express mode while reconciling state strictly against matching runtime receipts so transient disconnects or local cancellations never misreport remote releases.
+
+### Changed & Optimized
+- **Pure-NumPy CSR Active-Frontier `SkinPatch.transfer` (`nedo_hybrid/skin_transfer.py`, PR `#28`)**:
+  - Pre-indexed active boundary incidence in pure-NumPy CSR format and restricted iterations to active frontiers while preserving exact constraint order and summation (`0.0 m` max abs vertex diff across 1,000 independent parity checks).
+- **1D Sort-and-Sweep Broadphase Budget Scan (`nedo_hybrid/broadphase_budget.py`, PR `#27`)**:
+  - Replaced all-pairs broadphase preflight scanning with bounded 1D sort-and-sweep (matching legacy counts across 600 independent checks) and hardened topology/margin validation against invalid indices and float underflow.
+- **Incremental Live Preview Hot-Param Sync (`blender_nedo/live_preview.py`, `nedo_hybrid/live_protocol.py`, `tissue_field.py`, PR `#23`)**:
+  - Syncs only changed per-cage hot parameters and skips redundant tissue-field rebuilds when normalized `tissue_up_axis` is equivalent.
+- **Unified Bounded ZIP/NPY Security (`blender_nedo/safe_npz.py`, `nedo_hybrid/safe_npz.py`, `manifest.py`, `baseline.py`, `amd_rebind.py`, `worker/gpudock_bridge.py`, `worker/opencl_runner.py`, PR `#16`, `#20`, `#24`)**:
+  - Consolidated NPY header prechecks, `PortableBaseline` atomic bounded streaming, `_stage_draft_inbox` pure-stdlib ZIP verification, and `config_json.npy` bounded reads onto one shared `safe_npz` implementation without duplicating decompressors.
+
+### Fixed
+- **Deep Preflight Cloth Controls & Auto-Fix Safety (`blender_nedo/deep_preflight.py`, `exporter.py`, `express_tools.py`, `api.py`, `operators.py`, PR `#17`)**:
+  - Aligned preflight `seam_pairs` and compliant spring pin (`pin_stiffness > 0`) exemptions with the authoritative solver contract, eliminating false-positive `CLOTH_SELF_INTERSECT` / `CLOTH_PIN_STAB` blocks, and hardened destructive slot removal behind explicit authorization.
+- **Express `CUSTOM` Soft-Cage Preservation & Vertex Group Selectors (`blender_nedo/operators.py`, `ui.py`, PR `#18`)**:
+  - Preserved `CUSTOM` soft-cage regions across Express flows, exposed custom vertex group pickers, and ensured invalid custom selections reject cleanly without stopping active Live Preview or silently falling back to auto-cages.
+- **World-Metric Body Midline Guard & Unified Scene Discovery (`blender_nedo/garment_transfer.py`, `garment_roles.py`, `api.py`, PR `#21`, `#22`)**:
+  - Computed the `2 mm` body midline guard band using the world-metric dual normal axis (handling non-uniform scale, shear, and mirror transforms while rejecting singular transforms) and unified scene auto-discovery with explicit garment role overrides.
+- **Interactive Demo Mobile Drawer & Linux CI EOL (`demo_interactive/`, `tests/test_v090_live_orientation.py`, PR `#19`)**:
+  - Hid the mobile hint pill when the drawer opens with proper focus restoration, synced `--topbar-height`, and normalized fixture line endings for cross-platform SHA-256 checks.
+
+### Verification
+- Verified on the release candidate: `1,232 passed, 108 skipped, 36 subtests passed, 0 failed` (`pytest`), `demo_interactive/tests/test_a11y.mjs` pass, RX 6650 XT D3D12 WebGPU `35/35` (including live D3D12 -> `SkinPatch` 24-frame hot-update chain), headless Blender 5.4 `6/6` integration suites (including `3/3` new PR entry-point tests), `amd_opencl/runtime/` `0` diff, and Blender 5.4 CLI extension build + `--verify-archive` pass.
+
 ## [0.8.2] - 2026-12-27
 
 Consolidates 11 reviewed community/automation PRs (`#2`, `#4`, `#5`, `#6`, `#9`, `#10`, `#11`, `#12`, `#13`, `#14`, `#15`, plus targeted modal/focus fixes from `#1`/`#3` preserving single-key `I`/`R`/`Space` shortcuts) together with verified Live Preview stability, multi-part garment binding, and AMD OpenCL async-transfer improvements.

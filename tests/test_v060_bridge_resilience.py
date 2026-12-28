@@ -380,7 +380,7 @@ def test_done_flag_write_failure_marks_job_failed(colab, monkeypatch, keep_runti
     assert "simulated done.flag write failure" in colab.statuses[-1]["error"]
 
 
-@pytest.mark.parametrize("outcome", ["oserror", "missing", "wrong_runtime"])
+@pytest.mark.parametrize("outcome", ["oserror", "forbidden", "http_404", "http_410", "missing", "no_connection", "wrong_runtime"])
 def test_failed_cli_reuse_lookup_does_not_release_runtime(tmp_path, colab, monkeypatch, outcome):
     runtime = "runtimes/rt-existing-1"
 
@@ -389,6 +389,12 @@ def test_failed_cli_reuse_lookup_does_not_release_runtime(tmp_path, colab, monke
         assert not (colab.outbox / "runtime.json").exists()
         if outcome == "oserror":
             raise OSError("simulated reuse lookup failure")
+        if outcome in {"forbidden", "http_404", "http_410"}:
+            error = OSError("provider lookup failed")
+            error.response = SimpleNamespace(status_code={"forbidden": 403, "http_404": 404, "http_410": 410}[outcome])
+            raise error
+        if outcome == "no_connection":
+            return SimpleNamespace(name=runtime, connection=None)
         if outcome == "wrong_runtime":
             return SimpleNamespace(name="runtimes/other", connection=object())
         return None
@@ -400,6 +406,15 @@ def test_failed_cli_reuse_lookup_does_not_release_runtime(tmp_path, colab, monke
     ])
     assert result != 0 and colab.statuses[-1]["state"] == "failed"
     assert colab.events["deleted"] == [] and runtime in colab.events["active_runtimes"]
+    terminal = outcome in ("missing", "http_404", "http_410")
+    persisted = json.loads((colab.outbox / "status.json").read_text("utf8"))
+    if terminal:
+        assert persisted["error_code"] == "REUSE_RUNTIME_UNAVAILABLE"
+        assert persisted["invalid_reuse_runtime"] == runtime
+        assert persisted["reuse_runtime_usable"] is False
+    else:
+        assert not {"error_code", "invalid_reuse_runtime", "reuse_runtime_usable"}.intersection(persisted)
+    assert colab.events["created"] == []
     assert not (colab.outbox / "runtime.json").exists()
 
 
@@ -520,3 +535,14 @@ def test_transient_websocket_errors(error):
 ])
 def test_non_transient_errors(error):
     assert not bridge._is_transient_ws_error(error)
+
+def test_draft_staging_rejects_changed_manifest_without_marking_ready(tmp_path, colab):
+    source = colab.inbox / "job.npz"
+    manifest = bridge.verify_manifest(colab.inbox)
+    expected = source.read_bytes()
+    next(row for row in manifest["files"] if row["name"] == "job.npz")["sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="digest"):
+        bridge._stage_draft_inbox(colab.inbox, manifest, tmp_path / "stage")
+    stage = tmp_path / "stage" / "draft" / colab.inbox.name
+    assert not (stage / "ready.flag").exists() and not (stage / "job.npz").exists()
+    assert source.read_bytes() == expected
