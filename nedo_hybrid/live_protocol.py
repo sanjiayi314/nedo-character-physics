@@ -1847,7 +1847,6 @@ def stage_live_model_materials(
                 _parse_finite_float(raw_seq[1], "tissue_up_axis[1]"),
                 _parse_finite_float(raw_seq[2], "tissue_up_axis[2]"),
             )
-            tissue_dirty = True
 
         tcfg = TissueConfig(
             preset=preset,
@@ -1857,6 +1856,22 @@ def stage_live_model_materials(
             up_axis=up_axis,
             normalize_volume=True,
         )
+
+        prev_up_axis = tuple(float(c) for c in cage.tissue_up_axis)
+        prev_up_norm = math.sqrt(
+            prev_up_axis[0] * prev_up_axis[0]
+            + prev_up_axis[1] * prev_up_axis[1]
+            + prev_up_axis[2] * prev_up_axis[2]
+        )
+        if prev_up_norm > 1e-12:
+            prev_up_axis = (
+                prev_up_axis[0] / prev_up_norm,
+                prev_up_axis[1] / prev_up_norm,
+                prev_up_axis[2] / prev_up_norm,
+            )
+        if any(abs(a - b) > 1e-9 for a, b in zip(tcfg.up_axis, prev_up_axis)):
+            if not (tcfg.is_uniform and str(cage.tissue_preset).strip().upper() == "UNIFORM"):
+                tissue_dirty = True
 
         t0, t1 = model.cage_tet_slices[ci]
         tf_res: TissueFieldResult | None = None
@@ -1871,7 +1886,8 @@ def stage_live_model_materials(
             )
             cand_scale[t0:t1] = tf_res.tet_stiffness_scale
             cand_density[t0:t1] = tf_res.tet_density
-            mass_changed = True
+            if not np.array_equal(tf_res.tet_density, model.tet_density[t0:t1]):
+                mass_changed = True
 
         new_fields = {
             "young_modulus_pa": e_pa,

@@ -2275,3 +2275,254 @@ def test_audit_ship_closure_gpu_edge_cases() -> None:
             )
     finally:
         solver3.destroy()
+
+
+def test_stage_live_model_materials_skips_tissue_recompute_on_unchanged_up_axis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Full-patch non-tissue slider updates with unchanged (or unnormalized equivalent) tissue_up_axis must take fast path."""
+    import nedo_hybrid.live_protocol as lp
+
+    cage = _build_grid_dome_cage(
+        name="Bust_L",
+        young_modulus_pa=5000.0,
+        poisson_ratio=0.42,
+        density=960.0,
+        soft_damping=10.0,
+        tissue_preset="ANATOMICAL_LAYERED",
+    )
+    model = build_prepared_live_model([cage], from_blender_zup=False)
+
+    calls = {"n": 0}
+    real_compute = lp.compute_tissue_field
+
+    def _spy_compute(*args: Any, **kwargs: Any):
+        calls["n"] += 1
+        return real_compute(*args, **kwargs)
+
+    monkeypatch.setattr(lp, "compute_tissue_field", _spy_compute)
+
+    fast_patch = {
+        "cages": [
+            {
+                "cage_index": 0,
+                "young_modulus_pa": 7500.0,
+                "soft_damping": 6.0,
+            }
+        ]
+    }
+    tm_fast, mass_fast, mc_fast, sum_fast, _ = lp.stage_live_model_materials(model, fast_patch)
+    assert calls["n"] == 0
+    assert mc_fast is False
+    assert sum_fast[0]["tissue_summary"] is None
+
+    # Full 10-field patch with exact unit vector AND unnormalized equivalent [0.0, 2.0, 0.0]
+    for up_vec in ([0.0, 1.0, 0.0], [0.0, 2.0, 0.0]):
+        full_patch = {
+            "cages": [
+                {
+                    "cage_index": 0,
+                    "young_modulus_pa": 7500.0,
+                    "poisson_ratio": 0.42,
+                    "density": 960.0,
+                    "soft_damping": 6.0,
+                    "gravity_scale": 1.0,
+                    "tissue_preset": "ANATOMICAL_LAYERED",
+                    "tissue_surface_softness": model.cages[0].tissue_surface_softness,
+                    "tissue_core_firmness": model.cages[0].tissue_core_firmness,
+                    "tissue_upper_support": model.cages[0].tissue_upper_support,
+                    "tissue_up_axis": up_vec,
+                }
+            ]
+        }
+        tm_full, mass_full, mc_full, sum_full, _ = lp.stage_live_model_materials(model, full_patch)
+        assert calls["n"] == 0, f"Unexpected compute_tissue_field call for unchanged up_axis={up_vec!r}"
+        assert mc_full is False
+        assert sum_full[0]["tissue_summary"] is None
+        assert np.array_equal(tm_full, tm_fast)
+        assert np.array_equal(mass_full, mass_fast)
+
+    # UNIFORM staying UNIFORM with changed up_axis updates cage.tissue_up_axis without recomputing tissue field
+    u_cage = _build_grid_dome_cage(name="Bust_U", tissue_preset="UNIFORM")
+    u_model = build_prepared_live_model([u_cage], from_blender_zup=False)
+    calls["n"] = 0
+    _, _, mc_u, sum_u, commit_u = lp.stage_live_model_materials(
+        u_model,
+        {"cages": [{"cage_index": 0, "tissue_up_axis": [0.0, 0.0, 3.0]}]},
+    )
+    assert calls["n"] == 0
+    assert mc_u is False
+    assert sum_u[0]["tissue_summary"] is None
+    commit_u()
+    assert np.allclose(u_model.cages[0].tissue_up_axis, (0.0, 0.0, 1.0), atol=1e-9)
+
+
+def test_stage_live_model_materials_recomputes_on_changed_up_axis_and_validates_invalid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Actual up_axis change recomputes tissue field; invalid up_axis raises ValueError without mutating model."""
+    import nedo_hybrid.live_protocol as lp
+
+    cage = _build_grid_dome_cage(
+        name="Bust_L",
+        young_modulus_pa=5000.0,
+        poisson_ratio=0.42,
+        density=960.0,
+        soft_damping=10.0,
+        tissue_preset="ANATOMICAL_LAYERED",
+    )
+    model = build_prepared_live_model([cage], from_blender_zup=False)
+
+    orig_scale = model.tet_stiffness_scale.copy()
+    orig_density = model.tet_density.copy()
+    orig_mass = model.vertex_mass.copy()
+    orig_young = model.cages[0].young_modulus_pa
+    orig_up = model.cages[0].tissue_up_axis
+
+    # Invalid tissue_up_axis must raise ValueError and leave model completely untouched
+    for bad_axis in ([0.0, 0.0, 0.0], [float("nan"), 1.0, 0.0], [1.0, 0.0]):
+        with pytest.raises(ValueError):
+            lp.stage_live_model_materials(
+                model,
+                {"cages": [{"cage_index": 0, "young_modulus_pa": 9000.0, "tissue_up_axis": bad_axis}]},
+            )
+        assert np.array_equal(model.tet_stiffness_scale, orig_scale)
+        assert np.array_equal(model.tet_density, orig_density)
+        assert np.array_equal(model.vertex_mass, orig_mass)
+        assert model.cages[0].young_modulus_pa == orig_young
+        assert model.cages[0].tissue_up_axis == orig_up
+
+    calls = {"n": 0}
+    real_compute = lp.compute_tissue_field
+
+    def _spy_compute(*args: Any, **kwargs: Any):
+        calls["n"] += 1
+        return real_compute(*args, **kwargs)
+
+    monkeypatch.setattr(lp, "compute_tissue_field", _spy_compute)
+
+    # Actual up_axis change from (0, 1, 0) -> (0, 0, 1) triggers compute_tissue_field and updates cage.tissue_up_axis
+    _, _, _, summaries, commit_fn = lp.stage_live_model_materials(
+        model,
+        {"cages": [{"cage_index": 0, "tissue_up_axis": [0.0, 0.0, 1.0]}]},
+    )
+    assert calls["n"] == 1
+    assert summaries[0]["tissue_summary"] is not None
+    commit_fn()
+    assert np.allclose(model.cages[0].tissue_up_axis, (0.0, 0.0, 1.0), atol=1e-9)
+
+    # Decoupled mass_changed: if tissue recompute leaves tet_density unchanged, mass_changed stays False
+    def _constant_density_compute(*args: Any, **kwargs: Any):
+        res = real_compute(*args, **kwargs)
+        return SimpleNamespace(
+            tet_stiffness_scale=res.tet_stiffness_scale,
+            tet_density=model.tet_density.copy(),
+            summary_dict=res.summary_dict,
+        )
+
+    monkeypatch.setattr(lp, "compute_tissue_field", _constant_density_compute)
+    _, cand_mass, mc_const, sum_const, _ = lp.stage_live_model_materials(
+        model,
+        {"cages": [{"cage_index": 0, "tissue_surface_softness": 0.90}]},
+    )
+    assert sum_const[0]["tissue_summary"] is not None
+    assert mc_const is False
+    assert cand_mass is model.vertex_mass
+
+    # Explicit density or tissue_preset change still marks mass_changed = True
+    monkeypatch.setattr(lp, "compute_tissue_field", real_compute)
+    _, _, mc_rho, _, _ = lp.stage_live_model_materials(
+        model,
+        {"cages": [{"cage_index": 0, "density": 1050.0}]},
+    )
+    assert mc_rho is True
+    _, _, mc_preset, _, _ = lp.stage_live_model_materials(
+        model,
+        {"cages": [{"cage_index": 0, "tissue_preset": "UNIFORM"}]},
+    )
+    assert mc_preset is True
+
+
+def test_sync_hot_params_if_changed_sends_incremental_diff_without_tissue_up_axis() -> None:
+    """LivePreviewSession._sync_hot_params_if_changed emits only changed keys + cage_index (no static tissue_up_axis)."""
+    import importlib
+    import types
+
+    from tests.test_live_preview_auto_stop_guard import _make_bpy_stub
+
+    stubs = _make_bpy_stub()
+    saved: dict[str, Any] = {}
+    to_clear = [k for k in sys.modules if k == "blender_nedo" or k.startswith("blender_nedo.")]
+    for k in list(stubs.keys()) + to_clear:
+        if k in sys.modules:
+            saved[k] = sys.modules[k]
+    for k in to_clear:
+        sys.modules.pop(k, None)
+    sys.modules.update(stubs)
+    try:
+        lp_mod = importlib.import_module("blender_nedo.live_preview")
+        lp_mod._tag_view3d_redraw = lambda: None
+
+        sent_payloads: list[dict[str, Any]] = []
+        session = object.__new__(lp_mod.LivePreviewSession)
+        session.client = SimpleNamespace(update_params=lambda payload, wait_ack=False: sent_payloads.append(payload))
+        session.soft_item_indices = [0, 1]
+        session._up_axis_nedo = (0.0, 1.0, 0.0)
+        session.hot_param_updates_sent = 0
+        session.pose_dirty = False
+        session._sync_scene_ui_props = lambda **_kw: None
+
+        item0 = SimpleNamespace(
+            young_modulus=5000.0,
+            density=960.0,
+            gravity_scale=1.0,
+            tissue_preset="ANATOMICAL_LAYERED",
+            tissue_surface_softness=0.60,
+            tissue_core_firmness=0.55,
+            tissue_upper_support=0.35,
+        )
+        item1 = SimpleNamespace(
+            young_modulus=5000.0,
+            density=960.0,
+            gravity_scale=1.0,
+            tissue_preset="ANATOMICAL_LAYERED",
+            tissue_surface_softness=0.60,
+            tissue_core_firmness=0.55,
+            tissue_upper_support=0.35,
+        )
+        settings = SimpleNamespace(
+            global_soft_damping=10.0,
+            global_poisson=0.42,
+            soft_items=[item0, item1],
+        )
+
+        # Initialize baseline snapshots as start() does
+        session._last_param_snapshots = session._capture_param_snapshots(settings)
+        assert session._sync_hot_params_if_changed(settings) is False
+        assert sent_payloads == []
+
+        # Change only cage 0 young_modulus -> only cage 0 patch with cage_index + young_modulus_pa
+        item0.young_modulus = 7200.0
+        assert session._sync_hot_params_if_changed(settings) is True
+        assert len(sent_payloads) == 1
+        assert sent_payloads[0] == {"cages": [{"cage_index": 0, "young_modulus_pa": 7200.0}]}
+        assert "tissue_up_axis" not in sent_payloads[0]["cages"][0]
+
+        # Change only global_soft_damping -> both cages get only cage_index + soft_damping
+        settings.global_soft_damping = 4.5
+        assert session._sync_hot_params_if_changed(settings) is True
+        assert len(sent_payloads) == 2
+        assert sent_payloads[1] == {
+            "cages": [
+                {"cage_index": 0, "soft_damping": 4.5},
+                {"cage_index": 1, "soft_damping": 4.5},
+            ]
+        }
+        for patch in sent_payloads[1]["cages"]:
+            assert "tissue_up_axis" not in patch
+    finally:
+        for k in list(sys.modules):
+            if k == "blender_nedo" or k.startswith("blender_nedo.") or k in stubs:
+                sys.modules.pop(k, None)
+        sys.modules.update(saved)
+
