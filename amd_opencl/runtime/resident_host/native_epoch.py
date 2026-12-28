@@ -65,6 +65,35 @@ __kernel void gather_overlap_stencils(__global const float *xyz,
 }
 """
 
+_STATIC_OVERLAP_PROOF=b"""
+#pragma OPENCL FP_CONTRACT OFF
+__kernel void static_overlap_vt(__global const float *x,__global const int *faces,
+       __global const long *keys,int nf,float radius,__global uint *out) {
+    size_t i=get_global_id(0);
+    long key=keys[i];
+    int v=(int)(key/nf), f=(int)(key%nf);
+    int3 abc=vload3(f,faces);
+    float3 sep,bary;
+    int eligible=vg_pair(vload3(v,x),vload3(abc.x,x),vload3(abc.y,x),
+                      vload3(abc.z,x),radius,&sep,&bary);
+    // Only exact zero in the same FP32 geometry implementation as force.
+    out[i]=(eligible && all(isfinite(sep)) && eg_len(sep)==0.0f &&
+            all(isfinite(bary)) && all(bary>=0.0f) && all(bary<=1.0f)) ? 1u : 0u;
+}
+__kernel void static_overlap_ee(__global const float *x,__global const int *edges,
+       __global const long *keys,int ne,float radius,float edge_eps,__global uint *out) {
+    size_t i=get_global_id(0);
+    long key=keys[i];
+    int e=(int)(key/ne), k=(int)(key%ne);
+    int2 ab=vload2(e,edges),cd=vload2(k,edges);
+    float3 sep;float s,t;
+    int eligible=eg_pair(vload3(ab.x,x),vload3(ab.y,x),vload3(cd.x,x),vload3(cd.y,x),
+                         radius,edge_eps,&sep,&s,&t);
+    out[i]=(eligible && all(isfinite(sep)) && eg_len(sep)==0.0f &&
+            isfinite(s)&&isfinite(t)&&s>=0.0f&&s<=1.0f&&t>=0.0f&&t<=1.0f) ? 1u : 0u;
+}
+"""
+
 @dataclass(frozen=True)
 class EpochSpec:
     broad: object
@@ -156,6 +185,17 @@ class Epoch:
                 self.overlap_proposals=0
                 self.overlap_excluded=[0,0]
                 self.overlap_actual_skipped=[0,0]
+                self.prefilter_proved=[0,0]
+                self.prefilter_added=[0,0]
+                self.prefilter_substeps=0
+                self.prefilter_proof=None
+                if np.any(np.all(s.optimizer.pins[pairs]!=0,axis=(1,2))):
+                    from resident_contact_glue import program_source
+                    a.compile(program_source()+b"\n"+_STATIC_OVERLAP_PROOF,
+                              ("static_overlap_vt","static_overlap_ee"))
+                    self.prefilter_proof=tuple(a.reserve(tag+"overlap_static_"+k,4*c)
+                                               for k,c in zip(("vt","ee"),self.dat.overlap_cap))
+
             self.clean=True
             self.receipts=[]
         except BaseException:
@@ -177,9 +217,56 @@ class Epoch:
             raise FloatingPointError("Nonfinite OpenCL initial overlap stencil")
         return out.astype(np.float64)
 
-    def _guarded_project(self,current,proposed,after,*,initial=False):
+    def _static_overlap_prefilter(self,x,inertia,target):
         guard=self.overlap_guard
-        old=self._overlap_coords(current)
+        eligible=[]
+        if self.prefilter_proof is not None:
+            # Current is the exact uploaded float32 boundary, not a pose approximation.
+            # Pin displacement must be bitwise zero along both predictors.
+            for i,pair in enumerate(guard.pairs):
+                ids=pair.ravel()
+                if (guard.active[i] and np.all(self.s.optimizer.pins[ids]!=0)
+                    and x[ids].tobytes()==inertia[ids].tobytes()==target[ids].tobytes()):
+                    eligible.append(i)
+        self.prefilter_frozen=None
+        approved=([],[])
+        if eligible:
+            candidate=(sorted({key for i in eligible for key in guard.vtk[i]}),
+                       sorted({key for i in eligible for key in guard.eek[i]}))
+            self.dat.set_overlap_exclusions(*candidate)
+            radius=Scalar(C.c_float,self.s.force.contact_radius)
+            with self.a.resident():
+                if candidate[0]:
+                    self.a.dispatch("static_overlap_vt",len(candidate[0]),self.x,self.force.faces,
+                           self.dat.overlap_buffers[0],Scalar(C.c_int32,len(self.s.force.faces)),
+                           radius,self.prefilter_proof[0])
+                if candidate[1]:
+                    self.a.dispatch("static_overlap_ee",len(candidate[1]),self.x,self.force.edges,
+                           self.dat.overlap_buffers[1],Scalar(C.c_int32,len(self.s.force.edges)),
+                           radius,Scalar(C.c_float,self.s.force.edge_epsilon),self.prefilter_proof[1])
+            for k,ids in enumerate(candidate):
+                if ids:
+                    flag=np.frombuffer(self.a.read(self.prefilter_proof[k]),dtype="<u4")[:len(ids)]
+                    if np.any(flag>1):
+                        raise RuntimeError("Invalid native zero-force overlap certificate")
+                    approved[k].extend(key for key,ok in zip(ids,flag) if ok==1)
+        self.last_prefilter_keys=tuple(tuple(keys) for keys in approved)
+        added=self.broad.set_boundary_exclusions(*approved)
+        if added[0] or added[1]:
+            # Invalidates the certificate BEFORE the next force evaluation if
+            # an unexpected native writer moved any supposedly static node.
+            self.prefilter_frozen=(eligible,x[guard.pairs[eligible]].astype("<f4").tobytes())
+        for k in range(2):
+            self.prefilter_proved[k]+=len(approved[k])
+            self.prefilter_added[k]+=added[k]
+        self.prefilter_substeps+=int(bool(added[0] or added[1]))
+        # A guard may classify visually/analytically coincident points, but
+        # this optimization may only skip actual zero-force rows. No relaxed
+        # tolerance, no unrelated or dynamically active edges.
+
+    def _guarded_project(self,current,proposed,after,*,initial=False,old=None):
+        guard=self.overlap_guard
+        if old is None:old=self._overlap_coords(current)
         proposed_coords=self._overlap_coords(proposed)
         vt,ee=guard.certified_exclusions_coords(old,proposed_coords)
         self.dat.set_overlap_exclusions(vt,ee)
@@ -187,10 +274,16 @@ class Epoch:
             self._project(current,proposed,after,initial=initial)
         # This witnesses the actual independently clipped output, not the
         # original proposal. Retirement commits only after all proofs succeed.
-        guard.certify_accepted_coords(old,self._overlap_coords(after))
+        accepted=self._overlap_coords(after)
+        if self.prefilter_frozen is not None:
+            indices,expected=self.prefilter_frozen
+            if accepted[indices].astype("<f4").tobytes()!=expected:
+                raise ValueError("Certified static overlap stencil moved during native substep")
+        guard.certify_accepted_coords(old,accepted)
         self.overlap_proposals+=1
         self.overlap_excluded[0]+=len(set(vt))
         self.overlap_excluded[1]+=len(set(ee))
+        return accepted
 
     def read_history(self):
         if not self.clean:raise RuntimeError("Discard poisoned epoch before continuing")
@@ -208,7 +301,8 @@ class Epoch:
         target=checked(target,(n,3),F,"target",True)
         g=self.ground
         if g is not None:g.check_start(x)
-        for dev,cpu in ((self.x,x),(self.inertia,checked(inertia,(n,3),F,"inertia",True)),(self.target,target)):
+        inertia=checked(inertia,(n,3),F,"inertia",True)
+        for dev,cpu in ((self.x,x),(self.inertia,inertia),(self.target,target)):
             a.write(dev,cpu.tobytes())
         amendments={}
         if pin_boundary is not None:amendments["pin_boundary"]=pin_boundary
@@ -264,6 +358,8 @@ class Epoch:
                     a.dispatch("pack_substep_status",1,self.dat.fault,self.force.sticky,self.broad.fault,
                                self.opt.err,self.broad.counts,g_fault,has_g,self._status_pack)
         else:
+            self._static_overlap_prefilter(x,inertia,target)
+            accepted=None
             with a.resident():
                 if self._packed_io:
                     g_fault=g.fault if g is not None else self.dat.fault
@@ -277,7 +373,7 @@ class Epoch:
             for j in range(limit):
                 with a.resident():
                     proposed=initial_target if j==0 else self.dat.choose(initial_target,cur)
-                self._guarded_project(cur,proposed,after,initial=True)
+                accepted=self._guarded_project(cur,proposed,after,initial=True,old=accepted)
                 with a.resident():
                     self.broad.enqueue(after,self.dat.refresh)
                 cur,after=after,self.ps1 if after is self.ps0 else self.ps0
@@ -286,7 +382,7 @@ class Epoch:
                     grad=self.force.evaluate(cur,self.inertia,self.x,self.broad,body_stiffness=body_stiffness,
                                              cloth_stiffness=cloth_stiffness)
                     proposal=self.opt.step(grad,cur,self.inertia)
-                self._guarded_project(cur,proposal,after)
+                accepted=self._guarded_project(cur,proposal,after,old=accepted)
                 with a.resident():
                     self.opt.accept(after,cur)
                     self.broad.enqueue(after,self.dat.refresh)
@@ -355,7 +451,10 @@ class Epoch:
             "certified_proposals":self.overlap_proposals,
             "dat_exclusion_requests_vt_ee":list(self.overlap_excluded),
             "dat_pairs_actually_skipped_vt_ee":list(self.overlap_actual_skipped),
-            "candidate_catalogue_unfiltered_for_force":True,
+            "general_overlap_catalogue_unfiltered_for_force":True,
+            "static_zero_force_prefilter_proved_vt_ee":list(self.prefilter_proved),
+            "static_zero_force_added_exclusion_keys_vt_ee":list(self.prefilter_added),
+            "static_zero_force_prefilter_substeps":self.prefilter_substeps,
             "retired":int((~self.overlap_guard.active).sum()),
         }})
         if getattr(self.s.broad,"component_filter",False):

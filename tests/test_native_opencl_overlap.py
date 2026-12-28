@@ -84,8 +84,6 @@ def test_temporary_prefilter_restores_exact_base_and_forbids_stale_catalogue(mon
     broad=importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules,name,broad)
     spec.loader.exec_module(broad)
-    if not hasattr(broad.BroadStage,"set_boundary_exclusions"):
-        pytest.skip("Staged prefilter not installed")
     class BoundaryQueue:
         def __init__(self):
             self.kernels={k:None for k in broad.KERNEL_NAMES}

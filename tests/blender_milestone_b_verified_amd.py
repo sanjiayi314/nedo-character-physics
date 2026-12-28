@@ -16,6 +16,8 @@ import sys
 import traceback
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
+from uuid import UUID
 
 import bpy
 
@@ -43,7 +45,8 @@ def read(path):
 try:
     for path in (a.qa_receipt.resolve(), a.recipe.resolve()):
         assert path.is_relative_to(ROOT/"m0-results")
-    case=read(a.qa_receipt)["cases"][a.case]
+    index=read(a.qa_receipt)
+    case=index["cases"][a.case]
     cmd=case["cmd"]
     source=Path(cmd[cmd.index("--job-dir")+1]).resolve()
     out_src=Path(cmd[cmd.index("--outbox-dir")+1]).resolve()
@@ -56,6 +59,8 @@ try:
     assert sha(out_src/native.RECEIPT_FILENAME)==case["native_receipt_sha256"]
     assert receipt["launch_nonce"]==nonce and receipt["config_sha256"]==config_sha
     assert receipt["gpu_verified"] is True and receipt["fallback"] is False
+    assert receipt["code_manifest_sha256"]==index["source_manifest_sha256"]
+    assert sha(ROOT/"amd_opencl/runtime/source_manifest.json")==receipt["code_manifest_sha256"]
     job_id=receipt["job_id"]
     original=read(a.recipe)
     assert original["mode"] in {"dirty", "dirty_moving_fold"} and original["K"] > 0
@@ -64,7 +69,14 @@ try:
                          substeps=original["substeps"], fixed_transport_id=False,
                          no_cpu=True,replay=None,python=None,config=None)
     (work/"reconstruction").mkdir()
-    example.fixture(binding_case, work/"reconstruction", report)
+    # Match only the original random transport name suffix at actual
+    # proxy construction, so its ownership metadata is naturally sealed.
+    from blender_nedo import cloth_proxy
+    proxy_suffix=original["config"]["cloths"][0]["name"].rsplit("_Sim_",1)[-1]
+    assert len(proxy_suffix)==8
+    owner=UUID(proxy_suffix+"a7"*12)
+    with patch.object(cloth_proxy,"uuid4",lambda:owner):
+        example.fixture(binding_case, work/"reconstruction", report)
     assert report["npyMemberSha256"] == original["npyMemberSha256"], "reconstructed evaluated coordinates or topology differ"
     new=report["config"]
     old=original["config"]
@@ -72,8 +84,7 @@ try:
     ctx=bpy.context
     st=ctx.scene.nedo_settings
     for nc,oc,slot in zip(new["cloths"],old["cloths"],st.cloth_items,strict=True):
-        slot.obj.name=oc["name"]
-        nc["name"]=oc["name"]
+        assert slot.obj.name == nc["name"] == oc["name"]
     assert new==old, "exact reconstructed exported config differs"
     assert bpy.ops.preferences.addon_enable(module="blender_nedo")=={"FINISHED"}
     prefs=properties.get_addon_preferences(ctx)
@@ -143,7 +154,7 @@ try:
     report.update(passed=True, actual_worker_receipt_sha256=sha(out_src/native.RECEIPT_FILENAME),
                   actual_input_sha256=sha(source/"job.npz"), actual_manifest_sha256=manifest_sha,
                   actual_worker_exit=case["exit"], same_npy_members=True,
-                  same_full_config_after_name_and_id_normalization=True, attached=attached,
+                  same_full_config_except_transport_job_id=True, attached=attached,
                   pin_and_source_geometry_identical=True, actual_samples=e-s+1+k,
                   visible_samples=e-s+1, first_visible_exact_solver_k=True,
                   local_DPAPI_and_HMAC_rebind=True, tampered_derivative_refused=True,

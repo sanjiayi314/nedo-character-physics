@@ -347,7 +347,20 @@ class OpenCLBridge:
             if need_snapshot:
                 snapshot=solver.detect(torch.from_numpy(value.reference))
                 q=snapshot.contacts
-                if (len(q.vertex_ids),len(q.edge_a))!=value.counts:
+                diagnostic_counts=(len(q.vertex_ids),len(q.edge_a))
+                if guard is not None and any(epoch.last_prefilter_keys):
+                    # The force-free static subset was actually removed from
+                    # the native catalogue after a GPU certificate. Match
+                    # diagnostic *counts* against precisely the same canonical
+                    # keys, but keep full CPU snapshot for energy reporting:
+                    # zero-gradient authored crossings can have nonzero energy.
+                    vk=q.vertex_ids.long()*guard.nf+q.face_ids.long()
+                    ek=torch.minimum(q.edge_a.long(),q.edge_b.long())*guard.ne+torch.maximum(
+                        q.edge_a.long(),q.edge_b.long())
+                    diagnostic_counts=tuple(int((~torch.isin(keys,torch.as_tensor(excluded,
+                         dtype=torch.long,device=keys.device))).sum()) if excluded else len(keys)
+                         for keys,excluded in zip((vk,ek),epoch.last_prefilter_keys))
+                if diagnostic_counts!=value.counts:
                     raise RuntimeError("CPU boundary diagnostics disagreed with the actual OpenCL catalogue")
             solver.dat._fractions.copy_(torch.from_numpy(value.fraction))
             info["dm_epoch"]=dm._version

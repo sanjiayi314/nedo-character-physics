@@ -13,7 +13,7 @@
 
 **舞服工作流。** 在原始动画帧段上注册身体、碰撞体、各片布料以及硬钉。先用舞蹈快捷项设置 15 帧预热，再为确有问题的衣片启用薄壳抽层、拓扑清洗和隐藏代理净空（例如 2.5 mm）。回执区分实际推离量与最终净空；若原生 Pin 一环本身穿入人体，不应靠移动 Pin 或修改高模来“通过”。自然叠层只在确认后开启静息豁免；它不是关闭自碰撞的开关。请用深度预检核验本次实际几何，再导出并烘焙。
 
-**Native caches and authored contacts.** The AMD worker keeps and verifies the full solver PC2. Blender derives a trimmed display cache and verifies it against the sealed input and full cache on rebind. Native and CPU DAT audit the actual accepted motion of the authored face pairs. After separation, a pair cannot receive the exemption again. A witness that cannot prove safe motion stops the job. Do not edit the cache or discard its original manifest.
+**Native caches and authored contacts.** The AMD worker keeps and verifies the full solver PC2. Blender derives a trimmed display cache and verifies it against the sealed input and full cache on rebind. Native and CPU DAT audit the actual accepted motion of the authored face pairs. Only an owned, motionless contact with bit-identical six-point pin targets and a device-proven zero contact force can be removed from the native broad-phase catalogue before projection. Free/moving folds keep their force candidates and use a proposal-local DAT proof. A retired pair is never exempt again. A witness that cannot prove safe motion stops the job. Do not edit the cache or discard its original manifest.
 
 ## Long-dance baking / 长舞蹈烘焙
 

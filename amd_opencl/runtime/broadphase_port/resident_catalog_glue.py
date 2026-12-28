@@ -314,6 +314,8 @@ class BroadStage:
         self._capacity = dict(spec.buffer_sizes)
         self._buffers = {}
         self._primed, self._trusted = False, False
+        self._boundary_exclusion_keys=((),())
+        self._must_reseed=False
         self._at_boundary()
         if not all(name in arena.kernels for name in KERNEL_NAMES):
             raise ValueError("Compile source_bytes()/KERNEL_NAMES once into the same Arena")
@@ -373,6 +375,46 @@ class BroadStage:
             for name,arr in spec._components.items():
                 self._write(name,arr.tobytes(order="C"))
 
+    def set_boundary_exclusions(self, vt_keys, ee_keys):
+        """Temporary certified zero-force stencil exclusions for one substep.
+
+        The caller must prove the primitives are immobile and force-free for
+        the entire substep. Empty input restores the immutable original mask.
+        A catalogue from before any mask change is never published or reused.
+        """
+        self._at_boundary()
+        v=np.asarray(vt_keys,dtype="<i8").reshape(-1)
+        e=np.asarray(ee_keys,dtype="<i8").reshape(-1)
+        keys=(tuple(map(int,v)),tuple(map(int,e)))
+        if keys==self._boundary_exclusion_keys:
+            return self._boundary_exclusion_added if hasattr(self,"_boundary_exclusion_added") else (0,0)
+        s=self._spec
+        vr,vf=_keys(v,"vt",s.nverts,s.nfaces)
+        er,ef=_keys(e,"ee",s.nedges,s.nedges)
+        rr=np.searchsorted(s.surface,vr)
+        if len(rr) and (not s.nsurface or np.any(rr>=s.nsurface) or
+                        np.any(s.surface[rr]!=vr)):
+            raise ValueError("Temporary VT exclusion does not identify a surface row")
+        if np.any(er>=ef):
+            raise ValueError("Temporary EE exclusion does not use upper canonical IDs")
+        vt=_pack(s.nsurface,s.nfaces,rr,vf)
+        ee=_pack(s.nedges,s.nedges,er,ef)
+        # Additional bits, not requests already covered by topology exclusions.
+        added=(int(np.count_nonzero((s.excluded_vt[rr,vf//32]&
+                     (np.uint32(1)<<(vf%32).astype(U32)))==0)),
+               int(np.count_nonzero((s.excluded_ee[er,ef//32]&
+                     (np.uint32(1)<<(ef%32).astype(U32)))==0)))
+        self.check_boundary()
+        self._trusted=False
+        self._write("excluded_vt",(vt|s.excluded_vt).tobytes())
+        self._write("excluded_ee",(ee|s.excluded_ee).tobytes())
+        self._invalidate_counts()
+        self._boundary_exclusion_keys=keys
+        self._boundary_exclusion_added=added
+        self._must_reseed=True
+        self._trusted=True
+        return added
+
     def _invalidate_counts(self):
         self._write("gate", bytes(4))
         self._write("candidate_counts", bytes(8))
@@ -428,6 +470,7 @@ class BroadStage:
         self._external(current_xyz, self._spec.nverts * 12, "current_xyz")
         self._queue(current_xyz, self._buffers["init_request"])
         self._primed = True
+        self._must_reseed=False
 
     def reseed(self, current_xyz):
         """Reset the reference/catalogue for a new solver substep, not the static tables or sticky faults."""
@@ -436,12 +479,13 @@ class BroadStage:
             raise RuntimeError("Call initialize() before starting another substep")
         self._external(current_xyz, self._spec.nverts * 12, "current_xyz")
         self._queue(current_xyz, self._buffers["init_request"])
+        self._must_reseed=False
 
     def enqueue(self, current_xyz, refresh):
         """No readback, write, allocation, finish, or data-dependent host branch."""
         self._inside()
-        if not self._primed:
-            raise RuntimeError("Call initialize() first for this epoch")
+        if not self._primed or self._must_reseed:
+            raise RuntimeError("Call initialize/reseed first for this catalogue")
         self._external(current_xyz, self._spec.nverts * 12, "current_xyz")
         refresh_bytes = getattr(refresh, "size", None)
         if refresh_bytes not in (4, 8):
@@ -497,4 +541,7 @@ class BroadStage:
         self._bind_static(spec)
         self._invalidate_counts()
         self._spec = spec
+        self._boundary_exclusion_keys=((),())
+        self._boundary_exclusion_added=(0,0)
+        self._must_reseed=False
         self._trusted = True
