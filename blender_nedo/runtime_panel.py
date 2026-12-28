@@ -269,7 +269,9 @@ def draw_managed_runtime(layout, context, prefs):
             _lines(box, _preference_receipt.get("message", ""), limit=3)
     if current.get("log"):
         _lines(box, str(current["log"])[-400:], limit=5)
-    if state == "failed":
+    if current.get("error_code") == "LIVE_PREVIEW_IPC_CHECK_FAILED":
+        _lines(box, tr(context, "managed_ipc_failed"), limit=6)
+    elif state == "failed":
         _lines(box, tr(context, "managed_offline_hint"))
     if _last_rejection:
         reason = _last_rejection.get("reason")

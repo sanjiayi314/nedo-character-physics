@@ -319,6 +319,7 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "managed_solver_hint": ('CPU/CUDA/OpenCL 仍需按后端指引核验 NeDO、权重/运行时，不会自动切换后端。', 'CPU/CUDA/OpenCL require backend readiness checks; the active backend is never changed automatically.'),
     "managed_cancel": ('取消安装', 'Cancel installation'),
     "managed_install": ('安装托管环境…', 'Install managed runtime…'),
+    "managed_ipc_failed": ("Blender 无法与新解释器交换预览数据；原路径未改。请检查外部解释器的预览连接，不要放宽系统权限。", "Blender could not exchange preview data with the new interpreter. Your path was kept. Check the external preview connection; do not weaken system permissions."),
     "managed_offline_hint": ('断网时请用可信离线 uv/Python 与轮子，详见状态回执。', 'For offline setup, use trusted local uv/Python and wheels; see the status receipt.'),
     "managed_no_preferences": ('无法读取插件偏好设置。', 'Addon preferences unavailable.'),
     "managed_request_failed": ('托管环境安装未启动，请查看状态。', 'Managed runtime installation not started; see status.'),

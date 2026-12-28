@@ -310,6 +310,80 @@ def _version_ok(version: str, spec: str) -> bool:
     return values + (0,) * (length-len(values)) >= target + (0,) * (length-len(target))
 
 
+# Same OS shared-memory primitive as the actual Live Preview host/worker,
+# with no solver assets, GPU work, ACL changes, or protocol mutation.
+_IPC_CHECK_CODE = """
+import hashlib, sys
+from multiprocessing import shared_memory
+try:
+    options = {"name": sys.argv[1], "create": False}
+    if sys.version_info >= (3, 13):
+        options["track"] = False
+    memory = shared_memory.SharedMemory(**options)
+    try:
+        if len(memory.buf) < 64:
+            raise ValueError
+        challenge = bytes(memory.buf[:32])
+        if bytes(memory.buf[32:64]) != bytes(32):
+            raise ValueError
+        memory.buf[32:64] = hashlib.sha256(b"nedo-managed-ipc-v1" + challenge).digest()
+    finally:
+        memory.close()
+except Exception:
+    # Do not print paths, object names, contents or a raw exception.
+    raise SystemExit(23)
+"""
+
+
+class _LivePreviewIPCError(RuntimeError):
+    """Imported dependencies are not enough if host/worker memory is blocked."""
+
+
+def _verify_live_preview_ipc(python: Path, execute) -> None:
+    """Prove our current host and this exact managed interpreter can share RW memory."""
+    from multiprocessing import shared_memory
+
+    memory = None
+    try:
+        challenge = os.urandom(32)
+        expected = hashlib.sha256(b"nedo-managed-ipc-v1" + challenge).digest()
+        options = {"create": True, "size": 64}
+        if sys.version_info >= (3, 13):
+            options["track"] = False
+        memory = shared_memory.SharedMemory(**options)
+        memory.buf[:64] = challenge + bytes(32)
+        # The OS object name travels only to the owned child, never logs.
+        # Do not pass the challenge/answer in argv or trust success stdout.
+        execute([str(python), "-I", "-B", "-c", _IPC_CHECK_CODE, memory.name],
+                timeout=15, executable=python)
+        if bytes(memory.buf[:64]) != challenge + expected:
+            raise _LivePreviewIPCError()
+    except InterruptedError:
+        raise
+    except Exception:
+        raise _LivePreviewIPCError(
+            "Live Preview host/managed Python shared-memory read/write check failed. "
+            "No interpreter path was changed. Use a reviewed working interpreter "
+            "and run the existing Live Preview probe; do not weaken system permissions."
+        ) from None
+    finally:
+        if memory is not None:
+            try:
+                try:
+                    memory.close()
+                finally:
+                    try:
+                        memory.unlink()
+                    except FileNotFoundError:
+                        # Older POSIX Python's independent resource_tracker may
+                        # unlink the dedicated test block before our close.
+                        pass
+            except Exception:
+                raise _LivePreviewIPCError(
+                    "Could not safely close the dedicated Live Preview shared-memory test."
+                ) from None
+
+
 def _probe_code(profile: str) -> str:
     pairs = {pkg.partition(">")[0].partition("=")[0]:
              _MODULES[pkg.partition(">")[0].partition("=")[0]] for pkg in _PACKAGES[profile]}
@@ -509,6 +583,13 @@ def _worker(install_id: str, profile: str, root: Path, overwrite: bool,
         execute([str(uv), "--no-config", "venv", "--python", selector, "--managed-python",
                  str(gen / "venv")], timeout=600, executable=uv)
         python = _managed_python(gen)
+        if profile == "LIVE_PREVIEW":
+            # Cheap stdlib gate before installing wgpu/NumPy/SciPy. An
+            # interpreter whose process security boundary blocks IPC cannot
+            # function as this Blender host's Live Preview worker.
+            _phase(install_id, "checking", "live_preview_ipc",
+                   "Checking Live Preview host/worker shared-memory read/write.")
+            _verify_live_preview_ipc(python, execute)
         _phase(install_id, "installing", "packages", "Installing the allowlisted dependency profile.")
         backend = ["--torch-backend", "auto"] if profile == "LOCAL_CUDA" else []
         execute([str(uv), "--no-config", "pip", "install", "--python", str(python), *backend,
@@ -519,6 +600,8 @@ def _worker(install_id: str, profile: str, root: Path, overwrite: bool,
                       timeout=120, executable=python)
         receipt = _parse_probe(raw, gen, profile)
         receipt["lut_verified"] = lut_verified
+        if profile == "LIVE_PREVIEW":
+            receipt["shared_memory_verified"] = True
         if profile == "LOCAL_CUDA":
             receipt.update(_weight_guidance())
         check_cancel()
@@ -566,6 +649,9 @@ def _worker(install_id: str, profile: str, root: Path, overwrite: bool,
                 _STATE.update(ok=False, state="cancelled" if cancelled else "failed",
                               phase="complete", message=message, cleanup_complete=cleaned,
                               python_path="", solver_ready=False)
+                if not cancelled and isinstance(exc, _LivePreviewIPCError):
+                    _STATE.update(error_stage="live_preview_ipc",
+                                  error_code="LIVE_PREVIEW_IPC_CHECK_FAILED")
 
 
 def install_managed_runtime(profile: str, *, install_root: str | os.PathLike | None = None,

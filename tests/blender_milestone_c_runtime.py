@@ -190,13 +190,13 @@ else:
     fields={"LOCAL_CPU":"local_python_path","LIVE_PREVIEW":"live_preview_python_path",
             "LOCAL_CUDA":"local_python_path","LOCAL_AMD_OPENCL":"amd_opencl_python_path"}
     prefs.local_python_path=str(python)
-    prefs.live_preview_python_path=""
+    prefs.live_preview_python_path=str(python)
     prefs.amd_opencl_python_path=""
     with patch.object(runtime_bootstrap,"_trusted_uv",return_value=fakeuv), patch.object(runtime_bootstrap,"run_owned",side_effect=runner):
         for profile in ("LOCAL_CPU","LIVE_PREVIEW","LOCAL_AMD_OPENCL","LOCAL_CUDA"):
             field=fields[profile]
             before=getattr(prefs,field)
-            overwrite=profile=="LOCAL_CUDA"
+            overwrite=profile in ("LOCAL_CUDA","LIVE_PREVIEW")
             if profile=="LIVE_PREVIEW":
                 prefs.managed_runtime_root=str(root)
                 prefs.managed_runtime_profile=profile
@@ -209,7 +209,21 @@ else:
             # Until the terminal verified selfcheck no path should change.
             assert getattr(prefs,field)==before
             final=wait_terminal()
+            if profile=="LIVE_PREVIEW" and final["state"]=="failed":
+                # Real Blender→managed venv IPC failure is not managed readiness.
+                # Even with the explicitly enabled overwrite option the known
+                # preexisting manual path must survive a failed handshake.
+                assert final.get("error_stage")=="live_preview_ipc",final
+                assert final.get("error_code")=="LIVE_PREVIEW_IPC_CHECK_FAILED",final
+                assert final.get("cleanup_complete") is True and not final.get("python_path"),final
+                assert getattr(prefs,field)==before,final
+                assert not (root/profile/final["install_id"]).exists(),final
+                records.append({**final,"safe_ipc_rejection_verified":True,"managed_preview_ready":False})
+                continue
             assert final["state"]=="succeeded",final
+            if profile=="LIVE_PREVIEW":
+                assert final["self_check"].get("shared_memory_verified") is True,final
+                final={**final,"safe_ipc_rejection_verified":False,"managed_preview_ready":True}
             assert final["self_check"]["python_version"][:2]==[3,12]
             assert final["solver_ready"] is False
             if before and not overwrite:
@@ -234,7 +248,11 @@ else:
         time.sleep(4.2)
         assert not late.exists(),"orphan test child survived cancel"
         assert {str(x.parent) for x in root.glob("*/*/managed-runtime.json")}==previous
+    live=next(x for x in records if x["profile"]=="LIVE_PREVIEW")
     return {"mode":"mock_uv_real_processes","profiles":records,
+            "profile_successes":sum(x["state"]=="succeeded" for x in records),
+            "safe_ipc_rejection_verified":live.get("safe_ipc_rejection_verified",False),
+            "managed_preview_ready":live.get("managed_preview_ready",False),
             "commands":events,"cancelled":cancelled,"no_orphan_marker":not late.exists()}
 
 

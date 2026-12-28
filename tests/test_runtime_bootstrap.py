@@ -128,6 +128,26 @@ class _FakeUv:
         assert isinstance(command, list)
         if command[0] != str(self.uv):
             assert Path(command[0]).is_relative_to(cwd)
+            if self.core._IPC_CHECK_CODE in command:
+                if self.failure == "ipc":
+                    # A real child that can attach/read but whose write is
+                    # denied by a read-only buffer view; no success receipt
+                    # should be published even if stdout lied.
+                    deny = (
+                        "import sys; from multiprocessing import shared_memory as sm; "
+                        "m=sm.SharedMemory(name=sys.argv[1]); "
+                        "view=m.buf.toreadonly(); "
+                        "view[32:64]=bytes(32)"
+                    )
+                    return self.actual(
+                        [str(self.host_python), "-I", "-B", "-c", deny, command[-1]],
+                        **kwargs,
+                    )
+                if self.failure == "ipc_claim_only":
+                    return self.actual(
+                        [str(self.host_python), "-I", "-B", "-c", "print('ipc success')"],
+                        **kwargs,
+                    )
             if self.failure == "probe":
                 script = "print('not the expected receipt')"
                 return self.actual([str(self.host_python), "-I", "-B", "-c", script], **kwargs)
@@ -269,8 +289,10 @@ def test_isolated_actual_child_new_venv_profile_and_imports(core, work, monkeypa
     saved = json.loads(receipt.read_text(encoding="utf-8"))
     assert saved["python_path"] == final["python_path"]
     assert Path(saved["python_path"]).is_relative_to(root)
-    assert len(uv.calls) == 3
-    backend_args = uv.calls[1][0]
+    assert len(uv.calls) == (4 if profile == "LIVE_PREVIEW" else 3)
+    if profile == "LIVE_PREVIEW":
+        assert final["self_check"]["shared_memory_verified"] is True
+    backend_args = next(cmd for cmd, _env in uv.calls if cmd[2:4] == ["pip", "install"])
     if profile == "LOCAL_CUDA":
         index = backend_args.index("--torch-backend")
         assert backend_args[index + 1] == "auto"
@@ -396,3 +418,47 @@ def test_success_receipt_modification_rejects_preference_apply(core, work, monke
     prefs = types.SimpleNamespace(local_python_path="")
     assert not core.apply_managed_runtime_result(prefs, final)["ok"]
     assert not prefs.local_python_path
+
+@pytest.mark.parametrize("failure", ["ipc", "ipc_claim_only"])
+def test_live_preview_real_child_failed_handshake_precedes_pip_and_preserves_path(core, work, monkeypatch, failure):
+    fake = _FakeUv(core, work, monkeypatch, failure=failure)
+    root = work / "target"
+    result = _start(core, root, "LIVE_PREVIEW", overwrite=True)
+    assert result["state"] == "queued"
+    final = _wait(core, 50)
+    assert final["state"] == "failed", final
+    assert final["error_stage"] == "live_preview_ipc"
+    assert final["error_code"] == "LIVE_PREVIEW_IPC_CHECK_FAILED"
+    assert final["cleanup_complete"] and not final["python_path"]
+    assert len(fake.calls) == 2, "must reject after venv and before downloading wheels"
+    assert not list((root / "LIVE_PREVIEW").iterdir())
+    old = str(_cp312())
+    prefs = types.SimpleNamespace(live_preview_python_path=old)
+    assert not core.apply_managed_runtime_result(prefs)["ok"]
+    assert prefs.live_preview_python_path == old
+
+
+def test_live_preview_handshake_contract_checks_actual_memory_not_text(core, work):
+    # Contract simulation: emulate a cooperating child on this same process.
+    # The separate real subprocess fixture demonstrates operating-system IPC.
+    from multiprocessing import shared_memory
+    seen = []
+    def emulate(command, *, timeout, executable):
+        assert command[0] == str(executable) and timeout == 15
+        assert command[1:5] == ["-I", "-B", "-c", core._IPC_CHECK_CODE]
+        kwargs = {"name": command[-1], "create": False}
+        if sys.version_info >= (3, 13):
+            kwargs["track"] = False
+        attached = shared_memory.SharedMemory(**kwargs)
+        try:
+            challenge = bytes(attached.buf[:32])
+            seen.append(challenge)
+            attached.buf[32:64] = hashlib.sha256(b"nedo-managed-ipc-v1"+challenge).digest()
+        finally:
+            attached.close()
+        return "nothing said about success"
+    # The interpreter path never executes in this explicit contract simulation.
+    python = work / "fixture-python"
+    core._verify_live_preview_ipc(python, emulate)
+    core._verify_live_preview_ipc(python, emulate)
+    assert len(seen) == 2 and seen[0] != seen[1]
