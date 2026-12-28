@@ -69,6 +69,10 @@ from .express_tools import (
 from .gpudock_client import (
     check_gpudock_status,
     probe_local_env,
+    _redact_secret_text,
+    _sanitize_env_payload,
+    _write_cancel_flag,
+    sync_warm_receipt,
     read_unreleased_runtime,
     release_gpudock_runtimes,
     resolve_gpudock_python,
@@ -112,250 +116,6 @@ from .soft_cage_builder import (
     repair_cloth_non_manifold_edges,
     set_vgroup_weights,
 )
-
-
-_SECRET_KEY_SUBSTRINGS: tuple[str, ...] = (
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "cookie",
-    "credential",
-    "authorization",
-    "apikey",
-    "privatekey",
-    "accesskey",
-    "sessionid",
-    "bearer",
-)
-_URL_AUTH_DELIMS: frozenset[str] = frozenset("/\\?# \t\r\n'\"")
-_SENSITIVE_FLAG_CORE = (
-    r"(?:password|passwd|token|secret|cookie|credential|authorization|bearer"
-    r"|api[-_.]?key|private[-_.]?key|access[-_.]?key|session[-_.]?id)"
-)
-_SENSITIVE_FLAG_SUFFIX = (
-    r"(?:[-_.](?:key|id|value|str|string|hash|pass|pwd|token|secret|password|passwd|credential)){0,2}"
-)
-_STANDALONE_SENSITIVE_CLI_FLAG_RE = re.compile(
-    rf"^(?:--(?:[a-z0-9]+[-_.]){{0,4}}{_SENSITIVE_FLAG_CORE}{_SENSITIVE_FLAG_SUFFIX}"
-    rf"|-{_SENSITIVE_FLAG_CORE}{_SENSITIVE_FLAG_SUFFIX})\Z"
-)
-_SENSITIVE_TEXT_MARKER_RE = re.compile(
-    r"(?i)"
-    r"(?:token|secret|password|passwd|cookie|credential|authorization"
-    r"|api[\s_.-]?key|private[\s_.-]?key|access[\s_.-]?key|session[\s_.-]?id"
-    r"|\bbearer[\"']?[ \t:=]+"
-    r"|\bbasic[ \t]+(?!display\b|render\b)[A-Za-z0-9+/=._-]{4,}"
-    r"|\bcommand[ \t]+['\"]?[\[(](?!REDACTED\]))"
-)
-_FAST_SENSITIVE_NEEDLES: tuple[str, ...] = (
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "cookie",
-    "credential",
-    "authorization",
-    "bearer",
-    "basic",
-    "command",
-    "key",
-    "session",
-)
-_ESCAPED_CONTAINER_RE = re.compile(r"(?:\\u[0-9a-fA-F]{4}|\\U[0-9a-fA-F]{8}|\\x[0-9a-fA-F]{2})")
-
-
-def _is_sensitive_key(key: object) -> bool:
-    k_norm = re.sub(r"[^a-z0-9]", "", str(key).lower())
-    return any(tok in k_norm for tok in _SECRET_KEY_SUBSTRINGS)
-
-
-def _unique_sanitized_key(
-    dest: dict[str, object],
-    safe_k: str,
-    collision_counters: dict[str, int] | None = None,
-) -> str:
-    if safe_k not in dest:
-        return safe_k
-    if collision_counters is None:
-        n = 2
-        while f"{safe_k}#{n}" in dest:
-            n += 1
-        return f"{safe_k}#{n}"
-    n = collision_counters.get(safe_k, 2)
-    while f"{safe_k}#{n}" in dest:
-        n += 1
-    collision_counters[safe_k] = n + 1
-    return f"{safe_k}#{n}"
-
-
-def _redact_url_userinfo(text: str) -> str:
-    """Linearly redact userinfo before '@' inside every '://...' authority segment."""
-    if "://" not in text or "@" not in text:
-        return text
-    n = len(text)
-    parts: list[str] = []
-    out_pos = 0
-    search_pos = 0
-    while search_pos < n:
-        idx = text.find("://", search_pos)
-        if idx == -1:
-            break
-        auth_start = idx + 3
-        auth_end = auth_start
-        while auth_end < n and text[auth_end] not in _URL_AUTH_DELIMS:
-            auth_end += 1
-        at = text.rfind("@", auth_start, auth_end)
-        if at > auth_start:
-            parts.append(text[out_pos:auth_start])
-            parts.append("[REDACTED]")
-            out_pos = at
-        search_pos = auth_end
-    if not parts:
-        return text
-    parts.append(text[out_pos:])
-    return "".join(parts)
-
-
-def _decode_flag_candidate(item: object) -> str | None:
-    if isinstance(item, str):
-        return item
-    if isinstance(item, (bytes, bytearray, memoryview)):
-        return bytes(item).decode("utf-8", errors="replace")
-    return None
-
-
-def _is_sensitive_cli_flag_arg(item: object) -> bool:
-    """Return True if ``item`` is a pure standalone sensitive CLI flag like '--password' or '--oauth2-token'."""
-    text = _decode_flag_candidate(item)
-    if text is None:
-        return False
-    return _STANDALONE_SENSITIVE_CLI_FLAG_RE.match(text.strip(" \t").lower()) is not None
-
-
-def _sanitize_sequence_items(seq, sanitize_elem) -> list[object]:
-    """Sanitize a list/tuple sequentially: unconditionally redact the arg after any standalone sensitive CLI flag."""
-    items = list(seq)
-    out: list[object] = []
-    idx = 0
-    n = len(items)
-    while idx < n:
-        elem = items[idx]
-        flag_text = _decode_flag_candidate(elem)
-        if flag_text is not None and _is_sensitive_cli_flag_arg(flag_text):
-            out.append(flag_text)
-            if idx + 1 < n:
-                j = idx + 1
-                out.append("[REDACTED]")
-                while _is_sensitive_cli_flag_arg(items[j]) and j + 1 < n:
-                    j += 1
-                    out.append("[REDACTED]")
-                idx = j + 1
-                continue
-            idx += 1
-            continue
-        out.append(sanitize_elem(elem))
-        idx += 1
-    return out
-
-
-def _sanitize_json_structure(value: object) -> object:
-    """Recursively sanitize parsed JSON structures, preserving valid JSON while fail-closing secrets."""
-    if isinstance(value, dict):
-        out: dict[str, object] = {}
-        collision_counters: dict[str, int] = {}
-        for k, v in value.items():
-            ks = str(k)
-            url_clean_k = _redact_url_userinfo(ks)
-            redacted_k = _redact_secret_text(url_clean_k)
-            safe_k = _unique_sanitized_key(out, redacted_k, collision_counters)
-            if _is_sensitive_key(url_clean_k) or _is_sensitive_key(safe_k):
-                out[safe_k] = "[REDACTED]"
-            else:
-                out[safe_k] = _sanitize_json_structure(v)
-        return out
-    if isinstance(value, list):
-        return _sanitize_sequence_items(value, _sanitize_json_structure)
-    if isinstance(value, str):
-        return _redact_secret_text(value)
-    return value
-
-
-def _redact_secret_text(text: str) -> str:
-    """Fail-closed O(N) secret redactor preserving whole-string valid JSON and clean status text."""
-    out = str(text)
-    stripped = out.strip()
-    if (stripped.startswith("{") and stripped.endswith("}")) or (stripped.startswith("[") and stripped.endswith("]")):
-        try:
-            parsed = json.loads(stripped)
-            if isinstance(parsed, (dict, list)):
-                return json.dumps(_sanitize_json_structure(parsed), ensure_ascii=False, separators=(",", ":"))
-        except Exception:
-            pass
-
-    out = _redact_url_userinfo(out)
-
-    cut_pos: int | None = None
-    low = out.lower()
-    if any(tok in low for tok in _FAST_SENSITIVE_NEEDLES):
-        m = _SENSITIVE_TEXT_MARKER_RE.search(out)
-        if m is not None:
-            pos = m.start()
-            steps = 0
-            while pos > 0 and steps < 128 and (out[pos - 1].isalnum() or out[pos - 1] in "_.-"):
-                pos -= 1
-                steps += 1
-            cut_pos = pos
-
-    if "\\" in out and ("{" in out or "[" in out or '"' in out or "'" in out):
-        em = _ESCAPED_CONTAINER_RE.search(out)
-        if em is not None and (cut_pos is None or em.start() < cut_pos):
-            cut_pos = em.start()
-
-    if cut_pos is not None:
-        return f"{out[:cut_pos]}[REDACTED]"
-    return out
-
-
-def _sanitize_env_payload(value: object) -> object:
-    """Recursively strip sensitive dict keys, sanitize remaining keys, and fail-close secret strings/JSON."""
-    if isinstance(value, dict):
-        cleaned: dict[str, object] = {}
-        collision_counters: dict[str, int] = {}
-        for k, v in value.items():
-            ks = str(k)
-            url_clean_k = _redact_url_userinfo(ks)
-            if _is_sensitive_key(url_clean_k):
-                continue
-            redacted_k = _redact_secret_text(url_clean_k)
-            if _is_sensitive_key(redacted_k):
-                continue
-            safe_k = _unique_sanitized_key(cleaned, redacted_k, collision_counters)
-            cleaned[safe_k] = _sanitize_env_payload(v)
-        return cleaned
-    if isinstance(value, (list, tuple)):
-        return _sanitize_sequence_items(value, _sanitize_env_payload)
-    if isinstance(value, (set, frozenset)):
-        return [_sanitize_env_payload(v) for v in value]
-    if isinstance(value, str):
-        return _redact_secret_text(value)
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        return _redact_secret_text(bytes(value).decode("utf-8", errors="replace"))
-    if value is None or isinstance(value, (bool, int)):
-        return value
-    if isinstance(value, float):
-        return value if (value == value and abs(value) != float("inf")) else None
-    if isinstance(value, Path):
-        return _redact_secret_text(str(value))
-    item_fn = getattr(value, "item", None)
-    if callable(item_fn):
-        try:
-            scalar = item_fn()
-            if scalar is not value:
-                return _sanitize_env_payload(scalar)
-        except Exception:
-            pass
-    return _redact_secret_text(str(value))
 
 
 _CONTEXT_MODE_TO_MODE_SET: dict[str, str] = {
@@ -780,6 +540,7 @@ class _JobWatcherState:
         self.scene_name: str = ""
         self.job_id: str = ""
         self.execution_mode: str = ""
+        self.submitted_reuse_runtime: str = ""
         self.work_dir: str = ""
         self.inbox_job_dir: Path | None = None
         self.outbox_job_dir: Path | None = None
@@ -792,40 +553,6 @@ class _JobWatcherState:
 
 
 _WATCHER = _JobWatcherState()
-
-
-def _write_cancel_flag(inbox_job_dir: Path | None) -> bool:
-    """Atomically write `<inbox_job_dir>/cancel.flag` so bridge/watcher tears down cleanly."""
-    if inbox_job_dir is None:
-        return False
-    inbox_dir = Path(inbox_job_dir)
-    if not inbox_dir.is_dir():
-        return False
-
-    cancel_flag = inbox_dir / "cancel.flag"
-    payload = f"cancelled {time.time():.3f}\n"
-    tmp_path = inbox_dir / f".cancel.flag.{os.getpid()}.{time.time_ns()}.tmp"
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, cancel_flag)
-        return True
-    except OSError:
-        try:
-            if tmp_path.exists():
-                tmp_path.unlink()
-        except OSError:
-            pass
-        try:
-            with open(cancel_flag, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            return True
-        except OSError:
-            return False
 
 
 def _try_spawn_detached_release(
@@ -1032,7 +759,11 @@ def _watch_outbox_worker(
                             {
                                 "kind": "error",
                                 "job_id": job_id,
+                                "outbox_dir": str(outbox_dir),
                                 "message": message or "NeDO worker reported failure.",
+                                "error_code": str(payload.get("error_code") or ""),
+                                "invalid_reuse_runtime": str(payload.get("invalid_reuse_runtime") or ""),
+                                "reuse_runtime_usable": payload.get("reuse_runtime_usable"),
                             }
                         )
                         return
@@ -1041,6 +772,7 @@ def _watch_outbox_worker(
                             {
                                 "kind": "cancelled",
                                 "job_id": job_id,
+                                "outbox_dir": str(outbox_dir),
                                 "message": message or "Job cancelled by worker.",
                             }
                         )
@@ -1152,6 +884,21 @@ def _poll_amd_opencl_probe() -> float | None:
     return 0.25 if opencl_probe_pending() else None
 
 
+def _sync_warm_receipt(settings, msg, kind):
+    return sync_warm_receipt(_WATCHER, settings, msg, kind)
+
+
+def _merge_report_json(settings, updates: dict[str, object]) -> None:
+    """Merge fields into `settings.last_report_json` safely without clobbering prior context."""
+    try:
+        base = json.loads(settings.last_report_json or "{}")
+        if not isinstance(base, dict):
+            base = {}
+    except (TypeError, ValueError, AttributeError):
+        base = {}
+    _store_report_json(settings, {**base, **updates})
+
+
 def _poll_watcher_timer() -> float | None:
     """Main-thread timer callback draining watcher queue and triggering PC2 import."""
     with _WATCHER.lock:
@@ -1245,6 +992,13 @@ def _poll_watcher_timer() -> float | None:
                     })
                 else:
                     settings.status_text = f"Done: imported {len(attached)} cache(s)"
+                    warm = _sync_warm_receipt(settings, msg, kind)
+                    if warm:
+                        if "kept_runtime_name" in warm:
+                            settings.status_text += f" | Warm GPU kept: {warm['kept_runtime_name']}"
+                        _merge_report_json(settings, {"op": "nedo.submit_solve", "ok": True,
+                            "job_id": msg["job_id"], "outbox_dir": str(outbox_dir),
+                            "cache_count": len(attached), **warm})
                 # This is strictly downstream of all solver import / completion checks.
                 from .importer import refresh_visual_followers
                 visual = refresh_visual_followers(bpy.context, settings)
@@ -1276,13 +1030,21 @@ def _poll_watcher_timer() -> float | None:
                 _spawn_post_exit_release_check(done_proc, done_outbox, done_py, done_br)
             keep_running = False
         elif kind == "error":
-            settings.status_text = f"Failed: {msg.get('message', 'unknown error')}"
+            err_msg = str(msg.get("message", "unknown error"))
             if opencl_job is not None:
+                settings.status_text = f"Failed: {err_msg}"
                 _store_report_json(settings, {
                     "op": "nedo.submit_solve", "ok": False, "job_id": opencl_job.job_id,
                     "requested_backend": AMD_OPENCL_BACKEND,
-                    "error": str(msg.get("message", "unknown error")), "bound_caches": 0,
+                    "error": err_msg, "bound_caches": 0,
                 })
+            else:
+                settings.status_text = f"Failed: {err_msg}"
+                warm = _sync_warm_receipt(settings, msg, kind)
+                if warm:
+                    reason = "unavailable" if warm.get("error_code") else "released"
+                    settings.status_text += f" | Cleared {reason} warm runtime ({warm['cleared_reuse_runtime']})"
+                    _merge_report_json(settings, {"ok": False, "job_id": msg["job_id"], **warm})
             settings.is_running = False
             stop_event.set()
             with _WATCHER.lock:
@@ -1301,12 +1063,20 @@ def _poll_watcher_timer() -> float | None:
                 _spawn_post_exit_release_check(err_proc, err_outbox, err_py, err_br)
             keep_running = False
         elif kind == "cancelled":
-            settings.status_text = f"Cancelled: {msg.get('message', '')}".strip(": ")
+            can_msg = str(msg.get("message", "") or "").strip()
+            base_cancel = f"Cancelled: {can_msg}" if can_msg else "Cancelled"
             if opencl_job is not None:
+                settings.status_text = base_cancel
                 _store_report_json(settings, {
                     "op": "nedo.submit_solve", "ok": False, "job_id": opencl_job.job_id,
                     "requested_backend": AMD_OPENCL_BACKEND, "cancelled": True, "bound_caches": 0,
                 })
+            else:
+                settings.status_text = base_cancel
+                warm = _sync_warm_receipt(settings, msg, kind)
+                if warm:
+                    settings.status_text += " | Cleared released warm runtime"
+                    _merge_report_json(settings, {"ok": False, "job_id": msg["job_id"], "cancelled": True, **warm})
             settings.is_running = False
             stop_event.set()
             with _WATCHER.lock:
@@ -1429,6 +1199,7 @@ def _start_job_watcher(
     gpudock_py: str = "",
     bridge_py: str = "",
     execution_mode: str = "",
+    submitted_reuse_runtime: str = "",
     opencl_job: OpenCLJob | None = None,
     amd_rebind_pending: _AmdLiveBinding | None = None,
 ) -> None:
@@ -1471,6 +1242,7 @@ def _start_job_watcher(
         _WATCHER.scene_name = scene_name
         _WATCHER.job_id = job_id
         _WATCHER.execution_mode = execution_mode
+        _WATCHER.submitted_reuse_runtime = submitted_reuse_runtime
         _WATCHER.work_dir = work_dir
         _WATCHER.inbox_job_dir = resolved_inbox
         _WATCHER.outbox_job_dir = resolved_outbox
@@ -2176,10 +1948,24 @@ class NEDO_OT_release_gpudock(bpy.types.Operator):
         info = release_gpudock_runtimes(context)
         if info.get("ok"):
             msg = str(info.get("message", "Released Colab runtimes"))
+            prev_reuse = str(getattr(settings, "reuse_remote_runtime", "") or "").strip()
+            settings.reuse_remote_runtime = ""
             settings.gpudock_status_text = msg
+            if (
+                prev_reuse
+                and not settings.is_running
+                and "Warm GPU kept" in str(getattr(settings, "status_text", "") or "")
+            ):
+                settings.status_text = "Colab GPU released; saved warm runtime cleared"
             _store_report_json(
                 settings,
-                {"op": self.bl_idname, "ok": True, "message": msg, "info": info},
+                {
+                    "op": self.bl_idname,
+                    "ok": True,
+                    "message": msg,
+                    "cleared_reuse_runtime": prev_reuse,
+                    "info": info,
+                },
             )
             self.report({"INFO"}, f"GPUDock: {msg}")
             return {"FINISHED"}
@@ -2191,6 +1977,38 @@ class NEDO_OT_release_gpudock(bpy.types.Operator):
         )
         self.report({"ERROR"}, f"GPUDock release failed: {err}")
         return {"CANCELLED"}
+
+
+class NEDO_OT_clear_reuse_runtime(bpy.types.Operator):
+    bl_idname = "nedo.clear_reuse_runtime"
+    bl_label = "Clear Reuse Runtime"
+    bl_description = "Forget the saved runtime name locally; this does not release the remote GPU"
+    bl_options = {"REGISTER"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        if getattr(settings, "is_running", False):
+            self.report({"WARNING"}, "Wait for the active solve before clearing its saved runtime.")
+            return {"CANCELLED"}
+        prev_reuse = str(getattr(settings, "reuse_remote_runtime", "") or "").strip()
+        settings.reuse_remote_runtime = ""
+        settings.gpudock_status_text = "Cleared saved warm runtime; next solve will allocate a fresh GPU"
+        if (
+            prev_reuse
+            and not settings.is_running
+            and "Warm GPU kept" in str(getattr(settings, "status_text", "") or "")
+        ):
+            settings.status_text = "Cleared saved warm runtime; next solve will allocate a fresh GPU"
+        _store_report_json(
+            settings,
+            {
+                "op": self.bl_idname,
+                "ok": True,
+                "cleared_reuse_runtime": prev_reuse,
+            },
+        )
+        self.report({"INFO"}, "Cleared saved Colab warm runtime name.")
+        return {"FINISHED"}
 
 
 # ---------------------------------------------------------------------------
@@ -2209,27 +2027,66 @@ def _active_cloth_name(context, explicit):
     raise ValueError("Select an active garment slot.")
 
 
+def _is_op_prop_set(op, prop_name: str) -> bool:
+    is_set = getattr(getattr(op, "properties", None), "is_property_set", None)
+    try:
+        return bool(is_set(prop_name)) if callable(is_set) else False
+    except Exception:
+        return False
+
+
+def _follower_edit_poll(context) -> bool:
+    st = getattr(getattr(context, "scene", None), "nedo_settings", None)
+    return not bool(getattr(st, "is_running", False))
+
+
 class NEDO_OT_build_cloth_sim_proxy(bpy.types.Operator):
     bl_idname = "nedo.build_cloth_sim_proxy"
     bl_label = "Build cloth simulation proxy"
     bl_options = {"REGISTER", "UNDO"}
     cloth_name: StringProperty(name="Source garment")
     target_tris: IntProperty(name="Target triangles", default=4500, min=4)
+    use_strict_rest_clearance: BoolProperty(name="Strict rest clearance", default=False)
+    minimum_rest_clearance_mm: FloatProperty(name="Minimum rest clearance (mm)", default=2.5, min=2.5)
+
+    def invoke(self, context, event):
+        st = context.scene.nedo_settings
+        if not _is_op_prop_set(self, "use_strict_rest_clearance"):
+            self.use_strict_rest_clearance = bool(getattr(st, "use_strict_rest_clearance", False))
+        if not _is_op_prop_set(self, "minimum_rest_clearance_mm"):
+            self.minimum_rest_clearance_mm = float(getattr(st, "minimum_rest_clearance_mm", 2.5))
+        return self.execute(context)
 
     def execute(self, context):
         from .api import build_cloth_sim_proxy
+        from .express_tools import validate_strict_rest_clearance_mm
         settings = context.scene.nedo_settings
+        try:
+            target_cloth = _active_cloth_name(context, self.cloth_name)
+            strict_mm = (
+                validate_strict_rest_clearance_mm(getattr(self, "minimum_rest_clearance_mm", 2.5))
+                if bool(getattr(self, "use_strict_rest_clearance", False))
+                else None
+            )
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
         lp_guard = ensure_live_preview_stopped(context, reason="build_cloth_sim_proxy")
         if not _accept_live_preview_guard(self, settings, lp_guard, "Build Cloth Simulation Proxy"):
             return {"CANCELLED"}
         try:
-            res = build_cloth_sim_proxy(_active_cloth_name(context, self.cloth_name), target_tris=self.target_tris, context=context)
-            if not res.get("ok"): raise ValueError(res.get("error", "Proxy build failed."))
+            kwargs = {"target_tris": self.target_tris, "context": context}
+            if strict_mm is not None:
+                kwargs["minimum_rest_clearance_mm"] = strict_mm
+            res = build_cloth_sim_proxy(target_cloth, **kwargs)
+            if not res.get("ok"):
+                raise ValueError(res.get("error", "Proxy build failed."))
             for warning in res.get("warnings", ()):
                 self.report({"WARNING"}, str(warning))
             return {"FINISHED"}
         except Exception as exc:
-            self.report({"ERROR"}, str(exc)); return {"CANCELLED"}
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
 
 
 class NEDO_OT_bind_cloth_followers(bpy.types.Operator):
@@ -2237,30 +2094,153 @@ class NEDO_OT_bind_cloth_followers(bpy.types.Operator):
     bl_label = "Bind garment followers"
     bl_options = {"REGISTER", "UNDO"}
     cloth_name: StringProperty(name="Source or simulation proxy")
+    body_name: StringProperty(name="Body mesh override", default="")
     followers: StringProperty(name="Ring trims (one name per semicolon)")
     soft_ties: StringProperty(name="Body-following ties (one name per semicolon)")
+    skin_conform_names: StringProperty(name="Skin-conform garments (one name per semicolon)", default="")
+    rigid_accessories_json: StringProperty(name="Rigid accessories (JSON)", default="")
+    soft_tie_anchors_json: StringProperty(name="Soft-tie anchors (JSON)", default="")
     poke_group: StringProperty(name="Local chest/neck protection group")
     clearance_mm: FloatProperty(name="Local clearance (mm)", default=1.5, min=0, max=5)
+    local_smooth_iterations: IntProperty(name="Local smooth iterations", default=0, min=0, max=1000)
+    trim_method: StringProperty(name="Trim method", default="RING_PC2")
     allow_visual_self_intersection: BoolProperty(name="Allow reviewed visual self-intersections", default=False)
 
     def invoke(self, context, event):
+        from .express_tools import serialize_scene_follower_config
+        try:
+            synced = serialize_scene_follower_config(context.scene.nedo_settings)
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        for prop_name, val in synced.items():
+            if not _is_op_prop_set(self, prop_name):
+                setattr(self, prop_name, val)
         return context.window_manager.invoke_props_dialog(self)
 
     def execute(self, context):
         from .api import bind_cloth_followers
+        from .express_tools import prepare_bind_cloth_followers_call
         settings = context.scene.nedo_settings
+        try:
+            target_cloth = _active_cloth_name(context, self.cloth_name)
+            rings, kwargs = prepare_bind_cloth_followers_call(context, settings, target_cloth, self)
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
         lp_guard = ensure_live_preview_stopped(context, reason="bind_cloth_followers")
         if not _accept_live_preview_guard(self, settings, lp_guard, "Bind Garment Followers"):
             return {"CANCELLED"}
-        names = lambda val: tuple(x.strip() for x in val.split(";") if x.strip())
         try:
-            res = bind_cloth_followers(_active_cloth_name(context,self.cloth_name), names(self.followers), context=context,
-                anti_poke_group=self.poke_group or None, anti_poke_through_mm=self.clearance_mm,
-                soft_tie_names=names(self.soft_ties), allow_visual_self_intersection=self.allow_visual_self_intersection)
-            if not res.get("ok"): raise ValueError(res.get("error", "Binding failed."))
+            res = bind_cloth_followers(target_cloth, rings, **kwargs)
+            if not res.get("ok"):
+                raise ValueError(res.get("error", "Binding failed."))
             return {"FINISHED"}
         except Exception as exc:
-            self.report({"ERROR"}, str(exc)); return {"CANCELLED"}
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+def _edit_follower_list(op, context, items_attr: str, idx_attr: str, *, add: bool, bind_active_obj: bool = False):
+    st = context.scene.nedo_settings
+    if getattr(st, "is_running", False):
+        op.report({"ERROR"}, tr(context, "err_solver_running_follower_edit"))
+        return {"CANCELLED"}
+    items = getattr(st, items_attr)
+    if add:
+        item = items.add()
+        if bind_active_obj:
+            active = getattr(context, "active_object", None)
+            if active is not None and getattr(active, "type", None) == "MESH" and active != getattr(st, "body_object", None):
+                item.obj = active
+        setattr(st, idx_attr, len(items) - 1)
+    else:
+        idx = int(getattr(st, idx_attr, 0))
+        if 0 <= idx < len(items):
+            items.remove(idx)
+            setattr(st, idx_attr, max(0, min(idx, len(items) - 1)))
+    return {"FINISHED"}
+
+
+class NEDO_OT_skin_conform_add(bpy.types.Operator):
+    bl_idname = "nedo.skin_conform_add"
+    bl_label = "Add Skin-Conform Garment"
+    bl_options = {"REGISTER", "UNDO"}
+    @classmethod
+    def poll(cls, context): return _follower_edit_poll(context)
+    def execute(self, context): return _edit_follower_list(self, context, "skin_conform_items", "skin_conform_active_index", add=True, bind_active_obj=True)
+
+
+class NEDO_OT_skin_conform_remove(bpy.types.Operator):
+    bl_idname = "nedo.skin_conform_remove"
+    bl_label = "Remove Skin-Conform Garment"
+    bl_options = {"REGISTER", "UNDO"}
+    @classmethod
+    def poll(cls, context): return _follower_edit_poll(context)
+    def execute(self, context): return _edit_follower_list(self, context, "skin_conform_items", "skin_conform_active_index", add=False)
+
+
+class NEDO_OT_rigid_accessory_add(bpy.types.Operator):
+    bl_idname = "nedo.rigid_accessory_add"
+    bl_label = "Add Rigid Accessory"
+    bl_options = {"REGISTER", "UNDO"}
+    @classmethod
+    def poll(cls, context): return _follower_edit_poll(context)
+    def execute(self, context): return _edit_follower_list(self, context, "rigid_accessory_items", "rigid_accessory_active_index", add=True, bind_active_obj=True)
+
+
+class NEDO_OT_rigid_accessory_remove(bpy.types.Operator):
+    bl_idname = "nedo.rigid_accessory_remove"
+    bl_label = "Remove Rigid Accessory"
+    bl_options = {"REGISTER", "UNDO"}
+    @classmethod
+    def poll(cls, context): return _follower_edit_poll(context)
+    def execute(self, context): return _edit_follower_list(self, context, "rigid_accessory_items", "rigid_accessory_active_index", add=False)
+
+
+class NEDO_OT_soft_tie_anchor_add(bpy.types.Operator):
+    bl_idname = "nedo.soft_tie_anchor_add"
+    bl_label = "Add Soft-Tie Anchor"
+    bl_options = {"REGISTER", "UNDO"}
+    @classmethod
+    def poll(cls, context): return _follower_edit_poll(context)
+    def execute(self, context): return _edit_follower_list(self, context, "soft_tie_anchor_items", "soft_tie_anchor_active_index", add=True)
+
+
+class NEDO_OT_soft_tie_anchor_remove(bpy.types.Operator):
+    bl_idname = "nedo.soft_tie_anchor_remove"
+    bl_label = "Remove Soft-Tie Anchor"
+    bl_options = {"REGISTER", "UNDO"}
+    @classmethod
+    def poll(cls, context): return _follower_edit_poll(context)
+    def execute(self, context): return _edit_follower_list(self, context, "soft_tie_anchor_items", "soft_tie_anchor_active_index", add=False)
+
+
+class NEDO_OT_prefill_detected_followers(bpy.types.Operator):
+    bl_idname = "nedo.prefill_detected_followers"
+    bl_label = "Load Detected Follower Candidates"
+    bl_options = {"REGISTER", "UNDO"}
+    open_panel: BoolProperty(name="Expand Follower Options", default=True)
+
+    @classmethod
+    def poll(cls, context):
+        return _follower_edit_poll(context)
+
+    def execute(self, context):
+        from .express_tools import prefill_detected_followers_from_report
+        settings = context.scene.nedo_settings
+        if getattr(settings, "is_running", False):
+            self.report({"ERROR"}, tr(context, "err_solver_running_follower_edit"))
+            return {"CANCELLED"}
+        try:
+            level, msg = prefill_detected_followers_from_report(
+                context, settings, open_panel=bool(getattr(self, "open_panel", True))
+            )
+            self.report({level}, msg)
+            return {"FINISHED"}
+        except Exception as exc:
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
 
 
 class NEDO_OT_restore_cloth_sources(bpy.types.Operator):
@@ -4258,6 +4238,7 @@ class NEDO_OT_submit_solve(bpy.types.Operator):
             bridge_proc=bridge_proc,
             bridge_log_path=bridge_log_str,
             execution_mode=mode,
+            submitted_reuse_runtime=str(getattr(settings, "reuse_remote_runtime", "") or ""),
             **({"opencl_job": opencl_job} if opencl_job is not None else {}),
             **({"amd_rebind_pending": amd_rebind_pending} if amd_rebind_pending is not None else {}),
         )
@@ -4310,6 +4291,7 @@ class NEDO_OT_cancel_job(bpy.types.Operator):
 
         stop_active_watcher(terminate_bridge=True, sync_wait=False)
         settings.is_running = False
+        # Cancellation starts teardown, but does not prove the provider released this GPU.
         settings.status_text = "Cancelled"
         if opencl_job is not None:
             settings.status_text = "Cancelled: AMD OpenCL watcher stopped; no result attached"
@@ -4319,7 +4301,8 @@ class NEDO_OT_cancel_job(bpy.types.Operator):
             })
             self.report({"INFO"}, "AMD OpenCL cancellation requested; cache binding stopped.")
             return {"FINISHED"}
-        _store_report_json(settings, {"op": self.bl_idname, "ok": True, "job_id": job_id})
+        report_payload: dict[str, object] = {"op": self.bl_idname, "ok": True, "job_id": job_id}
+        _store_report_json(settings, report_payload)
         if watcher_mode == "LOCAL_SOLVE" or str(settings.execution_mode) == "LOCAL_SOLVE":
             self.report({"INFO"}, "Cancelled active NeDO local solve.")
         else:
@@ -4848,12 +4831,9 @@ class NEDO_OT_express_prepare(bpy.types.Operator):
         settings = context.scene.nedo_settings
         if _reject_if_owned_cloth_mutation(self, context, settings, require_clean_scene=True):
             return {"CANCELLED"}
-        lp_guard = ensure_live_preview_stopped(context, reason="express_prepare")
-        if not _accept_live_preview_guard(self, settings, lp_guard, "One-Click Prepare"):
-            return {"CANCELLED"}
-
         # 1. Auto-detect body & recommended clothes if body is missing
-        if settings.body_object is None:
+        body_obj = settings.body_object
+        if body_obj is None:
             info = inspect_scene(context)
             cands = info.get("candidate_bodies") or []
             if not cands:
@@ -4863,7 +4843,51 @@ class NEDO_OT_express_prepare(bpy.types.Operator):
                 )
                 self.report({"ERROR"}, "No character body mesh detected in the scene.")
                 return {"CANCELLED"}
-            settings.body_object = bpy.data.objects.get(str(cands[0]["name"]))
+            body_obj = bpy.data.objects.get(str(cands[0]["name"]))
+        if body_obj is None or body_obj.type != "MESH":
+            _store_report_json(
+                settings,
+                {"op": self.bl_idname, "ok": False, "error": "Assign a valid Body Mesh first."},
+            )
+            self.report({"ERROR"}, "Assign a valid Body Mesh first.")
+            return {"CANCELLED"}
+
+        prev_region = str(settings.auto_cage_region)
+        if prev_region == "CUSTOM":
+            vg_l = str(getattr(settings, "auto_cage_vgroup_l", "") or "").strip()
+            vg_r = str(getattr(settings, "auto_cage_vgroup_r", "") or "").strip()
+            vgroups = getattr(body_obj, "vertex_groups", None)
+            custom_err = ""
+            if not vg_l and not vg_r:
+                custom_err = (
+                    "Custom region selected: assign at least one Custom Vertex Group "
+                    "(L / Primary or R Optional) on the Body Mesh first."
+                )
+            else:
+                missing_vgs = [
+                    vgn
+                    for vgn in (vg_l, vg_r)
+                    if vgn and (vgroups is None or vgn not in vgroups)
+                ]
+                if missing_vgs:
+                    missing_desc = ", ".join(f"'{v}'" for v in missing_vgs)
+                    custom_err = (
+                        f"Custom region vertex group(s) {missing_desc} not found on '{body_obj.name}'. "
+                        "Select existing vertex group(s) on the Body Mesh first."
+                    )
+            if custom_err:
+                _store_report_json(
+                    settings,
+                    {"op": self.bl_idname, "ok": False, "error": custom_err},
+                )
+                self.report({"ERROR"}, custom_err)
+                return {"CANCELLED"}
+        lp_guard = ensure_live_preview_stopped(context, reason="express_prepare")
+        if not _accept_live_preview_guard(self, settings, lp_guard, "One-Click Prepare"):
+            return {"CANCELLED"}
+
+        if settings.body_object is None:
+            settings.body_object = body_obj
         # A preconfigured or restricted context may not expose a scene inventory.
         # In that case prepare only its existing slots and do not invent candidates.
         can_inspect = getattr(context.scene, "objects", None) is not None
@@ -4875,16 +4899,6 @@ class NEDO_OT_express_prepare(bpy.types.Operator):
                 return {"CANCELLED"}
             detected = json.loads(getattr(settings, "last_report_json", "") or "{}")
 
-        body_obj = settings.body_object
-        if body_obj is None or body_obj.type != "MESH":
-            _store_report_json(
-                settings,
-                {"op": self.bl_idname, "ok": False, "error": "Assign a valid Body Mesh first."},
-            )
-            self.report({"ERROR"}, "Assign a valid Body Mesh first.")
-            return {"CANCELLED"}
-
-        prev_region = str(settings.auto_cage_region)
         sel_idx_before_obj = (
             _read_selected_vert_indices(body_obj) if prev_region == "FROM_SELECTION" else []
         )
@@ -4925,12 +4939,20 @@ class NEDO_OT_express_prepare(bpy.types.Operator):
                 }
                 _prune_superseded_soft_slots(settings, body_obj, sel_idx_before_obj, built_sel_names)
             else:
-                if prev_region in {"FROM_SELECTION", "CUSTOM"}:
+                if prev_region == "FROM_SELECTION":
                     settings.auto_cage_region = "BUST_AUTO"
                 soft_res = auto_build_soft_cages(context, settings)
             _apply_auto_cage_tissue_preset(settings, soft_res.get("cages"), prev_cages)
             soft_built = len(soft_res.get("cages") or [])
         except (ValueError, RuntimeError) as exc:
+            if prev_region == "CUSTOM":
+                err_msg = str(exc)
+                _store_report_json(
+                    settings,
+                    {"op": self.bl_idname, "ok": False, "error": err_msg},
+                )
+                self.report({"ERROR"}, err_msg)
+                return {"CANCELLED"}
             soft_fallback_reason = str(exc)
             self.report({"WARNING"}, f"Soft-cage auto-build skipped ({soft_fallback_reason}); using proxy collider only.")
             proxy_obj = create_watertight_proxy(
@@ -5753,7 +5775,12 @@ _CLASSES = (
     NEDO_OT_toggle_helpers,
     NEDO_OT_check_gpudock,
     NEDO_OT_release_gpudock,
+    NEDO_OT_clear_reuse_runtime,
     NEDO_OT_build_cloth_sim_proxy, NEDO_OT_bind_cloth_followers, NEDO_OT_restore_cloth_sources,
+    NEDO_OT_skin_conform_add, NEDO_OT_skin_conform_remove,
+    NEDO_OT_rigid_accessory_add, NEDO_OT_rigid_accessory_remove,
+    NEDO_OT_soft_tie_anchor_add, NEDO_OT_soft_tie_anchor_remove,
+    NEDO_OT_prefill_detected_followers,
     NEDO_OT_smart_detect_scene,
     NEDO_OT_set_selection_brush,
     NEDO_OT_mirror_body_selection,

@@ -2747,6 +2747,257 @@ def test_astra_round18_p1_01_02_attached_flag_bytes_argv_and_compact_url_creds(a
         assert once == twice, f"Non-idempotent: {once!r} != {twice!r}"
 
 
+def test_express_prepare_preserves_custom_region_and_validates_vgroups(addon, monkeypatch):
+    """NEDO_OT_express_prepare preserves CUSTOM region, validates vgroups upfront, and cancels on CUSTOM ValueError."""
+    import json
+
+    ops = addon.operators
+    body_obj = SimpleNamespace(
+        name="TestBody",
+        type="MESH",
+        mode="OBJECT",
+        vertex_groups={"Custom_L": object(), "Custom_R": object()},
+        data=SimpleNamespace(vertices=[SimpleNamespace(index=i) for i in range(24)]),
+    )
+
+    def _make_settings(region: str, vg_l: str = "", vg_r: str = ""):
+        return SimpleNamespace(
+            body_object=body_obj,
+            proxy_collider=None,
+            cloth_items=[],
+            soft_items=[],
+            auto_cage_region=region,
+            auto_cage_vgroup_l=vg_l,
+            auto_cage_vgroup_r=vg_r,
+            auto_cage_rebuild_proxy=False,
+            auto_cage_tissue_preset="UNIFORM",
+            recess_mode="MONOTONIC_REMESH",
+            execution_mode="LOCAL_SOLVE",
+            normalization_mode="DUAL_DOMAIN",
+            last_preflight_ok=False,
+            last_preflight_summary="",
+            last_report_json="",
+            status_text="",
+        )
+
+    monkeypatch.setattr(ops, "ensure_object_mode", lambda _c, _objs: None)
+    monkeypatch.setattr(ops, "get_addon_preferences", lambda _c: None)
+    monkeypatch.setattr(ops, "run_preflight_structured", lambda _c, _s, deep=False: [])
+    monkeypatch.setattr(ops, "_tag_view3d_redraw", lambda: None)
+    monkeypatch.setattr(ops, "_read_selected_vert_indices", lambda _obj: [0, 1, 2])
+
+    # 1. Valid CUSTOM configurations (dual-sided, L-only, R-only) must NOT rewrite region to BUST_AUTO
+    for vg_l, vg_r in (
+        ("Custom_L", "Custom_R"),
+        ("Custom_L", ""),
+        ("", "Custom_R"),
+    ):
+        seen_regions = []
+        seen_recess = []
+        st = _make_settings("CUSTOM", vg_l=vg_l, vg_r=vg_r)
+        ctx = SimpleNamespace(scene=SimpleNamespace(nedo_settings=st))
+        monkeypatch.setattr(
+            ops,
+            "auto_build_soft_cages",
+            lambda _c, s: (
+                seen_regions.append(str(s.auto_cage_region)),
+                seen_recess.append(str(s.recess_mode)),
+                {"cages": [{"name": "NeDO_Cage_Custom"}]},
+            )[2],
+        )
+        reports = []
+        op = SimpleNamespace(bl_idname="nedo.express_prepare", report=lambda lvl, msg: reports.append((lvl, msg)))
+        ret = ops.NEDO_OT_express_prepare.execute(op, ctx)
+        assert ret == {"FINISHED"}
+        assert seen_regions == ["CUSTOM"]
+        assert seen_recess == ["MONOTONIC_REMESH"]
+        assert st.auto_cage_region == "CUSTOM"
+        assert st.auto_cage_rebuild_proxy is False
+
+    # 2. Missing or non-existent CUSTOM vertex groups must immediately cancel with ERROR and never call auto_build
+    for vg_l, vg_r in (
+        ("", ""),
+        ("   ", ""),
+        ("Missing_L", ""),
+        ("", "Missing_R"),
+        ("Custom_L", "Missing_R"),
+    ):
+        auto_build_called = []
+        st = _make_settings("CUSTOM", vg_l=vg_l, vg_r=vg_r)
+        ctx = SimpleNamespace(scene=SimpleNamespace(nedo_settings=st))
+        monkeypatch.setattr(
+            ops,
+            "auto_build_soft_cages",
+            lambda _c, _s: (auto_build_called.append(True), {"cages": []})[1],
+        )
+        reports = []
+        op = SimpleNamespace(bl_idname="nedo.express_prepare", report=lambda lvl, msg: reports.append((lvl, msg)))
+        ret = ops.NEDO_OT_express_prepare.execute(op, ctx)
+        assert ret == {"CANCELLED"}
+        assert auto_build_called == []
+        assert any("ERROR" in lvl and msg for lvl, msg in reports)
+        rep = json.loads(st.last_report_json)
+        assert rep["ok"] is False
+        assert rep["error"]
+
+    # 3. CUSTOM ValueError from auto_build_soft_cages (e.g. <12 weighted verts) cancels with ERROR without proxy fallback
+    proxy_called = []
+    st_low_w = _make_settings("CUSTOM", vg_l="Custom_L", vg_r="")
+    ctx_low_w = SimpleNamespace(scene=SimpleNamespace(nedo_settings=st_low_w))
+
+    def _raise_low_verts(_c, _s):
+        raise ValueError("Vertex group 'Custom_L' has too few weighted vertices (5).")
+
+    monkeypatch.setattr(ops, "auto_build_soft_cages", _raise_low_verts)
+    monkeypatch.setattr(
+        ops,
+        "create_watertight_proxy",
+        lambda *_a, **_kw: (proxy_called.append(True), SimpleNamespace(name="Proxy"))[1],
+    )
+    reports = []
+    op = SimpleNamespace(bl_idname="nedo.express_prepare", report=lambda lvl, msg: reports.append((lvl, msg)))
+    ret = ops.NEDO_OT_express_prepare.execute(op, ctx_low_w)
+    assert ret == {"CANCELLED"}
+    assert proxy_called == []
+    assert any("ERROR" in lvl and "too few weighted vertices" in msg for lvl, msg in reports)
+    rep = json.loads(st_low_w.last_report_json)
+    assert rep["ok"] is False
+    assert "too few weighted vertices" in rep["error"]
+    assert st_low_w.auto_cage_region == "CUSTOM"
+    assert st_low_w.auto_cage_rebuild_proxy is False
+    assert st_low_w.recess_mode == "MONOTONIC_REMESH"
+
+    # 4. FROM_SELECTION (<12 selected verts) still falls back to BUST_AUTO and restores FROM_SELECTION; BUST_AUTO unchanged
+    for init_region, expected_during_region, expected_recess in (
+        ("FROM_SELECTION", "BUST_AUTO", "MONOTONIC_REMESH"),
+        ("BUST_AUTO", "BUST_AUTO", "FOOTPRINT_REMESH"),
+    ):
+        seen_regions = []
+        seen_recess = []
+        st = _make_settings(init_region)
+        ctx = SimpleNamespace(scene=SimpleNamespace(nedo_settings=st))
+        monkeypatch.setattr(
+            ops,
+            "auto_build_soft_cages",
+            lambda _c, s: (
+                seen_regions.append(str(s.auto_cage_region)),
+                seen_recess.append(str(s.recess_mode)),
+                {"cages": [{"name": "NeDO_Cage_Bust_L"}]},
+            )[2],
+        )
+        op = SimpleNamespace(bl_idname="nedo.express_prepare", report=lambda _lvl, _msg: None)
+        ret = ops.NEDO_OT_express_prepare.execute(op, ctx)
+        assert ret == {"FINISHED"}
+        assert seen_regions == [expected_during_region]
+        assert seen_recess == [expected_recess]
+        assert st.auto_cage_region == init_region
+        assert st.recess_mode == "MONOTONIC_REMESH"
+
+
+def test_express_panel_renders_custom_vgroup_selectors(addon, monkeypatch):
+    """_draw_express_panel renders custom vgroup selectors via prop_search for MESH body and prop fallback when None."""
+    ui = addon.ui
+
+    # Stub unrelated card helpers so the test stays focused on Card 2's CUSTOM region branch
+    for helper_name in (
+        "_draw_cloth_proxy_tools",
+        "_draw_cloth_triage",
+        "_draw_helper_visibility_row",
+        "_draw_live_preview_controls",
+        "_draw_preflight_issues",
+        "_draw_wrapped_label",
+    ):
+        monkeypatch.setattr(ui, helper_name, lambda *_a, **_kw: None)
+
+    def _make_express_settings(body_obj):
+        return SimpleNamespace(
+            body_object=body_obj,
+            express_test_motion="JUMP",
+            is_running=False,
+            auto_cage_region="CUSTOM",
+            auto_cage_vgroup_l="",
+            auto_cage_vgroup_r="",
+            soft_items=[],
+            soft_active_index=0,
+            auto_cage_preset="MEDIUM_8KPA",
+            auto_cage_young_kpa=8.0,
+            auto_cage_tissue_preset="UNIFORM",
+            global_soft_damping=0.05,
+            cloth_items=[],
+            cloth_active_index=-1,
+            frame_start=1,
+            frame_end=120,
+            execution_mode="COLAB_SYNC",
+            sync_dir="",
+            draft_mode=False,
+            last_preflight_summary="",
+            last_preflight_ok=False,
+            last_preflight_issues_json="",
+            status_text="",
+            progress=0.0,
+            active_job_id="",
+            last_bake_path="",
+            last_solve_meta_json="",
+            ui_mode="EXPRESS",
+            ui_language="EN",
+        )
+
+    class _RecordingLayout:
+        def __init__(self, log):
+            self._log = log
+            self.enabled = True
+            self.scale_y = 1.0
+
+        def box(self):
+            return _RecordingLayout(self._log)
+
+        def column(self, **_kw):
+            return _RecordingLayout(self._log)
+
+        def row(self, **_kw):
+            return _RecordingLayout(self._log)
+
+        def label(self, **_kw):
+            return None
+
+        def separator(self, **_kw):
+            return None
+
+        def operator(self, _op_id, **_kw):
+            return SimpleNamespace()
+
+        def template_list(self, *_a, **_kw):
+            return None
+
+        def prop(self, _data, prop_name, **kw):
+            self._log.append(("prop", prop_name, kw))
+
+        def prop_search(self, _data, prop_name, search_data, search_prop, **kw):
+            self._log.append(("prop_search", prop_name, search_data, search_prop, kw))
+
+    # 1. With valid MESH body_object -> uses prop_search bound to body_object.vertex_groups
+    mesh_body = SimpleNamespace(name="Body", type="MESH", mode="OBJECT", vertex_groups={"VG_L": object()})
+    st_mesh = _make_express_settings(mesh_body)
+    ctx_mesh = SimpleNamespace(scene=SimpleNamespace(nedo_settings=st_mesh))
+    log_mesh = []
+    ui._draw_express_panel(_RecordingLayout(log_mesh), ctx_mesh, st_mesh, prefs=None)
+
+    search_calls = [entry for entry in log_mesh if entry[0] == "prop_search"]
+    assert [(c[1], c[2], c[3]) for c in search_calls] == [
+        ("auto_cage_vgroup_l", mesh_body, "vertex_groups"),
+        ("auto_cage_vgroup_r", mesh_body, "vertex_groups"),
+    ]
+
+    # 2. With body_object=None -> safely falls back to prop inputs without raising
+    st_none = _make_express_settings(None)
+    ctx_none = SimpleNamespace(scene=SimpleNamespace(nedo_settings=st_none))
+    log_none = []
+    ui._draw_express_panel(_RecordingLayout(log_none), ctx_none, st_none, prefs=None)
+
+    assert not any(entry[0] == "prop_search" for entry in log_none)
+    prop_names = [entry[1] for entry in log_none if entry[0] == "prop"]
+    assert "auto_cage_vgroup_l" in prop_names
+    assert "auto_cage_vgroup_r" in prop_names
 
 
 

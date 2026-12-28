@@ -954,6 +954,7 @@ _API_FUNCTION_CATALOG: dict[str, dict[str, object]] = {
             "post_release_frame", "cloth_clearance_gap_mm", "pin_mode", "relative_damping",
             "short_tet_contact_filter", "cage_diagnostics", "sparse_target_transfer",
             "fixed_baseline", "fixed_baseline_path", "live_preview_transport_normals",
+            "keep_remote_runtime", "reuse_remote_runtime",
         ],
     },
     "add_cloth": {
@@ -4315,6 +4316,8 @@ def configure_solver(
     fixed_baseline: bool | None = None,
     fixed_baseline_path: str | None = None,
     live_preview_transport_normals: bool | None = None,
+    keep_remote_runtime: bool | None = None,
+    reuse_remote_runtime: str | None = None,
     context: bpy.types.Context | None = None,
 ) -> dict[str, object]:
     """Strictly validate and update scene-level solver settings atomically (all-or-nothing)."""
@@ -4371,10 +4374,24 @@ def configure_solver(
             ("cage_diagnostics", cage_diagnostics),
             ("sparse_target_transfer", sparse_target_transfer),
             ("fixed_baseline", fixed_baseline),
+            ("keep_remote_runtime", keep_remote_runtime),
             ("live_preview_transport_normals", live_preview_transport_normals),
         ):
             if val is not None:
                 validated[name] = _validated_bool(val, name)
+        # Warm runtime configuration only updates local scene preferences. It must
+        # never create/release a GPU or change the handle of an in-flight job.
+        if reuse_remote_runtime is not None:
+            from .gpudock_client import normalize_saved_runtime
+            raw = _validated_str(reuse_remote_runtime, "reuse_remote_runtime").strip()
+            handle = normalize_saved_runtime(raw)
+            if raw and not handle:
+                raise ValueError("Invalid Colab runtime name.")
+            validated["reuse_remote_runtime"] = handle
+        warm_fields = {"keep_remote_runtime", "reuse_remote_runtime"}
+        if getattr(settings, "is_running", False) and any(
+                key in validated and validated[key] != getattr(settings, key) for key in warm_fields):
+            raise ValueError("Cannot change saved runtime configuration during a solve.")
         if fixed_baseline_path is not None:
             validated["fixed_baseline_path"] = _validated_str(fixed_baseline_path, "fixed_baseline_path")
 
@@ -4383,7 +4400,7 @@ def configure_solver(
         hot_fields = {"global_soft_damping", "global_poisson"}
         changed = {k for k, v in validated.items() if getattr(settings, k) != v}
         lp_guard = {"was_active": False}
-        if changed - hot_fields:
+        if changed - hot_fields - warm_fields:
             lp_guard = ensure_live_preview_stopped(ctx, reason="api.configure_solver")
             _require_live_preview_stopped_ok("configure_solver", lp_guard)
             start = int(validated.get("frame_start", settings.frame_start))
@@ -4444,6 +4461,8 @@ def configure_solver(
                 "fixed_baseline": bool(getattr(settings, "fixed_baseline", False)),
                 "fixed_baseline_path": str(getattr(settings, "fixed_baseline_path", "")),
                 "live_preview_transport_normals": bool(getattr(settings, "live_preview_transport_normals", False)),
+                "keep_remote_runtime": bool(getattr(settings, "keep_remote_runtime", False)),
+                "reuse_remote_runtime": str(getattr(settings, "reuse_remote_runtime", "")),
             },
         )
     except Exception as exc:
