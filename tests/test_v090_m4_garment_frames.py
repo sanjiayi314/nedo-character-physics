@@ -152,3 +152,165 @@ def test_new_m4_actual_object_precheck_before_stop(addon,monkeypatch):
     with pytest.raises(ValueError,match='No scene mesh'):
         api.bind_cloth_followers('NoSuchProxy',context=ctx,skin_conform_names=['Sock'])
     assert stop.call_count==0
+
+
+def _scene_mesh(name, *, verts=48, faces=48, height=0.2, boundary=0, has_arm=False,
+                props=None, collection="Scene", near_targets=()):
+    props = dict(props or {})
+    mesh = NS(
+        vertices=[NS(groups=[], co=(0.0, 0.0, 0.0)) for _ in range(verts)],
+        polygons=[NS() for _ in range(faces)],
+        shape_keys=None,
+    )
+    mods = [NS(type="ARMATURE", object=NS(name="Rig"))] if has_arm else []
+    o = NS(
+        name=name,
+        type="MESH",
+        data=mesh,
+        modifiers=mods,
+        vertex_groups={},
+        parent=None,
+        users_collection=[NS(name=collection)],
+        _height=height,
+        _boundary=boundary,
+        _near_targets=set(near_targets),
+    )
+    o.get = lambda key, default=None: props.get(key, default)
+    return o
+
+
+def _run_inspect_scene(addon, monkeypatch, objects, *, body_object=None):
+    import importlib
+    api = addon.api
+    gr = importlib.import_module(api.__package__ + ".garment_roles")
+    monkeypatch.setattr(api, "_is_helper_mesh", lambda o: False)
+    monkeypatch.setattr(api, "inspect_mesh_manifold", lambda data: (
+        next(o._boundary for o in objects if o.data is data), 0, len(data.polygons)
+    ))
+    monkeypatch.setattr(api, "_world_z_span", lambda o: (0.0, o._height, o._height))
+    monkeypatch.setattr(api, "_detect_rig_convention", lambda o: "GENERIC")
+    monkeypatch.setattr(api, "detect_anatomical_vgroups", lambda *a, **kw: [])
+    monkeypatch.setattr(api, "_build_world_bvh", lambda o: o.name if o is not None else None)
+    monkeypatch.setattr(
+        api,
+        "_surface_proximity_ratio",
+        lambda o, target_name, **kw: 0.95 if target_name in o._near_targets else 0.0,
+    )
+    monkeypatch.setattr(gr, "_rest_measure", lambda ctx, o: {"self_intersections": 0, "self_intersections_capped": False})
+    settings = _make_settings(body_object=body_object)
+    scene = NS(
+        nedo_settings=settings,
+        objects=objects,
+        unit_settings=NS(scale_length=1.0),
+        frame_start=1,
+        frame_end=120,
+        frame_current=1,
+    )
+    ctx = NS(scene=scene, view_layer=NS(update=lambda: None))
+    return api._inspect_scene_impl(ctx, scene, settings)
+
+
+def test_scene_discovery_admits_authored_secondary_and_rigid_without_polluting_legacy(addon, monkeypatch):
+    body = _scene_mesh("Hero_Body", verts=500, faces=500, height=1.70, boundary=0, has_arm=True)
+    dress = _scene_mesh("Silk_Dress", verts=300, faces=300, height=0.90, boundary=40, near_targets={"Hero_Body"})
+    objects = [
+        body,
+        dress,
+        _scene_mesh("Gold_Ring", verts=32, faces=32, height=0.02, boundary=0, near_targets={"Hero_Body", "Silk_Dress"}),
+        _scene_mesh("Character_Cuff", verts=48, faces=48, height=0.03, boundary=0, near_targets={"Hero_Body", "Silk_Dress"}),
+        _scene_mesh("Body_Tights", verts=600, faces=600, height=1.20, boundary=12, has_arm=True,
+                    props={"nedo_garment_role": roles.SKIN_CONFORM}, near_targets={"Hero_Body"}),
+        _scene_mesh("Skin_Leggings", verts=200, faces=200, height=0.95, boundary=8, has_arm=True,
+                    props={"nedo_garment_role": roles.SKIN_CONFORM}, near_targets={"Hero_Body"}),
+        _scene_mesh("Hair_Ribbon", verts=40, faces=40, height=0.08, boundary=4,
+                    props={"nedo_garment_role": roles.FOLLOWER_TRIM}, near_targets={"Silk_Dress"}),
+        _scene_mesh("Ornament_01", verts=16, faces=14, height=0.03, boundary=6,
+                    props={"nedo_garment_role": roles.RIGID_ACCESSORY}, near_targets={"Silk_Dress"}),
+        # Conservative exclusions (unannotated non-cloth objects)
+        _scene_mesh("Shoe_Lace", verts=40, faces=40, height=0.05, boundary=0, near_targets={"Hero_Body", "Silk_Dress"}),
+        _scene_mesh("Sword_Ring", verts=40, faces=40, height=0.03, boundary=0, near_targets={"Hero_Body", "Silk_Dress"}),
+        _scene_mesh("Character_Hair", verts=400, faces=400, height=0.40, boundary=20, near_targets={"Hero_Body"}),
+        _scene_mesh("My_Laptop_Prop", verts=80, faces=80, height=0.25, boundary=0),
+    ]
+    report = _run_inspect_scene(addon, monkeypatch, objects)
+    by_name = {r["name"]: r for r in report["classified_garments"]}
+    legacy_clothes = {e["name"] for e in report["candidate_clothes"]}
+    legacy_bodies = {e["name"] for e in report["candidate_bodies"]}
+
+    # Primary body must remain Hero_Body, not Body_Tights
+    assert report["candidate_bodies"][0]["name"] == "Hero_Body"
+    assert legacy_clothes == {"Silk_Dress"}
+    for authored_name in ("Body_Tights", "Skin_Leggings", "Hair_Ribbon", "Ornament_01"):
+        assert authored_name not in legacy_bodies
+        assert authored_name not in legacy_clothes
+    assert "Gold_Ring" not in legacy_clothes
+    assert "Gold_Ring" not in legacy_bodies
+    assert "Character_Cuff" not in legacy_clothes
+
+    # All reproduced garment parts are classified with expected roles and suggested targets
+    assert by_name["Silk_Dress"]["garment_role"] == roles.SIM_CLOTH
+    assert by_name["Gold_Ring"]["garment_role"] == roles.RIGID_ACCESSORY
+    assert by_name["Gold_Ring"]["suggested_target"] == "Silk_Dress"
+    assert by_name["Character_Cuff"]["garment_role"] == roles.RIGID_ACCESSORY
+    assert by_name["Character_Cuff"]["suggested_target"] == "Silk_Dress"
+    assert by_name["Body_Tights"]["garment_role"] == roles.SKIN_CONFORM
+    assert by_name["Body_Tights"]["suggested_target"] == "Hero_Body"
+    assert by_name["Skin_Leggings"]["garment_role"] == roles.SKIN_CONFORM
+    assert by_name["Skin_Leggings"]["suggested_target"] == "Hero_Body"
+    assert by_name["Hair_Ribbon"]["garment_role"] == roles.FOLLOWER_TRIM
+    assert by_name["Hair_Ribbon"]["suggested_target"] == "Silk_Dress"
+    assert by_name["Ornament_01"]["garment_role"] == roles.RIGID_ACCESSORY
+    assert by_name["Ornament_01"]["suggested_target"] == "Silk_Dress"
+
+    # Unannotated non-cloth objects remain excluded
+    for excluded in ("Shoe_Lace", "Sword_Ring", "Character_Hair", "My_Laptop_Prop"):
+        assert excluded not in by_name
+        assert excluded not in legacy_clothes
+
+
+def test_scene_discovery_edge_cases_and_authored_gold_ring(addon, monkeypatch):
+    body = _scene_mesh("Hero_Body", verts=500, faces=500, height=1.70, boundary=0, has_arm=True,
+                       props={"nedo_garment_role": roles.SKIN_CONFORM})
+    dress = _scene_mesh("Silk_Dress", verts=300, faces=300, height=0.90, boundary=40, near_targets={"Hero_Body"})
+    objects = [
+        body,
+        dress,
+        # Authored Gold_Ring
+        _scene_mesh("Gold_Ring", verts=32, faces=32, height=0.02, boundary=0,
+                    props={"nedo_garment_role": roles.RIGID_ACCESSORY}, near_targets={"Silk_Dress"}),
+        # Unannotated Hair_Ribbon must still be excluded
+        _scene_mesh("Hair_Ribbon", verts=40, faces=40, height=0.08, boundary=4, near_targets={"Silk_Dress"}),
+        # Zero-face authored mesh must still be excluded
+        _scene_mesh("Ornament_ZeroFaces", verts=16, faces=0, height=0.03, boundary=0,
+                    props={"nedo_garment_role": roles.RIGID_ACCESSORY}, near_targets={"Silk_Dress"}),
+        # Invalid or SIM_CLOTH authored roles must not relax low-poly or ignore filters
+        _scene_mesh("Ornament_Invalid", verts=16, faces=14, height=0.03, boundary=6,
+                    props={"nedo_garment_role": "INVALID_ROLE"}, near_targets={"Silk_Dress"}),
+        _scene_mesh("Ornament_Sim", verts=16, faces=14, height=0.03, boundary=6,
+                    props={"nedo_garment_role": roles.SIM_CLOTH}, near_targets={"Silk_Dress"}),
+        _scene_mesh("Hair_Prop_Invalid", verts=40, faces=40, height=0.05, boundary=0,
+                    props={"nedo_garment_role": "INVALID_ROLE"}, near_targets={"Silk_Dress"}),
+        # Proxy mesh with authored role must still be skipped
+        _scene_mesh("Dress_Proxy", verts=120, faces=120, height=0.90, boundary=20,
+                    props={"nedo_cloth_proxy_owner": "Silk_Dress", "nedo_garment_role": roles.FOLLOWER_TRIM},
+                    near_targets={"Silk_Dress"}),
+    ]
+    report = _run_inspect_scene(addon, monkeypatch, objects, body_object=body)
+    by_name = {r["name"]: r for r in report["classified_garments"]}
+    legacy_clothes = {e["name"] for e in report["candidate_clothes"]}
+
+    assert by_name["Gold_Ring"]["garment_role"] == roles.RIGID_ACCESSORY
+    assert by_name["Gold_Ring"]["suggested_target"] == "Silk_Dress"
+    assert "Gold_Ring" not in legacy_clothes
+    assert set(by_name) == {"Silk_Dress", "Gold_Ring"}
+    for excluded in (
+        "Hero_Body",
+        "Hair_Ribbon",
+        "Ornament_ZeroFaces",
+        "Ornament_Invalid",
+        "Ornament_Sim",
+        "Hair_Prop_Invalid",
+        "Dress_Proxy",
+    ):
+        assert excluded not in by_name
+

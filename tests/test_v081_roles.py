@@ -133,6 +133,26 @@ class GarmentRolesTest(unittest.TestCase):
         self.assertFalse(roles.garment_shape_evidence(solid(.10,.10,.52))[0])    # closed dress
         self.assertEqual(roles.garment_shape_evidence(solid(.004,.005,.009)),(False,True))
 
+    def test_authored_secondary_role_helper_and_invalid_role_review(self):
+        for role in (roles.SKIN_CONFORM, roles.RIGID_ACCESSORY, roles.FOLLOWER_TRIM):
+            o = obj("Part")
+            o.get = lambda key, default=None, _r=role: _r if key == "nedo_garment_role" else default
+            self.assertEqual(roles.authored_secondary_role(o), role)
+            res = classify(o, legacy_candidate=False)
+            self.assertEqual(res["nominal_role"], role)
+            self.assertEqual(res["garment_role"], role)
+
+        for non_secondary in (roles.SIM_CLOTH, roles.FIXED_KINEMATIC, roles.EXCLUDED_DIRTY, "BOGUS_ROLE", None):
+            o = obj("Part")
+            o.get = lambda key, default=None, _r=non_secondary: _r if key == "nedo_garment_role" else default
+            self.assertIsNone(roles.authored_secondary_role(o))
+
+        bad_dress = obj("Silk_Dress")
+        bad_dress.get = lambda key, default=None: "BOGUS_ROLE" if key == "nedo_garment_role" else default
+        res = classify(bad_dress, legacy_candidate=True)
+        self.assertEqual(res["garment_role"], roles.SIM_CLOTH)
+        self.assertIn("invalid_authored_role_ignored_for_review", res["role_reasons"])
+
 
 if __name__ == "__main__":
     unittest.main()
