@@ -152,6 +152,10 @@ _ENUMS_ZH: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("METAL", "Metal (macOS)", "强制使用 Apple Metal WebGPU 后端"),
         ("MOCK", "CPU 模拟回退 (仅测试)", "纯 CPU 弹性模拟回退，无需 WebGPU 驱动（用于测试或无显卡环境）"),
     ),
+    "rigid_accessory_parent": (
+        ("CLOTH", "主布料 (Cloth)", "刚性配饰跟随主布料或仿真代理的三角面运动"),
+        ("BODY", "身体 (Body)", "刚性配饰跟随角色身体网格的三角面运动"),
+    ),
 }
 
 _ENUMS_EN: dict[str, tuple[tuple[str, str, str], ...]] = {
@@ -265,6 +269,10 @@ _ENUMS_EN: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("VULKAN", "Vulkan", "Force Vulkan WebGPU backend"),
         ("METAL", "Metal (macOS)", "Force Apple Metal WebGPU backend"),
         ("MOCK", "CPU Mock Fallback (Test Only)", "Pure-CPU elastic mock fallback without WebGPU driver"),
+    ),
+    "rigid_accessory_parent": (
+        ("CLOTH", "Main Cloth", "Rigid accessory follows the main cloth or simulation proxy triangle frame"),
+        ("BODY", "Character Body", "Rigid accessory follows the character body triangle frame"),
     ),
 }
 
@@ -600,6 +608,48 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "btn_build_cloth_proxy": ("建立低模仿真代理", "Build simulation proxy"),
     "btn_bind_cloth_followers": ("绑定服装跟随件", "Bind garment followers"),
     "btn_restore_cloth_source": ("撤销代理和跟随", "Restore garment source"),
+    "cloth_follower_drawer": ("代理与随动高级参数", "Proxy & Follower Options"),
+    "use_strict_rest_clearance": ("启用严格静息间隙校验", "Strict Rest Clearance Check"),
+    "minimum_rest_clearance_mm": ("最小静息间隙 (mm)", "Min Rest Clearance (mm)"),
+    "btn_prefill_followers": ("载入检测候选", "Load Detected Candidates"),
+    "btn_exp_prefill_followers": ("载入候选并配置", "Load & Configure Candidates"),
+    "exp_follower_banner_title": ("检测到可绑定的随动衣物与配饰", "Detected Bindable Followers & Accessories"),
+    "exp_follower_banner_summary": (
+        "贴身 {skin} · 刚性配饰 {rigid} · 滚边/饰带 {trim}",
+        "Skin-conform {skin} · Rigid {rigid} · Trims {trim}",
+    ),
+    "exp_follower_review_hint": (
+        "含 {review} 个待人工确认或脏网格候选（请确认父级或先清理穿插）",
+        "{review} candidate(s) need manual review (confirm parent or fix intersections)",
+    ),
+    "follower_body_override": ("随动身体覆写 (可选)", "Follower Body Override (Optional)"),
+    "skin_conform_label": ("贴身随动衣物 (丝袜/紧身件)", "Skin-Conform Garments (Stockings/Socks)"),
+    "skin_conform_obj": ("贴身网格", "Skin-Conform Mesh"),
+    "rigid_accessory_label": ("刚性配饰 (铃铛/胸针/扣件)", "Rigid Accessories (Bells/Brooches/Clasps)"),
+    "rigid_accessory_obj": ("配饰网格", "Accessory Mesh"),
+    "rigid_accessory_parent": ("附着父级", "Attach Parent"),
+    "rigid_accessory_anchor_vg": ("锚点顶点组 (可选)", "Anchor Vertex Group (Optional)"),
+    "follower_ring_names": ("滚边/饰环 (分号分隔)", "Ring Trims (semicolon-separated)"),
+    "follower_soft_tie_names": ("身体随动系带 (分号分隔)", "Soft Ties (semicolon-separated)"),
+    "soft_tie_anchor_label": ("系带锚点 (扣眼/挂点)", "Soft-Tie Anchors (Eyelets/Attachments)"),
+    "soft_tie_obj": ("系带网格", "Soft Tie Mesh"),
+    "soft_tie_anchor_obj": ("锚点对象", "Anchor Object"),
+    "soft_tie_anchor_vg": ("锚点顶点组 (可选)", "Anchor Vertex Group (Optional)"),
+    "follower_anti_poke_group": ("胸颈防穿模顶点组", "Anti-Poke Vertex Group"),
+    "follower_clearance_mm": ("局部防穿模间隙 (mm)", "Local Clearance (mm)"),
+    "local_smooth_iterations": ("局部平滑迭代次数", "Local Smooth Iterations"),
+    "local_smooth_req_hint": (
+        "需先指定防穿模顶点组且间隙 > 0 mm 才能启用局部平滑",
+        "Requires an anti-poke vertex group and clearance > 0 mm",
+    ),
+    "follower_allow_visual_self_intersection": (
+        "允许已审查的视觉自穿插",
+        "Allow Reviewed Visual Self-Intersections",
+    ),
+    "err_solver_running_follower_edit": (
+        "解算器正在运行，暂不可修改随动配置。",
+        "Cannot edit follower configuration while the solver is running.",
+    ),
     "err_cloth_proxy_readonly": (
         "服装模拟代理处于激活状态（只读）。请先执行「撤销代理和跟随 / 还原服装源网格」(nedo.restore_cloth_sources) 再修改布料。",
         "Cloth simulation proxy is active (read-only). Run Restore Cloth Sources (nedo.restore_cloth_sources) before modifying cloth.",

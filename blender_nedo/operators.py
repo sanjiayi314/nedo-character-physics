@@ -2204,27 +2204,66 @@ def _active_cloth_name(context, explicit):
     raise ValueError("Select an active garment slot.")
 
 
+def _is_op_prop_set(op, prop_name: str) -> bool:
+    is_set = getattr(getattr(op, "properties", None), "is_property_set", None)
+    try:
+        return bool(is_set(prop_name)) if callable(is_set) else False
+    except Exception:
+        return False
+
+
+def _follower_edit_poll(context) -> bool:
+    st = getattr(getattr(context, "scene", None), "nedo_settings", None)
+    return not bool(getattr(st, "is_running", False))
+
+
 class NEDO_OT_build_cloth_sim_proxy(bpy.types.Operator):
     bl_idname = "nedo.build_cloth_sim_proxy"
     bl_label = "Build cloth simulation proxy"
     bl_options = {"REGISTER", "UNDO"}
     cloth_name: StringProperty(name="Source garment")
     target_tris: IntProperty(name="Target triangles", default=4500, min=4)
+    use_strict_rest_clearance: BoolProperty(name="Strict rest clearance", default=False)
+    minimum_rest_clearance_mm: FloatProperty(name="Minimum rest clearance (mm)", default=2.5, min=2.5)
+
+    def invoke(self, context, event):
+        st = context.scene.nedo_settings
+        if not _is_op_prop_set(self, "use_strict_rest_clearance"):
+            self.use_strict_rest_clearance = bool(getattr(st, "use_strict_rest_clearance", False))
+        if not _is_op_prop_set(self, "minimum_rest_clearance_mm"):
+            self.minimum_rest_clearance_mm = float(getattr(st, "minimum_rest_clearance_mm", 2.5))
+        return self.execute(context)
 
     def execute(self, context):
         from .api import build_cloth_sim_proxy
+        from .express_tools import validate_strict_rest_clearance_mm
         settings = context.scene.nedo_settings
+        try:
+            target_cloth = _active_cloth_name(context, self.cloth_name)
+            strict_mm = (
+                validate_strict_rest_clearance_mm(getattr(self, "minimum_rest_clearance_mm", 2.5))
+                if bool(getattr(self, "use_strict_rest_clearance", False))
+                else None
+            )
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
         lp_guard = ensure_live_preview_stopped(context, reason="build_cloth_sim_proxy")
         if not _accept_live_preview_guard(self, settings, lp_guard, "Build Cloth Simulation Proxy"):
             return {"CANCELLED"}
         try:
-            res = build_cloth_sim_proxy(_active_cloth_name(context, self.cloth_name), target_tris=self.target_tris, context=context)
-            if not res.get("ok"): raise ValueError(res.get("error", "Proxy build failed."))
+            kwargs = {"target_tris": self.target_tris, "context": context}
+            if strict_mm is not None:
+                kwargs["minimum_rest_clearance_mm"] = strict_mm
+            res = build_cloth_sim_proxy(target_cloth, **kwargs)
+            if not res.get("ok"):
+                raise ValueError(res.get("error", "Proxy build failed."))
             for warning in res.get("warnings", ()):
                 self.report({"WARNING"}, str(warning))
             return {"FINISHED"}
         except Exception as exc:
-            self.report({"ERROR"}, str(exc)); return {"CANCELLED"}
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
 
 
 class NEDO_OT_bind_cloth_followers(bpy.types.Operator):
@@ -2232,30 +2271,153 @@ class NEDO_OT_bind_cloth_followers(bpy.types.Operator):
     bl_label = "Bind garment followers"
     bl_options = {"REGISTER", "UNDO"}
     cloth_name: StringProperty(name="Source or simulation proxy")
+    body_name: StringProperty(name="Body mesh override", default="")
     followers: StringProperty(name="Ring trims (one name per semicolon)")
     soft_ties: StringProperty(name="Body-following ties (one name per semicolon)")
+    skin_conform_names: StringProperty(name="Skin-conform garments (one name per semicolon)", default="")
+    rigid_accessories_json: StringProperty(name="Rigid accessories (JSON)", default="")
+    soft_tie_anchors_json: StringProperty(name="Soft-tie anchors (JSON)", default="")
     poke_group: StringProperty(name="Local chest/neck protection group")
     clearance_mm: FloatProperty(name="Local clearance (mm)", default=1.5, min=0, max=5)
+    local_smooth_iterations: IntProperty(name="Local smooth iterations", default=0, min=0, max=1000)
+    trim_method: StringProperty(name="Trim method", default="RING_PC2")
     allow_visual_self_intersection: BoolProperty(name="Allow reviewed visual self-intersections", default=False)
 
     def invoke(self, context, event):
+        from .express_tools import serialize_scene_follower_config
+        try:
+            synced = serialize_scene_follower_config(context.scene.nedo_settings)
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        for prop_name, val in synced.items():
+            if not _is_op_prop_set(self, prop_name):
+                setattr(self, prop_name, val)
         return context.window_manager.invoke_props_dialog(self)
 
     def execute(self, context):
         from .api import bind_cloth_followers
+        from .express_tools import prepare_bind_cloth_followers_call
         settings = context.scene.nedo_settings
+        try:
+            target_cloth = _active_cloth_name(context, self.cloth_name)
+            rings, kwargs = prepare_bind_cloth_followers_call(context, settings, target_cloth, self)
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
         lp_guard = ensure_live_preview_stopped(context, reason="bind_cloth_followers")
         if not _accept_live_preview_guard(self, settings, lp_guard, "Bind Garment Followers"):
             return {"CANCELLED"}
-        names = lambda val: tuple(x.strip() for x in val.split(";") if x.strip())
         try:
-            res = bind_cloth_followers(_active_cloth_name(context,self.cloth_name), names(self.followers), context=context,
-                anti_poke_group=self.poke_group or None, anti_poke_through_mm=self.clearance_mm,
-                soft_tie_names=names(self.soft_ties), allow_visual_self_intersection=self.allow_visual_self_intersection)
-            if not res.get("ok"): raise ValueError(res.get("error", "Binding failed."))
+            res = bind_cloth_followers(target_cloth, rings, **kwargs)
+            if not res.get("ok"):
+                raise ValueError(res.get("error", "Binding failed."))
             return {"FINISHED"}
         except Exception as exc:
-            self.report({"ERROR"}, str(exc)); return {"CANCELLED"}
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+def _edit_follower_list(op, context, items_attr: str, idx_attr: str, *, add: bool, bind_active_obj: bool = False):
+    st = context.scene.nedo_settings
+    if getattr(st, "is_running", False):
+        op.report({"ERROR"}, tr(context, "err_solver_running_follower_edit"))
+        return {"CANCELLED"}
+    items = getattr(st, items_attr)
+    if add:
+        item = items.add()
+        if bind_active_obj:
+            active = getattr(context, "active_object", None)
+            if active is not None and getattr(active, "type", None) == "MESH" and active != getattr(st, "body_object", None):
+                item.obj = active
+        setattr(st, idx_attr, len(items) - 1)
+    else:
+        idx = int(getattr(st, idx_attr, 0))
+        if 0 <= idx < len(items):
+            items.remove(idx)
+            setattr(st, idx_attr, max(0, min(idx, len(items) - 1)))
+    return {"FINISHED"}
+
+
+class NEDO_OT_skin_conform_add(bpy.types.Operator):
+    bl_idname = "nedo.skin_conform_add"
+    bl_label = "Add Skin-Conform Garment"
+    bl_options = {"REGISTER", "UNDO"}
+    @classmethod
+    def poll(cls, context): return _follower_edit_poll(context)
+    def execute(self, context): return _edit_follower_list(self, context, "skin_conform_items", "skin_conform_active_index", add=True, bind_active_obj=True)
+
+
+class NEDO_OT_skin_conform_remove(bpy.types.Operator):
+    bl_idname = "nedo.skin_conform_remove"
+    bl_label = "Remove Skin-Conform Garment"
+    bl_options = {"REGISTER", "UNDO"}
+    @classmethod
+    def poll(cls, context): return _follower_edit_poll(context)
+    def execute(self, context): return _edit_follower_list(self, context, "skin_conform_items", "skin_conform_active_index", add=False)
+
+
+class NEDO_OT_rigid_accessory_add(bpy.types.Operator):
+    bl_idname = "nedo.rigid_accessory_add"
+    bl_label = "Add Rigid Accessory"
+    bl_options = {"REGISTER", "UNDO"}
+    @classmethod
+    def poll(cls, context): return _follower_edit_poll(context)
+    def execute(self, context): return _edit_follower_list(self, context, "rigid_accessory_items", "rigid_accessory_active_index", add=True, bind_active_obj=True)
+
+
+class NEDO_OT_rigid_accessory_remove(bpy.types.Operator):
+    bl_idname = "nedo.rigid_accessory_remove"
+    bl_label = "Remove Rigid Accessory"
+    bl_options = {"REGISTER", "UNDO"}
+    @classmethod
+    def poll(cls, context): return _follower_edit_poll(context)
+    def execute(self, context): return _edit_follower_list(self, context, "rigid_accessory_items", "rigid_accessory_active_index", add=False)
+
+
+class NEDO_OT_soft_tie_anchor_add(bpy.types.Operator):
+    bl_idname = "nedo.soft_tie_anchor_add"
+    bl_label = "Add Soft-Tie Anchor"
+    bl_options = {"REGISTER", "UNDO"}
+    @classmethod
+    def poll(cls, context): return _follower_edit_poll(context)
+    def execute(self, context): return _edit_follower_list(self, context, "soft_tie_anchor_items", "soft_tie_anchor_active_index", add=True)
+
+
+class NEDO_OT_soft_tie_anchor_remove(bpy.types.Operator):
+    bl_idname = "nedo.soft_tie_anchor_remove"
+    bl_label = "Remove Soft-Tie Anchor"
+    bl_options = {"REGISTER", "UNDO"}
+    @classmethod
+    def poll(cls, context): return _follower_edit_poll(context)
+    def execute(self, context): return _edit_follower_list(self, context, "soft_tie_anchor_items", "soft_tie_anchor_active_index", add=False)
+
+
+class NEDO_OT_prefill_detected_followers(bpy.types.Operator):
+    bl_idname = "nedo.prefill_detected_followers"
+    bl_label = "Load Detected Follower Candidates"
+    bl_options = {"REGISTER", "UNDO"}
+    open_panel: BoolProperty(name="Expand Follower Options", default=True)
+
+    @classmethod
+    def poll(cls, context):
+        return _follower_edit_poll(context)
+
+    def execute(self, context):
+        from .express_tools import prefill_detected_followers_from_report
+        settings = context.scene.nedo_settings
+        if getattr(settings, "is_running", False):
+            self.report({"ERROR"}, tr(context, "err_solver_running_follower_edit"))
+            return {"CANCELLED"}
+        try:
+            level, msg = prefill_detected_followers_from_report(
+                context, settings, open_panel=bool(getattr(self, "open_panel", True))
+            )
+            self.report({level}, msg)
+            return {"FINISHED"}
+        except Exception as exc:
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
 
 
 class NEDO_OT_restore_cloth_sources(bpy.types.Operator):
@@ -5743,6 +5905,10 @@ _CLASSES = (
     NEDO_OT_check_gpudock,
     NEDO_OT_release_gpudock,
     NEDO_OT_build_cloth_sim_proxy, NEDO_OT_bind_cloth_followers, NEDO_OT_restore_cloth_sources,
+    NEDO_OT_skin_conform_add, NEDO_OT_skin_conform_remove,
+    NEDO_OT_rigid_accessory_add, NEDO_OT_rigid_accessory_remove,
+    NEDO_OT_soft_tie_anchor_add, NEDO_OT_soft_tie_anchor_remove,
+    NEDO_OT_prefill_detected_followers,
     NEDO_OT_smart_detect_scene,
     NEDO_OT_set_selection_brush,
     NEDO_OT_mirror_body_selection,

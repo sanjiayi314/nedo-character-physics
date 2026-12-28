@@ -684,6 +684,7 @@ def _draw_express_panel(
     card2 = layout.box()
     card2.label(text=tr(context, "exp_sec_2"), icon="MOD_CLOTH")
     _draw_cloth_proxy_tools(card2, context, settings)
+    _draw_express_follower_banner(card2, context, settings)
     body_obj = getattr(settings, "body_object", None)
     in_body_edit = bool(body_obj is not None and body_obj.mode == "EDIT")
     soft_col = card2.column(align=True)
@@ -892,6 +893,267 @@ def _draw_cloth_proxy_tools(parent, context, settings):
     undo = parent.row(align=True)
     undo.enabled = not settings.is_running and owned_proxy_state(context.scene)
     undo.operator("nedo.restore_cloth_sources", text=tr(context, "btn_restore_cloth_source"))
+
+
+def _extract_detected_follower_summary(settings) -> dict[str, int]:
+    raw = str(getattr(settings, "last_report_json", "") or "").strip()
+    if not raw:
+        return {"skin": 0, "rigid": 0, "trim": 0, "review": 0}
+    try:
+        report = json.loads(raw)
+    except Exception:
+        return {"skin": 0, "rigid": 0, "trim": 0, "review": 0}
+    if not isinstance(report, dict):
+        return {"skin": 0, "rigid": 0, "trim": 0, "review": 0}
+    skin_rows = [r for r in (report.get("skin_conform_candidates") or ()) if isinstance(r, dict)]
+    rigid_rows = [r for r in (report.get("rigid_accessory_candidates") or ()) if isinstance(r, dict)]
+    trim_rows = [r for r in (report.get("follower_candidates") or ()) if isinstance(r, dict)]
+    review_rows = [r for r in (report.get("attachment_review_candidates") or ()) if isinstance(r, dict)]
+    follow_review = [r for r in (report.get("follow_review_candidates") or ()) if isinstance(r, dict)]
+    return {
+        "skin": len(skin_rows),
+        "rigid": len(rigid_rows),
+        "trim": len(trim_rows),
+        "review": len(review_rows) + len(follow_review),
+    }
+
+
+def _draw_cloth_follower_options(parent, context, settings) -> None:
+    """Collapsible structured proxy clearance and visual follower configuration drawer."""
+    toggle_row = parent.row()
+    is_open = bool(getattr(settings, "show_cloth_follower_options", False))
+    toggle_row.prop(
+        settings,
+        "show_cloth_follower_options",
+        text=tr(context, "cloth_follower_drawer"),
+        icon="TRIA_DOWN" if is_open else "TRIA_RIGHT",
+        emboss=False,
+    )
+    if not is_open:
+        return
+
+    box = parent.box()
+    box.enabled = not bool(getattr(settings, "is_running", False))
+
+    # 1. Strict rest clearance (build_cloth_sim_proxy)
+    box.prop(settings, "use_strict_rest_clearance", text=tr(context, "use_strict_rest_clearance"))
+    if getattr(settings, "use_strict_rest_clearance", False):
+        box.prop(settings, "minimum_rest_clearance_mm", text=tr(context, "minimum_rest_clearance_mm"))
+
+    # 2. Candidate prefill from smart detect report
+    summary = _extract_detected_follower_summary(settings)
+    if summary["skin"] or summary["rigid"] or summary["trim"] or summary["review"]:
+        box.label(
+            text=tr(context, "exp_follower_banner_summary").format(
+                skin=summary["skin"], rigid=summary["rigid"], trim=summary["trim"]
+            ),
+            icon="INFO",
+        )
+    prefill_row = box.row(align=True)
+    prefill_row.operator(
+        "nedo.prefill_detected_followers",
+        text=tr(context, "btn_prefill_followers"),
+        icon="IMPORT",
+    )
+
+    # 3. Follower body override
+    box.prop(settings, "follower_body_override", text=tr(context, "follower_body_override"))
+
+    # 4. Skin-conform garments list
+    box.separator(factor=0.3)
+    box.label(text=tr(context, "skin_conform_label"), icon="MOD_CLOTH")
+    row_sk = box.row()
+    row_sk.template_list(
+        "NEDO_UL_skin_conform_list",
+        "",
+        settings,
+        "skin_conform_items",
+        settings,
+        "skin_conform_active_index",
+        rows=2,
+    )
+    col_sk = row_sk.column(align=True)
+    col_sk.operator("nedo.skin_conform_add", icon="ADD", text="")
+    col_sk.operator("nedo.skin_conform_remove", icon="REMOVE", text="")
+    skin_items = getattr(settings, "skin_conform_items", ())
+    sk_idx = int(getattr(settings, "skin_conform_active_index", 0))
+    if 0 <= sk_idx < len(skin_items):
+        box.prop(skin_items[sk_idx], "obj", text=tr(context, "skin_conform_obj"))
+
+    # 5. Rigid accessories list
+    box.separator(factor=0.3)
+    box.label(text=tr(context, "rigid_accessory_label"), icon="SNAP_VOLUME")
+    row_rg = box.row()
+    row_rg.template_list(
+        "NEDO_UL_rigid_accessory_list",
+        "",
+        settings,
+        "rigid_accessory_items",
+        settings,
+        "rigid_accessory_active_index",
+        rows=2,
+    )
+    col_rg = row_rg.column(align=True)
+    col_rg.operator("nedo.rigid_accessory_add", icon="ADD", text="")
+    col_rg.operator("nedo.rigid_accessory_remove", icon="REMOVE", text="")
+    rigid_items = getattr(settings, "rigid_accessory_items", ())
+    rg_idx = int(getattr(settings, "rigid_accessory_active_index", 0))
+    if 0 <= rg_idx < len(rigid_items):
+        sub_rg = box.column(align=True)
+        sub_rg.prop(rigid_items[rg_idx], "obj", text=tr(context, "rigid_accessory_obj"))
+        sub_rg.prop(rigid_items[rg_idx], "parent", text=tr(context, "rigid_accessory_parent"))
+        if rigid_items[rg_idx].obj is not None and getattr(rigid_items[rg_idx].obj, "type", None) == "MESH":
+            sub_rg.prop_search(
+                rigid_items[rg_idx],
+                "anchor_vertex_group",
+                rigid_items[rg_idx].obj,
+                "vertex_groups",
+                text=tr(context, "rigid_accessory_anchor_vg"),
+            )
+        else:
+            sub_rg.prop(rigid_items[rg_idx], "anchor_vertex_group", text=tr(context, "rigid_accessory_anchor_vg"))
+
+    # 6. Ring trims, soft ties & soft-tie anchors
+    box.separator(factor=0.3)
+    box.prop(settings, "follower_ring_names", text=tr(context, "follower_ring_names"))
+    box.prop(settings, "follower_soft_tie_names", text=tr(context, "follower_soft_tie_names"))
+    box.label(text=tr(context, "soft_tie_anchor_label"), icon="PINNED")
+    row_ta = box.row()
+    row_ta.template_list(
+        "NEDO_UL_soft_tie_anchor_list",
+        "",
+        settings,
+        "soft_tie_anchor_items",
+        settings,
+        "soft_tie_anchor_active_index",
+        rows=2,
+    )
+    col_ta = row_ta.column(align=True)
+    col_ta.operator("nedo.soft_tie_anchor_add", icon="ADD", text="")
+    col_ta.operator("nedo.soft_tie_anchor_remove", icon="REMOVE", text="")
+    anchor_items = getattr(settings, "soft_tie_anchor_items", ())
+    ta_idx = int(getattr(settings, "soft_tie_anchor_active_index", 0))
+    if 0 <= ta_idx < len(anchor_items):
+        sub_ta = box.column(align=True)
+        sub_ta.prop(anchor_items[ta_idx], "tie_obj", text=tr(context, "soft_tie_obj"))
+        sub_ta.prop(anchor_items[ta_idx], "anchor_obj", text=tr(context, "soft_tie_anchor_obj"))
+        if anchor_items[ta_idx].anchor_obj is not None and getattr(anchor_items[ta_idx].anchor_obj, "type", None) == "MESH":
+            sub_ta.prop_search(
+                anchor_items[ta_idx],
+                "vertex_group",
+                anchor_items[ta_idx].anchor_obj,
+                "vertex_groups",
+                text=tr(context, "soft_tie_anchor_vg"),
+            )
+        else:
+            sub_ta.prop(anchor_items[ta_idx], "vertex_group", text=tr(context, "soft_tie_anchor_vg"))
+
+    # 7. Local anti-poke & corrective smoothing
+    box.separator(factor=0.3)
+    active_cloth_obj = None
+    cloth_items = getattr(settings, "cloth_items", ())
+    c_idx = int(getattr(settings, "cloth_active_index", 0))
+    if 0 <= c_idx < len(cloth_items):
+        active_cloth_obj = getattr(cloth_items[c_idx], "obj", None)
+    if active_cloth_obj is not None and getattr(active_cloth_obj, "type", None) == "MESH":
+        box.prop_search(
+            settings,
+            "follower_anti_poke_group",
+            active_cloth_obj,
+            "vertex_groups",
+            text=tr(context, "follower_anti_poke_group"),
+        )
+    else:
+        box.prop(settings, "follower_anti_poke_group", text=tr(context, "follower_anti_poke_group"))
+    box.prop(settings, "follower_clearance_mm", text=tr(context, "follower_clearance_mm"))
+
+    anti_poke_group = str(getattr(settings, "follower_anti_poke_group", "") or "").strip()
+    clearance_mm = float(getattr(settings, "follower_clearance_mm", 0.0))
+    smooth_enabled = bool(anti_poke_group) and clearance_mm > 0.0
+    smooth_row = box.row(align=True)
+    smooth_row.enabled = smooth_enabled
+    smooth_row.prop(settings, "local_smooth_iterations", text=tr(context, "local_smooth_iterations"))
+    if not smooth_enabled:
+        box.label(text=tr(context, "local_smooth_req_hint"), icon="INFO")
+
+    box.prop(
+        settings,
+        "follower_allow_visual_self_intersection",
+        text=tr(context, "follower_allow_visual_self_intersection"),
+    )
+
+
+def _draw_express_follower_banner(parent, context, settings) -> None:
+    """Compact Express Card 2 banner shown only when detected candidates or configured followers exist."""
+    summary = _extract_detected_follower_summary(settings)
+    has_candidates = bool(summary["skin"] or summary["rigid"] or summary["trim"] or summary["review"])
+    has_configured = bool(
+        len(getattr(settings, "skin_conform_items", ()))
+        or len(getattr(settings, "rigid_accessory_items", ()))
+        or len(getattr(settings, "soft_tie_anchor_items", ()))
+        or getattr(settings, "show_cloth_follower_options", False)
+    )
+    if not has_candidates and not has_configured:
+        return
+    if has_candidates:
+        banner = parent.box()
+        banner.enabled = not bool(getattr(settings, "is_running", False))
+        banner.label(text=tr(context, "exp_follower_banner_title"), icon="INFO")
+        banner.label(
+            text=tr(context, "exp_follower_banner_summary").format(
+                skin=summary["skin"], rigid=summary["rigid"], trim=summary["trim"]
+            )
+        )
+        if summary["review"] > 0:
+            banner.label(
+                text=tr(context, "exp_follower_review_hint").format(review=summary["review"]),
+                icon="ERROR",
+            )
+        op = banner.operator(
+            "nedo.prefill_detected_followers",
+            text=tr(context, "btn_exp_prefill_followers"),
+            icon="IMPORT",
+        )
+        if op is not None:
+            op.open_panel = True
+    if has_configured:
+        _draw_cloth_follower_options(parent, context, settings)
+
+
+class NEDO_UL_skin_conform_list(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index=0):
+        name = item.obj.name if getattr(item, "obj", None) is not None else tr(context, "unassigned")
+        if self.layout_type in {"DEFAULT", "COMPACT"}:
+            layout.label(text=name, icon="MOD_CLOTH")
+        elif self.layout_type == "GRID":
+            layout.alignment = "CENTER"
+            layout.label(text=name, icon="MOD_CLOTH")
+
+
+class NEDO_UL_rigid_accessory_list(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index=0):
+        name = item.obj.name if getattr(item, "obj", None) is not None else tr(context, "unassigned")
+        parent_lbl = _preset_display_label("rigid_accessory_parent", getattr(item, "parent", "CLOTH"), context)
+        if self.layout_type in {"DEFAULT", "COMPACT"}:
+            row = layout.row(align=True)
+            row.label(text=name, icon="SNAP_VOLUME")
+            row.label(text=parent_lbl)
+        elif self.layout_type == "GRID":
+            layout.alignment = "CENTER"
+            layout.label(text=name, icon="SNAP_VOLUME")
+
+
+class NEDO_UL_soft_tie_anchor_list(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index=0):
+        tie_name = item.tie_obj.name if getattr(item, "tie_obj", None) is not None else tr(context, "unassigned")
+        anchor_name = item.anchor_obj.name if getattr(item, "anchor_obj", None) is not None else tr(context, "unassigned")
+        vg = str(getattr(item, "vertex_group", "") or "").strip()
+        label = f"{tie_name} -> {anchor_name}" + (f" [{vg}]" if vg else "")
+        if self.layout_type in {"DEFAULT", "COMPACT"}:
+            layout.label(text=label, icon="PINNED")
+        elif self.layout_type == "GRID":
+            layout.alignment = "CENTER"
+            layout.label(text=label, icon="PINNED")
 
 
 class NEDO_UL_cloth_list(bpy.types.UIList):
@@ -1319,6 +1581,7 @@ class NEDO_PT_main(bpy.types.Panel):
         box2 = layout.box()
         box2.label(text=tr(context, "sec_2_title"), icon="MOD_CLOTH")
         _draw_cloth_proxy_tools(box2, context, settings)
+        _draw_cloth_follower_options(box2, context, settings)
         row_c = box2.row()
         row_c.template_list(
             "NEDO_UL_cloth_list",
@@ -1629,6 +1892,9 @@ _CLASSES = (
     NEDO_UL_cloth_list,
     NEDO_UL_soft_list,
     NEDO_UL_cross_stitch_list,
+    NEDO_UL_skin_conform_list,
+    NEDO_UL_rigid_accessory_list,
+    NEDO_UL_soft_tie_anchor_list,
     NEDO_PT_main,
 )
 

@@ -3109,3 +3109,263 @@ def render_preview_mp4(
         "resolution": [res_x, res_y],
         "framing": str(framing).strip().upper(),
     }
+
+
+def split_semicolon_names(raw: str) -> tuple[str, ...]:
+    return tuple(x.strip() for x in str(raw or "").split(";") if x.strip())
+
+
+def parse_json_mapping(raw: str, field_name: str) -> dict | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+    except Exception as exc:
+        raise ValueError(f"{field_name} must be valid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{field_name} must be a JSON object mapping names to specs.")
+    return parsed
+
+
+def validate_strict_rest_clearance_mm(value) -> float:
+    if isinstance(value, bool):
+        raise ValueError("minimum_rest_clearance_mm must be a finite number >= 2.5.")
+    try:
+        mm = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("minimum_rest_clearance_mm must be a finite number >= 2.5.") from exc
+    if not math.isfinite(mm) or mm < 2.5:
+        raise ValueError("minimum_rest_clearance_mm must be >= 2.5.")
+    return mm
+
+
+def serialize_scene_follower_config(settings) -> dict[str, object]:
+    """Serialize structured scene follower collections into operator-ready parameter values."""
+    body_override = getattr(settings, "follower_body_override", None)
+    body_name = body_override.name if body_override is not None else ""
+
+    skin_names: list[str] = []
+    for item in getattr(settings, "skin_conform_items", ()):
+        obj = getattr(item, "obj", None)
+        if obj is not None:
+            skin_names.append(obj.name)
+
+    rigids: dict[str, dict[str, str]] = {}
+    for item in getattr(settings, "rigid_accessory_items", ()):
+        obj = getattr(item, "obj", None)
+        if obj is None:
+            continue
+        if obj.name in rigids:
+            raise ValueError(f"Duplicate rigid accessory entry: '{obj.name}'.")
+        raw_parent = str(getattr(item, "parent", "CLOTH") or "CLOTH").upper()
+        spec: dict[str, str] = {"parent": "body" if raw_parent == "BODY" else "cloth"}
+        vg = str(getattr(item, "anchor_vertex_group", "") or "").strip()
+        if vg:
+            spec["anchor_vertex_group"] = vg
+        rigids[obj.name] = spec
+
+    ties = list(split_semicolon_names(getattr(settings, "follower_soft_tie_names", "")))
+    anchors: dict[str, list[dict[str, str]]] = {}
+    for item in getattr(settings, "soft_tie_anchor_items", ()):
+        tie_obj = getattr(item, "tie_obj", None)
+        anchor_obj = getattr(item, "anchor_obj", None)
+        if tie_obj is None and anchor_obj is None:
+            continue
+        if tie_obj is None or anchor_obj is None:
+            raise ValueError("Each soft-tie anchor row requires both a Soft Tie mesh and an Anchor Object.")
+        if tie_obj.name not in ties:
+            ties.append(tie_obj.name)
+        entry: dict[str, str] = {"object": anchor_obj.name}
+        vg = str(getattr(item, "vertex_group", "") or "").strip()
+        if vg:
+            entry["vertex_group"] = vg
+        anchors.setdefault(tie_obj.name, []).append(entry)
+
+    return {
+        "body_name": body_name,
+        "followers": str(getattr(settings, "follower_ring_names", "") or "").strip(),
+        "soft_ties": ";".join(ties),
+        "skin_conform_names": ";".join(skin_names),
+        "rigid_accessories_json": json.dumps(rigids, ensure_ascii=False) if rigids else "",
+        "soft_tie_anchors_json": json.dumps(anchors, ensure_ascii=False) if anchors else "",
+        "poke_group": str(getattr(settings, "follower_anti_poke_group", "") or "").strip(),
+        "clearance_mm": float(getattr(settings, "follower_clearance_mm", 1.5)),
+        "local_smooth_iterations": int(getattr(settings, "local_smooth_iterations", 0)),
+        "allow_visual_self_intersection": bool(getattr(settings, "follower_allow_visual_self_intersection", False)),
+    }
+
+
+def prepare_bind_cloth_followers_call(context, settings, target_cloth: str, op) -> tuple[tuple[str, ...], dict[str, object]]:
+    """Parse and pre-validate bind_cloth_followers operator args before stopping Live Preview."""
+    from . import cloth_proxy
+
+    body_name = str(getattr(op, "body_name", "") or "").strip() or None
+    rings = split_semicolon_names(getattr(op, "followers", ""))
+    ties = split_semicolon_names(getattr(op, "soft_ties", ""))
+    skins = split_semicolon_names(getattr(op, "skin_conform_names", ""))
+    rigid_accessories = parse_json_mapping(getattr(op, "rigid_accessories_json", ""), "rigid_accessories_json")
+    soft_tie_anchors = parse_json_mapping(getattr(op, "soft_tie_anchors_json", ""), "soft_tie_anchors_json")
+    trim_method = str(getattr(op, "trim_method", "RING_PC2") or "RING_PC2").strip() or "RING_PC2"
+    if trim_method.upper() != "RING_PC2":
+        raise ValueError("Supported trim_method is RING_PC2.")
+    raw_clearance = getattr(op, "clearance_mm", 1.5)
+    if isinstance(raw_clearance, bool):
+        raise ValueError("clearance_mm must be between 0 and 5 mm.")
+    clearance = float(raw_clearance)
+    if not math.isfinite(clearance) or not 0.0 <= clearance <= 5.0:
+        raise ValueError("clearance_mm must be between 0 and 5 mm.")
+    poke_group = str(getattr(op, "poke_group", "") or "").strip() or None
+    raw_smooth = getattr(op, "local_smooth_iterations", 0)
+    if type(raw_smooth) is not int or not 0 <= raw_smooth <= 1000:
+        raise ValueError("local_smooth_iterations must be an integer in [0, 1000].")
+    if raw_smooth > 0 and not (poke_group and clearance > 0.0):
+        raise ValueError("Local smoothing requires a local anti-poke group and positive clearance.")
+    _, _, norm_skins, norm_rigids, _ = cloth_proxy._normalize_frame_followers(
+        rings, ties, skins, rigid_accessories
+    )
+    cloth_proxy._normalize_tie_anchors(soft_tie_anchors, ties, rings)
+    if norm_skins or norm_rigids:
+        cloth_proxy._prevalidate_frame_follower_objects(
+            context, settings, target_cloth, body_name, norm_skins, norm_rigids
+        )
+    kwargs: dict[str, object] = {
+        "context": context,
+        "body_name": body_name,
+        "anti_poke_group": poke_group,
+        "anti_poke_through_mm": clearance,
+        "trim_method": trim_method,
+        "soft_tie_names": ties,
+        "soft_tie_anchors": soft_tie_anchors,
+        "local_smooth_iterations": raw_smooth,
+        "allow_visual_self_intersection": bool(getattr(op, "allow_visual_self_intersection", False)),
+    }
+    if rigid_accessories is not None:
+        kwargs["rigid_accessories"] = rigid_accessories
+    if skins:
+        kwargs["skin_conform_names"] = skins
+    return rings, kwargs
+
+
+def _resolve_scene_mesh(context, name: str):
+    scene = getattr(context, "scene", None)
+    scene_objs = getattr(scene, "objects", None) if scene is not None else None
+    obj = scene_objs.get(name) if hasattr(scene_objs, "get") else None
+    if obj is None:
+        data_objs = getattr(getattr(bpy, "data", None), "objects", None)
+        obj = data_objs.get(name) if hasattr(data_objs, "get") else None
+    if obj is not None and getattr(obj, "type", None) == "MESH":
+        return obj
+    return None
+
+
+def prefill_detected_followers_from_report(context, settings, *, open_panel: bool = True) -> tuple[str, str]:
+    """Prefill structured follower lists from settings.last_report_json; returns (report_level, message)."""
+    raw_report = str(getattr(settings, "last_report_json", "") or "").strip()
+    if not raw_report:
+        raise ValueError("No detection report found. Run Auto-Detect Character first.")
+    try:
+        report = json.loads(raw_report)
+    except Exception as exc:
+        raise ValueError(f"Could not parse detection report JSON: {exc}") from exc
+    if not isinstance(report, dict):
+        raise ValueError("Detection report is not a valid JSON object.")
+
+    skin_cands = [r for r in (report.get("skin_conform_candidates") or ()) if isinstance(r, dict)]
+    rigid_cands = [r for r in (report.get("rigid_accessory_candidates") or ()) if isinstance(r, dict)]
+    trim_cands = [r for r in (report.get("follower_candidates") or ()) if isinstance(r, dict)]
+    review_cands = [r for r in (report.get("attachment_review_candidates") or ()) if isinstance(r, dict)]
+    follow_review = [r for r in (report.get("follow_review_candidates") or ()) if isinstance(r, dict)]
+
+    existing_skins = {
+        it.obj.name for it in getattr(settings, "skin_conform_items", ()) if getattr(it, "obj", None) is not None
+    }
+    existing_rigids = {
+        it.obj.name for it in getattr(settings, "rigid_accessory_items", ()) if getattr(it, "obj", None) is not None
+    }
+    existing_trims = list(split_semicolon_names(getattr(settings, "follower_ring_names", "")))
+    existing_trim_set = set(existing_trims)
+
+    added_skins = added_rigids = added_trims = 0
+    dirty_names: list[str] = []
+    unverified_names: list[str] = []
+    missing_names: list[str] = []
+
+    for row in skin_cands:
+        name = str(row.get("name") or row.get("object_name") or "").strip()
+        if not name:
+            continue
+        if row.get("garment_role") == "EXCLUDED_DIRTY":
+            dirty_names.append(name)
+            continue
+        if name in existing_skins:
+            continue
+        obj = _resolve_scene_mesh(context, name)
+        if obj is None:
+            missing_names.append(name)
+            continue
+        slot = settings.skin_conform_items.add()
+        slot.obj = obj
+        existing_skins.add(name)
+        added_skins += 1
+
+    for row in rigid_cands:
+        name = str(row.get("name") or row.get("object_name") or "").strip()
+        if not name:
+            continue
+        if row.get("garment_role") == "EXCLUDED_DIRTY":
+            dirty_names.append(name)
+            continue
+        if name in existing_rigids:
+            continue
+        obj = _resolve_scene_mesh(context, name)
+        if obj is None:
+            missing_names.append(name)
+            continue
+        slot = settings.rigid_accessory_items.add()
+        slot.obj = obj
+        slot.parent = "BODY" if str(row.get("binding_domain") or "").lower() == "body" else "CLOTH"
+        existing_rigids.add(name)
+        added_rigids += 1
+
+    for row in trim_cands:
+        name = str(row.get("name") or row.get("object_name") or "").strip()
+        if not name:
+            continue
+        if row.get("garment_role") == "EXCLUDED_DIRTY":
+            dirty_names.append(name)
+            continue
+        if name in existing_trim_set:
+            continue
+        if _resolve_scene_mesh(context, name) is None:
+            missing_names.append(name)
+            continue
+        existing_trims.append(name)
+        existing_trim_set.add(name)
+        added_trims += 1
+
+    if added_trims > 0:
+        settings.follower_ring_names = ";".join(existing_trims)
+
+    for row in (*review_cands, *follow_review):
+        name = str(row.get("name") or row.get("object_name") or "").strip()
+        if not name:
+            continue
+        if row.get("garment_role") == "EXCLUDED_DIRTY":
+            if name not in dirty_names:
+                dirty_names.append(name)
+        elif row.get("binding_verified") is False and name not in unverified_names:
+            unverified_names.append(name)
+
+    if open_panel and hasattr(settings, "show_cloth_follower_options"):
+        settings.show_cloth_follower_options = True
+
+    summary = f"skin={added_skins}, rigid={added_rigids}, trims={added_trims}"
+    if dirty_names:
+        return "WARNING", f"Prefilled followers ({summary}); skipped EXCLUDED_DIRTY candidate(s): {', '.join(dirty_names)}."
+    if unverified_names:
+        return "WARNING", f"Prefilled followers ({summary}); confirm parent/anchors for unverified candidate(s): {', '.join(unverified_names)}."
+    if missing_names:
+        return "WARNING", f"Prefilled followers ({summary}); missing scene mesh(es): {', '.join(missing_names)}."
+    return "INFO", f"Prefilled detected followers ({summary})."
+
