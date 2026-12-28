@@ -490,6 +490,55 @@ def _resolve_exported_frame_start(
     return float(settings.frame_start)
 
 
+def _playback_schedule(outbox, job_id, metrics, locked):
+    """Check the accepted timeline against a same-job input when available."""
+    from .preroll import timeline
+
+    reported = timeline(metrics)
+    if locked:
+        if reported:
+            raise ValueError("Pre-roll derivative cannot replace an authenticated AMD cache.")
+        return None
+    original = None
+    original_present = False
+    if outbox.parent.name == "outbox":
+        source = outbox.parent.parent / "inbox" / validate_job_id(job_id) / "job.npz"
+        if source.is_file():
+            from .safe_npz import open_job_npz_raw, uint8_npy_payload
+            with open_job_npz_raw(source, DEFAULT_MAX_META_JSON_BYTES) as ar:
+                raw = ar.read_member_bytes("config_json", DEFAULT_MAX_META_JSON_BYTES)
+            cfg = json.loads(uint8_npy_payload(raw))
+            original = timeline(cfg)
+            if original and cfg.get("job_id") != job_id:
+                raise ValueError("Sibling pre-roll input job ID does not match the verified outbox.")
+            original_present = True
+    if reported and original_present and original != reported:
+        raise ValueError("Exported and accepted pre-roll timelines disagree.")
+    return original or reported
+
+
+def _prepare_playback(paths, headers, cache, schedule):
+    """Leave verified outbox bytes and manifest untouched; publish only complete derived files."""
+    from .preroll import crop_pc2
+
+    staged = Path(tempfile.mkdtemp(prefix=".stage-trim-", dir=cache))
+    final = cache / ("preroll_playback_" + uuid.uuid4().hex)
+    try:
+        result = {}
+        for name in headers:
+            # Relative paths were verified by the import manifest. Jobs use flat
+            # PC2 outputs; do not let an unrelated file overwrite a derivative.
+            if Path(name).name != name:
+                raise ValueError("Pre-roll expects flat named PC2 outputs.")
+            crop_pc2(paths[name], staged / name, schedule)
+            result[name] = final / name
+        os.replace(staged, final)
+        return {**paths, **result}
+    finally:
+        if staged.exists():
+            shutil.rmtree(staged)
+
+
 def _owned_sim_target(obj):
     getter = getattr(obj, "get", None)
     value = getter("nedo_cloth_proxy_owner") if callable(getter) else None
@@ -527,6 +576,31 @@ def import_job_result(
         **({"locked_amd_destination": True} if locked_amd else {}),
     )
 
+    m_data = {}
+    combined_soft_keys: set[str] = set()
+    metrics_fp = copied_paths.get("metrics.json")
+    if locked_amd:
+        from .amd_rebind import _json as _amd_json, _small as _amd_small
+        m_data = _amd_json(_amd_small(metrics_fp))
+        frame_start = m_data["frame_start"]
+        if type(frame_start) is not int:
+            raise ValueError("No exact AMD frame start in the verified output.")
+        combined_soft_keys = set(m_data.get("combined_soft_targets", {}))
+    elif metrics_fp is not None and metrics_fp.is_file():
+        try:
+            decoded = json.loads(metrics_fp.read_text(encoding="utf-8"))
+            if isinstance(decoded, dict):
+                m_data = decoded
+            cst = m_data.get("combined_soft_targets")
+            if isinstance(cst, dict):
+                combined_soft_keys = {str(k) for k in cst.keys()}
+        except Exception:
+            pass
+
+    playback_schedule = _playback_schedule(outbox_dir, manifest["job_id"], m_data, locked_amd)
+    if playback_schedule:
+        copied_paths = _prepare_playback(copied_paths, pc2_headers, _local_job_cache, playback_schedule)
+
     # Pre-validate all target objects, vertex counts, and vertex groups BEFORE mutating scene
     cloth_plan: list[tuple[int, bpy.types.Object, str, Path]] = []
     for k, item in enumerate(settings.cloth_items):
@@ -544,24 +618,6 @@ def import_job_result(
                 f"PC2 has {actual_nv}, Blender mesh has {expected_nv}."
             )
         cloth_plan.append((k, c_obj, pc2_name, copied_paths[pc2_name]))
-
-    combined_soft_keys: set[str] = set()
-    metrics_fp = copied_paths.get("metrics.json")
-    if locked_amd:
-        from .amd_rebind import _json as _amd_json, _small as _amd_small
-        m_data = _amd_json(_amd_small(metrics_fp))
-        frame_start = m_data["frame_start"]
-        if type(frame_start) is not int:
-            raise ValueError("No exact AMD frame start in the verified output.")
-        combined_soft_keys = set(m_data.get("combined_soft_targets", {}))
-    elif metrics_fp is not None and metrics_fp.is_file():
-        try:
-            m_data = json.loads(metrics_fp.read_text(encoding="utf-8"))
-            cst = m_data.get("combined_soft_targets")
-            if isinstance(cst, dict):
-                combined_soft_keys = {str(k) for k in cst.keys()}
-        except Exception:
-            pass
 
     soft_plan: list[tuple[int, bpy.types.Object, str, str, Path]] = []
     for j, item in enumerate(settings.soft_items):
@@ -613,7 +669,8 @@ def import_job_result(
 
         if not locked_amd:
             job_id = str(manifest.get("job_id", "") or outbox_dir.name)
-            frame_start = _resolve_exported_frame_start(outbox_dir, copied_paths, job_id, settings)
+            frame_start = (playback_schedule[1] if playback_schedule else
+                           _resolve_exported_frame_start(outbox_dir, copied_paths, job_id, settings))
         attached: list[str] = []
 
         # Attach NeDO_Cloth_Cache on each cloth item

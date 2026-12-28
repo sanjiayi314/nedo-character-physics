@@ -282,12 +282,14 @@ def load_job_npz(
         max_compressed_bytes=max_bytes,
         max_uncompressed_bytes=max_bytes,
         max_members=DEFAULT_JOB_MAX_MEMBERS,
-        max_member_bytes={CONFIG_JSON_KEY: min(max_bytes, DEFAULT_MAX_META_JSON_BYTES)},
+        max_member_bytes={CONFIG_JSON_KEY: min(max_bytes, DEFAULT_MAX_META_JSON_BYTES),
+                          "ignored_self_pairs": min(max_bytes,7168)},
     ) as data:
         if CONFIG_JSON_KEY not in data.files:
             raise ValueError(f"Job NPZ missing required {CONFIG_JSON_KEY!r} array")
 
-        data.check_headers({CONFIG_JSON_KEY: (np.dtype(np.uint8), 1)})
+        data.check_headers({CONFIG_JSON_KEY: (np.dtype(np.uint8), 1),
+                            "ignored_self_pairs": (np.dtype("<i4"), 2)})
         cfg_arr = np.asarray(data[CONFIG_JSON_KEY])
         if cfg_arr.dtype != np.uint8 or cfg_arr.ndim != 1:
             raise ValueError(
@@ -316,4 +318,7 @@ def load_job_npz(
             arrays[key] = arr
 
     assert config is not None
+    if "initial_overlap_exemption" in config or "ignored_self_pairs" in arrays:
+        from .initial_overlap import rows
+        rows(config, arrays)
     return config, arrays

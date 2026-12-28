@@ -2046,6 +2046,11 @@ class NEDO_OT_build_cloth_sim_proxy(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
     cloth_name: StringProperty(name="Source garment")
     target_tris: IntProperty(name="Target triangles", default=4500, min=4)
+    strip_inner_shell: BoolProperty(default=False)
+    sanitize_topology: BoolProperty(default=False)
+    merge_distance_m: FloatProperty(default=1e-4, min=0, max=0.001, precision=6)
+    auto_clearance_mm: FloatProperty(default=0, min=0, max=20)
+    initial_overlap_exemption: BoolProperty(default=False)
     use_strict_rest_clearance: BoolProperty(name="Strict rest clearance", default=False)
     minimum_rest_clearance_mm: FloatProperty(name="Minimum rest clearance (mm)", default=2.5, min=2.5)
 
@@ -2059,15 +2064,11 @@ class NEDO_OT_build_cloth_sim_proxy(bpy.types.Operator):
 
     def execute(self, context):
         from .api import build_cloth_sim_proxy
-        from .express_tools import validate_strict_rest_clearance_mm
+        from .express_tools import proxy_operator_options
         settings = context.scene.nedo_settings
         try:
             target_cloth = _active_cloth_name(context, self.cloth_name)
-            strict_mm = (
-                validate_strict_rest_clearance_mm(getattr(self, "minimum_rest_clearance_mm", 2.5))
-                if bool(getattr(self, "use_strict_rest_clearance", False))
-                else None
-            )
+            kwargs = proxy_operator_options(self, context)
         except Exception as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
@@ -2075,9 +2076,6 @@ class NEDO_OT_build_cloth_sim_proxy(bpy.types.Operator):
         if not _accept_live_preview_guard(self, settings, lp_guard, "Build Cloth Simulation Proxy"):
             return {"CANCELLED"}
         try:
-            kwargs = {"target_tris": self.target_tris, "context": context}
-            if strict_mm is not None:
-                kwargs["minimum_rest_clearance_mm"] = strict_mm
             res = build_cloth_sim_proxy(target_cloth, **kwargs)
             if not res.get("ok"):
                 raise ValueError(res.get("error", "Proxy build failed."))
@@ -4070,7 +4068,7 @@ class NEDO_OT_submit_solve(bpy.types.Operator):
         )
 
         ok, errors, warnings = run_preflight_checks(
-            context, settings, deep=is_amd or bool(getattr(settings, "deep_preflight", False))
+            context, settings, deep=is_amd or bool(getattr(settings, "deep_preflight", False) or getattr(settings, "initial_overlap_exemption", False))
         )
         settings.last_preflight_ok = ok
         for w in warnings:
@@ -4097,6 +4095,8 @@ class NEDO_OT_submit_solve(bpy.types.Operator):
         submitted_amd_scene = None
         if is_amd:
             try:
+                if getattr(settings, "preroll_frames", 0):
+                    raise ValueError("Verified AMD OpenCL caches do not support pre-roll trimming. Use CPU/CUDA or set preroll_frames=0.")
                 if getattr(settings, "sparse_target_transfer", False) and len(settings.soft_items):
                     raise ValueError("AMD cache binding requires ordinary PC2 target transfer. Turn off sparse target transfer.")
                 submitted_amd_pointer = _amd_scene_pointer(context.scene)
@@ -4133,6 +4133,9 @@ class NEDO_OT_submit_solve(bpy.types.Operator):
         outbox_job_dir = Path(work_dir).resolve() / "outbox" / job_id
         if is_amd:
             try:
+                if getattr(settings, "initial_overlap_exemption", False) is True:
+                    from .express_tools import require_amd_overlap_compatible
+                    require_amd_overlap_compatible(inbox_job_dir)
                 amd_rebind_pending = _seal_amd_live_binding(
                     context, settings, inbox_job_dir, outbox_job_dir, submitted_amd_scene,
                     submitted_amd_consent, scene_pointer=submitted_amd_pointer,
@@ -4588,6 +4591,7 @@ class NEDO_OT_fix_preflight_issue(bpy.types.Operator):
 
     code: StringProperty(name="Issue Code", default="")
     target: StringProperty(name="Target Object", default="")
+    auto_clearance_mm: FloatProperty(name="Proxy clearance (mm)", default=0, min=0, max=20)
 
     allow_destructive: BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})
 
@@ -4602,8 +4606,9 @@ class NEDO_OT_fix_preflight_issue(bpy.types.Operator):
         from .express_tools import run_preflight_fix_and_recheck, preflight_proxy_refusal  # noqa: PLC0415
 
         settings = context.scene.nedo_settings
+        flags = {"auto_clearance_mm": self.auto_clearance_mm} if self.code == "CLOTH_PROXY_AUTO_CLEARANCE" else {}
         refusal = preflight_proxy_refusal(context, settings, self.code, self.target,
-                                          allow_destructive=self.allow_destructive)
+                                          allow_destructive=self.allow_destructive, **flags)
         if refusal:
             settings.status_text = str(refusal["error"])
             _store_report_json(settings, {"op": self.bl_idname, "code": self.code, **refusal})
@@ -4614,7 +4619,7 @@ class NEDO_OT_fix_preflight_issue(bpy.types.Operator):
             return {"CANCELLED"}
         try:
             res = run_preflight_fix_and_recheck(context, settings, self.code, target=self.target,
-                                                allow_destructive=self.allow_destructive)
+                                                allow_destructive=self.allow_destructive, **flags)
         except Exception as exc:
             _store_report_json(
                 settings,

@@ -38,6 +38,11 @@ class CpuPairs:
     edge_a: torch.Tensor
     edge_b: torch.Tensor
 
+    def select(self, vt_mask, ee_mask):
+        """Same exact per-proposal contact selection as upstream CUDA ContactPairs."""
+        return CpuPairs(self.vertex_ids[vt_mask],self.face_ids[vt_mask],
+                        self.edge_a[ee_mask],self.edge_b[ee_mask])
+
 
 _PAIR_BATCH_CAP = 524288
 

@@ -35,11 +35,11 @@ cloth_controls.py deep_preflight.py exporter.py express_tools.py garment_transfe
 _amd_budget_sanitize.py amd_broadphase_preflight.py garment_roles.py cloth_proxy.py cloth_proxy_effects.py ring_centerline.py soft_tie_transport.py
 gpudock_client.py i18n.py importer.py live_preview.py operators.py properties.py
 proxy_collider.py proxy_motion.py safe_npz.py soft_cage_builder.py sparse_transport.py ui.py
-normal_transport.py preview_normal_adapter.py
+normal_transport.py preview_normal_adapter.py preroll.py proxy_preprocess.py
 """.split()
 _HYBRID = """
 __init__.py baseline.py broadphase_budget.py cloth_controls.py coords.py cpu_reference.py dynamic_pins.py
-hybrid_model.py hybrid_solver.py lab_frame_state.py live_protocol.py manifest.py
+hybrid_model.py hybrid_solver.py initial_overlap.py lab_frame_state.py live_protocol.py manifest.py
 native_attachment_input.py native_checkpoint.py pc2.py relative_damping.py runner.py
 safe_npz.py sanitizer.py skin_transfer.py soft_gravity.py sparse_transport.py stability.py tet_builder.py tissue_field.py
 live_assets/NOTICE live_assets/physics_grad.wgsl live_assets/planar_dat.wgsl

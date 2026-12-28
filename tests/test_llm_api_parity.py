@@ -4906,7 +4906,7 @@ def test_ast_cloth_and_solver_property_parity(addon):
         kw = {a.arg for a in fn.args.kwonlyargs}
         return pos, kw
 
-    # 1. NedoClothItem: 15/15 physical properties exposed in configure_cloth
+    # 1. NedoClothItem: all physical and proxy-preparation properties exposed in configure_cloth
     cloth_non_physical = {
         "obj",
         "express_garment_type",
@@ -4914,7 +4914,7 @@ def test_ast_cloth_and_solver_property_parity(addon):
     }
     cloth_all_props = _class_ann_props(props_tree, "NedoClothItem")
     cloth_physical_props = cloth_all_props - cloth_non_physical
-    assert len(cloth_physical_props) == 15
+    assert len(cloth_physical_props) == 20
 
     cloth_pos, cloth_kw = _fn_all_args(api_tree, "configure_cloth")
     cloth_api_props = cloth_kw - {"context"}
@@ -5021,7 +5021,7 @@ def test_ast_cloth_and_solver_property_parity(addon):
     }
     scene_all_props = _class_ann_props(props_tree, "NedoSceneSettings")
     scene_solver_props = scene_all_props - scene_non_solver_props
-    assert len(scene_solver_props) == 34
+    assert len(scene_solver_props) == 36
 
     solver_pos, solver_kw = _fn_all_args(api_tree, "configure_solver")
     solver_api_props = solver_kw - {"context"}
@@ -5110,3 +5110,94 @@ def test_warm_runtime_configuration_is_local_atomic_and_discoverable(addon, monk
     assert st.reuse_remote_runtime == "runtimes/warm-id"
     st.is_running = False
     assert addon.api.configure_solver(context=ctx, reuse_remote_runtime="")["reuse_remote_runtime"] == ""
+
+
+def test_dance_preprocessing_api_and_pure_defaults(addon, monkeypatch):
+    api = addon.api
+    slot = SimpleNamespace(obj=SimpleNamespace(name="Dance"))
+    st = _make_settings(cloth_items=[slot], preroll_frames=0, initial_overlap_exemption=False)
+    ctx = _make_ctx(st)
+    proxy = importlib.import_module(addon.__name__ + ".cloth_proxy")
+    builds = []
+    monkeypatch.setattr(proxy, "build_cloth_sim_proxy", lambda *a, **kw: builds.append(kw) or {})
+    api.build_cloth_sim_proxy("Dance", context=ctx)
+    assert builds == [{"target_tris":4500}]
+    flags = dict(strip_inner_shell=True, sanitize_topology=True, merge_distance_m=0.0002,
+                 target_tris=128, auto_clearance_mm=2.5)
+    configured = api.configure_cloth("Dance", context=ctx, **flags)
+    assert all(configured[k] == v for k, v in flags.items())
+    for invalid in ({"auto_clearance_mm":float("nan")}, {"merge_distance_m":.002},
+                    {"sanitize_topology":1}, {"target_tris":3}):
+        with pytest.raises(ValueError):
+            api.configure_cloth("Dance", context=ctx, **invalid)
+        assert all(getattr(slot, k) == v for k, v in flags.items())
+    for invalid in ({"preroll_frames":True}, {"preroll_frames":31}, {"initial_overlap_exemption":1}):
+        with pytest.raises(ValueError):
+            api.configure_solver(context=ctx, **invalid)
+    assert st.preroll_frames == 0 and st.initial_overlap_exemption is False
+    api.configure_solver(preroll_frames=15, initial_overlap_exemption=True, context=ctx)
+    api.build_cloth_sim_proxy("Dance", context=ctx)
+    assert builds[-1] == {**flags, "initial_overlap_exemption":True}
+    api.build_cloth_sim_proxy("Dance", context=ctx, auto_clearance_mm=0, strip_inner_shell=False)
+    assert "auto_clearance_mm" not in builds[-1] and "strip_inner_shell" not in builds[-1]
+    seen = []
+    def audit(_ctx, settings, *, deep):
+        seen.append((settings.initial_overlap_exemption, deep))
+        return []
+    monkeypatch.setattr(api, "run_preflight_structured", audit)
+    api.run_preflight(context=ctx)
+    api.run_preflight(context=ctx, initial_overlap_exemption=False)
+    assert seen == [(True,True), (False,False)]
+    assert st.initial_overlap_exemption is True and st.deep_preflight is False
+
+
+def test_proxy_clearance_fix_refuses_ambiguous_targets_and_unrelated_codes(addon, monkeypatch):
+    st = _make_settings(cloth_items=[])
+    ctx = _make_ctx(st)
+    def unexpected(*a, **kw):
+        pytest.fail("invalid repair must not stop preview or touch geometry")
+    monkeypatch.setattr(addon.api, "ensure_live_preview_stopped", unexpected)
+    assert not addon.api.fix_preflight_issue("CLOTH_PROXY_AUTO_CLEARANCE", target="missing",
+                                             auto_clearance_mm=2.5, context=ctx)["ok"]
+    with pytest.raises(ValueError, match="explicit"):
+        addon.api.fix_preflight_issue("CLOTH_NON_MANIFOLD", target="Dress", auto_clearance_mm=2.5, context=ctx)
+
+
+def test_dance_clearance_fix_builds_hidden_proxy_then_forces_deep_audit(addon, monkeypatch):
+    api = addon.api
+    obj = SimpleNamespace(name="Dance", type="MESH")
+    st = _make_settings(cloth_items=[SimpleNamespace(obj=obj)])
+    ctx = _make_ctx(st, objects={"Dance": obj})
+    proxy = importlib.import_module(addon.__name__ + ".cloth_proxy")
+    monkeypatch.setattr(proxy, "guard_owned_cloth_mutation", lambda *a, **kw: None)
+    calls = []
+    monkeypatch.setattr(proxy, "build_cloth_sim_proxy", lambda *a, **kw: calls.append(kw) or
+                        {"clearance":{"pushed":2, "min_before_mm":0.6, "min_after_mm":2.6, "max_push_mm":2.0}})
+    audits = []
+    monkeypatch.setattr(addon.exporter, "run_preflight_structured",
+                        lambda _c, _s, *, deep: audits.append(deep) or [])
+    rep = api.fix_preflight_issue("CLOTH_CAGE_INTERSECT", target="Dance", auto_clearance_mm=2.5, context=ctx)
+    assert rep["preflight_ok"] and rep["deep_rechecked"] and rep["fix"]["clearance"]["pushed"] == 2
+    assert calls == [{"target_tris":4500, "auto_clearance_mm":2.5}] and audits == [True]
+    # A batch fix without explicit mm must still use the proxy for an opted-in
+    # garment. Never fall through to the legacy visual-mesh edit.
+    st.cloth_items[0].auto_clearance_mm = 3.1
+    again = api.fix_preflight_issue("CLOTH_CAGE_INTERSECT", target="Dance", context=ctx)
+    assert again["preflight_ok"] and calls[-1]["auto_clearance_mm"] == 3.1 and audits == [True,True]
+    blocked = api.fix_preflight_issue("CLOTH_CAGE_INTERSECT", context=ctx)
+    assert not blocked["ok"] and len(calls) == 2
+
+
+
+def test_native_amd_submission_guard_checks_poised_overlap_array_not_metadata(addon, tmp_path):
+    import numpy as np
+    job = tmp_path / "job.npz"
+    check = addon.express_tools.require_amd_overlap_compatible
+    np.savez(job, ignored_self_pairs=np.empty((0,3), dtype="<i4"))
+    check(tmp_path)
+    np.savez(job, ignored_self_pairs=np.array([[0,1,2]], dtype="<i4"))
+    with pytest.raises(ValueError, match="does not implement"):
+        check(tmp_path)
+    np.savez(job, config_json=np.array([], dtype="uint8"))
+    with pytest.raises(ValueError, match="Missing"):
+        check(tmp_path)

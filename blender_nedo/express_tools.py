@@ -2485,10 +2485,60 @@ def _rebuild_proxy_only(context: bpy.types.Context, settings, body: bpy.types.Ob
     return {"method": "create_watertight_proxy", "proxy": proxy.name}
 
 
-def preflight_proxy_refusal(context, settings, code, target="", *, allow_destructive=False):
+def proxy_operator_options(op, context):
+    """Explicit operator overrides win over per-cloth settings; validate before stopping preview."""
+    from .api import _proxy_options
+    from .operators import _is_op_prop_set
+    args = _proxy_options(**{key:getattr(op, key) for key in (
+        "strip_inner_shell", "sanitize_topology", "merge_distance_m", "auto_clearance_mm",
+        "initial_overlap_exemption", "target_tris") if _is_op_prop_set(op, key)})
+    if op.target_tris != 4500:
+        args.update(_proxy_options(target_tris=op.target_tris))
+    if getattr(op, "use_strict_rest_clearance", False):
+        args["minimum_rest_clearance_mm"] = validate_strict_rest_clearance_mm(getattr(op, "minimum_rest_clearance_mm", 2.5))
+    return {"context": context, **args}
+
+
+def require_amd_overlap_compatible(inbox):
+    """Read only the bounded optional A4 table before queuing a verified AMD job."""
+    from .safe_npz import DEFAULT_JOB_MAX_BYTES, DEFAULT_JOB_MAX_MEMBERS, open_safe_npz
+    with open_safe_npz(Path(inbox) / "job.npz", max_compressed_bytes=DEFAULT_JOB_MAX_BYTES,
+                       max_uncompressed_bytes=DEFAULT_JOB_MAX_BYTES, max_members=DEFAULT_JOB_MAX_MEMBERS,
+                       max_member_bytes={"ignored_self_pairs":7168}) as z:
+        if "ignored_self_pairs" not in z:
+            raise ValueError("Missing audited initial-overlap receipt; refusing AMD submission.")
+        pairs = z["ignored_self_pairs"]
+        if pairs.dtype != np.dtype("<i4") or pairs.shape != (0, 3):
+            raise ValueError("Verified AMD OpenCL does not implement initial-overlap exemptions. Use CPU/CUDA or repair the initial folds.")
+
+
+def _clearance_repair_request(settings, code, target, requested):
+    """An opt-in garment must never fall through to the old authored-mesh edit in batch repair."""
+    code = str(code or "").strip().upper()
+    if code == "CLOTH_CAGE_INTERSECT":
+        matches = [slot for slot in getattr(settings, "cloth_items", ()) if getattr(slot, "obj", None)
+                   and (not target or slot.obj.name == target)]
+        prefs = [getattr(slot, "auto_clearance_mm", 0.0) for slot in matches]
+        if requested is not None or any(value > 0.0 for value in prefs):
+            return "CLOTH_PROXY_AUTO_CLEARANCE", requested if requested is not None else max(prefs)
+    return code, requested
+
+
+def preflight_proxy_refusal(context, settings, code, target="", *, allow_destructive=False, auto_clearance_mm=None):
     """Pure ownership check for UI/API entrypoints before stopping preview."""
     from .cloth_proxy import guard_owned_cloth_mutation, owned_proxy_state
-    code = str(code).strip().upper()
+    code, auto_clearance_mm = _clearance_repair_request(settings, code, target, auto_clearance_mm)
+    if code == "CLOTH_PROXY_AUTO_CLEARANCE":
+        from .api import _proxy_options
+        mm = _proxy_options(auto_clearance_mm=auto_clearance_mm).get("auto_clearance_mm", 0.0)
+        if mm <= 0.0:
+            return {"ok": False, "error": "An explicit positive auto_clearance_mm is required."}
+        items = [slot for slot in getattr(settings, "cloth_items", ()) if target and
+                 getattr(getattr(slot, "obj", None), "name", None) == target]
+        if len(items) != 1 or getattr(settings, "is_running", False):
+            return {"ok": False, "error": "Select exactly one registered garment and stop the running job."}
+        refusal = guard_owned_cloth_mutation(context, settings, targets=[items[0].obj])
+        return {"ok": False, **refusal} if refusal else None
     if code == "CLOTH_SELF_INTERSECT":
         if allow_destructive is not True:
             return {"ok": False, "requires_confirmation": True,
@@ -2534,9 +2584,9 @@ def preflight_proxy_refusal(context, settings, code, target="", *, allow_destruc
 
 
 def apply_preflight_fix(context: bpy.types.Context, settings, code: str, target: str = "", *,
-                        allow_destructive: bool = False) -> dict[str, object]:
+                        allow_destructive: bool = False, auto_clearance_mm=None) -> dict[str, object]:
     """Run the 1-click fix for a structured preflight issue ``code``. Refuses stale targets."""
-    code_u = str(code).strip().upper()
+    code_u, auto_clearance_mm = _clearance_repair_request(settings, code, target, auto_clearance_mm)
     scene = context.scene
     # P1-05: preserve exact Blender object-name whitespace (never .strip() object names!)
     target_str = str(target or "")
@@ -2581,6 +2631,12 @@ def apply_preflight_fix(context: bpy.types.Context, settings, code: str, target:
         }
 
     try:
+        if code_u == "CLOTH_PROXY_AUTO_CLEARANCE":
+            refusal = preflight_proxy_refusal(context, settings, code_u, target_str, auto_clearance_mm=auto_clearance_mm)
+            if refusal:
+                return refusal
+            from .api import build_cloth_sim_proxy
+            return build_cloth_sim_proxy(target_str, auto_clearance_mm=auto_clearance_mm, context=context)
         if code_u == "BODY_SCALE_INVALID":
             if body is None or body.type != "MESH":
                 raise ValueError("No body object available to normalize scale.")
@@ -2807,13 +2863,16 @@ def run_preflight_fix_and_recheck(
     *,
     target: str = "",
     allow_destructive: bool = False,
+    auto_clearance_mm=None,
 ) -> dict[str, object]:
     """Shared auto-fix + re-check entry point (forces deep re-check when fixing deep issue codes)."""
     from .exporter import run_preflight_structured  # noqa: PLC0415
 
-    code_u = str(code or "").strip().upper()
-    fix_res = apply_preflight_fix(context, settings, code_u, target=str(target or ""),
-                                  **({"allow_destructive": allow_destructive} if code_u == "CLOTH_SELF_INTERSECT" else {}))
+    code_u, auto_clearance_mm = _clearance_repair_request(settings, code, target, auto_clearance_mm)
+    flags = {"allow_destructive": allow_destructive} if code_u == "CLOTH_SELF_INTERSECT" else {}
+    if code_u == "CLOTH_PROXY_AUTO_CLEARANCE":
+        flags["auto_clearance_mm"] = auto_clearance_mm
+    fix_res = apply_preflight_fix(context, settings, code_u, target=str(target or ""), **flags)
     if not fix_res.get("ok", False):
         return {
             "ok": False,
@@ -2824,7 +2883,8 @@ def run_preflight_fix_and_recheck(
             **({"recovery_op": fix_res["recovery_op"]} if fix_res.get("recovery_op") else {}),
         }
 
-    run_deep = bool(getattr(settings, "deep_preflight", False)) or (code_u in DEEP_PREFLIGHT_ISSUE_CODES)
+    run_deep = (bool(getattr(settings, "deep_preflight", False)) or code_u == "CLOTH_PROXY_AUTO_CLEARANCE"
+                or code_u in DEEP_PREFLIGHT_ISSUE_CODES)
     issues = run_preflight_structured(context, settings, deep=run_deep)
     n_err = sum(1 for it in issues if it.severity == "error")
     n_warn = sum(1 for it in issues if it.severity == "warning")

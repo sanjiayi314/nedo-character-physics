@@ -731,6 +731,13 @@ class NedoAddonPreferences(bpy.types.AddonPreferences):
 class NedoClothItem(bpy.types.PropertyGroup):
     """Per-garment cloth settings (contact friction is configured globally)."""
 
+    strip_inner_shell: BoolProperty(name="Strip matching inner shell", default=False)
+    sanitize_topology: BoolProperty(name="Clean proxy topology", default=False)
+    merge_distance_m: FloatProperty(name="Proxy weld distance (m)", default=0.0001, min=0.0, max=0.001, precision=6)
+    auto_clearance_mm: FloatProperty(name="Proxy clearance (mm)", default=0.0, min=0.0, max=20.0)
+    target_tris: IntProperty(name="Proxy triangle budget", default=4500, min=4)
+
+
     obj: PointerProperty(
         name="Cloth Object",
         description="Cloth mesh object to simulate",
@@ -1579,6 +1586,9 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
         min=1,
         max=30,
     )
+
+    preroll_frames: IntProperty(name="Dance pre-roll frames", default=0, min=0, max=30)
+    initial_overlap_exemption: BoolProperty(name="Audit initial cloth overlaps", default=False)
 
     pre_roll_seconds: FloatProperty(
         name="Pre-Roll (s)",

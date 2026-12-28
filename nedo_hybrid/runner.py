@@ -278,6 +278,8 @@ def validate_initial_gpu_geometry(
     *,
     body_contact_radius: float = 0.002,
     cloth_contact_radius: float = 0.0015,
+    allowed_initial_face_pairs=(),
+    certify_separation=False,
 ) -> dict[str, Any]:
     """Fail-fast pre-DAT check for initial cloth/tet intersections and body penetration."""
     from .hybrid_solver import count_domain_intersections
@@ -298,7 +300,9 @@ def validate_initial_gpu_geometry(
         else np.asarray(tet_boundary_faces)
     ).astype(np.int64, copy=False).reshape(-1, 3)
 
-    init_ct, init_cc = count_domain_intersections(pos_np, cf_np, tf_np)
+    init_ct, init_cc = count_domain_intersections(pos_np, cf_np, tf_np,
+        **({"allowed_initial_face_pairs":allowed_initial_face_pairs} if allowed_initial_face_pairs else {}),
+        **({"certify_separation":True} if certify_separation else {}))
     if init_ct > 0 or init_cc > 0:
         raise ValueError(
             f"Pre-DAT initial geometry has triangle interpenetrations "
@@ -1455,6 +1459,7 @@ def _run_neural_solve(
     native_checkpoint: Any | None = None,
     native_attachment: Any | None = None,
     diagnostics_dir: Path | None = None,
+    overlap_stencils=None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Common frame driver. CPU is only for explicitly requested development comparisons."""
     diagnostics_dir = outbox_dir if diagnostics_dir is None else diagnostics_dir
@@ -1642,15 +1647,25 @@ def _run_neural_solve(
 
     # Pre-DAT fail-fast checks: zero rest cloth<->tet / cloth<->cloth intersections and zero body penetration.
     ncf = domain_info.num_cloth_faces
+    audited_faces = cloth_controls.initial_contact_faces(bundle.initial_positions,model.faces[:ncf],inv_perm)
+    guard = None
+    overlap_opts = {}
+    if overlap_stencils is not None and len(overlap_stencils):
+        from .initial_overlap import OverlapDAT, as_numpy, solver_face_ids
+        if resident_backend is not None or resume_hint:
+            raise ValueError("Cannot resume or run native OpenCL with active initial overlap receipts")
+        guarded = as_numpy(inv_perm)[overlap_stencils]
+        overlap_opts["allowed_initial_face_pairs"] = solver_face_ids(guarded,as_numpy(model.faces[:ncf]))
     initial_clearance = validate_initial_gpu_geometry(
         bundle.initial_positions,
-        cloth_controls.initial_contact_faces(bundle.initial_positions, model.faces[:ncf], inv_perm),
+        audited_faces,
         model.faces[ncf:],
         domain_info.num_cloth_verts,
         body_frames_np[0],
         body_faces_np,
         body_contact_radius=body_contact_radius,
         cloth_contact_radius=cloth_contact_radius,
+        **({"certify_separation":True} if overlap_opts else {}), **overlap_opts,
     )
 
     if cpu_checkout is None:
@@ -1681,7 +1696,8 @@ def _run_neural_solve(
             return created
         # Pin updates must pass through the predictor and DAT.
         return HybridSolver(model, network, body_faces_t,
-                            config=default_hybrid_solver_config(iterations=iterations, allow_draft=draft),
+                            config=default_hybrid_solver_config(iterations=iterations, allow_draft=draft,
+                                 **({"cuda_graph":False,"reuse_contacts":False} if overlap_opts else {})),
                             prescribe_pins=False, normalization_mode=norm_mode, domain_info=domain_info)
 
     solver = new_solver()
@@ -1694,11 +1710,17 @@ def _run_neural_solve(
         attachment_target = load_upstream("scene").attachment_targets
 
     def bind_epoch(positions=None, frame=0):
-        nonlocal native_attachment_targets
+        nonlocal native_attachment_targets, guard
         if relative:
             solver.enable_relative_damping(softs, nc, perm, soft_damping)
         _enable_soft_gravity(solver, softs, nc, perm)
         cloth_controls.bind(solver, inv_perm, positions=positions, frame=frame)
+        if overlap_opts:
+            previous = None if guard is None else guard.active.copy()
+            guard = OverlapDAT(solver.dat,model,as_numpy(inv_perm)[overlap_stencils],bundle.initial_positions)
+            if previous is not None:
+                guard.active[:] = previous
+            solver.dat = guard
         if native_attachment is not None:
             native_attachment_targets = native_attachment.bind(
                 solver, inv_perm, stitch_filter_keys=attachment_filter, attachment_targets=attachment_target,
@@ -2159,6 +2181,9 @@ def _run_neural_solve(
         for s in softs
         if getattr(s, "tissue_field", None) is not None and s.tissue_field.preset != "UNIFORM"
     }
+    if guard is not None:
+        metrics["initial_overlap"] = {"initial":len(guard.active), "retired":int((~guard.active).sum()),
+                                      "policy":"proposal-local, exact six-vertex stencil"}
     if tissue_summary:
         metrics["tissue_fields"] = tissue_summary
     if amd_broadphase_meta is not None:
@@ -2256,6 +2281,10 @@ def run_job_dir(
             config, arrays = load_job_npz(inbox_dir / "job.npz")
 
         validate_sparse_targets(config, arrays)
+        if resident_backend is not None and config.get("preroll_frames",0):
+            raise ValueError("AMD OpenCL cache receipts do not support animation preroll frames")
+        if len(arrays.get("ignored_self_pairs",())) and (resident_backend is not None or mock_solve):
+            raise ValueError("initial overlap exceptions require the checked CPU/CUDA DAT solver, not mock/native OpenCL")
         attachment_input = parse_native_attachment(config, arrays, allow=experimental_native_stitch_attachments)
         cfg_job_id = config.get("job_id")
         if cfg_job_id is not None and str(cfg_job_id) != job_id:
@@ -2323,6 +2352,10 @@ def run_job_dir(
         )
         if nc == 0 and nt == 0:
             raise ValueError("Job contains neither cloth meshes nor soft-body cages")
+        overlap_stencils = None
+        if config.get("initial_overlap_exemption"):
+            from .initial_overlap import bind_triangles
+            overlap_stencils = bind_triangles(config, arrays, cloths)
         native_attachment = attachment_input.prepare(cloths) if attachment_input is not None else None
 
         body_frames = np.asarray(arrays["body_frames"], dtype=np.float32)
@@ -2403,6 +2436,7 @@ def run_job_dir(
                 normalization=normalization,
                 **({"native_checkpoint": native_checkpoint} if native_checkpoint is not None else {}),
                 **({"native_attachment": native_attachment} if native_attachment is not None else {}),
+                **({"overlap_stencils":overlap_stencils} if overlap_stencils is not None and len(overlap_stencils) else {}),
                 **({"diagnostics_dir": diagnostics_dir} if native_checkpoint is not None else {}),
             )
 
@@ -2550,6 +2584,9 @@ def run_job_dir(
         }
         if "frame_start" in config:
             metrics["frame_start"] = int(config["frame_start"])
+        if config.get("preroll_frames", 0):
+            metrics["preroll_frames"] = config["preroll_frames"]
+            metrics["job_meta"] = config["job_meta"]
         if "sparse_targets" in config:
             metrics["sparse_targets"] = config["sparse_targets"]
         _atomic_write_json(outbox_dir / "metrics.json", metrics)

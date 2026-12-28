@@ -884,7 +884,7 @@ _API_FUNCTION_CATALOG: dict[str, dict[str, object]] = {
         "key_args": ["context"],
     },
     "smart_detect_scene": {"category": "scene", "purpose": "Classify garments and optionally add only SIM_CLOTH candidates.", "key_args": ["assign_clothes", "context"]},
-    "build_cloth_sim_proxy": {"category": "cloth", "purpose": "Build a single-layer simulation proxy preserving pin identities; swap slots before submitting.", "key_args": ["cloth_name", "target_tris", "minimum_rest_clearance_mm", "context"]},
+    "build_cloth_sim_proxy": {"category": "cloth", "purpose": "Build a single-layer simulation proxy preserving pin identities; swap slots before submitting.", "key_args": ["cloth_name", "target_tris", "minimum_rest_clearance_mm", "strip_inner_shell", "sanitize_topology", "merge_distance_m", "auto_clearance_mm", "initial_overlap_exemption", "context"]},
     "bind_cloth_followers": {"category": "cloth", "purpose": "Bind the visual high garment, named ring trims or explicit body followers, without changing solver targets.", "key_args": ["proxy_or_cloth_name", "follower_names", "body_name", "anti_poke_through_mm", "anti_poke_group", "local_smooth_iterations", "trim_method", "soft_tie_names", "soft_tie_anchors", "allow_visual_self_intersection", "rigid_accessories", "skin_conform_names", "context"]},
     "restore_cloth_sources": {"category": "cloth", "purpose": "Restore source garments and remove owned visual bindings.", "key_args": ["context"]},
     "inspect_scene": {
@@ -949,7 +949,7 @@ _API_FUNCTION_CATALOG: dict[str, dict[str, object]] = {
             "execution_mode", "frame_start", "frame_end", "global_soft_damping", "global_poisson",
             "substeps", "iterations", "normalization_mode", "recess_mode", "soft_cache_influence",
             "draft_mode", "body_contact_radius", "cloth_contact_radius", "ground_enabled", "ground_z",
-            "ground_friction", "stitch_stiffness", "pre_roll_seconds", "global_friction",
+            "ground_friction", "stitch_stiffness", "pre_roll_seconds", "preroll_frames", "initial_overlap_exemption", "global_friction",
             "global_damping_rate", "use_post_release_friction", "post_release_friction",
             "post_release_frame", "cloth_clearance_gap_mm", "pin_mode", "relative_damping",
             "short_tet_contact_filter", "cage_diagnostics", "sparse_target_transfer",
@@ -970,6 +970,7 @@ _API_FUNCTION_CATALOG: dict[str, dict[str, object]] = {
             "preset", "density", "stretch_scale", "bending_ke", "shrink_ratio",
             "shrink_start_frame", "shrink_end_frame", "shrink_group",
             "seam_group_a", "seam_group_b", "seam_open_frame",
+            "strip_inner_shell", "sanitize_topology", "merge_distance_m", "auto_clearance_mm", "target_tris",
         ],
     },
     "soft_body_only": {
@@ -1010,12 +1011,12 @@ _API_FUNCTION_CATALOG: dict[str, dict[str, object]] = {
     "run_preflight": {
         "category": "validation",
         "purpose": "Run structured standard or deep pre-flight validation and return errors, warnings, and fixable issue codes.",
-        "key_args": ["deep", "context"],
+        "key_args": ["deep", "initial_overlap_exemption", "context"],
     },
     "fix_preflight_issue": {
         "category": "validation",
         "purpose": "Apply the automated 1-click fix for one preflight issue code + optional target and re-check.",
-        "key_args": ["code", "target", "context", "allow_destructive"],
+        "key_args": ["code", "target", "context", "allow_destructive", "auto_clearance_mm"],
     },
     "fix_all_preflight_issues": {
         "category": "validation",
@@ -1138,6 +1139,8 @@ def describe_capabilities(*, context: bpy.types.Context | None = None) -> dict[s
             "environment_targets": list(_ENV_CHECK_TARGETS),
         }
         bounds: dict[str, list[float | int | None]] = {
+            "preroll_frames": [0, 30], "auto_clearance_mm": [0.0, 20.0],
+            "merge_distance_m": [0.0, 0.001], "target_tris": [4, 2147483647],
             "kPa": [float(_SOFT_KPA_MIN), float(_SOFT_KPA_MAX)],
             "young_modulus_kpa": [float(_SOFT_KPA_MIN), float(_SOFT_KPA_MAX)],
             "damping": [float(_SOLVER_DAMPING_MIN), float(_SOLVER_DAMPING_MAX)],
@@ -1664,16 +1667,61 @@ def smart_detect_scene(*, assign_clothes=False, context=None):
         raise
 
 
-def build_cloth_sim_proxy(cloth_name, *, target_tris=4500, minimum_rest_clearance_mm=None, context=None):
+_PROXY_DEFAULTS = dict(strip_inner_shell=False, sanitize_topology=False, merge_distance_m=1e-4,
+                       auto_clearance_mm=0.0, target_tris=4500)
+
+
+def _proxy_options(**options):
+    validated = {}
+    for name, val in options.items():
+        if val is None:
+            continue
+        if name in {"strip_inner_shell", "sanitize_topology", "initial_overlap_exemption"}:
+            validated[name] = _validated_bool(val, name)
+        elif name == "target_tris":
+            validated[name] = _validated_int(val, name, min_val=4, max_val=2147483647)
+        elif name in {"merge_distance_m", "auto_clearance_mm"}:
+            validated[name] = _validated_float_range(val, name, min_val=0.0,
+                                                      max_val=0.001 if name == "merge_distance_m" else 20.0)
+        else:
+            raise ValueError(f"Unknown proxy option {name}")
+    return validated
+
+
+def build_cloth_sim_proxy(cloth_name, *, target_tris=None, minimum_rest_clearance_mm=None,
+                          strip_inner_shell=None, sanitize_topology=None, merge_distance_m=None,
+                          auto_clearance_mm=None, initial_overlap_exemption=None, context=None):
+    """Build only the hidden proxy. Explicit options override registered per-garment settings."""
     from . import cloth_proxy
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
+        slot = next((item for item in getattr(settings, "cloth_items", ())
+                     if getattr(getattr(item, "obj", None), "name", None) == cloth_name), None)
+        prefs = {name: getattr(slot, name, default) for name, default in _PROXY_DEFAULTS.items()}
+        # Blender stores RNA floats as float32: the valid upper endpoint 0.001
+        # round-trips to 0.001000000047; do not treat that as user overshoot.
+        if prefs["merge_distance_m"] == float(np.float32(0.001)):
+            prefs["merge_distance_m"] = 0.001
+        prefs.update(_proxy_options(target_tris=target_tris, strip_inner_shell=strip_inner_shell,
+                                    sanitize_topology=sanitize_topology, merge_distance_m=merge_distance_m,
+                                    auto_clearance_mm=auto_clearance_mm))
+        opts = _proxy_options(**prefs)
+        # Keep the original call path untouched when all preprocessing is disabled.
+        opts = {key: val for key, val in opts.items()
+                if key == "target_tris" or (val != _PROXY_DEFAULTS[key] and not
+                   (key == "merge_distance_m" and np.float32(val) == np.float32(_PROXY_DEFAULTS[key])))}
+        exemption = (getattr(settings, "initial_overlap_exemption", False) if initial_overlap_exemption is None
+                     else _validated_bool(initial_overlap_exemption, "initial_overlap_exemption"))
+        if exemption:
+            opts["initial_overlap_exemption"] = True
         if minimum_rest_clearance_mm is not None:
             minimum_rest_clearance_mm = _validated_float_range(minimum_rest_clearance_mm, "minimum_rest_clearance_mm", min_val=2.5)
         lp_guard = ensure_live_preview_stopped(ctx, reason="api.build_cloth_sim_proxy")
         _require_live_preview_stopped_ok("build_cloth_sim_proxy", lp_guard)
-        result = cloth_proxy.build_cloth_sim_proxy(ctx, settings, cloth_name, target_tris=target_tris, **({"minimum_rest_clearance_mm":minimum_rest_clearance_mm} if minimum_rest_clearance_mm is not None else {}))
+        if minimum_rest_clearance_mm is not None:
+            opts["minimum_rest_clearance_mm"] = minimum_rest_clearance_mm
+        result = cloth_proxy.build_cloth_sim_proxy(ctx, settings, cloth_name, **opts)
         return _store_last_report(
             settings,
             {"op": "api.build_cloth_sim_proxy", "ok": True, "live_preview_stopped": bool(lp_guard.get("was_active", False)), **result},
@@ -4302,6 +4350,8 @@ def configure_solver(
     ground_friction: float | None = None,
     stitch_stiffness: float | None = None,
     pre_roll_seconds: float | None = None,
+    preroll_frames: int | None = None,
+    initial_overlap_exemption: bool | None = None,
     global_friction: float | None = None,
     global_damping_rate: float | None = None,
     use_post_release_friction: bool | None = None,
@@ -4341,6 +4391,7 @@ def configure_solver(
             ("substeps", substeps, _SOLVER_SUBSTEPS_MIN, _SOLVER_SUBSTEPS_MAX),
             ("iterations", iterations, _SOLVER_ITERATIONS_MIN, _SOLVER_ITERATIONS_MAX),
             ("post_release_frame", post_release_frame, -1, _BLENDER_MAXFRAME),
+            ("preroll_frames", preroll_frames, 0, 30),
         ):
             if val is not None:
                 validated[name] = _validated_int(val, name, min_val=lo, max_val=hi)
@@ -4368,6 +4419,7 @@ def configure_solver(
         for name, val in (
             ("draft_mode", draft_mode),
             ("ground_enabled", ground_enabled),
+            ("initial_overlap_exemption", initial_overlap_exemption),
             ("use_post_release_friction", use_post_release_friction),
             ("relative_damping", relative_damping),
             ("short_tet_contact_filter", short_tet_contact_filter),
@@ -4446,6 +4498,8 @@ def configure_solver(
                 "ground_z": round(float(getattr(settings, "ground_z", 0.0)), 6),
                 "ground_friction": round(float(getattr(settings, "ground_friction", 0.6)), 4),
                 "stitch_stiffness": round(float(getattr(settings, "stitch_stiffness", 1000.0)), 4),
+                "preroll_frames": int(getattr(settings, "preroll_frames", 0)),
+                "initial_overlap_exemption": bool(getattr(settings, "initial_overlap_exemption", False)),
                 "pre_roll_seconds": round(float(getattr(settings, "pre_roll_seconds", 0.6)), 4),
                 "global_friction": round(float(getattr(settings, "global_friction", 0.6)), 4),
                 "global_damping_rate": round(float(getattr(settings, "global_damping_rate", 1.5)), 4),
@@ -4573,6 +4627,11 @@ def configure_cloth(
     seam_group_a: str | None = None,
     seam_group_b: str | None = None,
     seam_open_frame: int | None = None,
+    strip_inner_shell: bool | None = None,
+    sanitize_topology: bool | None = None,
+    merge_distance_m: float | None = None,
+    auto_clearance_mm: float | None = None,
+    target_tris: int | None = None,
     context: bpy.types.Context | None = None,
 ) -> dict[str, object]:
     """Strictly validate and atomically update an already-registered cloth item (only non-``None`` args)."""
@@ -4580,7 +4639,9 @@ def configure_cloth(
     settings = ctx.scene.nedo_settings
     try:
         # 1. Validate EVERY passed parameter before mutating the slot
-        vals: dict[str, object] = {}
+        vals = _proxy_options(strip_inner_shell=strip_inner_shell, sanitize_topology=sanitize_topology,
+                              merge_distance_m=merge_distance_m, auto_clearance_mm=auto_clearance_mm,
+                              target_tris=target_tris)
         if preset is not None:
             vals["preset"] = _validated_enum(preset, "preset", _CLOTH_PRESETS)
         if pin_axes is not None:
@@ -4649,6 +4710,7 @@ def configure_cloth(
             "pin_vgroup", "pin_release_frame", "pin_stiffness", "pin_axes",
             "shrink_ratio", "shrink_start_frame", "shrink_end_frame", "shrink_group",
             "seam_group_a", "seam_group_b", "seam_open_frame",
+            "strip_inner_shell", "sanitize_topology", "merge_distance_m", "auto_clearance_mm", "target_tris",
         )
         updates = [(k, vals[k]) for k in order if k in vals]
 
@@ -4702,6 +4764,7 @@ def configure_cloth(
                 "seam_group_a": str(getattr(slot, "seam_group_a", "")),
                 "seam_group_b": str(getattr(slot, "seam_group_b", "")),
                 "seam_open_frame": int(getattr(slot, "seam_open_frame", -1)),
+                **{key: getattr(slot, key, default) for key, default in _PROXY_DEFAULTS.items()},
                 "live_preview_stopped": bool(lp_guard.get("was_active", False)),
             },
         )
@@ -5263,6 +5326,7 @@ def clear_test_motion(*, context: bpy.types.Context | None = None) -> dict[str, 
 def run_preflight(
     *,
     deep: bool = False,
+    initial_overlap_exemption: bool | None = None,
     context: bpy.types.Context | None = None,
 ) -> dict[str, object]:
     """Execute standard or deep pre-flight validation and return structured issues."""
@@ -5270,15 +5334,23 @@ def run_preflight(
     settings = ctx.scene.nedo_settings
     try:
         deep_v = _validated_bool(deep, "deep")
+        previous = getattr(settings, "initial_overlap_exemption", False)
+        override = None if initial_overlap_exemption is None else _validated_bool(
+            initial_overlap_exemption, "initial_overlap_exemption")
+        deep_v = deep_v or bool(previous if override is None else override)
         has_deep_attr = hasattr(settings, "deep_preflight")
         prev_deep = bool(getattr(settings, "deep_preflight", False))
         try:
+            if override is not None:
+                settings.initial_overlap_exemption = override
             if has_deep_attr:
                 settings.deep_preflight = deep_v
             issues = run_preflight_structured(ctx, settings, deep=deep_v)
         finally:
             if has_deep_attr:
                 settings.deep_preflight = prev_deep
+            if override is not None:
+                settings.initial_overlap_exemption = previous
 
         issue_dicts = [it.to_dict() for it in issues]
         errors = [str(it.message) for it in issues if it.severity == "error"]
@@ -5319,6 +5391,7 @@ def fix_preflight_issue(
     code: str,
     *,
     target: str = "",
+    auto_clearance_mm: float | None = None,
     allow_destructive: bool = False,
     context: bpy.types.Context | None = None,
 ) -> dict[str, object]:
@@ -5330,6 +5403,12 @@ def fix_preflight_issue(
     try:
         destructive_ok = _validated_bool(allow_destructive, "allow_destructive")
         flags = {"allow_destructive": destructive_ok} if str(code).strip().upper() == "CLOTH_SELF_INTERSECT" else {}
+        if auto_clearance_mm is not None:
+            if str(code).strip().upper() == "CLOTH_CAGE_INTERSECT":
+                code = "CLOTH_PROXY_AUTO_CLEARANCE"
+            if str(code).strip().upper() != "CLOTH_PROXY_AUTO_CLEARANCE":
+                raise ValueError("auto_clearance_mm requires the explicit CLOTH_PROXY_AUTO_CLEARANCE repair.")
+            flags["auto_clearance_mm"] = _proxy_options(auto_clearance_mm=auto_clearance_mm)["auto_clearance_mm"]
         refusal = preflight_proxy_refusal(ctx, settings, code, target, **flags)
         if refusal:
             return _store_last_report(settings, {"op": "api.fix_preflight_issue", **refusal})

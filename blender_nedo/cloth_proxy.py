@@ -705,6 +705,52 @@ def _actual_proxy_f0(context,settings,proxy):
         context.view_layer.update()
 
 
+def _audit_proxy_gap(actual,faces,obstacles,contacts,unit,mm):
+    from .deep_preflight import exact_mesh_clearance_gate
+    proofs={}
+    for name,v,t in obstacles:
+        proof=exact_mesh_clearance_gate(actual*unit,faces,v*unit,t,minimum_m=mm*.001,
+                                        require_closed=name in contacts['soft_cage_targets'],certify_separation=True)
+        if not proof['passed']:raise ValueError(f'Actual corrected proxy clearance to {name!r} failed: {proof}')
+        proofs[name]=proof;contacts['exact_final_pairs'][name]=0
+    if not proofs:raise ValueError('Actual registered collision targets required for automatic clearance.')
+    return proofs
+
+
+def _project_at_f0(context,settings,proxy,rest,faces,h0,locked,obstacles,contacts,unit,mm):
+    from .proxy_preprocess import project_clearance
+    f0,et=_actual_proxy_f0(context,settings,proxy)
+    if not np.array_equal(et,faces) or np.max(np.linalg.norm(f0-h0,axis=1))*unit>1.e-6:
+        raise ValueError("F0 source / hidden proxy correspondence failed before clearance.")
+    want,receipt=project_clearance(f0*unit,et,locked,[(n,v*unit,t) for n,v,t in obstacles],mm*.001)
+    delta=want/unit-f0
+    free=np.linalg.norm(delta,axis=1)*unit>1e-9
+    if locked[free].any():raise ValueError("Protected pin/one-ring projection.")
+    def assign(local):
+        proxy.data.vertices.foreach_set('co',np.ascontiguousarray(local,dtype=np.float32).ravel())
+        proxy.data.update();proxy.update_tag();context.view_layer.update()
+    if np.any(free):
+        # Estimate actual per-vertex rig Jacobian at the solver start frame (including
+        # nonuniform object scale, bent bones and blended armature weights). Probe only
+        # the temporary hidden proxy. Do not assume pose space equals the rest mesh.
+        jac=np.empty((int(free.sum()),3,3));step=max(.001/unit,1e-4)
+        for axis in range(3):
+            trial=rest.copy();trial[free,axis]+=step;assign(trial)
+            posed,ct=_actual_proxy_f0(context,settings,proxy)
+            if not np.array_equal(ct,et):raise ValueError("Rig changes projection topology.")
+            jac[:,:,axis]=(posed[free]-f0[free])/(trial[free,axis]-rest[free,axis])[:,None]
+        if not np.isfinite(jac).all() or np.any(np.linalg.cond(jac)>1e5):raise ValueError("Singular F0 inverse-skinning Jacobian.")
+        local=rest.copy();local[free]+=np.linalg.solve(jac,delta[free,:,None])[:,:,0];assign(local)
+    actual,actual_t=_actual_proxy_f0(context,settings,proxy)
+    err=np.linalg.norm(actual*unit-want,axis=1).max()
+    if not np.array_equal(actual_t,et) or err>2.e-6:raise ValueError("Actual F0 readback failed after inverse skinning.")
+    local,_=_arrays(proxy.data)
+    if not np.array_equal(rest[locked],local[locked]):raise ValueError("Protected proxy coordinates changed.")
+    receipt['readback_max_error_mm']=float(err*1000.)
+    receipt['exact_targets']=_audit_proxy_gap(actual,actual_t,obstacles,contacts,unit,mm)
+    return actual,local,receipt
+
+
 def _strict_rest_clearance(h,t,low,lt,obstacles,contacts,unit,minimum_mm):
     from .deep_preflight import exact_mesh_clearance_gate
     reports={}
@@ -759,22 +805,38 @@ def _validate(high,proxy):
     pins=_weights(high,name) if name else np.zeros(len(x),dtype=np.float32)
     pnow=_weights(proxy,name) if name else np.zeros(len(y),dtype=np.float32)
     check_pin_identity(x,pins,ids,y,pnow)
+    cleared=bool(m.get('preprocess_options',{}).get('auto_clearance_mm',0))
+    if 'source_id_digest' in m and _digest(ids)!=m['source_id_digest']:
+        raise ValueError("Original proxy provenance changed.")
+    if cleared:
+        faces=_arrays(high.data)[1];star=np.isin(ids,np.unique(faces[np.any(pins[faces]>0,axis=1)]))
+        if not np.array_equal(y[star],x[ids[star]]):raise ValueError("Protected pin one-ring changed.")
     if [g.name for g in high.vertex_groups][:len(proxy.vertex_groups)] != [g.name for g in proxy.vertex_groups]:
         raise ValueError('Original rig group mapping changed after building the proxy.')
     for j,k in enumerate(ids):
         a={e.group:e.weight for e in high.data.vertices[int(k)].groups if e.weight and e.group<len(proxy.vertex_groups)}
         b={e.group:e.weight for e in proxy.data.vertices[j].groups if e.weight}
-        if a!=b or not np.array_equal(y[j],x[int(k)]):
+        if a!=b or (not cleared and not np.array_equal(y[j],x[int(k)])):
             raise ValueError('Rest points or rig weights changed after building the proxy.')
     if m['proxy']!=proxy.name:
         raise ValueError('Simulation target name changed. Restore it before binding any result.')
     return m
 
 
-def build_cloth_sim_proxy(context,settings,cloth_name,*,target_tris=4500,minimum_rest_clearance_mm=None):
+def build_cloth_sim_proxy(context,settings,cloth_name,*,target_tris=4500,minimum_rest_clearance_mm=None,
+                          strip_inner_shell=False,sanitize_topology=False,merge_distance_m=1.e-4,
+                          auto_clearance_mm=0.0,initial_overlap_exemption=False):
     """Prepare a proxy in an existing slot before submission; never edit the source mesh."""
     import bpy
     ob=_local_obj(context,cloth_name)
+    if not all(type(v) is bool for v in (strip_inner_shell,sanitize_topology,initial_overlap_exemption)):
+        raise ValueError("Proxy switches require boolean values.")
+    for value,maximum in ((merge_distance_m,.001),(auto_clearance_mm,20.)):
+        if isinstance(value,bool) or not isinstance(value,(int,float,np.integer,np.floating)) or not np.isfinite(value) or not 0<=value<=maximum:
+            raise ValueError("Proxy distance is nonfinite, negative or outside its supported range.")
+    options=dict(strip_inner_shell=strip_inner_shell,sanitize_topology=sanitize_topology,merge_distance_m=float(merge_distance_m),
+                 auto_clearance_mm=float(auto_clearance_mm),initial_overlap_exemption=initial_overlap_exemption)
+    opt=bool(strip_inner_shell or sanitize_topology or auto_clearance_mm or initial_overlap_exemption)
     strict_mm=None
     if minimum_rest_clearance_mm is not None:
         if isinstance(minimum_rest_clearance_mm,bool):
@@ -798,9 +860,11 @@ def build_cloth_sim_proxy(context,settings,cloth_name,*,target_tris=4500,minimum
             raise ValueError('Existing proxy predates physical mesh-quality checks. Restore the original source explicitly before rebuilding.')
         if meta['target_tris']!=target_tris:
             raise ValueError('Existing proxy has another budget. Clear it before rebuilding.')
+        if (opt or 'preprocess_options' in meta) and meta.get('preprocess_options')!=options:
+            raise ValueError("Different preprocessing options: explicitly restore original source and rebuild.")
         quality=meta['mesh_quality']
         checked=meta.get('f0_collision_check')
-        if strict_mm is not None:
+        if strict_mm is not None or auto_clearance_mm:
             if _HISTORY in proxy:
                 raise ValueError("Restore original visual sources before requalifying physical F0 clearance; cached high visual geometry is not the solver rest.")
             _,h,obs,checked=_f0_contacts(context,settings,high,strict_clearance=True)
@@ -810,9 +874,13 @@ def build_cloth_sim_proxy(context,settings,cloth_name,*,target_tris=4500,minimum
             unit=float(context.scene.unit_settings.scale_length)
             if not np.isfinite(unit) or unit<=0:raise ValueError("Invalid scene scale.")
             actual,actual_t=_actual_proxy_f0(context,settings,proxy)
-            if not np.array_equal(actual_t,lt) or np.max(np.linalg.norm(actual-h[ids],axis=1))*unit>1.e-6:
+            if not np.array_equal(actual_t,lt) or (not auto_clearance_mm and np.max(np.linalg.norm(actual-h[ids],axis=1))*unit>1.e-6):
                 raise ValueError("Actual solver proxy F0 geometry no longer matches its retained source identities.")
-            checked['strict_rest_clearance']=_strict_rest_clearance(h,t,actual,actual_t,obs,checked,unit,strict_mm)
+            if auto_clearance_mm:
+                checked['auto_clearance']=dict(meta['f0_collision_check']['auto_clearance'])
+                checked['auto_clearance']['exact_targets']=_audit_proxy_gap(actual,actual_t,obs,checked,unit,auto_clearance_mm)
+            if strict_mm is not None:
+                checked['strict_rest_clearance']=_strict_rest_clearance(h,t,actual,actual_t,obs,checked,unit,strict_mm)
         return dict(_proof(meta),already_built=True,f0_collision_check=checked,
                     mesh_quality=quality,warnings=[quality['warning']] if not quality['passed'] else [])
     job_id=str(getattr(settings,'active_job_id','') or '')
@@ -843,9 +911,9 @@ def build_cloth_sim_proxy(context,settings,cloth_name,*,target_tris=4500,minimum
         locks.update(np.flatnonzero(_weights(ob,g)).tolist())
     # Without an exterior boundary we cannot distinguish a tubular thin sheet from baked thickness.
     edge_rows=np.sort(np.concatenate((t[:,[0,1]],t[:,[1,2]],t[:,[2,0]])),axis=1)
-    if not np.any(np.unique(edge_rows,axis=0,return_counts=True)[1]==1):
+    if not (strip_inner_shell or sanitize_topology) and not np.any(np.unique(edge_rows,axis=0,return_counts=True)[1]==1):
         raise ValueError('No open cloth boundary: supply an unthickened open base layer, not a solid shell.')
-    accept,h,obstacles,contacts=_f0_contacts(context,settings,ob,**({"strict_clearance":True} if strict_mm is not None else {}))
+    accept,h,obstacles,contacts=_f0_contacts(context,settings,ob,**({"strict_clearance":True} if (strict_mm is not None or auto_clearance_mm) else {}))
     # All tolerances and area-derived target lengths use meters, including
     # non-uniform object transforms. Keep / write the original local endpoints.
     unit=float(context.scene.unit_settings.scale_length)
@@ -858,8 +926,33 @@ def build_cloth_sim_proxy(context,settings,cloth_name,*,target_tris=4500,minimum
             for a,b in zip(q,np.roll(q,1)):
                 k=(min(a,b),max(a,b))
                 if side.setdefault(k,mat)!=mat:locks.update(k)
-    src,tris,fids=proxy_subset(metric,t,w,target_tris,locks,face_accept=accept)
-    quality=_proxy_quality(metric,t,src,tris,fids,w)
+    if strip_inner_shell or sanitize_topology:
+        from . import proxy_preprocess as pp
+        distance=outward=None
+        if getattr(settings,'body_object',None) is not None:
+            bv,bf=next((v,f) for n,v,f in obstacles if n==settings.body_object.name)
+            tree=pp.signed_sampler(bv*unit,bf)
+            distance=lambda ids:np.asarray([tree(h[i]*unit)[0] for i in ids])
+            def outward(rows):
+                # A strongly coherent body-facing panel has an anatomical
+                # direction. Leave perpendicular folds and free ribbons alone.
+                ids=np.linspace(0,len(rows)-1,min(193,len(rows)),dtype=int)
+                tri=h[rows[ids]]*unit
+                n=np.cross(tri[:,1]-tri[:,0],tri[:,2]-tri[:,0]);directions=np.asarray([tree(p)[1] for p in tri.mean(axis=1)])
+                score=float(np.einsum('ij,ij->',n,directions))/max(float(np.linalg.norm(n,axis=1).sum()),1.e-30)
+                return score if abs(score)>.8 else 0.
+        base,ct,cf,top=pp.clean_surface(metric,t,w,locks,strip=strip_inner_shell,sanitize=sanitize_topology,
+                                        merge_m=merge_distance_m,body_dist=distance,outward=outward)
+        edges=np.sort(np.concatenate((ct[:,[0,1]],ct[:,[1,2]],ct[:,[2,0]])),axis=1)
+        if not (np.unique(edges,axis=0,return_counts=True)[1]==1).any():
+            raise ValueError("Prepared cloth still lacks an open single-layer boundary.")
+        check=(lambda faces:accept([base[np.asarray(q,int)].tolist() for q in faces])) if accept and not auto_clearance_mm else None
+        idx,tris,mapped=proxy_subset(metric[base],ct,w[base],target_tris,np.flatnonzero(np.isin(base,list(locks))),face_accept=check)
+        quality=_proxy_quality(metric[base],ct,idx,tris,mapped,w[base]);src=base[idx];fids=cf[mapped]
+        contacts['topology_preparation']=top
+    else:
+        src,tris,fids=proxy_subset(metric,t,w,target_tris,locks,face_accept=None if auto_clearance_mm else accept)
+        quality=_proxy_quality(metric,t,src,tris,fids,w)
     if quality['new']['max_ar']>12.+1.e-7 or quality['new']['max_edge_mm']>25.+1.e-7:
         raise ValueError('Internal remeshing invariant: a new triangle exceeded the physical quality limits.')
     if not quality['passed']:
@@ -873,20 +966,25 @@ def build_cloth_sim_proxy(context,settings,cloth_name,*,target_tris=4500,minimum
     from .deep_preflight import find_triangle_intersections
     # Independently check the full output, including unchanged and coplanar faces;
     # never promote a broad-phase BVH test alone to a proof of collision clearance.
-    for name,verts,faces in obstacles:
+    for name,verts,faces in ([] if auto_clearance_mm else obstacles):
         world=h[src]
         pairs=find_triangle_intersections(np.concatenate((world,verts)),tris,faces+len(world),max_pairs=1)
         if len(pairs):
             raise ValueError(f'Proposed proxy still intersects {name!r} at F0 (cloth face {int(pairs[0,0])}); '
                              'no mesh or slot was changed. Check the original fit or choose a different budget.')
         contacts['exact_final_pairs'][name]=0
-    if len(find_triangle_intersections(x[src],tris,max_pairs=1)):
-        raise ValueError('Proxy would self-intersect at rest; try a higher triangle budget.')
-    contacts['exact_base_self_pairs']=0
-    if len(find_triangle_intersections(h[src],tris,max_pairs=1)):
-        raise ValueError('Proxy would self-intersect in the evaluated F0 pose; no mesh was installed.')
-    contacts['exact_f0_self_pairs']=0
-    if strict_mm is not None:
+    if opt:
+        from .proxy_preprocess import check_authored_pairs
+        contacts['exact_base_self_pairs']=check_authored_pairs(x,t,x[src],tris,src,fids,initial_overlap_exemption)
+        contacts['exact_f0_self_pairs']=check_authored_pairs(h,t,h[src],tris,src,fids,initial_overlap_exemption)
+    else:
+        if len(find_triangle_intersections(x[src],tris,max_pairs=1)):
+            raise ValueError('Proxy would self-intersect at rest; try a higher triangle budget.')
+        contacts['exact_base_self_pairs']=0
+        if len(find_triangle_intersections(h[src],tris,max_pairs=1)):
+            raise ValueError('Proxy would self-intersect in the evaluated F0 pose; no mesh was installed.')
+        contacts['exact_f0_self_pairs']=0
+    if strict_mm is not None and not auto_clearance_mm:
         contacts['strict_rest_clearance']=_strict_rest_clearance(h,t,h[src],tris,obstacles,contacts,unit,strict_mm)
     owner=uuid4().hex
     mesh=bpy.data.meshes.new('NeDO_Proxy_'+owner[:12])
@@ -941,7 +1039,16 @@ def build_cloth_sim_proxy(context,settings,cloth_name,*,target_tris=4500,minimum
         context.view_layer.update()
         if not np.allclose(np.asarray(proxy.matrix_world),np.asarray(ob.matrix_world),rtol=0,atol=1.e-7):
             raise ValueError('Rest transforms do not agree.')
-        if strict_mm is not None:
+        if auto_clearance_mm:
+            locked=np.isin(src,list(locks)) | np.isin(src,np.unique(t[np.any(w[t]>0,axis=1)]))
+            actual,y,receipt=_project_at_f0(context,settings,proxy,y,pt,h[src],locked,obstacles,contacts,unit,float(auto_clearance_mm))
+            contacts['auto_clearance']=receipt
+            proof=check_pin_identity(x,w,read_src,y,pw)
+            contacts['exact_base_self_pairs']=check_authored_pairs(x,t,y,pt,src,fids,initial_overlap_exemption)
+            contacts['exact_f0_self_pairs']=check_authored_pairs(h,t,actual,pt,src,fids,initial_overlap_exemption)
+            if strict_mm is not None:
+                contacts['strict_rest_clearance']=_strict_rest_clearance(h,t,actual,pt,obstacles,contacts,unit,strict_mm)
+        elif strict_mm is not None:
             actual,actual_t=_actual_proxy_f0(context,settings,proxy)
             err=float(np.linalg.norm(actual-h[src],axis=1).max()*unit)
             if not np.array_equal(actual_t,tris) or err>1.e-6:
@@ -953,6 +1060,8 @@ def build_cloth_sim_proxy(context,settings,cloth_name,*,target_tris=4500,minimum
                   tris=len(pt),target_tris=int(target_tris),slot=i,source_x=_digest(x),source_t=_digest(t),
                   proxy_x=_digest(y),proxy_t=_digest(pt),pin_group=pname,slot_pin_group_at_build=str(slot.pin_vgroup or ""),armature_weights_verified=True,f0_collision_check=contacts,
                   mesh_quality=quality,**proof)
+        if opt:
+            meta['preprocess_options']=options;meta['source_id_digest']=_digest(read_src)
         proxy[_META]=json.dumps(meta)
         if slot.obj!=ob:
             raise ValueError('Cloth slot changed before commit.')
@@ -1056,6 +1165,58 @@ def _world_points(obj, dg=None):
     return x.reshape(-1,3)@mat[:3,:3].T+mat[:3,3]
 
 
+def _native_offset_oracle(context,settings,proxy,high):
+    """Fresh native binding to a separately-owned target copy. No stack reused from high.
+
+    Blender's Surface Deform uses volumetric weights for off-surface points;
+    an area-weighted normal offset on one retained triangle is not its definition.
+    Build an independent all-high-vertex reference from untouched source mesh,
+    verify bind rest and a nonzero rigid displacement challenge, then replay the
+    same target rig/cache. Every temporary datablock is owned and removed.
+    """
+    import bpy
+    target=reference=mesh=None
+    def remove():
+        for ob in (reference,target):
+            if ob is not None:bpy.data.objects.remove(ob,do_unlink=True)
+        if mesh is not None and mesh.users==0:bpy.data.meshes.remove(mesh)
+    try:
+        target=proxy.copy();mesh=proxy.data.copy();target.data=mesh
+        context.scene.collection.objects.link(target);target.hide_render=True;target.hide_viewport=False
+        reference=bpy.data.objects.new('NeDO_Verify_ClothFollow',high.data)
+        context.scene.collection.objects.link(reference);reference.hide_render=True
+        reference.parent=high.parent;reference.matrix_parent_inverse=high.matrix_parent_inverse.copy()
+        reference.matrix_basis=high.matrix_basis.copy()
+        saved=[(m,m.show_viewport) for m in target.modifiers]
+        for m,_ in saved:m.show_viewport=False
+        context.scene.frame_set(int(getattr(settings,'frame_start',context.scene.frame_start)))
+        context.view_layer.update()
+        m=reference.modifiers.new('Reference only','SURFACE_DEFORM')
+        m.target=target;m.falloff=4.
+        with context.temp_override(object=reference,active_object=reference,selected_objects=[reference],selected_editable_objects=[reference]):
+            if 'FINISHED' not in bpy.ops.object.surfacedeform_bind(modifier=m.name) or not m.is_bound:
+                raise ValueError('Independent native reference bind failed.')
+        mm=1000.*float(context.scene.unit_settings.scale_length)
+        def evaluated():
+            context.view_layer.update()
+            return _world_points(reference,context.evaluated_depsgraph_get())
+        rest=evaluated()
+        if np.max(np.linalg.norm(rest-_world_points(high),axis=1))*mm>.01:
+            raise ValueError('Independent native binding changed the original visual rest mesh.')
+        x,_=_arrays(mesh);world=np.array([1.,-1.,1.])*.004/(np.sqrt(3)*context.scene.unit_settings.scale_length)
+        local=np.linalg.solve(np.asarray(target.matrix_world)[:3,:3],world)
+        def set_positions(y):
+            mesh.vertices.foreach_set('co',np.ascontiguousarray(y,dtype=np.float32).ravel());mesh.update();target.update_tag()
+        set_positions(x+local)
+        residual=float(np.linalg.norm(evaluated()-rest-world,axis=1).max())*mm
+        if not np.isfinite(residual) or residual>.01:raise ValueError('Independent native reference failed the 4 mm motion challenge.')
+        set_positions(x)
+        for mod,flag in saved:mod.show_viewport=flag
+        return reference,remove,residual
+    except BaseException:
+        remove();raise
+
+
 def _driver_anchors(context,settings,proxy,high):
     """Numerically check the unthickened driver itself, before legitimate local guard offsets."""
     ids=np.empty(len(proxy.data.vertices),dtype=np.int32)
@@ -1071,9 +1232,15 @@ def _driver_anchors(context,settings,proxy,high):
            (m.type=='NODES' and m.name.startswith('NeDO_Local_Poke_'+proxy[_OWNER][:8])) or
            (m.type=='CORRECTIVE_SMOOTH' and m.name.startswith('NeDO_Local_Smooth_'+proxy[_OWNER][:8]))]
     peak=0.;worst=frames[0]
+    corrected=bool(json.loads(proxy[_META]).get('preprocess_options',{}).get('auto_clearance_mm'))
+    reference=cleanup=None;challenge=0.;native_peak=zero_peak=ref_motion=proxy_motion=0.;first=first_proxy=None
+    if corrected:
+        rest_src,_=_arrays(high.data);rest_proxy,_=_arrays(proxy.data)
+        coincident=np.all(rest_src[ids]==rest_proxy,axis=1)
     try:
         for m,_ in flags:
             m.show_viewport=False
+        if corrected:reference,cleanup,challenge=_native_offset_oracle(context,settings,proxy,high)
         for frame in frames:
             scene.frame_set(frame)
             context.view_layer.update()
@@ -1081,16 +1248,33 @@ def _driver_anchors(context,settings,proxy,high):
             h,p=_world_points(high,dg),_world_points(proxy,dg)
             if len(h)!=len(high.data.vertices) or len(p)!=len(ids):
                 raise ValueError('Anchor proof: unexpected evaluated mesh topology.')
-            err=float(np.linalg.norm(h[ids]-p,axis=1).max())*1000.*float(scene.unit_settings.scale_length)
+            if corrected:
+                ref=_world_points(reference,dg);mm=1000.*float(scene.unit_settings.scale_length)
+                if first is None:first=ref.copy();first_proxy=p.copy()
+                proxy_motion=max(proxy_motion,float(np.linalg.norm(p-first_proxy,axis=1).max()*mm))
+                ref_motion=max(ref_motion,float(np.linalg.norm(ref-first,axis=1).max()*mm))
+                direct=float(np.linalg.norm(h[ids[coincident]]-p[coincident],axis=1).max()*mm) if coincident.any() else 0.
+                native=float(np.linalg.norm(h-ref,axis=1).max()*mm)
+                if not np.isfinite([native,direct]).all():raise ValueError("Nonfinite native visual witness.")
+                zero_peak=max(zero_peak,direct);native_peak=max(native_peak,native);err=max(native,direct)
+            else:err=float(np.linalg.norm(h[ids]-p,axis=1).max())*1000.*float(scene.unit_settings.scale_length)
             if not np.isfinite(err): raise ValueError('Nonfinite visual anchor error.')
             if err>peak: peak,worst=err,frame
     finally:
+        if cleanup:cleanup()
         for m,flag in flags:
             m.show_viewport=flag
         scene.frame_set(fr,subframe=sf)
         context.view_layer.update()
-    return {'ok':peak<=.01,'tolerance_mm':.01,'max_mm':peak,'worst_frame':worst,
+    report={'ok':peak<=.01,'tolerance_mm':.01,'max_mm':peak,'worst_frame':worst,
             'frames_checked':frames,'anchors':len(ids)}
+    if corrected:report.update(native_high_vertices=len(high.data.vertices),coincident_anchors=int(coincident.sum()),
+                               native_max_error_mm=native_peak,coincident_max_error_mm=zero_peak,
+                               native_visual_motion_mm=ref_motion,proxy_motion_mm=proxy_motion,
+                               visual_to_proxy_motion_ratio=ref_motion/proxy_motion if proxy_motion>0 else None,
+                               translation_challenge_4mm_error_mm=challenge,
+                               scope='clean native SurfaceDeform replay + 4 mm rigid-translation challenge + exactly coincident physical anchors; not a dynamic visual clearance certificate')
+    return report
 
 
 def _bind_high(context,settings,proxy,high,hist,omit=()):

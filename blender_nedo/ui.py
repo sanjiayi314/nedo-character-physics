@@ -131,8 +131,9 @@ def _draw_preflight_issues(
     if not items:
         return
 
-    # Sort errors before warnings and deduplicate identical (code, target) entries
-    ordered = sorted(items, key=lambda it: 0 if it.get("severity") == "error" else 1)
+    # Sort errors, actual warnings, then advisory information.
+    order = {"error":0, "warning":1, "info":2}
+    ordered = sorted(items, key=lambda it: order.get(it.get("severity"), 1))
     deduped: list[dict[str, object]] = []
     seen_keys: set[tuple[str, str, str]] = set()
     for it in ordered:
@@ -177,7 +178,11 @@ def _draw_preflight_issues(
         if short_title == code_key or not short_title:
             short_title = msg
         display_text = f"{short_title} ({target})" if target else short_title
-        if code.startswith("AMD_BROADPHASE_") or code == "CLOTH_SELF_INTERSECT":
+        if code == "CLOTH_INITIAL_OVERLAP":
+            details = issue.get("details")
+            count = details.get("count") if isinstance(details, dict) else None
+            display_text = f"{short_title}: {count}" if type(count) is int else msg
+        elif code.startswith("AMD_BROADPHASE_") or code == "CLOTH_SELF_INTERSECT":
             display_text = f"{short_title}: {msg}" if short_title != msg else msg
         issue_icon = "ERROR" if sev == "error" else "INFO"
 
@@ -186,9 +191,19 @@ def _draw_preflight_issues(
             _draw_wrapped_label(col_i, display_text, width=34, icon=issue_icon)
             fix_lbl = tr(context, label_key) if label_key else tr(context, "btn_fix")
             row_btn = col_i.row(align=True)
+            clearance = 0.0
+            if code == "CLOTH_CAGE_INTERSECT" and target:
+                matches = [slot for slot in getattr(settings, "cloth_items", ())
+                           if getattr(getattr(slot, "obj", None), "name", None) == target]
+                if len(matches) == 1:
+                    clearance = getattr(matches[0], "auto_clearance_mm", 0.0)
+            if clearance > 0:
+                fix_lbl = tr(context, "clearance_proxy_recheck")
             op = row_btn.operator("nedo.fix_preflight_issue", text=fix_lbl, icon="TOOL_SETTINGS")
-            op.code = code
+            op.code = "CLOTH_PROXY_AUTO_CLEARANCE" if clearance > 0 else code
             op.target = target
+            if clearance > 0:
+                op.auto_clearance_mm = clearance
         else:
             _draw_wrapped_label(box, display_text, width=34, icon=issue_icon)
             details = issue.get("details") if isinstance(issue.get("details"), dict) else {}
@@ -938,6 +953,24 @@ def _draw_express_panel(
 
 def _draw_cloth_proxy_tools(parent, context, settings):
     from .cloth_proxy import owned_proxy_state
+    if hasattr(settings, "preroll_frames"):
+        dance = parent.box()
+        dance.enabled = not settings.is_running and not getattr(settings, "live_preview_active", False)
+        dance.label(text=tr(context, "dance_preprocessing"))
+        line = dance.row(align=True)
+        line.prop(settings, "preroll_frames", text=tr(context, "dance_preroll"))
+        preset = line.operator("wm.context_set_int", text=tr(context, "dance_15"))
+        preset.data_path = "scene.nedo_settings.preroll_frames"
+        preset.value = 15
+        dance.prop(settings, "initial_overlap_exemption", text=tr(context, "initial_overlap_exemption"))
+        idx = getattr(settings, "cloth_active_index", -1)
+        if 0 <= idx < len(settings.cloth_items):
+            slot = settings.cloth_items[idx]
+            for key in ("strip_inner_shell", "sanitize_topology", "merge_distance_m", "target_tris", "auto_clearance_mm"):
+                dance.prop(slot, key, text=tr(context, key))
+            if slot.obj and slot.auto_clearance_mm > 0:
+                op = dance.operator("nedo.fix_preflight_issue", text=tr(context, "clearance_proxy_recheck"))
+                op.code, op.target, op.auto_clearance_mm = "CLOTH_PROXY_AUTO_CLEARANCE", slot.obj.name, slot.auto_clearance_mm
     row = parent.row(align=True)
     row.enabled = not settings.is_running
     build = row.row(align=True)
