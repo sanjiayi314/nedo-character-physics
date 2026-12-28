@@ -268,6 +268,7 @@ class StudioApp {
 
     this.dom = {
       canvas: document.getElementById('studio-canvas'),
+      topbar: document.querySelector('.studio-topbar'),
       rail: document.getElementById('studio-rail'),
       btnToggleDrawer: document.getElementById('btn-toggle-drawer'),
       btnSoftImpulse: document.getElementById('btn-soft-impulse'),
@@ -312,6 +313,9 @@ class StudioApp {
 
     this.previousFocusTarget = null;
     this.modalSessionActive = false;
+    this.lastFocusedInHintPill = false;
+    this.narrowViewportQuery = window.matchMedia('(max-width: 720px)');
+    this.topbarResizeObserver = null;
     this.state = {
       mode: 'idle',
       holdPose: false,
@@ -322,7 +326,7 @@ class StudioApp {
       gravityEnabled: true,
       showHandles: true,
       showColliders: false,
-      drawerCollapsed: window.matchMedia('(max-width: 720px)').matches,
+      drawerCollapsed: this.narrowViewportQuery.matches,
     };
 
     // Loaded character & simulation subsystems
@@ -474,6 +478,14 @@ class StudioApp {
     this.dom.btnToggleDrawer.addEventListener('click', () => {
       this.setDrawerCollapsed(!this.state.drawerCollapsed);
     });
+
+    this.narrowViewportQuery.addEventListener('change', () => {
+      this.syncHintPillInert();
+    });
+    document.addEventListener('focusin', (e) => {
+      this.lastFocusedInHintPill = Boolean(this.dom.hintPill?.contains(e.target));
+    });
+    this.bindTopbarHeightSync();
 
     // Demo playback modes
     const modeRadios = document.querySelectorAll('input[name="demo-mode"]');
@@ -660,6 +672,22 @@ class StudioApp {
     }
   }
 
+  bindTopbarHeightSync() {
+    const topbar = this.dom.topbar;
+    if (!topbar) return;
+    const syncTopbarHeight = () => {
+      const height = Math.ceil(topbar.getBoundingClientRect().height);
+      if (height > 0) {
+        document.documentElement.style.setProperty('--topbar-height', `${height + 12}px`);
+      }
+    };
+    syncTopbarHeight();
+    if (typeof ResizeObserver !== 'undefined') {
+      this.topbarResizeObserver = new ResizeObserver(() => syncTopbarHeight());
+      this.topbarResizeObserver.observe(topbar);
+    }
+  }
+
   setDrawerCollapsed(collapsed) {
     if (collapsed && this.dom.rail.contains(document.activeElement)) this.dom.btnToggleDrawer.focus();
     this.state.drawerCollapsed = collapsed;
@@ -668,6 +696,26 @@ class StudioApp {
     this.dom.btnToggleDrawer.setAttribute('aria-expanded', String(!collapsed));
     const toggleKey = collapsed ? 'expandPanel' : 'collapsePanel';
     this.dom.btnToggleDrawer.setAttribute('aria-label', this.i18n.t(toggleKey));
+    this.syncHintPillInert();
+  }
+
+  syncHintPillInert() {
+    if (!this.dom.hintPill) return;
+    const isNarrowViewport = Boolean(
+      this.narrowViewportQuery
+        ? this.narrowViewportQuery.matches
+        : window.matchMedia?.('(max-width: 720px)')?.matches
+    );
+    const shouldInertHint = !this.state.drawerCollapsed && isNarrowViewport;
+    const active = document.activeElement;
+    const focusLostFromHint =
+      Boolean(this.lastFocusedInHintPill) && (!active || active === document.body);
+    const focusInsideHint = this.dom.hintPill.contains(active) || focusLostFromHint;
+    this.dom.hintPill.inert = shouldInertHint;
+    if (shouldInertHint && focusInsideHint) {
+      this.lastFocusedInHintPill = false;
+      this.focusTopbarFallback();
+    }
   }
 
   isAnyOverlayOpen() {
