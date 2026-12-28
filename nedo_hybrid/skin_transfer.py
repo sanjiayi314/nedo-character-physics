@@ -15,6 +15,34 @@ def _norm(x):
     return np.linalg.norm(x, axis=-1)
 
 
+class _Incidence:
+    """Immutable vertex -> incident constraint IDs; no per-frame scipy dependency."""
+
+    def __init__(self, vertex_ids, constraint_ids, n, count):
+        self.count = count
+        vertex_ids = np.asarray(vertex_ids, dtype=np.intp)
+        deg = np.bincount(vertex_ids, minlength=n)
+        self.starts = np.r_[0, np.cumsum(deg, dtype=np.intp)]
+        self.ids = constraint_ids[np.argsort(vertex_ids, kind="stable")]
+
+    def frontier(self, touched):
+        """Canonical ascending IDs preserve the original Jacobi scatter order."""
+        # Sorting duplicate IDs in a dense affected patch costs more than a mask.
+        v = np.flatnonzero(np.bincount(touched, minlength=len(self.starts)-1))
+        if len(v) > .75 * (len(self.starts)-1):
+            return slice(None)
+        start = self.starts[v]
+        n = self.starts[v + 1] - start
+        total = int(n.sum())
+        offsets = np.cumsum(n) - n
+        idx = np.arange(total) + np.repeat(start - offsets, n)
+        raw = self.ids[idx]
+        if total < self.count // 8:
+            return np.unique(raw)
+        candidates = np.flatnonzero(np.bincount(raw, minlength=self.count))
+        return slice(None) if len(candidates) >= .90 * self.count else candidates
+
+
 class SkinPatch:
     """Local indices are ordered by ascending active vertex, then fixed rim."""
 
@@ -32,6 +60,9 @@ class SkinPatch:
                 or self.axis.shape != (3,) or not np.isfinite(self.axis).all()
                 or _norm(self.axis) < 1e-12):
             raise ValueError("Invalid skin patch topology, weights or axis")
+        # The incidence tables must never go stale if a caller reuses its source arrays.
+        self.faces = np.array(self.faces, dtype=np.intp, copy=True)
+        self.faces.setflags(write=False)
         self.axis = self.axis / _norm(self.axis)
         self.rest = np.asarray(rest[:count], dtype=np.float64)
         self.rest = self.rest - self.rest.mean(axis=0)
@@ -40,6 +71,18 @@ class SkinPatch:
         self.i, self.j = edges[edges[:, 0] < count].T
         self.mobility = np.zeros(self.n)
         self.mobility[:count] = self.weights
+
+        self._a, self._b = np.r_[self.i, self.j], np.r_[self.j, self.i]
+        self._edges = _Incidence(self._a, np.tile(np.arange(len(self.i)), 2),
+                                 self.n, len(self.i))
+        self._faces = _Incidence(self.faces.ravel(), np.repeat(np.arange(len(self.faces)), 3),
+                                 self.n, len(self.faces))
+        ramp = np.zeros(self.n)
+        np.maximum.at(ramp, self._a, np.abs(self.mobility[self._b] - self.mobility[self._a]))
+        np.maximum.at(ramp, self._a, 0.5 * ramp[self._b])
+        self._ramp = np.minimum(1., 2. * ramp)
+        self._has_ramp = bool(ramp.any())
+        self._last_stats = {}
 
     def _scatter(self, indices, vectors):
         return np.column_stack([
@@ -59,13 +102,13 @@ class SkinPatch:
         axis = self.axis @ u @ vt
         i, j = self.i, self.j
         length = _norm(x[j] - x[i])
-        scale = max(float(np.median(length)), 1e-12)
+        scale = max(float(np.median(length)), 1e-12) if len(length) else 1e-12
         eps = scale * 1e-9
         q = np.zeros_like(x)
         q[:count] = blended_delta
         # Diffuse displacement over short skin edges. Leave authored rest
         # detail, unowned samples and uniform translation exactly alone.
-        a, b = np.concatenate([i, j]), np.concatenate([j, i])
+        a, b = self._a, self._b
         c = np.clip(scale / np.maximum(length, eps), 0.2, 5.0) ** 1.5
         c = np.concatenate([c, c])
         mobility = self.mobility
@@ -76,11 +119,8 @@ class SkinPatch:
         # A steep attachment ramp feeds alternating corrections into the
         # strain projections. Extend diffusion across the transition and its
         # first neighbour only. Preserve the response on the free plateau.
-        ramp = np.zeros(self.n)
-        np.maximum.at(ramp, a, np.abs(mobility[b] - mobility[a]))
-        if ramp.any():
-            np.maximum.at(ramp, a, 0.5 * ramp[b])
-            relax = factor * np.minimum(1., 2. * ramp)
+        if self._has_ramp:
+            relax = factor * self._ramp
             for _ in range(4):
                 q += relax[:, None] * self._scatter(a, c[:, None] * (q[b] - q[a]))
 
@@ -96,23 +136,32 @@ class SkinPatch:
         # alone can stretch short edges next to an almost transverse chain.
         axial_floor = -np.minimum(0.70 * np.abs(span), 0.50 * length)
         tolerance = np.maximum(0.002 * length, eps)
+        active = slice(None)
+        strain_iters = strain_edges_checked = 0
         for _ in range(80):
-            d = q[j] - q[i]
+            ai, aj = i[active], j[active]
+            strain_iters += 1
+            strain_edges_checked += len(ai)
+            d = q[aj] - q[ai]
             axial = d @ axis
             transverse = d - axial[:, None] * axis
-            excess = np.maximum(0.0, 1.0 - 0.68 * length / np.maximum(_norm(transverse), eps))
-            limited = np.clip(sign * axial, axial_floor, 0.50 * length)
-            step = excess[:, None] * transverse + (axial - sign * limited)[:, None] * axis
-            bad = _norm(step) > tolerance
+            excess = np.maximum(0.0, 1.0 - 0.68 * length[active] / np.maximum(_norm(transverse), eps))
+            sign_a = sign[active]
+            limited = np.clip(sign_a * axial, axial_floor[active], 0.50 * length[active])
+            step = excess[:, None] * transverse + (axial - sign_a * limited)[:, None] * axis
+            bad = _norm(step) > tolerance[active]
             if not bad.any():
                 break
-            left, right = i[bad], j[bad]
+            left, right = ai[bad], aj[bad]
             shift = step[bad] / (mobility[left] + mobility[right])[:, None]
             ids = np.concatenate([left, right])
             degree = np.maximum(1, np.bincount(ids, minlength=self.n))
             q += (0.86 * mobility / degree)[:, None] * self._scatter(
                 ids, np.concatenate([shift, -shift])
             )
+
+            # Only incident constraints can change; full sweep first, then CSR.
+            active = self._edges.frontier(ids[ids < count])
 
         # Close any remaining chains of compression by propagating toward
         # zero displacement. Each sweep preserves both immobile endpoints.
@@ -121,14 +170,42 @@ class SkinPatch:
         lo, hi = np.r_[lo, hi], np.r_[hi, lo]
         limit = np.r_[np.minimum(0.75 * np.abs(span), 0.55 * length), 0.55 * length]
         t = q @ axis
+        active = slice(None)
+        chain_iters = chain_arcs_checked = 0
+        grew = np.zeros(self.n, dtype=bool)
+        shrank = np.zeros(self.n, dtype=bool)
         for _ in range(self.n):
-            bad = t[lo] - t[hi] > limit + eps
+            lo_a, hi_a = lo[active], hi[active]
+            chain_iters += 1
+            chain_arcs_checked += len(lo_a)
+            lim = limit[active]
+            bad = t[lo_a] - t[hi_a] > lim + eps
             if not bad.any():
                 break
-            left, right = lo[bad], hi[bad]
+            left, right = lo_a[bad], hi_a[bad]
+            # Snapshot both endpoints before either projection.
             tl, tr = t[left], t[right]
-            np.minimum.at(t, left, np.maximum(0.0, tr + limit[bad]))
-            np.maximum.at(t, right, np.minimum(0.0, tl - limit[bad]))
+            np.minimum.at(t, left, np.maximum(0.0, tr + lim[bad]))
+            np.maximum.at(t, right, np.minimum(0.0, tl - lim[bad]))
+            touched = np.r_[left[t[left] != tl], right[t[right] != tr]]
+            # min/max onto an immobile bound may leave some violating arc
+            # unchanged. It need not be revisited until an endpoint changes.
+            if not len(touched):
+                break
+            edges = self._edges.frontier(touched)
+            incident = edges if isinstance(edges, slice) else np.r_[edges, edges + len(i)]
+            # A projection of t[l]-t[r] <= limit is satisfied by its own update.
+            # Only an increased left endpoint or decreased right endpoint from
+            # *another* simultaneous projection can leave/create a violation.
+            grew[left[t[left] > tl]] = True
+            grew[right[t[right] > tr]] = True
+            shrank[left[t[left] < tl]] = True
+            shrank[right[t[right] < tr]] = True
+            threatened = grew[lo[incident]] | shrank[hi[incident]]
+            active = (np.flatnonzero(threatened) if isinstance(incident, slice)
+                      else incident[threatened])
+            grew[touched] = False
+            shrank[touched] = False
         q += (t - q @ axis)[:, None] * axis
 
         # A projected-area barrier protects thin triangles. Its gradient is
@@ -138,20 +215,30 @@ class SkinPatch:
         normal = np.cross(b - a, c - a)
         area = _norm(normal)
         normal /= np.maximum(area, eps**2)[:, None]
+        active = slice(None)
+        area_iters = area_faces_checked = 0
         for _ in range(20):
-            y = (x + q)[f]
+            faces = f[active]
+            y = x[faces] + q[faces]
+            area_iters += 1
+            area_faces_checked += len(faces)
             a, b, c = y.transpose(1, 0, 2)
-            signed = np.einsum("ij,ij->i", np.cross(b - a, c - a), normal)
-            bad = (signed < 0.35 * area) & (area > eps**2)
+            local_n, local_area = normal[active], area[active]
+            signed = np.einsum("ij,ij->i", np.cross(b - a, c - a), local_n)
+            bad = (signed < 0.35 * local_area) & (local_area > eps**2)
             if not bad.any():
                 break
-            ids, tri = f[bad], y[bad]
-            grad = np.cross(tri[:, [1, 2, 0]] - tri[:, [2, 0, 1]], normal[bad, None])
+            ids, tri = faces[bad], y[bad]
+            grad = np.cross(tri[:, [1, 2, 0]] - tri[:, [2, 0, 1]], local_n[bad, None])
             grad -= (grad @ axis)[:, :, None] * axis
             weighted = grad * mobility[ids, None]
             denom = np.einsum("ijk,ijk->i", weighted, grad)
-            step = (0.36 * area[bad] - signed[bad]) / np.maximum(denom, eps**2)
+            step = (0.36 * local_area[bad] - signed[bad]) / np.maximum(denom, eps**2)
             delta = weighted * step[:, None, None]
             degree = np.maximum(1, np.bincount(ids.ravel(), minlength=self.n))
             q += 0.8 * self._scatter(ids.ravel(), delta.reshape(-1, 3)) / degree[:, None]
+            active = self._faces.frontier(ids[ids < count])
+        self._last_stats = dict(strain_iters=strain_iters, strain_edges_checked=strain_edges_checked,
+                                chain_iters=chain_iters, chain_arcs_checked=chain_arcs_checked,
+                                area_iters=area_iters, area_faces_checked=area_faces_checked)
         return q[:count]

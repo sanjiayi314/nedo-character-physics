@@ -4948,8 +4948,6 @@ def test_ast_cloth_and_solver_property_parity(addon):
         "progress",
         "is_running",
         "deep_preflight",
-        "keep_remote_runtime",
-        "reuse_remote_runtime",
         "max_reconnects",
         # Live preview state & telemetry
         "live_preview_active",
@@ -4998,6 +4996,23 @@ def test_ast_cloth_and_solver_property_parity(addon):
         "soft_active_index",
         "cross_stitch_items",
         "cross_stitch_active_index",
+        # Proxy strict rest clearance & structured visual follower UI settings
+        "show_cloth_follower_options",
+        "use_strict_rest_clearance",
+        "minimum_rest_clearance_mm",
+        "follower_body_override",
+        "follower_ring_names",
+        "follower_soft_tie_names",
+        "follower_anti_poke_group",
+        "follower_clearance_mm",
+        "follower_allow_visual_self_intersection",
+        "local_smooth_iterations",
+        "skin_conform_items",
+        "skin_conform_active_index",
+        "rigid_accessory_items",
+        "rigid_accessory_active_index",
+        "soft_tie_anchor_items",
+        "soft_tie_anchor_active_index",
         # Test motion & preview camera pointers
         "test_motion_target_obj",
         "test_motion_orig_action",
@@ -5006,7 +5021,7 @@ def test_ast_cloth_and_solver_property_parity(addon):
     }
     scene_all_props = _class_ann_props(props_tree, "NedoSceneSettings")
     scene_solver_props = scene_all_props - scene_non_solver_props
-    assert len(scene_solver_props) == 32
+    assert len(scene_solver_props) == 34
 
     solver_pos, solver_kw = _fn_all_args(api_tree, "configure_solver")
     solver_api_props = solver_kw - {"context"}
@@ -5073,3 +5088,25 @@ def test_live_preview_transport_normals_cold_strict_parity(addon, monkeypatch):
     assert "live_preview_transport_normals" in caps["functions"]["configure_solver"]["key_args"]
     assert caps["bounds"]["live_preview_transport_normals"] == [False, True]
     assert caps["parameter_semantics"]["live_preview_transport_normals"]["update"] == "cold"
+
+
+def test_warm_runtime_configuration_is_local_atomic_and_discoverable(addon, monkeypatch):
+    ctx = _make_ctx()
+    st = ctx.scene.nedo_settings
+    st.keep_remote_runtime = False
+    st.reuse_remote_runtime = ""
+    st.is_running = False
+    monkeypatch.setattr(addon.api, "ensure_live_preview_stopped", lambda *a, **kw: pytest.fail("unexpected stop"))
+    caps = addon.api.describe_capabilities(context=ctx)
+    assert {"keep_remote_runtime", "reuse_remote_runtime"} <= set(caps["functions"]["configure_solver"]["key_args"])
+    out = addon.api.configure_solver(context=ctx, keep_remote_runtime=True, reuse_remote_runtime="warm-id")
+    assert out["reuse_remote_runtime"] == "runtimes/warm-id" and st.keep_remote_runtime
+    with pytest.raises(ValueError):
+        addon.api.configure_solver(context=ctx, keep_remote_runtime=False, reuse_remote_runtime="/bad/handle")
+    assert st.keep_remote_runtime and st.reuse_remote_runtime == "runtimes/warm-id"
+    st.is_running = True
+    with pytest.raises(ValueError):
+        addon.api.configure_solver(context=ctx, reuse_remote_runtime="")
+    assert st.reuse_remote_runtime == "runtimes/warm-id"
+    st.is_running = False
+    assert addon.api.configure_solver(context=ctx, reuse_remote_runtime="")["reuse_remote_runtime"] == ""

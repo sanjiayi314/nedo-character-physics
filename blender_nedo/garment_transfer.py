@@ -869,9 +869,12 @@ def _body_midline_metric_axis(pinv):
     mat = np.asarray(pinv, dtype=np.float64)
     if mat.ndim != 2 or mat.shape[0] < 3 or mat.shape[1] < 3:
         raise ValueError("Invalid parent inverse transform matrix.")
-    axis = mat[0, :3]
-    if not np.isfinite(axis).all():
+    linear = mat[:3, :3]
+    if not np.isfinite(linear).all():
         raise ValueError("Nonfinite parent inverse transform matrix.")
+    if np.linalg.slogdet(linear)[0] == 0.0:
+        raise ValueError("Degenerate parent transform matrix for body midline axis.")
+    axis = linear[0]
     norm = float(np.linalg.norm(axis))
     if not np.isfinite(norm) or norm <= 1.0e-12:
         raise ValueError("Degenerate parent transform matrix for body midline axis.")
