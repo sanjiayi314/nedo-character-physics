@@ -179,7 +179,7 @@ _BUILD_SOFT_REGION_MODES = (
 
 
 def _addon_version() -> str:
-    """Read plugin version from sibling blender_manifest.toml (fallback '0.8.2')."""
+    """Read plugin version from sibling blender_manifest.toml (fallback '0.8.3')."""
     manifest_path = Path(__file__).resolve().parent / "blender_manifest.toml"
     try:
         raw = manifest_path.read_text(encoding="utf-8")
@@ -195,7 +195,7 @@ def _addon_version() -> str:
                 return m.group(1).strip()
     except OSError:
         pass
-    return "0.8.2"
+    return "0.8.3"
 
 
 def _validated_enum(value: object, name: str, choices: Sequence[str]) -> str:
