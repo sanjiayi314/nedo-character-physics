@@ -2,7 +2,7 @@
 """Exact AABB broad-phase candidate counter & AMD OpenCL capacity budget guard.
 
 Mirrors the locked OpenCL broad-phase enumeration (`ordered_broadphase.cl`:
-`bp_count_rows`) bit-for-bit on CPU using blocked vectorized NumPy (no dense
+`bp_count_rows`) bit-for-bit on CPU using a bounded 1D NumPy sweep (no dense
 `E x E` allocation), reporting exact VT/EE candidate counts and domain
 breakdowns (same-cage, inter-cage, cloth-cage, cloth-cloth) BEFORE dispatching
 an epoch to the 524,288-pair resident AMD OpenCL runtime.
@@ -19,6 +19,11 @@ import numpy as np
 AMD_PAIR_CAPACITY: int = 524_288
 AMD_PAIR_TARGET: int = 419_430    # 80% of locked capacity (leaves headroom for deformation)
 AMD_PAIR_WARNING: int = 471_859   # 90% of locked capacity
+
+
+# Upper bound on row/column combinations per vectorized tile, including
+# the dense/adversarial case where every interval intersects every other.
+_PAIR_BATCH_CAP = 524_288
 
 
 @dataclass(frozen=True)
@@ -83,6 +88,65 @@ def _effective_margin(query_radius: float, dat_gamma: float, cloth_contact_radiu
     return max(r, float(dat_gamma) * r + float(cloth_contact_radius))
 
 
+def _sweep_overlaps(qlo, qhi, tlo, thi, row_ids, excludes, block_size, *, triangular=False):
+    """Yield exact overlap IDs. Geometry stays float32; only sort-axis choice uses float64.
+
+    After stable sorting on target lower bounds, prefix maxima of upper bounds
+    are nondecreasing. Inclusive searchsorted endpoints cannot reject a contact
+    at equality. False positives in this 1D window are eliminated on all 3 axes.
+    In EE mode expand only the lower *original ID*; exchanging roles is not
+    equivalent at a float32 rounding boundary.
+    """
+    nt = len(tlo)
+    if not len(qlo) or not nt:
+        return
+    axis = int(np.argmax(thi.max(axis=0).astype(np.float64) - tlo.min(axis=0)))
+    order = np.argsort(tlo[:, axis], kind="stable")
+    slo, shi = tlo[order].T.copy(), thi[order].T.copy()
+    left = np.searchsorted(np.maximum.accumulate(shi[axis]), qlo[:, axis], side="left")
+    right = np.searchsorted(slo[axis], qhi[:, axis], side="right")
+    rows = np.flatnonzero(left < right)
+    rows = rows[np.argsort(left[rows], kind="stable")]
+    start = 0
+    while start < len(rows):
+        # Group nearby query intervals, without building the full Cartesian grid.
+        first = rows[start]
+        lo, hi = int(left[first]), int(right[first])
+        width_limit = max(64, (hi - lo) * 5 // 4)
+        stop = start + 1
+        while stop < min(len(rows), start + block_size):
+            new_hi = max(hi, int(right[rows[stop]]))
+            width = new_hi - lo
+            if width > width_limit or (stop + 1 - start) * width > _PAIR_BATCH_CAP:
+                break
+            hi, stop = new_hi, stop + 1
+        batch = rows[start:stop]
+        # Also bound the single huge interval case when it cannot be subdivided
+        # into smaller row batches. block_size remains the maximum row batch.
+        chunk = max(1, _PAIR_BATCH_CAP // len(batch))
+        for col in range(lo, hi, chunk):
+            sl = slice(col, min(col + chunk, hi))
+            d = (axis + 1) % 3
+            keep = (qlo[batch, d, None] <= shi[d, sl]) & (qhi[batch, d, None] >= slo[d, sl])
+            ii, jj = np.nonzero(keep)
+            qi, kk = batch[ii], col + jj
+            d = (axis + 2) % 3
+            hit = (qlo[qi, d] <= shi[d, kk]) & (qhi[qi, d] >= slo[d, kk])
+            hit &= (qlo[qi, axis] <= shi[axis, kk]) & (qhi[qi, axis] >= slo[axis, kk])
+            ri, ci = row_ids[qi[hit]], order[kk[hit]]
+            if triangular:
+                valid = ri < ci
+                ri, ci = ri[valid], ci[valid]
+            if len(excludes) and len(ri):
+                keys = ri.astype(np.int64, copy=False) * nt + ci
+                ix = np.searchsorted(excludes, keys).clip(max=len(excludes) - 1)
+                valid = excludes[ix] != keys
+                ri, ci = ri[valid], ci[valid]
+            if len(ri):
+                yield ri, ci
+        start = stop
+
+
 def count_broadphase_candidates(
     positions: Any,
     faces: Any,
@@ -109,6 +173,11 @@ def count_broadphase_candidates(
     e = _to_np(edges, np.int64)
     vt_excl = np.sort(_to_np(vt_filter, np.int64).reshape(-1))
     ee_excl = np.sort(_to_np(ee_filter, np.int64).reshape(-1))
+
+    if not np.isfinite(x).all():
+        raise ValueError("positions must be finite in float32")
+    if margin > np.finfo(np.float32).max:
+        raise ValueError("margin must be representable in float32")
 
     nf = int(len(f))
     ne = int(len(e))
@@ -143,38 +212,10 @@ def count_broadphase_candidates(
         e_pts = x[e]  # (ne, 2, 3)
         e_lo = np.minimum(e_pts[:, 0, :], e_pts[:, 1, :])
         e_hi = np.maximum(e_pts[:, 0, :], e_pts[:, 1, :])
-        cols_all = np.arange(ne, dtype=np.int64)
-
-        for s0 in range(0, ne, blk):
-            s1 = min(ne, s0 + blk)
-            rows = np.arange(s0, s1, dtype=np.int64)
-            begin = s0 + 1
-            if begin >= ne:
-                break
-            lo = e_lo[rows] - m
-            hi = e_hi[rows] + m
-            c_lo = e_lo[begin:]
-            c_hi = e_hi[begin:]
-
-            ov = (lo[:, None, 0] <= c_hi[None, :, 0]) & (hi[:, None, 0] >= c_lo[None, :, 0])
-            ov &= (lo[:, None, 1] <= c_hi[None, :, 1]) & (hi[:, None, 1] >= c_lo[None, :, 1])
-            ov &= (lo[:, None, 2] <= c_hi[None, :, 2]) & (hi[:, None, 2] >= c_lo[None, :, 2])
-            ov &= rows[:, None] < cols_all[begin:][None, :]
-
-            ii, jj = np.nonzero(ov)
-            if len(ii) == 0:
-                continue
-            r_ids = rows[ii]
-            c_ids = jj.astype(np.int64) + begin
-            if len(ee_excl) > 0:
-                keys = r_ids * ne + c_ids
-                pos = np.searchsorted(ee_excl, keys).clip(max=len(ee_excl) - 1)
-                keep = ee_excl[pos] != keys
-                r_ids = r_ids[keep]
-                c_ids = c_ids[keep]
-            n_keep = int(len(r_ids))
-            if n_keep == 0:
-                continue
+        rows = np.arange(ne, dtype=np.int64)
+        for r_ids, c_ids in _sweep_overlaps(e_lo - m, e_hi + m, e_lo, e_hi,
+                                            rows, ee_excl, blk, triangular=True):
+            n_keep = len(r_ids)
             ee_total += n_keep
             rc = edge_is_cloth[r_ids]
             cc = edge_is_cloth[c_ids]
@@ -196,28 +237,9 @@ def count_broadphase_candidates(
         f_lo = f_pts.min(axis=1)
         f_hi = f_pts.max(axis=1)
 
-        for s0 in range(0, ns, blk):
-            s1 = min(ns, s0 + blk)
-            rows = surf[s0:s1]
-            lo = x[rows] - m
-            hi = x[rows] + m
-
-            ov = (lo[:, None, 0] <= f_hi[None, :, 0]) & (hi[:, None, 0] >= f_lo[None, :, 0])
-            ov &= (lo[:, None, 1] <= f_hi[None, :, 1]) & (hi[:, None, 1] >= f_lo[None, :, 1])
-            ov &= (lo[:, None, 2] <= f_hi[None, :, 2]) & (hi[:, None, 2] >= f_lo[None, :, 2])
-
-            ii, jj = np.nonzero(ov)
-            if len(ii) == 0:
-                continue
-            r_ids = rows[ii]
-            c_ids = jj.astype(np.int64)
-            if len(vt_excl) > 0:
-                keys = r_ids * nf + c_ids
-                pos = np.searchsorted(vt_excl, keys).clip(max=len(vt_excl) - 1)
-                keep = vt_excl[pos] != keys
-                vt_total += int(keep.sum())
-            else:
-                vt_total += int(len(r_ids))
+        for r_ids, _ in _sweep_overlaps(x[surf] - m, x[surf] + m, f_lo, f_hi,
+                                        surf, vt_excl, blk):
+            vt_total += len(r_ids)
 
     return BroadphaseBudgetReport(
         vt_total=vt_total,
