@@ -470,3 +470,147 @@ def test_native_outbox_lease_rejects_swapped_directory_even_with_same_marker(wor
     unrelated.write_text("keep user data", encoding="utf-8")
     assert not worker._has_outbox_lease(out, owner, original, claim, NONCE)
     assert unrelated.read_text(encoding="utf-8") == "keep user data"
+
+
+def _setup_checkpoint_inbox(inbox, job_npz_writer):
+    inbox.mkdir(parents=True, exist_ok=True)
+    job_npz = inbox / "job.npz"
+    job_npz_writer(job_npz)
+    _save(inbox / "manifest.json", {
+        "job_id": inbox.name,
+        "version": 1,
+        "files": [{"name": "job.npz", "size": job_npz.stat().st_size, "sha256": _sha(job_npz)}],
+    })
+    (inbox / "ready.flag").write_text(inbox.name + "\n", encoding="utf-8")
+
+
+def _patch_non_nt_drive(worker, monkeypatch):
+    if os.name != "nt":
+        real_path = Path
+
+        class _PosixDrivePath(type(real_path())):
+            @property
+            def drive(self):
+                return "C:"
+
+            def __str__(self):
+                return real_path.__str__(real_path("/", *self.parts[1:]))
+
+            def __fspath__(self):
+                return str(self)
+
+        monkeypatch.setattr(worker, "Path", _PosixDrivePath)
+
+
+@pytest.mark.parametrize("forged_size", [100, 65536])
+def test_checkpoint_options_rejects_forged_file_size_deflate_bomb_under_memory_cap(
+    worker, tmp_path, monkeypatch, forged_size
+):
+    import struct
+    import tracemalloc
+    import zipfile
+
+    _patch_non_nt_drive(worker, monkeypatch)
+    inbox = (tmp_path / "in" / JOB).resolve()
+    out = (tmp_path / "out" / JOB).resolve()
+    out.mkdir(parents=True)
+
+    def write_bomb(job_npz):
+        with zipfile.ZipFile(job_npz, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+            zf.writestr("config_json.npy", b"\x00" * (12 * 1024 * 1024))
+        raw = bytearray(job_npz.read_bytes())
+        struct.pack_into("<I", raw, raw.find(b"PK\x03\x04") + 22, forged_size)
+        struct.pack_into("<I", raw, raw.find(b"PK\x01\x02") + 24, forged_size)
+        job_npz.write_bytes(raw)
+
+    _setup_checkpoint_inbox(inbox, write_bomb)
+    args = SimpleNamespace(
+        resume_checkpoint=None,
+        checkpoint_out=str((tmp_path / "ckpt.npz").resolve()),
+        expect_checkpoint_sha256=None,
+        pause_after=1,
+        acceptance_frame_state=False,
+        experimental_normalization_modes=False,
+    )
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(RuntimeError, match="Invalid checkpoint job archive|does not match declared header"):
+            worker._checkpoint_options(args, inbox, out)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 65536 + (1 << 20), f"Peak memory too high: {peak} bytes"
+
+
+def test_checkpoint_options_accepts_stored_and_deflated_and_rejects_forged_zip_variants(
+    worker, tmp_path, monkeypatch
+):
+    import io
+    import struct
+    import zipfile
+
+    _patch_non_nt_drive(worker, monkeypatch)
+    cfg = {"job_id": JOB, "schema_version": 1, "num_frames": 4}
+    arr = np.frombuffer(json.dumps(cfg).encode("utf-8"), dtype=np.uint8)
+    out = (tmp_path / "out" / JOB).resolve()
+    out.mkdir(parents=True)
+    args = SimpleNamespace(
+        resume_checkpoint=None,
+        checkpoint_out=str((tmp_path / "ckpt.npz").resolve()),
+        expect_checkpoint_sha256=None,
+        pause_after=2,
+        acceptance_frame_state=False,
+        experimental_normalization_modes=False,
+    )
+
+    # Valid ZIP_STORED
+    inbox_stored = (tmp_path / "stored" / JOB).resolve()
+    _setup_checkpoint_inbox(inbox_stored, lambda p: np.savez(p, config_json=arr))
+    plan = worker._checkpoint_options(args, inbox_stored, out)
+    assert plan is not None and plan.frames == 4 and plan.cut == 2
+
+    # Valid ZIP_DEFLATED
+    inbox_deflated = (tmp_path / "deflated" / JOB).resolve()
+    _setup_checkpoint_inbox(inbox_deflated, lambda p: np.savez_compressed(p, config_json=arr))
+    plan = worker._checkpoint_options(args, inbox_deflated, out)
+    assert plan is not None and plan.frames == 4 and plan.cut == 2
+
+    # Local vs central directory file_size mismatch
+    inbox_mismatch = (tmp_path / "mismatch" / JOB).resolve()
+    def write_mismatch(p):
+        buf = io.BytesIO()
+        np.save(buf, arr, allow_pickle=False)
+        with zipfile.ZipFile(p, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("config_json.npy", buf.getvalue())
+        raw = bytearray(p.read_bytes())
+        struct.pack_into("<I", raw, raw.find(b"PK\x01\x02") + 24, 10)
+        p.write_bytes(raw)
+    _setup_checkpoint_inbox(inbox_mismatch, write_mismatch)
+    with pytest.raises(RuntimeError):
+        worker._checkpoint_options(args, inbox_mismatch, out)
+
+    # Encrypted member flag
+    inbox_enc = (tmp_path / "encrypted" / JOB).resolve()
+    def write_encrypted(p):
+        np.savez_compressed(p, config_json=arr)
+        raw = bytearray(p.read_bytes())
+        raw[raw.find(b"PK\x03\x04") + 6] |= 1
+        raw[raw.find(b"PK\x01\x02") + 8] |= 1
+        p.write_bytes(raw)
+    _setup_checkpoint_inbox(inbox_enc, write_encrypted)
+    with pytest.raises(RuntimeError):
+        worker._checkpoint_options(args, inbox_enc, out)
+
+    # Unsupported compression method (BZIP2)
+    inbox_bzip = (tmp_path / "bzip" / JOB).resolve()
+    def write_bzip(p):
+        buf = io.BytesIO()
+        np.save(buf, arr, allow_pickle=False)
+        with zipfile.ZipFile(p, "w", compression=zipfile.ZIP_BZIP2) as zf:
+            zf.writestr("config_json.npy", buf.getvalue())
+    _setup_checkpoint_inbox(inbox_bzip, write_bzip)
+    with pytest.raises(RuntimeError):
+        worker._checkpoint_options(args, inbox_bzip, out)
+

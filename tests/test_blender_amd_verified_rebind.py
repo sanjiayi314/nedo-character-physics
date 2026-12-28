@@ -561,3 +561,88 @@ def test_auto_import_does_not_implicitly_rebind_but_explicit_verified_does(compl
     assert result=={"CANCELLED"} and ordinary.called and not auth.called
     assert d.ops.amd_rebind.use_verified_rebind("LOCAL_SOLVE","AUTO")==False
     assert d.ops.amd_rebind.use_verified_rebind("LOCAL_SOLVE","AUTO",verified_request=True)==True
+
+
+@pytest.mark.parametrize("forged_size", [100, 4 << 20])
+def test_capture_submission_rejects_forged_file_size_deflate_bomb_under_memory_cap(
+    completed, tmp_path, forged_size
+):
+    import tracemalloc
+    import zipfile
+
+    d = completed
+    jid = "b" * 32
+    inbox = tmp_path / "bomb_work" / "inbox" / jid
+    inbox.mkdir(parents=True)
+    job_npz = inbox / "job.npz"
+    with zipfile.ZipFile(job_npz, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        zf.writestr("config_json.npy", b"\x00" * (12 * 1024 * 1024))
+    raw = bytearray(job_npz.read_bytes())
+    struct.pack_into("<I", raw, raw.find(b"PK\x03\x04") + 22, forged_size)
+    struct.pack_into("<I", raw, raw.find(b"PK\x01\x02") + 24, forged_size)
+    job_npz.write_bytes(raw)
+    manifest(inbox, jid, ["job.npz"])
+    (inbox / "ready.flag").write_text(jid, encoding="ascii")
+    snapshot = d.rebind.scene_targets(d.sc, d.s)
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError, match="exceed|declared|magic|Invalid"):
+            d.rebind.capture_submission(snapshot, inbox)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < d.rebind.MAX_JSON + (2 << 20), f"Peak memory too high: {peak} bytes"
+
+
+def test_job_config_supports_stored_and_deflated_and_rejects_forged_zip_variants(completed, tmp_path):
+    import zipfile
+
+    rebind = completed.rebind
+    payload = {"job_id": "c" * 32, "schema_version": 1, "num_frames": 4}
+    arr = np.frombuffer(json.dumps(payload).encode("utf-8"), dtype=np.uint8)
+
+    # Valid ZIP_STORED and ZIP_DEFLATED archives must both succeed.
+    stored = tmp_path / "stored.npz"
+    np.savez(stored, config_json=arr)
+    assert rebind._job_config(stored) == payload
+
+    deflated = tmp_path / "deflated.npz"
+    np.savez_compressed(deflated, config_json=arr)
+    assert rebind._job_config(deflated) == payload
+
+    # Local vs central directory file_size mismatch must be rejected.
+    mismatch = tmp_path / "mismatch.npz"
+    with zipfile.ZipFile(mismatch, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        import io
+        buf = io.BytesIO()
+        np.save(buf, arr, allow_pickle=False)
+        zf.writestr("config_json.npy", buf.getvalue())
+    raw = bytearray(mismatch.read_bytes())
+    struct.pack_into("<I", raw, raw.find(b"PK\x01\x02") + 24, 10)
+    mismatch.write_bytes(raw)
+    with pytest.raises(ValueError):
+        rebind._job_config(mismatch)
+
+    # Encrypted member flag must be rejected.
+    encrypted = tmp_path / "encrypted.npz"
+    raw_enc = bytearray(deflated.read_bytes())
+    lh = raw_enc.find(b"PK\x03\x04")
+    cd = raw_enc.find(b"PK\x01\x02")
+    raw_enc[lh + 6] |= 1
+    raw_enc[cd + 8] |= 1
+    encrypted.write_bytes(raw_enc)
+    with pytest.raises(ValueError):
+        rebind._job_config(encrypted)
+
+    # Unsupported compression method (BZIP2) must be rejected.
+    bzip_npz = tmp_path / "bzip.npz"
+    with zipfile.ZipFile(bzip_npz, "w", compression=zipfile.ZIP_BZIP2) as zf:
+        import io
+        buf = io.BytesIO()
+        np.save(buf, arr, allow_pickle=False)
+        zf.writestr("config_json.npy", buf.getvalue())
+    with pytest.raises(ValueError):
+        rebind._job_config(bzip_npz)
+

@@ -7,7 +7,6 @@ property. This is not protection from executable code running as this user.
 """
 from __future__ import annotations
 
-import ast
 import ctypes as C
 import hashlib
 import hmac
@@ -18,12 +17,16 @@ import re
 import secrets
 import stat
 import sys
-import zipfile
 from array import array
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import amd_opencl_client as native
+from .safe_npz import (
+    DEFAULT_JOB_MAX_BYTES,
+    DEFAULT_JOB_MAX_MEMBERS,
+    open_safe_npz,
+)
 
 SCHEMA = "nedo-opencl-local-completion-v2"
 SCENE_KEY = "_nedo_amd_verified_completion"
@@ -150,20 +153,21 @@ def _manifest(root, job_id, expected=None):
 
 
 def _job_config(path):
-    # Read only its bounded uint8 config, with no model arrays or array allocation.
-    with zipfile.ZipFile(path) as z:
-        rows = [r for r in z.infolist() if r.filename == "config_json.npy"]
-        _need(len(rows) == 1 and 0 < rows[0].file_size <= MAX_JSON, "Missing bounded original job configuration.")
-        raw = z.read(rows[0])
-    _need(raw[:6] == b"\x93NUMPY" and raw[6:8] in (b"\x01\0", b"\x02\0"), "Invalid original job configuration.")
-    n = 2 if raw[6] == 1 else 4
-    off = 8 + n
-    end = off + int.from_bytes(raw[8:off], "little")
-    _need(off < end <= off + 4096 and end < len(raw), "Invalid original job configuration header.")
-    header = ast.literal_eval(raw[off:end].decode("ascii").strip())
-    _need(header == {"descr": "|u1", "fortran_order": False, "shape": (len(raw) - end,)},
-          "Invalid original job configuration layout.")
-    return _json(raw[end:])
+    # Read only its bounded uint8 config, with no model arrays loaded.
+    with open_safe_npz(
+        path,
+        max_compressed_bytes=DEFAULT_JOB_MAX_BYTES,
+        max_uncompressed_bytes=DEFAULT_JOB_MAX_BYTES,
+        max_members=DEFAULT_JOB_MAX_MEMBERS,
+        max_member_bytes={"config_json": MAX_JSON},
+    ) as npz:
+        _need("config_json" in npz, "Missing bounded original job configuration.")
+        arr = npz["config_json"]
+    _need(
+        arr.dtype.str == "|u1" and arr.ndim == 1 and 0 < arr.size <= MAX_JSON,
+        "Invalid original job configuration layout.",
+    )
+    return _json(arr.tobytes())
 
 
 def _array_digest(collection, name, fmt, count):

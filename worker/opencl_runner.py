@@ -14,12 +14,14 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
+import struct
 import sys
 import tempfile
 import time
 from types import SimpleNamespace
 import uuid
 import zipfile
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ROOT / "amd_opencl" / "runtime"
@@ -382,6 +384,78 @@ def ready(first):
 # The offline transport checks occur before any device challenge. The separate
 # checkpoint decoder later validates array payloads against the reassembled solver.
 _MAX_NATIVE_CHECKPOINT = 2 << 30
+_ALLOWED_ZIP_METHODS = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+
+
+def _read_bounded_zip_member(path, member_name, limit):
+    """Read a single ZIP member with bounded streaming decompression (pure stdlib)."""
+    try:
+        with path.open("rb") as fh:
+            with zipfile.ZipFile(fh, "r") as z:
+                entries = [i for i in z.infolist() if i.filename == member_name]
+                require(len(entries) == 1, "Checkpoint job must supply one bounded config header")
+                info = entries[0]
+                require(
+                    info.orig_filename == member_name
+                    and not (info.flag_bits & 1)
+                    and info.compress_type in _ALLOWED_ZIP_METHODS
+                    and 0 < info.file_size <= limit
+                    and (info.compress_type != zipfile.ZIP_STORED or info.compress_size == info.file_size),
+                    "Checkpoint job must supply one bounded config header",
+                )
+                fh.seek(info.header_offset)
+                hdr = fh.read(30)
+                require(len(hdr) == 30, "Truncated checkpoint job ZIP local header")
+                sig, _, flags, method, _, _, crc, comp, uncomp, nlen, xlen = struct.unpack("<4s5H3I2H", hdr)
+                require(
+                    sig == b"PK\x03\x04" and flags == info.flag_bits and method == info.compress_type
+                    and 0 < nlen <= 4096,
+                    "Checkpoint job ZIP local header mismatch",
+                )
+                local_name = fh.read(nlen)
+                require(
+                    len(local_name) == nlen
+                    and local_name.decode("utf-8" if flags & 0x800 else "cp437") == info.orig_filename,
+                    "Checkpoint job ZIP local filename mismatch",
+                )
+                extra = fh.read(xlen)
+                require(len(extra) == xlen, "Truncated checkpoint job ZIP extra field")
+                if not (flags & 8):
+                    i = 0
+                    while i < len(extra):
+                        require(i + 4 <= len(extra), "Truncated checkpoint job ZIP extra header")
+                        tag, n = struct.unpack_from("<HH", extra, i)
+                        i += 4
+                        require(i + n <= len(extra), "Truncated checkpoint job ZIP extra payload")
+                        if tag == 1:
+                            j = i
+                            if uncomp == 0xFFFFFFFF:
+                                require(j + 8 <= i + n, "Missing ZIP64 local uncompressed size")
+                                uncomp = struct.unpack_from("<Q", extra, j)[0]
+                                j += 8
+                            if comp == 0xFFFFFFFF:
+                                require(j + 8 <= i + n, "Missing ZIP64 local compressed size")
+                                comp = struct.unpack_from("<Q", extra, j)[0]
+                        i += n
+                    require(
+                        (crc, comp, uncomp) == (info.CRC, info.compress_size, info.file_size),
+                        "Checkpoint job ZIP local header sizes or CRC mismatch",
+                    )
+                want = min(info.file_size, limit) + 1
+                buf = bytearray()
+                with z.open(info, "r") as stream:
+                    while len(buf) < want:
+                        chunk = stream.read(min(16384, want - len(buf)))
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                require(
+                    0 < len(buf) <= limit and len(buf) == info.file_size,
+                    "Checkpoint job config decompressed size does not match declared header",
+                )
+                return bytes(buf)
+    except (zipfile.BadZipFile, zlib.error, UnicodeError, struct.error) as exc:
+        raise RuntimeError(f"Invalid checkpoint job archive: {exc}") from exc
 
 
 def _checkpoint_options(args, inbox, out):
@@ -434,15 +508,13 @@ def _checkpoint_options(args, inbox, out):
         require(f.stat().st_size == e["size"] and sha(f) == e["sha256"], "Checkpoint input payload changed")
         seen.add(name)
     require("job.npz" in seen, "Checkpoint input manifest does not bind job.npz")
-    with zipfile.ZipFile(locked(inbox, "job.npz")) as z:
-        entries = [i for i in z.infolist() if i.filename == "config_json.npy"]
-        require(len(entries) == 1 and 0 < entries[0].file_size <= 65536,
-                "Checkpoint job must supply one bounded config header")
-        cfg_bytes = z.read(entries[0])
+    cfg_bytes = _read_bounded_zip_member(locked(inbox, "job.npz"), "config_json.npy", 65536)
     require(cfg_bytes.startswith(b"\x93NUMPY") and cfg_bytes[6:8] in (b"\x01\x00", b"\x02\x00"),
             "Unrecognized checkpoint job config NPY header")
     off = 10 if cfg_bytes[6] == 1 else 12
     end = off + int.from_bytes(cfg_bytes[8:off], "little")
+    require(off < end <= off + 4096 and end < len(cfg_bytes),
+            "Invalid checkpoint job config NPY header size")
     head = ast.literal_eval(cfg_bytes[off:end].decode("ascii").strip())
     require(head == {"descr": "|u1", "fortran_order": False, "shape": (len(cfg_bytes)-end,)},
             "Invalid checkpoint job config array type")
