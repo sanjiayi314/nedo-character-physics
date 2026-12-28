@@ -7,7 +7,6 @@ property. This is not protection from executable code running as this user.
 """
 from __future__ import annotations
 
-import ast
 import ctypes as C
 import hashlib
 import hmac
@@ -18,7 +17,6 @@ import re
 import secrets
 import stat
 import sys
-import zipfile
 from array import array
 from dataclasses import dataclass
 from pathlib import Path
@@ -149,21 +147,13 @@ def _manifest(root, job_id, expected=None):
     return digest, m, entries
 
 
-def _job_config(path):
-    # Read only its bounded uint8 config, with no model arrays or array allocation.
-    with zipfile.ZipFile(path) as z:
-        rows = [r for r in z.infolist() if r.filename == "config_json.npy"]
-        _need(len(rows) == 1 and 0 < rows[0].file_size <= MAX_JSON, "Missing bounded original job configuration.")
-        raw = z.read(rows[0])
-    _need(raw[:6] == b"\x93NUMPY" and raw[6:8] in (b"\x01\0", b"\x02\0"), "Invalid original job configuration.")
-    n = 2 if raw[6] == 1 else 4
-    off = 8 + n
-    end = off + int.from_bytes(raw[8:off], "little")
-    _need(off < end <= off + 4096 and end < len(raw), "Invalid original job configuration header.")
-    header = ast.literal_eval(raw[off:end].decode("ascii").strip())
-    _need(header == {"descr": "|u1", "fortran_order": False, "shape": (len(raw) - end,)},
-          "Invalid original job configuration layout.")
-    return _json(raw[end:])
+def _job_config(path, expected_sha256=None):
+    from .safe_npz import open_job_npz_raw, uint8_npy_payload
+    with open_job_npz_raw(path, MAX_JSON) as archive:
+        if expected_sha256 is not None:
+            archive.verify_digest(expected_sha256)
+        raw = archive.read_member_bytes("config_json", MAX_JSON)
+    return _json(uint8_npy_payload(raw))
 
 
 def _array_digest(collection, name, fmt, count):
@@ -259,7 +249,7 @@ def capture_submission(scene_snapshot, inbox):
     m_sha, _, files = _manifest(inbox, job_id)
     _need("job.npz" in files and _small(_file(inbox, "ready.flag"), 128).decode("ascii").strip() == job_id,
           "AMD submission was not committed.")
-    _assert_config(_job_config(_file(inbox, "job.npz")), scene_snapshot, job_id)
+    _assert_config(_job_config(_file(inbox, "job.npz"), files["job.npz"]["sha256"]), scene_snapshot, job_id)
     return {"scene": scene_snapshot, "inbox_manifest_sha256": m_sha, "input_sha256": files["job.npz"]["sha256"]}
 
 
@@ -362,7 +352,7 @@ def _result(job, outbox, pending, manifest_sha):
     _need(pending["input_sha256"] == in_files["job.npz"]["sha256"] and
           _small(_file(job.inbox, "ready.flag"), 128).decode("ascii").strip() == job.job_id,
           "Original submitted AMD input changed.")
-    cfg = _job_config(_file(job.inbox, "job.npz"))
+    cfg = _job_config(_file(job.inbox, "job.npz"), in_files["job.npz"]["sha256"])
     _assert_config(cfg, pending["scene"], job.job_id)
     result_sha, manifest, files = _manifest(outbox, job.job_id, manifest_sha)
     _need({native.RECEIPT_FILENAME, "run_identity.json", "metrics.json"} <= files.keys(),
