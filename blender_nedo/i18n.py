@@ -41,6 +41,12 @@ def get_lang(context: bpy.types.Context | None = None) -> str:
 # ---------------------------------------------------------------------------
 
 _ENUMS_ZH: dict[str, tuple[tuple[str, str, str], ...]] = {
+    "managed_runtime_profile": (
+        ('LIVE_PREVIEW', '实时预览', '独立 Python 3.12 + WebGPU'),
+        ('LOCAL_CUDA', '本地 CUDA', '需另行核验 NVIDIA、上游 NeDO 与权重'),
+        ('LOCAL_AMD_OPENCL', '本地 AMD OpenCL', '需另行核验已审查的运行时及 LUT'),
+        ('LOCAL_CPU', '本地 CPU', 'CPU 基线工具与测试依赖'),
+    ),
     "execution_mode": (
         ("GPUDOCK_DIRECT", "Colab 云端直连 (GPUDock)", "一键通过本机 GPUDock 自动申请 Colab 显卡求解并自动释放"),
         ("FOLDER_SYNC", "同步目录 (Drive / 本地)", "将作业导出到 Google Drive 或本地同步目录，由远端手动监听求解"),
@@ -159,6 +165,12 @@ _ENUMS_ZH: dict[str, tuple[tuple[str, str, str], ...]] = {
 }
 
 _ENUMS_EN: dict[str, tuple[tuple[str, str, str], ...]] = {
+    "managed_runtime_profile": (
+        ('LIVE_PREVIEW', 'Live Preview', 'Isolated Python 3.12 + WebGPU'),
+        ('LOCAL_CUDA', 'Local CUDA', 'Requires separate NVIDIA, upstream NeDO and weight validation'),
+        ('LOCAL_AMD_OPENCL', 'Local AMD OpenCL', 'Requires a separately reviewed runtime and LUT'),
+        ('LOCAL_CPU', 'Local CPU', 'CPU baseline tools and test dependencies'),
+    ),
     "execution_mode": (
         ("GPUDOCK_DIRECT", "Colab Direct (GPUDock)", "One-click Colab GPU solve via local gpudock-core with auto GPU release"),
         ("FOLDER_SYNC", "Sync Folder (Drive / Local)", "Export inbox/outbox bundles to a shared Google Drive or local folder"),
@@ -287,6 +299,37 @@ def get_enum_items(key: str, context: bpy.types.Context | None) -> tuple[tuple[s
 # ---------------------------------------------------------------------------
 
 _STRINGS: dict[str, tuple[str, str]] = {
+    "managed_preference_applied": ("已将通过自检的 Python 路径填入偏好设置。", "Verified Python path applied to Preferences."),
+    "managed_online_disabled": ("Blender 已禁用网络访问，未开始下载。可使用离线资源后手动设置已验证的 Python 路径。", "Blender online access is disabled; downloads were not started. Use offline resources and manually set the verified Python path."),
+    "managed_refresh": ("刷新安装状态", "Refresh installation status"),
+    "managed_backend_hint": ("推荐后端", "Recommended backends"),
+    "managed_title": ('一键托管运行环境', 'Managed runtime setup'),
+    "managed_detect": ('检测本机硬件', 'Detect local hardware'),
+    "managed_detecting": ('正在检测本机硬件…', 'Detecting local hardware…'),
+    "managed_probe_failed": ('硬件检测失败，请检查本机设备和驱动。', 'Hardware probe failed; check your devices and drivers.'),
+    "managed_recommended": ('推荐配置', 'Recommended profiles'),
+    "managed_uv_missing": ('未找到 uv。请安装受信 uv 后重新检测。', 'uv was not found. Install trusted uv and detect again.'),
+    "managed_present": ('已找到 Python（尚未验证依赖）', 'Python found (dependencies not verified)'),
+    "managed_detect_hint": ('点击检测查看硬件推荐（仅本地检测）。', 'Detect to see recommendations (local inspection only).'),
+    "managed_profile": ('配置档', 'Profile'),
+    "managed_root": ('自定义安装目录（可留空）', 'Custom install root (optional)'),
+    "managed_overwrite": ('验证成功后替换已有 Python 路径', 'Replace existing Python path after verification'),
+    "managed_lut": ('已审查的 LUT 目录（可选）', 'Reviewed LUT directory (optional)'),
+    "managed_confirm_hint": ('安装须明确确认，可能联网下载；不会污染 Blender 自带 Python。', 'Installation needs explicit consent and may download packages; Blender Python is unchanged.'),
+    "managed_solver_hint": ('CPU/CUDA/OpenCL 仍需按后端指引核验 NeDO、权重/运行时，不会自动切换后端。', 'CPU/CUDA/OpenCL require backend readiness checks; the active backend is never changed automatically.'),
+    "managed_cancel": ('取消安装', 'Cancel installation'),
+    "managed_install": ('安装托管环境…', 'Install managed runtime…'),
+    "managed_offline_hint": ('断网时请用可信离线 uv/Python 与轮子，详见状态回执。', 'For offline setup, use trusted local uv/Python and wheels; see the status receipt.'),
+    "managed_no_preferences": ('无法读取插件偏好设置。', 'Addon preferences unavailable.'),
+    "managed_request_failed": ('托管环境安装未启动，请查看状态。', 'Managed runtime installation not started; see status.'),
+    "managed_state_idle": ('尚未安装', 'Idle'),
+    "managed_state_queued": ('等待开始', 'Queued'),
+    "managed_state_installing": ('正在安装', 'Installing'),
+    "managed_state_checking": ('正在自检', 'Checking'),
+    "managed_state_succeeded": ('运行环境自检通过', 'Environment self-check passed'),
+    "managed_state_failed": ('失败（未替换原 Python 路径）', 'Failed (existing Python path retained)'),
+    "managed_state_cancelling": ('正在取消', 'Cancelling'),
+    "managed_state_cancelled": ('已取消', 'Cancelled'),
     # key: (ZH, EN)
     "panel_title": ("NeDO 角色软体布料", "NeDO Character Physics"),
     "lang_label": ("界面语言", "Language"),

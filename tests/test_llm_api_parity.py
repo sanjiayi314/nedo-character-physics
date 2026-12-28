@@ -5033,8 +5033,8 @@ def test_ast_cloth_and_solver_property_parity(addon):
         f"extra={sorted(solver_api_props - scene_solver_props)}"
     )
 
-    # 3. _API_FUNCTION_CATALOG key_args stay 100% aligned with signatures & __all__ stays 42 functions
-    assert len(addon.api.__all__) == 42
+    # 3. _API_FUNCTION_CATALOG key_args stay 100% aligned with signatures & __all__ stays 46 functions
+    assert len(addon.api.__all__) == 46
     caps = addon.api.describe_capabilities(context=_make_ctx())
     cloth_catalog_args = set(caps["functions"]["configure_cloth"]["key_args"])
     assert cloth_catalog_args == (cloth_pos | cloth_api_props)
@@ -5261,3 +5261,91 @@ def test_native_amd_submission_guard_checks_poised_overlap_array_not_metadata(ad
     pack()
     with pytest.raises(ValueError, match="Missing"):
         check(tmp_path)
+
+# Milestone C: the same installation commands are exposed via Blender and LLM API.
+def test_managed_runtime_api_authorization_and_shared_operations(addon, monkeypatch):
+    import inspect
+    panel = importlib.import_module(f"{addon.__name__}.runtime_panel")
+    expected = {
+        "detect_gpu_hardware": "nedo.detect_gpu_hardware",
+        "install_managed_runtime": "nedo.install_managed_runtime",
+        "cancel_managed_runtime_install": "nedo.cancel_managed_runtime_install",
+        "get_managed_runtime_status": "nedo.get_managed_runtime_status",
+    }
+    assert {c.bl_idname for c in panel._CLASSES} == set(expected.values())
+    caps = addon.api.describe_capabilities(context=_make_ctx())
+    assert set(caps["enums"]["managed_runtime_profile"]) == {
+        "LIVE_PREVIEW", "LOCAL_CUDA", "LOCAL_AMD_OPENCL", "LOCAL_CPU"
+    }
+    for name in expected:
+        assert name in addon.api.__all__
+        assert set(caps["functions"][name]["key_args"]) == set(inspect.signature(getattr(addon.api, name)).parameters)
+    probe = MagicMock(return_value={"hardware_class": "CPU"})
+    install = MagicMock(return_value={"state": "queued"})
+    cancel = MagicMock(return_value={"state": "cancelling"})
+    status = MagicMock(return_value={"state": "succeeded", "preferences": {"applied": True}})
+    monkeypatch.setattr(panel, "detect_gpu_hardware", probe)
+    monkeypatch.setattr(panel, "install", install)
+    monkeypatch.setattr(panel, "cancel", cancel)
+    monkeypatch.setattr(panel, "status", status)
+    assert addon.api.detect_gpu_hardware(base_dir="D:/isolated")["hardware_class"] == "CPU"
+    probe.assert_called_once_with(base_dir="D:/isolated")
+    for value in (None, False, "true", 1):
+        assert not addon.api.install_managed_runtime("LOCAL_CPU", authorized=value)["ok"]
+    install.assert_not_called()
+    assert addon.api.install_managed_runtime("LOCAL_CPU", install_root="D:/isolated", authorized=True)["state"] == "queued"
+    install.assert_called_once_with("LOCAL_CPU", install_root="D:/isolated", overwrite=False, authorized=True, lut_path=None)
+    assert addon.api.cancel_managed_runtime_install()["state"] == "cancelling"
+    ctx = _make_ctx()
+    assert addon.api.get_managed_runtime_status(context=ctx)["preferences"]["applied"]
+    status.assert_called_once_with(ctx)
+
+
+def test_managed_runtime_draw_never_installs_or_probes(addon, monkeypatch):
+    panel = importlib.import_module(f"{addon.__name__}.runtime_panel")
+    core = importlib.import_module(f"{addon.__name__}.runtime_bootstrap")
+    monkeypatch.setattr(core, "get_managed_runtime_status", lambda: {"state": "idle"})
+    install = MagicMock(side_effect=AssertionError("Unexpected download"))
+    detect = MagicMock(side_effect=AssertionError("Unexpected probe"))
+    monkeypatch.setattr(panel, "install", install)
+    monkeypatch.setattr(panel, "detect_gpu_hardware", detect)
+    preferences = SimpleNamespace(managed_runtime_profile="LOCAL_CPU")
+    panel.register()
+    try:
+        for language in ("EN", "ZH"):
+            layout = MagicMock()
+            panel.draw_managed_runtime(layout, _make_ctx(_make_settings(ui_language=language)), preferences)
+            assert layout.box.called
+    finally:
+        panel.unregister()
+    install.assert_not_called()
+    detect.assert_not_called()
+
+
+def test_managed_runtime_main_thread_poll_sets_preferences_only_on_success(addon, monkeypatch):
+    panel = importlib.import_module(f"{addon.__name__}.runtime_panel")
+    core = importlib.import_module(f"{addon.__name__}.runtime_bootstrap")
+    prefs = SimpleNamespace()
+    monkeypatch.setattr(panel, "_preferences", MagicMock(return_value=prefs))
+    apply = MagicMock(return_value={"ok": True, "applied": True, "install_id": "mock-id"})
+    monkeypatch.setattr(core, "apply_managed_runtime_result", apply)
+    for state in ("queued", "installing", "checking", "failed", "cancelled"):
+        monkeypatch.setattr(core, "get_managed_runtime_status", lambda: {"state": state})
+        assert panel.status()["state"] == state
+    apply.assert_not_called()
+    monkeypatch.setattr(core, "get_managed_runtime_status", lambda: {"state": "succeeded", "install_id": "mock-id"})
+    assert panel.status()["preferences"]["applied"]
+    assert panel.status()["preferences"]["applied"]  # retain first actual receipt
+    # Apply receives the authentic snapshot; no user-supplied state argument.
+    apply.assert_called_once_with(prefs, {"state": "succeeded", "install_id": "mock-id"})
+
+def test_managed_runtime_blender_offline_preference_never_schedules_install(addon, monkeypatch):
+    panel = importlib.import_module(f"{addon.__name__}.runtime_panel")
+    core = importlib.import_module(f"{addon.__name__}.runtime_bootstrap")
+    request = MagicMock()
+    monkeypatch.setattr(core, "install_managed_runtime", request)
+    monkeypatch.setattr(panel.bpy.app, "online_access", False)
+    receipt = addon.api.install_managed_runtime("LIVE_PREVIEW", authorized=True)
+    assert not receipt["ok"] and receipt["reason"] == "ONLINE_ACCESS_DISABLED"
+    assert receipt["offline_guidance"]
+    request.assert_not_called()

@@ -43,6 +43,8 @@ Press **`N`** in the 3D Viewport and open the **`NeDO Physics`** tab. It opens i
 
 ## Installation
 
+[Managed local Python setup (development branch)](docs/MANAGED_RUNTIME.md)
+
 No Git checkout is needed. Works on **Blender 4.2 LTS – 5.x** across Windows, macOS, and Linux.
 
 1. Download `blender_nedo-0.8.3.zip` from [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases).

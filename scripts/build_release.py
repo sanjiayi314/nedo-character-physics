@@ -36,6 +36,7 @@ _amd_budget_sanitize.py amd_broadphase_preflight.py garment_roles.py cloth_proxy
 gpudock_client.py i18n.py importer.py live_preview.py operators.py properties.py
 proxy_collider.py proxy_motion.py safe_npz.py soft_cage_builder.py sparse_transport.py ui.py
 normal_transport.py preview_normal_adapter.py preroll.py proxy_preprocess.py
+capsule_anatomy.py runtime_bootstrap.py runtime_hardware.py runtime_panel.py runtime_process.py
 """.split()
 _HYBRID = """
 __init__.py baseline.py broadphase_budget.py cloth_controls.py coords.py cpu_reference.py dynamic_pins.py

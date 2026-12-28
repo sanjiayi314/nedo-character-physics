@@ -543,6 +543,10 @@ def _invalidate_amd_opencl(self, context) -> None:
     invalidate_opencl_probe()
 
 
+def _items_managed_runtime_profile(self, context):
+    return get_enum_items("managed_runtime_profile", context)
+
+
 class NedoAddonPreferences(bpy.types.AddonPreferences):
     bl_idname = __package__
 
@@ -683,8 +687,21 @@ class NedoAddonPreferences(bpy.types.AddonPreferences):
         default="",
     )
 
+    managed_runtime_profile: EnumProperty(
+        name="Managed runtime profile",
+        items=_items_managed_runtime_profile,
+        default=0,
+    )
+    managed_runtime_root: StringProperty(name="Managed runtime root", subtype="DIR_PATH", default="")
+    managed_runtime_overwrite: BoolProperty(
+        name="Replace existing Python preference after verification", default=False,
+    )
+    managed_runtime_lut_path: StringProperty(name="Reviewed AMD LUT path", subtype="DIR_PATH", default="")
+
     def draw(self, context: bpy.types.Context) -> None:
+        from .runtime_panel import draw_managed_runtime
         layout = self.layout
+        draw_managed_runtime(layout, context, self)
 
         box_local = layout.box()
         box_local.label(text=tr(context, "pref_local_box"), icon="DESKTOP")

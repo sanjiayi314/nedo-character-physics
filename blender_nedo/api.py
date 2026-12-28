@@ -48,6 +48,10 @@ from .soft_cage_builder import (
 
 __all__ = [
     "describe_capabilities",
+    "detect_gpu_hardware",
+    "install_managed_runtime",
+    "cancel_managed_runtime_install",
+    "get_managed_runtime_status",
     "inspect_scene",
     "smart_detect_scene", "build_cloth_sim_proxy", "bind_cloth_followers", "restore_cloth_sources",
     "set_collider_range",
@@ -878,6 +882,26 @@ def _enum_keys_from_i18n(key: str, fallback: tuple[str, ...]) -> list[str]:
 
 
 _API_FUNCTION_CATALOG: dict[str, dict[str, object]] = {
+    "detect_gpu_hardware": {
+        "category": "environment",
+        "purpose": "Inspect local hardware, available uv, managed Python paths and backend recommendations; no downloads.",
+        "key_args": ["base_dir", "context"],
+    },
+    "install_managed_runtime": {
+        "category": "environment",
+        "purpose": "Explicitly authorize isolated background installation; authorized=True is required, existing Python preference is preserved unless overwrite=True.",
+        "key_args": ["profile", "install_root", "overwrite", "authorized", "lut_path", "context"],
+    },
+    "cancel_managed_runtime_install": {
+        "category": "environment",
+        "purpose": "Cancel only the active managed installation and clean its own incomplete state.",
+        "key_args": ["context"],
+    },
+    "get_managed_runtime_status": {
+        "category": "environment",
+        "purpose": "Poll sanitized installation receipt and apply a verified path once on Blender's main thread.",
+        "key_args": ["context"],
+    },
     "describe_capabilities": {
         "category": "discovery",
         "purpose": "Return plugin version, all public API functions, valid enums, numeric bounds, and 4-step workflow.",
@@ -1123,6 +1147,7 @@ def describe_capabilities(*, context: bpy.types.Context | None = None) -> dict[s
                 "proxy_collider_scope",
                 ("FULL_BODY", "TORSO_AND_ARMS", "INCLUDE_VGROUP", "EXCLUDE_VGROUP", "HEIGHT_RANGE"),
             ),
+            "managed_runtime_profile": _enum_keys_from_i18n("managed_runtime_profile", ("LIVE_PREVIEW", "LOCAL_CUDA", "LOCAL_AMD_OPENCL", "LOCAL_CPU")),
             "execution_mode": _enum_keys_from_i18n("execution_mode", _EXECUTION_MODES),
             "local_device": _enum_keys_from_i18n("local_device", ("AUTO", "CUDA", "CPU", "AMD_OPENCL")),
             "normalization_mode": _enum_keys_from_i18n("normalization_mode", _NORMALIZATION_MODES),
@@ -6131,6 +6156,45 @@ def get_live_preview_status(context: bpy.types.Context | None = None) -> dict[st
     except Exception as exc:
         _store_last_report(settings, {"op": "api.get_live_preview_status", "ok": False, "error": str(exc)})
         raise
+
+
+def detect_gpu_hardware(*, base_dir=None, context=None) -> dict[str, object]:
+    """Read local hardware and runtime recommendations without network access."""
+    from .runtime_panel import detect_gpu_hardware as probe
+    try:
+        return {"op": "api.detect_gpu_hardware", "ok": True, **probe(base_dir=base_dir)}
+    except Exception:
+        return {"op": "api.detect_gpu_hardware", "ok": False, "error": "Hardware detection failed or root is invalid"}
+
+
+def install_managed_runtime(profile, *, install_root=None, overwrite=False, authorized=False, lut_path=None, context=None) -> dict[str, object]:
+    """Start isolated setup only with explicit authorization."""
+    from .runtime_panel import install
+    if authorized is not True:
+        return {"op": "api.install_managed_runtime", "ok": False, "error": "Explicit authorized=True required"}
+    try:
+        result = install(profile, install_root=install_root, overwrite=overwrite, authorized=True, lut_path=lut_path)
+        return {"op": "api.install_managed_runtime", "ok": result.get("state") not in {"failed", "cancelled", "rejected"}, **result}
+    except Exception:
+        return {"op": "api.install_managed_runtime", "ok": False, "state": "rejected", "error": "Managed installer request failed; verify parameters and main-thread context"}
+
+
+def cancel_managed_runtime_install(*, context=None) -> dict[str, object]:
+    """Cancel the currently owned installation."""
+    from .runtime_panel import cancel
+    try:
+        return {"op": "api.cancel_managed_runtime_install", "ok": True, **cancel()}
+    except Exception:
+        return {"op": "api.cancel_managed_runtime_install", "ok": False, "error": "Cancellation request failed; use Blender main thread"}
+
+
+def get_managed_runtime_status(*, context=None) -> dict[str, object]:
+    """Poll sanitized progress and apply a verified path once; also usable headlessly."""
+    from .runtime_panel import status
+    try:
+        return {"op": "api.get_managed_runtime_status", "ok": True, **status(_resolve_context(context))}
+    except Exception:
+        return {"op": "api.get_managed_runtime_status", "ok": False, "error": "Status request failed; use Blender main thread"}
 
 
 def get_status(context: bpy.types.Context | None = None) -> dict[str, object]:

@@ -18,5 +18,5 @@ license = [
 tags = ["Physics", "Animation"]
 
 [permissions]
-files = "Read/write NeDO simulation jobs and PC2 mesh caches"
-network = "Submit NeDO jobs to Colab via local GPUDock bridge"
+files = "Manage NeDO jobs, mesh caches and isolated Python environments"
+network = "Set up managed runtimes on request and submit jobs to Colab"

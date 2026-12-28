@@ -45,6 +45,8 @@
 
 ## 安装指南
 
+[托管本机 Python 环境（开发分支）](docs/MANAGED_RUNTIME.md)
+
 无需克隆仓库，支持 Windows / macOS / Linux 上的 **Blender 4.2 LTS – 5.x**。
 
 1. 前往 [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases) 下载最新版 `blender_nedo-0.8.3.zip`。

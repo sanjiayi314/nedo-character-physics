@@ -703,6 +703,8 @@ def _draw_express_panel(
     prefs,
 ) -> None:
     """Clean 4-card Express Mode panel designed for human beginners."""
+    from .runtime_panel import draw_managed_runtime
+    draw_managed_runtime(layout, context, prefs)
     # Card 1: Character & Test Motion
     card1 = layout.box()
     card1.label(text=tr(context, "exp_sec_1"), icon="OUTLINER_OB_ARMATURE")
