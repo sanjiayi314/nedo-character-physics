@@ -1331,6 +1331,7 @@ def test_watcher_done_backfills_kept_runtime_and_clears_released_runtime():
             outbox_kept = Path(tmp) / "job_kept"
             outbox_kept.mkdir()
             (outbox_kept / "runtime.json").write_text(json.dumps({
+                "job_id": "job-1",
                 "runtime_name": "runtimes/nedo-warm-99",
                 "released": False,
                 "kept_for_reuse": True,
@@ -1369,6 +1370,7 @@ def test_watcher_done_backfills_kept_runtime_and_clears_released_runtime():
             outbox_rel = Path(tmp) / "job_rel"
             outbox_rel.mkdir()
             (outbox_rel / "runtime.json").write_text(json.dumps({
+                "job_id": "job-2",
                 "runtime_name": "runtimes/nedo-warm-99",
                 "released": True,
                 "kept_for_reuse": False,
@@ -1379,6 +1381,7 @@ def test_watcher_done_backfills_kept_runtime_and_clears_released_runtime():
             q2 = _queue.Queue()
             q2.put({"kind": "done", "job_id": "job-2", "outbox_dir": str(outbox_rel)})
             ops._WATCHER.job_id = "job-2"
+            ops._WATCHER.submitted_reuse_runtime = "runtimes/nedo-warm-99"
             ops._WATCHER.event_queue = q2
             ops._WATCHER.stop_event = _threading.Event()
             ops._WATCHER.outbox_job_dir = outbox_rel
@@ -1453,6 +1456,7 @@ def test_watcher_error_and_cancelled_clear_unavailable_or_released_reuse_runtime
                 "reuse_runtime_usable": False,
             })
             ops._WATCHER.job_id = "job-err"
+            ops._WATCHER.submitted_reuse_runtime = "runtimes/nedo-expired"
             ops._WATCHER.scene_name = "Scene"
             ops._WATCHER.event_queue = q
             ops._WATCHER.stop_event = _threading.Event()
@@ -1475,6 +1479,7 @@ def test_watcher_error_and_cancelled_clear_unavailable_or_released_reuse_runtime
             outbox_can = Path(tmp) / "job_can"
             outbox_can.mkdir()
             (outbox_can / "runtime.json").write_text(json.dumps({
+                "job_id": "job-can",
                 "runtime_name": "runtimes/nedo-cancelled",
                 "released": True,
                 "kept_for_reuse": False,
@@ -1490,6 +1495,7 @@ def test_watcher_error_and_cancelled_clear_unavailable_or_released_reuse_runtime
                 "message": "cancel.flag detected",
             })
             ops._WATCHER.job_id = "job-can"
+            ops._WATCHER.submitted_reuse_runtime = "runtimes/nedo-cancelled"
             ops._WATCHER.event_queue = q2
             ops._WATCHER.stop_event = _threading.Event()
             ops._WATCHER.outbox_job_dir = outbox_can
@@ -1501,6 +1507,35 @@ def test_watcher_error_and_cancelled_clear_unavailable_or_released_reuse_runtime
             assert "Cleared released warm runtime" in settings.status_text
             rep2 = json.loads(settings.last_report_json)
             assert rep2["cleared_reuse_runtime"] == "runtimes/nedo-cancelled"
+
+
+def test_watcher_reuse_needs_matching_structured_direct_job_receipt():
+    with _mock_blender_pkg() as m, tempfile.TemporaryDirectory() as tmp:
+        ops = m.operators
+        root = Path(tmp)
+        st = _make_express_settings(reuse_remote_runtime="warm-id")
+        state = ops._WATCHER
+        state.execution_mode, state.job_id, state.outbox_job_dir = "GPUDOCK_DIRECT", "job", root
+        state.submitted_reuse_runtime = "warm-id"
+        msg = {"job_id": "job", "outbox_dir": str(root), "error_code": "REUSE_RUNTIME_UNAVAILABLE",
+               "invalid_reuse_runtime": "runtimes/warm-id", "reuse_runtime_usable": False}
+        for override in ({"invalid_reuse_runtime": "runtimes/other"}, {"reuse_runtime_usable": "false"},
+                         {"error_code": ""}, {"job_id": "stale"}, {"outbox_dir": str(root/"other")}):
+            assert not ops._sync_warm_receipt(st, {**msg, **override}, "error")
+        state.execution_mode = "FOLDER_SYNC"
+        assert not ops._sync_warm_receipt(st, msg, "error")
+        state.execution_mode = "GPUDOCK_DIRECT"
+        st.reuse_remote_runtime = "artist-edited"
+        assert not ops._sync_warm_receipt(st, msg, "error")
+        assert st.reuse_remote_runtime == "artist-edited"
+        st.reuse_remote_runtime = "warm-id"
+        (root/"done.flag").touch()
+        for override in ({"runtime_name": "runtimes/other"}, {"job_id": "other"},
+                         {"pending_create": "false"}, {"released": "false"}):
+            rec = {"runtime_name": "runtimes/warm-id", "job_id": "job", "released": True, **override}
+            (root/"runtime.json").write_text(json.dumps(rec), encoding="utf8")
+            assert not ops._sync_warm_receipt(st, msg, "done")
+        assert st.reuse_remote_runtime == "warm-id"
 
 
 # ---------------------------------------------------------------------------

@@ -93,7 +93,7 @@ def native_smoke(work):
     for how in ('fix','api'):
         register();p=build()
         if how=='api':res=api.soft_body_only(context=ctx)
-        else:res=xt.apply_preflight_fix(ctx,s,'CLOTH_SELF_INTERSECT')
+        else:res=xt.apply_preflight_fix(ctx,s,'CLOTH_SELF_INTERSECT',allow_destructive=True)
         assert res['ok'] and not cp.owned_proxy_state(sc) and not len(s.cloth_items),res
         assert high.name in sc.objects and len(importer.import_job_result(ctx,s,folder))==1
         assert bpy.ops.nedo.clear_caches()=={'FINISHED'}

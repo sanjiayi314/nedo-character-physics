@@ -501,6 +501,10 @@ def _items_live_preview_backend(self, context):
     return get_enum_items("live_preview_backend", context)
 
 
+def _items_rigid_accessory_parent(self, context):
+    return get_enum_items("rigid_accessory_parent", context)
+
+
 def get_addon_preferences(context: bpy.types.Context | None = None) -> "NedoAddonPreferences | None":
     """Return NedoAddonPreferences safely for both extension and standalone imports."""
     ctx = context if context is not None else bpy.context
@@ -967,6 +971,61 @@ class NedoCrossStitchItem(bpy.types.PropertyGroup):
     stiffness: FloatProperty(name="Stitch Stiffness", default=2000.0, min=1.0, max=1.0e6)
 
 
+class NedoSkinConformItem(bpy.types.PropertyGroup):
+    """One skin-conforming garment mesh (e.g. stocking/sock) bound to the body triangle frame."""
+
+    obj: PointerProperty(
+        name="Skin-Conform Mesh",
+        description="Separate skin-conforming mesh (stocking, sock, or authored SKIN_CONFORM garment)",
+        type=bpy.types.Object,
+        poll=_poll_mesh_object,
+    )
+
+
+class NedoRigidAccessoryItem(bpy.types.PropertyGroup):
+    """One rigid accessory mesh bound to either the main cloth or body triangle frame."""
+
+    obj: PointerProperty(
+        name="Rigid Accessory",
+        description="Separate rigid accessory mesh (bell, brooch, clasp, button, collar ornament)",
+        type=bpy.types.Object,
+        poll=_poll_mesh_object,
+    )
+    parent: EnumProperty(
+        name="Attach Parent",
+        description="Target surface frame that carries this rigid accessory ('cloth' or 'body')",
+        items=_items_rigid_accessory_parent,
+        default=0,  # CLOTH
+    )
+    anchor_vertex_group: StringProperty(
+        name="Anchor Vertex Group",
+        description="Optional non-empty vertex group on the accessory defining its rigid anchor point",
+        default="",
+    )
+
+
+class NedoSoftTieAnchorItem(bpy.types.PropertyGroup):
+    """One explicit endpoint anchor binding a soft tie to an attachment mesh and optional vertex group."""
+
+    tie_obj: PointerProperty(
+        name="Soft Tie",
+        description="Soft tie mesh whose endpoint attaches to the anchor mesh",
+        type=bpy.types.Object,
+        poll=_poll_mesh_object,
+    )
+    anchor_obj: PointerProperty(
+        name="Anchor Mesh",
+        description="Evaluated visual eyelet or attachment mesh (distinct from body and solver proxy)",
+        type=bpy.types.Object,
+        poll=_poll_mesh_object,
+    )
+    vertex_group: StringProperty(
+        name="Anchor Vertex Group",
+        description="Optional vertex group on the anchor mesh pinpointing the tie attachment",
+        default="",
+    )
+
+
 class NedoSceneSettings(bpy.types.PropertyGroup):
     """Scene-level configuration for NeDO Hybrid Physics."""
 
@@ -1424,6 +1483,73 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
         precision=1,
     )
 
+    # Proxy strict rest clearance & structured visual follower configuration
+    show_cloth_follower_options: BoolProperty(
+        name="Proxy & Follower Options",
+        description="Show strict rest clearance, skin-conform, rigid accessory, soft-tie anchor, and local smoothing controls",
+        default=False,
+    )
+    use_strict_rest_clearance: BoolProperty(
+        name="Strict Rest Clearance",
+        description="Require strict geometric rest-pose clearance (>= 2.5 mm) when building the cloth simulation proxy",
+        default=False,
+    )
+    minimum_rest_clearance_mm: FloatProperty(
+        name="Min Rest Clearance (mm)",
+        description="Minimum certified rest-pose clearance (mm, >= 2.5) enforced when strict rest clearance is enabled",
+        default=2.5,
+        min=2.5,
+        max=25.0,
+        precision=2,
+    )
+    follower_body_override: PointerProperty(
+        name="Follower Body Override",
+        description="Optional body mesh override for follower binding (leave empty to use scene Body Object)",
+        type=bpy.types.Object,
+        poll=_poll_mesh_object,
+    )
+    follower_ring_names: StringProperty(
+        name="Ring Trims",
+        description="Semicolon-separated ring/piping trim object names to follow the main cloth",
+        default="",
+    )
+    follower_soft_tie_names: StringProperty(
+        name="Soft Ties",
+        description="Semicolon-separated body-following soft tie object names",
+        default="",
+    )
+    follower_anti_poke_group: StringProperty(
+        name="Anti-Poke Vertex Group",
+        description="Optional chest/neck protection vertex group on the source cloth mesh",
+        default="",
+    )
+    follower_clearance_mm: FloatProperty(
+        name="Local Clearance (mm)",
+        description="Local anti-poke clearance (0 to 5 mm) for the protection vertex group",
+        default=1.5,
+        min=0.0,
+        max=5.0,
+        precision=2,
+    )
+    follower_allow_visual_self_intersection: BoolProperty(
+        name="Allow Reviewed Visual Self-Intersections",
+        description="Allow binding visual followers that have been manually reviewed for rest self-intersections",
+        default=False,
+    )
+    local_smooth_iterations: IntProperty(
+        name="Local Smooth Iterations",
+        description="Corrective local smoothing iterations (0..1000) inside anti-poke group (requires anti-poke group and clearance > 0)",
+        default=0,
+        min=0,
+        max=1000,
+    )
+    skin_conform_items: CollectionProperty(type=NedoSkinConformItem)
+    skin_conform_active_index: IntProperty(name="Active Skin-Conform Index", default=0)
+    rigid_accessory_items: CollectionProperty(type=NedoRigidAccessoryItem)
+    rigid_accessory_active_index: IntProperty(name="Active Rigid Accessory Index", default=0)
+    soft_tie_anchor_items: CollectionProperty(type=NedoSoftTieAnchorItem)
+    soft_tie_anchor_active_index: IntProperty(name="Active Soft-Tie Anchor Index", default=0)
+
     # Garments and soft-body cages
     cloth_items: CollectionProperty(type=NedoClothItem)
     cloth_active_index: IntProperty(name="Active Cloth Index", default=0)
@@ -1639,6 +1765,9 @@ _CLASSES = (
     NedoClothItem,
     NedoSoftItem,
     NedoCrossStitchItem,
+    NedoSkinConformItem,
+    NedoRigidAccessoryItem,
+    NedoSoftTieAnchorItem,
     NedoSceneSettings,
 )
 

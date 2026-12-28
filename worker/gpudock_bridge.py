@@ -27,7 +27,6 @@ Capabilities:
 from __future__ import annotations
 
 import argparse
-import ast
 from concurrent.futures import Future, wait
 from contextlib import suppress
 import hashlib
@@ -36,6 +35,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import signal
 import sys
@@ -483,19 +483,12 @@ def _pack_inbox_zip(inbox_dir: Path, manifest: dict[str, Any], dst_zip: Path) ->
     return count
 
 
-def _draft_config_npy(data: bytes) -> bytes:
-    """Patch the exported UTF-8 uint8 config without NumPy in the GPUDock environment."""
-    if data[:6] != b"\x93NUMPY" or data[6:8] not in (b"\x01\x00", b"\x02\x00", b"\x03\x00"):
-        raise ValueError("Invalid config_json.npy format in job.npz")
-    header_start = 10 if data[6] == 1 else 12
-    header_end = header_start + int.from_bytes(data[8:header_start], "little")
-    header = ast.literal_eval(data[header_start:header_end].decode("ascii"))
-    payload = data[header_end:]
-    if header["descr"] != "|u1" or header["shape"] != (len(payload),):
-        raise ValueError("config_json must be a one-dimensional uint8 array")
-
+def _draft_config_npy(payload: bytes) -> bytes:
+    """Apply preview settings to validated uint8 JSON and serialize a fresh NPY."""
     config = json.loads(payload)
-    solver = config.get("solver") or {}
+    if not isinstance(config, dict) or not isinstance(config.get("solver", {}), dict):
+        raise ValueError("Expected a job config object and solver object")
+    solver = config.get("solver", {})
     config["solver"] = solver
     solver["draft_mode"] = True
     solver["substeps"] = min(int(solver.get("substeps", 5)), 3)
@@ -523,17 +516,35 @@ def _stage_draft_inbox(
         if name != "job.npz":
             shutil.copyfile(source, dest)
             continue
-        with zipfile.ZipFile(source) as original, zipfile.ZipFile(dest, "w") as patched:
-            config_name = "config_json.npy"
-            config_data = _draft_config_npy(original.read(config_name))
-            for member in original.infolist():
-                dest_info = zipfile.ZipInfo(filename=member.filename, date_time=member.date_time)
-                dest_info.compress_type = member.compress_type
-                if member.filename == config_name:
-                    patched.writestr(dest_info, config_data)
-                else:
-                    with original.open(member) as src, patched.open(dest_info, "w", force_zip64=True) as dst:
-                        shutil.copyfileobj(src, dst, length=1024 * 1024)
+        # GPUDock may have no NumPy installed. Use the exact same stdlib raw
+        # archive boundary as load_job_npz, without running package __init__.
+        shared = runpy.run_path(str(_REPO_ROOT / "nedo_hybrid" / "safe_npz.py"))
+        limit = shared["DEFAULT_MAX_META_JSON_BYTES"]
+        with shared["open_job_npz_raw"](source, limit) as original:
+            original.verify_digest(entry["sha256"])
+            payload = shared["uint8_npy_payload"](original.read_member_bytes("config_json", limit), allow_v3=True)
+            config = _draft_config_npy(payload)
+            expanded = sum(original.member_size(k) for k in original.files if k != "config_json")
+            if len(config) > limit or expanded + len(config) > shared["DEFAULT_JOB_MAX_BYTES"]:
+                raise ValueError("Patched draft NPZ exceeds job byte budget")
+            try:
+                with zipfile.ZipFile(dest, "x") as patched:
+                    for key in original.files:
+                        info = zipfile.ZipInfo(key + ".npy")
+                        info.compress_type = original.compression(key)
+                        if key == "config_json":
+                            patched.writestr(info, config)
+                        else:
+                            with patched.open(info, "w", force_zip64=True) as dst:
+                                original.copy_member_to(key, dst)
+                if dest.stat().st_size > shared["DEFAULT_JOB_MAX_BYTES"]:
+                    raise ValueError("Patched draft NPZ exceeds compressed byte budget")
+            except FileExistsError:
+                raise
+            except BaseException:
+                # The staging directory was created exclusively for this run.
+                dest.unlink(missing_ok=True)
+                raise
         entry.update(size=dest.stat().st_size, sha256=_sha256_file(dest))
     if (inbox_dir / "ready.flag").is_file():
         shutil.copyfile(inbox_dir / "ready.flag", staged / "ready.flag")
@@ -1543,13 +1554,22 @@ def run_solve_bridge(
             except BridgeCancelled:
                 raise
             except Exception as exc:
-                raise _InvalidReuseRuntimeError(requested_reuse_runtime, str(exc)) from exc
+                # Do not abandon a potentially billable handle on transport,
+                # authentication or unknown errors. Only structured absence
+                # (not free-form exception text) is conclusive.
+                status = getattr(exc, "status_code", None)
+                if status is None:
+                    status = getattr(exc, "http_status", None)
+                if status is None:
+                    status = getattr(getattr(exc, "response", None), "status_code", None)
+                if status in (404, 410, "NOT_FOUND", "GONE"):
+                    raise _InvalidReuseRuntimeError(requested_reuse_runtime, str(exc)) from exc
+                raise
+            if rt is None:
+                raise _InvalidReuseRuntimeError(requested_reuse_runtime, "Runtime no longer exists")
             if (getattr(rt, "connection", None) is None
                     or _normalize_runtime_name(getattr(rt, "name", "")) != requested_reuse_runtime):
-                raise _InvalidReuseRuntimeError(
-                    requested_reuse_runtime,
-                    f"Invalid runtime returned for {requested_reuse_runtime}",
-                )
+                raise RuntimeError(f"Unconfirmed runtime returned for {requested_reuse_runtime}")
             runtime_name = requested_reuse_runtime
             runtime_id = runtime_name.split("/", 1)[-1]
             runtime_created_at = time.time()
