@@ -2485,12 +2485,36 @@ def _rebuild_proxy_only(context: bpy.types.Context, settings, body: bpy.types.Ob
     return {"method": "create_watertight_proxy", "proxy": proxy.name}
 
 
-def preflight_proxy_refusal(context, settings, code, target=""):
+def preflight_proxy_refusal(context, settings, code, target="", *, allow_destructive=False):
     """Pure ownership check for UI/API entrypoints before stopping preview."""
     from .cloth_proxy import guard_owned_cloth_mutation, owned_proxy_state
+    code = str(code).strip().upper()
+    if code == "CLOTH_SELF_INTERSECT":
+        if allow_destructive is not True:
+            return {"ok": False, "requires_confirmation": True,
+                    "error": "Removing garment slots requires allow_destructive=True or UI confirmation."}
+        if getattr(settings, "is_running", False):
+            return {"ok": False, "error": "Finish or cancel the active solver before editing cloth slots."}
+        if target:
+            obj = context.scene.objects.get(str(target))
+            matches = [i for i, slot in enumerate(settings.cloth_items) if obj is not None and slot.obj == obj]
+            if len(matches) != 1:
+                return {"ok": False, "error": "Target must be exactly one registered garment. Re-run preflight."}
+            from .operators import _cloth_layout_guard
+            refusal = guard_owned_cloth_mutation(context, settings, targets=[obj])
+            if refusal:
+                return {"ok": False, **refusal}
+            msg = _cloth_layout_guard(context, settings, first_removed=matches[0])
+            if msg:
+                return {"ok": False, "error": msg, "recovery_op": "nedo.restore_cloth_sources"}
+        return None
+    if code == "CLOTH_PIN_STAB":
+        slots = [slot for slot in settings.cloth_items if slot.obj is not None
+                 and (not target or slot.obj.name == target)]
+        if len(slots) != 1:
+            return {"ok": False, "error": "Pin repair requires exactly one registered cloth item. Re-run preflight."}
     if not owned_proxy_state(context.scene):
         return None
-    code = str(code).strip().upper()
     if code not in {"PRE_ARMATURE_TOPO_MOD", "CLOTH_NON_MANIFOLD", "CLOTH_UNRIGGED_PIN",
                     "CLOTH_CAGE_INTERSECT", "CLOTH_PIN_STAB"}:
         return None
@@ -2509,7 +2533,8 @@ def preflight_proxy_refusal(context, settings, code, target=""):
     return None
 
 
-def apply_preflight_fix(context: bpy.types.Context, settings, code: str, target: str = "") -> dict[str, object]:
+def apply_preflight_fix(context: bpy.types.Context, settings, code: str, target: str = "", *,
+                        allow_destructive: bool = False) -> dict[str, object]:
     """Run the 1-click fix for a structured preflight issue ``code``. Refuses stale targets."""
     code_u = str(code).strip().upper()
     scene = context.scene
@@ -2657,12 +2682,22 @@ def apply_preflight_fix(context: bpy.types.Context, settings, code: str, target:
                 context.view_layer.update()
                 res = {"proxy_visibility_migrated": True, "rebuilt_proxy": rebuilt["proxy"]}
         elif code_u == "CLOTH_SELF_INTERSECT":
-            # This explicit fix clears every garment. Restore owned objects and
-            # receipts first using precisely the same transaction as the public API.
-            from .api import soft_body_only
-            cleared = soft_body_only(context=context)
-            res = {"soft_only": True, "removed_clothes": cleared["cleared_count"],
-                   "restored_proxies": cleared.get("restored_proxies", [])}
+            refusal = preflight_proxy_refusal(context, settings, code_u, target_str,
+                                               allow_destructive=allow_destructive)
+            if refusal:
+                return {"code": code_u, "target": target_str, **refusal}
+            if target_obj is not None:
+                from .operators import _remove_cloth_slot
+                idx = next(i for i, slot in enumerate(settings.cloth_items) if slot.obj == target_obj)
+                ns = len(settings.cross_stitch_items)
+                _remove_cloth_slot(settings, idx)
+                res = {"soft_only": False, "removed_cloth": target_str, "removed_clothes": 1,
+                       "removed_cross_stitches": ns - len(settings.cross_stitch_items)}
+            else:
+                from .api import soft_body_only
+                cleared = soft_body_only(context=context)
+                res = {"soft_only": True, "removed_clothes": cleared["cleared_count"],
+                       "restored_proxies": cleared.get("restored_proxies", [])}
         elif code_u == "CLOTH_CAGE_INTERSECT":
             if not cloths:
                 raise ValueError("No registered cloth objects to push outward.")
@@ -2690,12 +2725,21 @@ def apply_preflight_fix(context: bpy.types.Context, settings, code: str, target:
             blocked = _guard_proxy_mutation(scope_pin)
             if blocked is not None:
                 return blocked
+            from .deep_preflight import is_compliant_pin_stiffness
+            if sum(target_obj is None or c == target_obj for c in cloths) != 1:
+                raise ValueError("Pin repair requires exactly one registered cloth item.")
             re_pinned = {}
+            skipped_compliant: list[str] = []
+            manual_pin_cloths: list[dict[str, str]] = []
             for slot in getattr(settings, "cloth_items", ()):
                 cobj = slot.obj
                 if cobj is None or cobj.type != "MESH":
                     continue
                 if target_obj is not None and cobj != target_obj:
+                    continue
+                # Compliant spring pins (pin_stiffness > 0) are exempt from hard kinematic pin-stab.
+                if is_compliant_pin_stiffness(getattr(slot, "pin_stiffness", 0.0)):
+                    skipped_compliant.append(cobj.name)
                     continue
                 # Never auto-pin intentionally unpinned garments or overwrite manual pin groups!
                 if slot.pin_vgroup == PIN_VGROUP_DEFAULT:
@@ -2711,11 +2755,44 @@ def apply_preflight_fix(context: bpy.types.Context, settings, code: str, target:
                     slot.pin_vgroup = str(p_res.get("pin_vgroup", "") or "")
                     pr_res = prune_stabbing_auto_pins(context, settings, cobj)
                     re_pinned[cobj.name] = {"pinned": p_res["pinned_verts"], "pruned": pr_res["pruned"]}
+                else:
+                    manual_pin_cloths.append(
+                        {"cloth": cobj.name, "pin_vgroup": str(getattr(slot, "pin_vgroup", "") or "")}
+                    )
             if not re_pinned:
-                raise ValueError(
-                    "No NeDO Auto-Pin group found on the affected garment; edit manual pins or re-run Auto-Pin."
-                )
-            res = {"re_pinned": re_pinned}
+                if skipped_compliant and not manual_pin_cloths:
+                    return {
+                        "ok": True,
+                        "code": code_u,
+                        "target": target_str,
+                        "re_pinned": {},
+                        "skipped_compliant": skipped_compliant,
+                        "message": (
+                            "Skipped compliant-pin garment(s) (pin_stiffness > 0); "
+                            "no hard kinematic pin modification needed."
+                        ),
+                    }
+                return {
+                    "ok": False,
+                    "code": code_u,
+                    "target": target_str,
+                    "manual_only": True,
+                    "manual_pin_cloths": manual_pin_cloths,
+                    **({"skipped_compliant": skipped_compliant} if skipped_compliant else {}),
+                    "suggestion": (
+                        "Edit the manual pin vertex group to remove vertices inside soft cages, "
+                        "switch to NeDO_AutoPin, or enable compliant pins (pin_stiffness > 0)."
+                    ),
+                    "error": (
+                        "Manual pin vertex group is preserved and not auto-modified. "
+                        "Adjust the manual pin group, switch to NeDO_AutoPin, or set pin_stiffness > 0."
+                    ),
+                }
+            res = {
+                "re_pinned": re_pinned,
+                **({"skipped_compliant": skipped_compliant} if skipped_compliant else {}),
+                **({"manual_pin_cloths": manual_pin_cloths} if manual_pin_cloths else {}),
+            }
         else:
             return {"ok": False, "code": code_u, "error": f"No auto-fix available for {code_u}."}
     except Exception as exc:
@@ -2729,12 +2806,14 @@ def run_preflight_fix_and_recheck(
     code: str,
     *,
     target: str = "",
+    allow_destructive: bool = False,
 ) -> dict[str, object]:
     """Shared auto-fix + re-check entry point (forces deep re-check when fixing deep issue codes)."""
     from .exporter import run_preflight_structured  # noqa: PLC0415
 
     code_u = str(code or "").strip().upper()
-    fix_res = apply_preflight_fix(context, settings, code_u, target=str(target or ""))
+    fix_res = apply_preflight_fix(context, settings, code_u, target=str(target or ""),
+                                  **({"allow_destructive": allow_destructive} if code_u == "CLOTH_SELF_INTERSECT" else {}))
     if not fix_res.get("ok", False):
         return {
             "ok": False,
@@ -3109,3 +3188,259 @@ def render_preview_mp4(
         "resolution": [res_x, res_y],
         "framing": str(framing).strip().upper(),
     }
+
+
+def split_semicolon_names(raw: str) -> tuple[str, ...]:
+    return tuple(x.strip() for x in str(raw or "").split(";") if x.strip())
+
+
+def parse_json_mapping(raw: str, field_name: str) -> dict | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+    except Exception as exc:
+        raise ValueError(f"{field_name} must be valid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{field_name} must be a JSON object mapping names to specs.")
+    return parsed
+
+
+def validate_strict_rest_clearance_mm(value) -> float:
+    if isinstance(value, bool):
+        raise ValueError("minimum_rest_clearance_mm must be a finite number >= 2.5.")
+    try:
+        mm = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("minimum_rest_clearance_mm must be a finite number >= 2.5.") from exc
+    if not math.isfinite(mm) or mm < 2.5:
+        raise ValueError("minimum_rest_clearance_mm must be >= 2.5.")
+    return mm
+
+
+def serialize_scene_follower_config(settings) -> dict[str, object]:
+    """Serialize structured scene follower collections into operator-ready parameter values."""
+    body_override = getattr(settings, "follower_body_override", None)
+    body_name = body_override.name if body_override is not None else ""
+
+    skin_names: list[str] = []
+    for item in getattr(settings, "skin_conform_items", ()):
+        obj = getattr(item, "obj", None)
+        if obj is not None:
+            skin_names.append(obj.name)
+
+    rigids: dict[str, dict[str, str]] = {}
+    for item in getattr(settings, "rigid_accessory_items", ()):
+        obj = getattr(item, "obj", None)
+        if obj is None:
+            continue
+        if obj.name in rigids:
+            raise ValueError(f"Duplicate rigid accessory entry: '{obj.name}'.")
+        raw_parent = str(getattr(item, "parent", "CLOTH") or "CLOTH").upper()
+        spec: dict[str, str] = {"parent": "body" if raw_parent == "BODY" else "cloth"}
+        vg = str(getattr(item, "anchor_vertex_group", "") or "").strip()
+        if vg:
+            spec["anchor_vertex_group"] = vg
+        rigids[obj.name] = spec
+
+    ties = list(split_semicolon_names(getattr(settings, "follower_soft_tie_names", "")))
+    anchors: dict[str, list[dict[str, str]]] = {}
+    for item in getattr(settings, "soft_tie_anchor_items", ()):
+        tie_obj = getattr(item, "tie_obj", None)
+        anchor_obj = getattr(item, "anchor_obj", None)
+        if tie_obj is None and anchor_obj is None:
+            continue
+        if tie_obj is None or anchor_obj is None:
+            raise ValueError("Each soft-tie anchor row requires both a Soft Tie mesh and an Anchor Object.")
+        if tie_obj.name not in ties:
+            ties.append(tie_obj.name)
+        entry: dict[str, str] = {"object": anchor_obj.name}
+        vg = str(getattr(item, "vertex_group", "") or "").strip()
+        if vg:
+            entry["vertex_group"] = vg
+        anchors.setdefault(tie_obj.name, []).append(entry)
+
+    return {
+        "body_name": body_name,
+        "followers": str(getattr(settings, "follower_ring_names", "") or "").strip(),
+        "soft_ties": ";".join(ties),
+        "skin_conform_names": ";".join(skin_names),
+        "rigid_accessories_json": json.dumps(rigids, ensure_ascii=False) if rigids else "",
+        "soft_tie_anchors_json": json.dumps(anchors, ensure_ascii=False) if anchors else "",
+        "poke_group": str(getattr(settings, "follower_anti_poke_group", "") or "").strip(),
+        "clearance_mm": float(getattr(settings, "follower_clearance_mm", 1.5)),
+        "local_smooth_iterations": int(getattr(settings, "local_smooth_iterations", 0)),
+        "allow_visual_self_intersection": bool(getattr(settings, "follower_allow_visual_self_intersection", False)),
+    }
+
+
+def prepare_bind_cloth_followers_call(context, settings, target_cloth: str, op) -> tuple[tuple[str, ...], dict[str, object]]:
+    """Parse and pre-validate bind_cloth_followers operator args before stopping Live Preview."""
+    from . import cloth_proxy
+
+    body_name = str(getattr(op, "body_name", "") or "").strip() or None
+    rings = split_semicolon_names(getattr(op, "followers", ""))
+    ties = split_semicolon_names(getattr(op, "soft_ties", ""))
+    skins = split_semicolon_names(getattr(op, "skin_conform_names", ""))
+    rigid_accessories = parse_json_mapping(getattr(op, "rigid_accessories_json", ""), "rigid_accessories_json")
+    soft_tie_anchors = parse_json_mapping(getattr(op, "soft_tie_anchors_json", ""), "soft_tie_anchors_json")
+    trim_method = str(getattr(op, "trim_method", "RING_PC2") or "RING_PC2").strip() or "RING_PC2"
+    if trim_method.upper() != "RING_PC2":
+        raise ValueError("Supported trim_method is RING_PC2.")
+    raw_clearance = getattr(op, "clearance_mm", 1.5)
+    if isinstance(raw_clearance, bool):
+        raise ValueError("clearance_mm must be between 0 and 5 mm.")
+    clearance = float(raw_clearance)
+    if not math.isfinite(clearance) or not 0.0 <= clearance <= 5.0:
+        raise ValueError("clearance_mm must be between 0 and 5 mm.")
+    poke_group = str(getattr(op, "poke_group", "") or "").strip() or None
+    raw_smooth = getattr(op, "local_smooth_iterations", 0)
+    if type(raw_smooth) is not int or not 0 <= raw_smooth <= 1000:
+        raise ValueError("local_smooth_iterations must be an integer in [0, 1000].")
+    if raw_smooth > 0 and not (poke_group and clearance > 0.0):
+        raise ValueError("Local smoothing requires a local anti-poke group and positive clearance.")
+    _, _, norm_skins, norm_rigids, _ = cloth_proxy._normalize_frame_followers(
+        rings, ties, skins, rigid_accessories
+    )
+    cloth_proxy._normalize_tie_anchors(soft_tie_anchors, ties, rings)
+    if norm_skins or norm_rigids:
+        cloth_proxy._prevalidate_frame_follower_objects(
+            context, settings, target_cloth, body_name, norm_skins, norm_rigids
+        )
+    kwargs: dict[str, object] = {
+        "context": context,
+        "body_name": body_name,
+        "anti_poke_group": poke_group,
+        "anti_poke_through_mm": clearance,
+        "trim_method": trim_method,
+        "soft_tie_names": ties,
+        "soft_tie_anchors": soft_tie_anchors,
+        "local_smooth_iterations": raw_smooth,
+        "allow_visual_self_intersection": bool(getattr(op, "allow_visual_self_intersection", False)),
+    }
+    if rigid_accessories is not None:
+        kwargs["rigid_accessories"] = rigid_accessories
+    if skins:
+        kwargs["skin_conform_names"] = skins
+    return rings, kwargs
+
+
+def _resolve_scene_mesh(context, name: str):
+    scene = getattr(context, "scene", None)
+    scene_objs = getattr(scene, "objects", None) if scene is not None else None
+    obj = scene_objs.get(name) if hasattr(scene_objs, "get") else None
+    if obj is not None and getattr(obj, "type", None) == "MESH":
+        return obj
+    return None
+
+
+def prefill_detected_followers_from_report(context, settings, *, open_panel: bool = True) -> tuple[str, str]:
+    """Prefill structured follower lists from settings.last_report_json; returns (report_level, message)."""
+    raw_report = str(getattr(settings, "last_report_json", "") or "").strip()
+    if not raw_report:
+        raise ValueError("No detection report found. Run Auto-Detect Character first.")
+    try:
+        report = json.loads(raw_report)
+    except Exception as exc:
+        raise ValueError(f"Could not parse detection report JSON: {exc}") from exc
+    if not isinstance(report, dict):
+        raise ValueError("Detection report is not a valid JSON object.")
+
+    def rows(key):
+        value = report.get(key, [])
+        if not isinstance(value, list) or any(not isinstance(row, dict) for row in value):
+            raise ValueError(f"Invalid detection report candidate list: {key}")
+        return value
+
+    skin_cands, rigid_cands, trim_cands, review_cands, follow_review = map(rows, (
+        "skin_conform_candidates", "rigid_accessory_candidates", "follower_candidates",
+        "attachment_review_candidates", "follow_review_candidates",
+    ))
+    def row_name(row):
+        return str(row.get("name") or row.get("object_name") or "").strip()
+
+    # Exclusions apply to the object, not just one occurrence in one list.
+    all_rows = (*skin_cands, *rigid_cands, *trim_cands, *review_cands, *follow_review)
+    dirty = {row_name(row) for row in all_rows if row.get("garment_role") == "EXCLUDED_DIRTY"}
+    by_role = [{row_name(row) for row in group} for group in (skin_cands, rigid_cands, trim_cands)]
+    conflicts = (by_role[0] & by_role[1]) | (by_role[0] & by_role[2]) | (by_role[1] & by_role[2])
+    existing_skins = {
+        it.obj.name for it in getattr(settings, "skin_conform_items", ()) if getattr(it, "obj", None) is not None
+    }
+    existing_rigids = {
+        it.obj.name for it in getattr(settings, "rigid_accessory_items", ()) if getattr(it, "obj", None) is not None
+    }
+    existing_trims = list(split_semicolon_names(getattr(settings, "follower_ring_names", "")))
+    existing_trim_set = set(existing_trims)
+
+    added_skins = added_rigids = added_trims = 0
+    dirty_names = sorted(dirty - {""})
+    unverified_names = sorted({row_name(row) for row in all_rows if row.get("binding_verified") is False}
+                              - dirty - {""})
+    skip = dirty | conflicts | existing_skins | existing_rigids | existing_trim_set
+    missing_names: list[str] = []
+
+    for row in skin_cands:
+        name = str(row.get("name") or row.get("object_name") or "").strip()
+        if not name:
+            continue
+        if name in skip or name in existing_skins:
+            continue
+        obj = _resolve_scene_mesh(context, name)
+        if obj is None:
+            missing_names.append(name)
+            continue
+        slot = settings.skin_conform_items.add()
+        slot.obj = obj
+        existing_skins.add(name)
+        added_skins += 1
+
+    for row in rigid_cands:
+        name = str(row.get("name") or row.get("object_name") or "").strip()
+        if not name:
+            continue
+        if name in skip or name in existing_rigids:
+            continue
+        obj = _resolve_scene_mesh(context, name)
+        if obj is None:
+            missing_names.append(name)
+            continue
+        slot = settings.rigid_accessory_items.add()
+        slot.obj = obj
+        slot.parent = "BODY" if str(row.get("binding_domain") or "").lower() == "body" else "CLOTH"
+        existing_rigids.add(name)
+        added_rigids += 1
+
+    for row in trim_cands:
+        name = str(row.get("name") or row.get("object_name") or "").strip()
+        if not name:
+            continue
+        if name in skip or name in existing_trim_set:
+            continue
+        if _resolve_scene_mesh(context, name) is None:
+            missing_names.append(name)
+            continue
+        existing_trims.append(name)
+        existing_trim_set.add(name)
+        added_trims += 1
+
+    if added_trims > 0:
+        settings.follower_ring_names = ";".join(existing_trims)
+
+    if open_panel and hasattr(settings, "show_cloth_follower_options"):
+        settings.show_cloth_follower_options = True
+
+    summary = f"skin={added_skins}, rigid={added_rigids}, trims={added_trims}"
+    notes = []
+    if dirty_names:
+        notes.append(f"skipped EXCLUDED_DIRTY candidate(s): {', '.join(dirty_names)}")
+    if conflicts:
+        notes.append(f"skipped ambiguous role(s): {', '.join(sorted(conflicts))}")
+    if unverified_names:
+        notes.append(f"confirm parent/anchors for unverified candidate(s): {', '.join(unverified_names)}")
+    if missing_names:
+        notes.append(f"missing scene mesh(es): {', '.join(missing_names)}")
+    if notes:
+        return "WARNING", f"Prefilled followers ({summary}); " + "; ".join(notes) + "."
+    return "INFO", f"Prefilled detected followers ({summary})."

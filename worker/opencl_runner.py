@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import argparse
-import ast
 import ctypes as C
 from ctypes import wintypes as W
 import hashlib
 import importlib.util
+import runpy
 import json
 import math
 import os
@@ -424,29 +424,23 @@ def _checkpoint_options(args, inbox, out):
     j = parsed(raw)
     require(j.get("job_id") == inbox.name and type(j.get("version")) is int and j["version"] == 1
             and isinstance(j.get("files"), list) and 1 <= len(j["files"]) <= 64, "Wrong checkpoint job manifest")
-    seen = set()
+    seen = {}
     for e in j["files"]:
         name = e["name"]
         require(name not in seen and type(e["size"]) is int and e["size"] >= 0
                 and isinstance(e["sha256"], str) and HEX.fullmatch(e["sha256"]),
                 "Invalid input manifest member")
         f = locked(inbox, name)
-        require(f.stat().st_size == e["size"] and sha(f) == e["sha256"], "Checkpoint input payload changed")
-        seen.add(name)
+        require(f.stat().st_size == e["size"] and (name == "job.npz" or sha(f) == e["sha256"]), "Checkpoint input payload changed")
+        seen[name] = e["sha256"]
     require("job.npz" in seen, "Checkpoint input manifest does not bind job.npz")
-    with zipfile.ZipFile(locked(inbox, "job.npz")) as z:
-        entries = [i for i in z.infolist() if i.filename == "config_json.npy"]
-        require(len(entries) == 1 and 0 < entries[0].file_size <= 65536,
-                "Checkpoint job must supply one bounded config header")
-        cfg_bytes = z.read(entries[0])
-    require(cfg_bytes.startswith(b"\x93NUMPY") and cfg_bytes[6:8] in (b"\x01\x00", b"\x02\x00"),
-            "Unrecognized checkpoint job config NPY header")
-    off = 10 if cfg_bytes[6] == 1 else 12
-    end = off + int.from_bytes(cfg_bytes[8:off], "little")
-    head = ast.literal_eval(cfg_bytes[off:end].decode("ascii").strip())
-    require(head == {"descr": "|u1", "fortran_order": False, "shape": (len(cfg_bytes)-end,)},
-            "Invalid checkpoint job config array type")
-    job_cfg = parsed(cfg_bytes[end:])
+    # Invoked under CP312 -I -S before site-packages/bootstrap. Load only the
+    # shipped stdlib-only raw interface, not nedo_hybrid's NumPy package init.
+    raw_reader = runpy.run_path(str(Path(__file__).resolve().parents[1] / "nedo_hybrid" / "safe_npz.py"))
+    with raw_reader["open_job_npz_raw"](locked(inbox, "job.npz"), 65536) as archive:
+        archive.verify_digest(seen["job.npz"])
+        cfg_bytes = archive.read_member_bytes("config_json", 65536)
+    job_cfg = parsed(raw_reader["uint8_npy_payload"](cfg_bytes))
     frames = job_cfg["num_frames"]
     require(job_cfg["job_id"] == inbox.name and type(frames) is int and frames >= 2
             and (cut is None or cut < frames), "Checkpoint cut must precede the final frame in this exact job")

@@ -158,7 +158,9 @@ def test_real_frame41_trial15_uncertainty_shrinks_without_sticky_and_trial8_clip
     import hashlib, json
     packet=BASE/'tests/fixtures/v090_orientation_native_capture.json'
     raw=packet.read_bytes()
-    assert hashlib.sha256(raw.replace(b"\r\n",b"\n").replace(b"\n",b"\r\n")).hexdigest()=="ed2293f137327c29c421c02fb95c4fab3e7e3f3c53d45f7a63d703a62d1bca3f"
+    # Preserve the original capture digest regardless of checkout EOL.
+    canonical = raw.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    assert hashlib.sha256(canonical).hexdigest()=="ed2293f137327c29c421c02fb95c4fab3e7e3f3c53d45f7a63d703a62d1bca3f"
     z=json.loads(raw)
     assert z["source_capture_sha256"]=="1af740bbbf7d77a83528f51790395e9a88dcabe2b0358610c25f36ae6c064f4e"
     q,u,t=np.asarray(z['q'],dtype=F),np.asarray(z['u'],dtype=F),np.asarray(z['tets'],dtype=np.int64)

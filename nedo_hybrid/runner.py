@@ -2304,12 +2304,12 @@ def run_job_dir(
             src = None
             if "fixed_baseline_sha256" in config:
                 src = inbox_dir / "fixed_baseline.zip"
-                if (src.name not in {f["name"] for f in manifest["files"]}
-                        or baseline.sha256_file(src) != config["fixed_baseline_sha256"]):
+                if src.name not in {f["name"] for f in manifest["files"]} or not isinstance(config["fixed_baseline_sha256"], str):
                     raise ValueError("Missing or incompatible fixed baseline bundle")
             frozen_root = (native_checkpoint.scratch / "baseline" if native_checkpoint is not None
                            else baseline.baseline_root(ckpt_dir_path, outbox_dir))
-            frozen = baseline.PortableBaseline(frozen_root, diagnostics_dir, src)
+            frozen = baseline.PortableBaseline(frozen_root, diagnostics_dir, src,
+                                               expected_sha256=config.get("fixed_baseline_sha256"))
             if native_checkpoint is not None:
                 native_checkpoint.seed_baseline(frozen)
         cloths, softs, nc, nt = _prepare_job_meshes(

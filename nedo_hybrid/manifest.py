@@ -287,6 +287,7 @@ def load_job_npz(
         if CONFIG_JSON_KEY not in data.files:
             raise ValueError(f"Job NPZ missing required {CONFIG_JSON_KEY!r} array")
 
+        data.check_headers({CONFIG_JSON_KEY: (np.dtype(np.uint8), 1)})
         cfg_arr = np.asarray(data[CONFIG_JSON_KEY])
         if cfg_arr.dtype != np.uint8 or cfg_arr.ndim != 1:
             raise ValueError(
@@ -303,7 +304,8 @@ def load_job_npz(
         for key in data.files:
             if key == CONFIG_JSON_KEY:
                 continue
-            arr = np.array(data[key], copy=True)
+            # The bounded reader already returns an independent, materialized array.
+            arr = data[key]
             if arr.dtype == object or arr.dtype.hasobject:
                 raise ValueError(f"Forbidden object-dtype array {key!r} in NPZ")
             total_nbytes += int(arr.nbytes)

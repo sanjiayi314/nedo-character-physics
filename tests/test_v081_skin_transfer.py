@@ -305,7 +305,7 @@ def test_active_frontier_avoids_full_mesh_scans_across_stages():
     assert st_loc["strain_iters"] > 1
     assert st_loc["strain_edges_checked"] < 0.5 * st_loc["strain_iters"] * e_loc
     assert st_loc["chain_iters"] > 1
-    assert st_loc["chain_edges_checked"] < 0.3 * st_loc["chain_iters"] * e_loc
+    assert st_loc["chain_arcs_checked"] < 0.3 * st_loc["chain_iters"] * (2 * e_loc)
 
     # Heavy fold exercises sparse frontiers in Stages 3 (chain closure) and 4 (area barrier).
     x_glb, faces_glb, weights_glb, axis_glb, delta_glb = _make_synthetic_grid_patch(
@@ -317,9 +317,28 @@ def test_active_frontier_avoids_full_mesh_scans_across_stages():
     e_glb = len(patch_glb.i)
     f_glb = len(faces_glb)
     assert st_glb["chain_iters"] > 1
-    assert st_glb["chain_edges_checked"] < 0.6 * st_glb["chain_iters"] * e_glb
+    assert st_glb["chain_arcs_checked"] < 0.6 * st_glb["chain_iters"] * (2 * e_glb)
     assert st_glb["area_iters"] > 1
     assert st_glb["area_faces_checked"] < 0.5 * st_glb["area_iters"] * f_glb
+
+
+@pytest.mark.parametrize("seed", [1, 4, 11])
+def test_frontiers_match_reference_under_uneven_rotated_and_degenerate_input(seed):
+    x, f, w, axis, delta = _make_synthetic_grid_patch(12, 14, seed=seed)
+    rng = np.random.default_rng(seed)
+    # Reversed/duplicate/zero-area faces, nonuniform weights and an animated rest pose.
+    f = np.vstack([f[::-1], f[:4], [1, 1, 1]])
+    w *= rng.uniform(.03, 1, size=w.shape)
+    rot, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+    y = (x + rng.normal(0, .003, size=x.shape)) @ rot + [3, -4, 5]
+    d = (delta + rng.normal(0, .12, size=delta.shape)) @ rot
+    patch = SkinPatch(f, w, x, axis)
+    actual = patch.transfer(y, d)
+    expected = _reference_transfer(f, w, x, axis, y, d)
+    np.testing.assert_allclose(actual, expected, atol=1e-12, rtol=1e-12)
+    # A transfer is stateless and cached topology must not alias its caller's input.
+    f[:] = 0
+    np.testing.assert_array_equal(patch.transfer(y, d), actual)
 
 
 def test_skin_transfer_remains_pure_numpy_zero_extra_dependencies():
@@ -336,4 +355,3 @@ def test_skin_transfer_remains_pure_numpy_zero_extra_dependencies():
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported.add(node.module.split(".")[0])
     assert imported <= {"__future__", "numpy"}, f"Unexpected imports in skin_transfer.py: {imported}"
-
