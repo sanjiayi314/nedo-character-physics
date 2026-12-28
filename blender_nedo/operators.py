@@ -4874,6 +4874,35 @@ class NEDO_OT_express_prepare(bpy.types.Operator):
             return {"CANCELLED"}
 
         prev_region = str(settings.auto_cage_region)
+        if prev_region == "CUSTOM":
+            vg_l = str(getattr(settings, "auto_cage_vgroup_l", "") or "").strip()
+            vg_r = str(getattr(settings, "auto_cage_vgroup_r", "") or "").strip()
+            vgroups = getattr(body_obj, "vertex_groups", None)
+            custom_err = ""
+            if not vg_l and not vg_r:
+                custom_err = (
+                    "Custom region selected: assign at least one Custom Vertex Group "
+                    "(L / Primary or R Optional) on the Body Mesh first."
+                )
+            else:
+                missing_vgs = [
+                    vgn
+                    for vgn in (vg_l, vg_r)
+                    if vgn and (vgroups is None or vgn not in vgroups)
+                ]
+                if missing_vgs:
+                    missing_desc = ", ".join(f"'{v}'" for v in missing_vgs)
+                    custom_err = (
+                        f"Custom region vertex group(s) {missing_desc} not found on '{body_obj.name}'. "
+                        "Select existing vertex group(s) on the Body Mesh first."
+                    )
+            if custom_err:
+                _store_report_json(
+                    settings,
+                    {"op": self.bl_idname, "ok": False, "error": custom_err},
+                )
+                self.report({"ERROR"}, custom_err)
+                return {"CANCELLED"}
         sel_idx_before_obj = (
             _read_selected_vert_indices(body_obj) if prev_region == "FROM_SELECTION" else []
         )
@@ -4914,12 +4943,20 @@ class NEDO_OT_express_prepare(bpy.types.Operator):
                 }
                 _prune_superseded_soft_slots(settings, body_obj, sel_idx_before_obj, built_sel_names)
             else:
-                if prev_region in {"FROM_SELECTION", "CUSTOM"}:
+                if prev_region == "FROM_SELECTION":
                     settings.auto_cage_region = "BUST_AUTO"
                 soft_res = auto_build_soft_cages(context, settings)
             _apply_auto_cage_tissue_preset(settings, soft_res.get("cages"), prev_cages)
             soft_built = len(soft_res.get("cages") or [])
         except (ValueError, RuntimeError) as exc:
+            if prev_region == "CUSTOM" and isinstance(exc, ValueError):
+                err_msg = str(exc)
+                _store_report_json(
+                    settings,
+                    {"op": self.bl_idname, "ok": False, "error": err_msg},
+                )
+                self.report({"ERROR"}, err_msg)
+                return {"CANCELLED"}
             soft_fallback_reason = str(exc)
             self.report({"WARNING"}, f"Soft-cage auto-build skipped ({soft_fallback_reason}); using proxy collider only.")
             proxy_obj = create_watertight_proxy(

@@ -655,6 +655,29 @@ def _draw_helper_visibility_row(
         layout.label(text=tr(context, "helper_vis_legend"), icon="INFO")
 
 
+def _draw_custom_vgroup_selectors(layout, context: bpy.types.Context, settings) -> None:
+    """Draw custom vertex group selectors (L/Primary and optional R) with safe fallback."""
+    body_obj = getattr(settings, "body_object", None)
+    if body_obj is not None and getattr(body_obj, "type", None) == "MESH":
+        layout.prop_search(
+            settings,
+            "auto_cage_vgroup_l",
+            body_obj,
+            "vertex_groups",
+            text=tr(context, "vg_l"),
+        )
+        layout.prop_search(
+            settings,
+            "auto_cage_vgroup_r",
+            body_obj,
+            "vertex_groups",
+            text=tr(context, "vg_r"),
+        )
+    else:
+        layout.prop(settings, "auto_cage_vgroup_l", text=tr(context, "vg_l"))
+        layout.prop(settings, "auto_cage_vgroup_r", text=tr(context, "vg_r"))
+
+
 def _draw_express_panel(
     layout: bpy.types.UILayout,
     context: bpy.types.Context,
@@ -693,6 +716,8 @@ def _draw_express_panel(
         _draw_body_selection_toolbar(soft_col, context, settings)
     elif settings.auto_cage_region == "FROM_SELECTION":
         _draw_manual_selection_guide(soft_col, context, settings, show_build_button=True)
+    elif settings.auto_cage_region == "CUSTOM":
+        _draw_custom_vgroup_selectors(soft_col, context, settings)
     if len(settings.soft_items) > 0:
         if len(settings.soft_items) > 1:
             soft_col.template_list(
@@ -1039,24 +1064,7 @@ class NEDO_PT_main(bpy.types.Panel):
         elif settings.auto_cage_region == "FROM_SELECTION":
             _draw_manual_selection_guide(col_auto, context, settings, show_build_button=False)
         elif settings.auto_cage_region == "CUSTOM":
-            if settings.body_object is not None and settings.body_object.type == "MESH":
-                col_auto.prop_search(
-                    settings,
-                    "auto_cage_vgroup_l",
-                    settings.body_object,
-                    "vertex_groups",
-                    text=tr(context, "vg_l"),
-                )
-                col_auto.prop_search(
-                    settings,
-                    "auto_cage_vgroup_r",
-                    settings.body_object,
-                    "vertex_groups",
-                    text=tr(context, "vg_r"),
-                )
-            else:
-                col_auto.prop(settings, "auto_cage_vgroup_l", text=tr(context, "vg_l"))
-                col_auto.prop(settings, "auto_cage_vgroup_r", text=tr(context, "vg_r"))
+            _draw_custom_vgroup_selectors(col_auto, context, settings)
         if len(settings.soft_items) == 0:
             col_preset = box1.column(align=True)
             col_preset.prop(settings, "auto_cage_preset", text=tr(context, "soft_stiffness"))
