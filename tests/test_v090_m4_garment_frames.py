@@ -152,3 +152,128 @@ def test_new_m4_actual_object_precheck_before_stop(addon,monkeypatch):
     with pytest.raises(ValueError,match='No scene mesh'):
         api.bind_cloth_followers('NoSuchProxy',context=ctx,skin_conform_names=['Sock'])
     assert stop.call_count==0
+
+
+def _rot3d(rx, ry, rz):
+    cx, sx = np.cos(rx), np.sin(rx)
+    cy, sy = np.cos(ry), np.sin(ry)
+    cz, sz = np.cos(rz), np.sin(rz)
+    Rx = np.array([[1., 0., 0.], [0., cx, -sx], [0., sx, cx]])
+    Ry = np.array([[cy, 0., sy], [0., 1., 0.], [-sy, 0., cy]])
+    Rz = np.array([[cz, -sz, 0.], [sz, cz, 0.], [0., 0., 1.]])
+    return Rz @ Ry @ Rx
+
+
+def _make_mw(linear, translation=(0., 0., 0.)):
+    mw = np.eye(4, dtype=np.float64)
+    mw[:3, :3] = np.asarray(linear, dtype=np.float64)
+    mw[:3, 3] = np.asarray(translation, dtype=np.float64)
+    return mw
+
+
+@pytest.mark.parametrize(
+    'name,mw,unit',
+    [
+        ('scale_0.01', _make_mw(np.diag([0.01, 0.01, 0.01])), 1.0),
+        ('scale_1.0', _make_mw(np.eye(3)), 1.0),
+        ('scale_10.0', _make_mw(np.diag([10.0, 10.0, 10.0])), 1.0),
+        ('scale_100.0', _make_mw(np.diag([100.0, 100.0, 100.0])), 1.0),
+        ('nonuniform_scale', _make_mw(np.diag([0.01, 2.0, 0.5]), [0.4, -0.2, 1.1]), 1.0),
+        ('negative_scale', _make_mw(np.diag([-0.01, 0.01, 0.01]), [-0.3, 0.5, 0.2]), 1.0),
+        ('rotated_translated_scaled', _make_mw(_rot3d(0.4, -0.7, 1.1) @ np.diag([0.01, 0.02, 0.005]), [1.2, -0.8, 0.3]), 1.0),
+        ('sheared_rotated', _make_mw(_rot3d(0.3, 0.5, -0.6) @ np.array([[0.01, 0.008, -0.004], [0., 0.02, 0.006], [0., 0., 0.015]]), [0.25, 0.75, -0.5]), 1.0),
+        ('unit_0.01_scale_0.01', _make_mw(_rot3d(-0.5, 0.2, 0.8) @ np.diag([0.01, 0.01, 0.01]), [2.0, -1.0, 0.5]), 0.01),
+        ('unit_0.01_scale_100', _make_mw(np.diag([100.0, 100.0, 100.0]), [0.5, 0.2, -0.1]), 0.01),
+    ],
+)
+def test_midline_metric_threshold_invariant_to_transform_and_unit(name, mw, unit):
+    pinv = np.linalg.inv(mw)
+    n_hat = transfer._body_midline_metric_axis(pinv)
+    assert np.linalg.norm(n_hat) == pytest.approx(1.0, abs=1e-12)
+    # Orthogonal to the parent's local YZ symmetry plane in world space.
+    assert abs(float(np.dot(n_hat, mw[:3, 1]))) < 1e-12
+    assert abs(float(np.dot(n_hat, mw[:3, 2]))) < 1e-12
+
+    # Build a symmetric body with exact 0.25 m world half-width perpendicular to local YZ.
+    # Triangles: 0,1 = negative local-X side; 2,3 = midline-spanning; 4,5 = positive local-X side.
+    scale_x = float(np.linalg.norm(pinv[0, :3])) / unit
+    bx = (-0.25 * scale_x, -0.0025 * scale_x, 0.0025 * scale_x, 0.25 * scale_x)
+    v_local = np.array([(x, y, 0.0) for y in (-0.2, 0.2) for x in bx], dtype=np.float64)
+    pt = np.array([f for i in range(3) for f in ((i, i + 1, i + 5), (i, i + 5, i + 4))], dtype=np.int64)
+    pv = (v_local @ mw[:3, :3].T + mw[:3, 3]) * unit
+
+    parent_x_m = pv @ n_hat
+    mid_m = 0.5 * (float(parent_x_m.min()) + float(parent_x_m.max()))
+    assert (parent_x_m.max() - parent_x_m.min()) == pytest.approx(0.50, abs=1e-12)
+
+    all_ids = np.arange(len(pt), dtype=np.int64)
+    origin_m = mw[:3, 3] * unit
+    in_plane_shift = (0.05 * mw[:3, 1] + 0.002 * mw[:3, 2]) * unit
+
+    # 0.5 mm and 1.0 mm on either side must always be rejected as ambiguous midline.
+    for offset_m in (-0.001, -0.0005, 0.0, 0.0005, 0.001):
+        point = origin_m + offset_m * n_hat + in_plane_shift
+        with pytest.raises(ValueError, match='ambiguous body midline'):
+            transfer._filter_midline_side_candidates(point, all_ids, parent_x_m, pt, n_hat, mid_m)
+
+    # 3.0 mm, 10.0 mm, and 100.0 mm must pass and keep strictly same-side triangles.
+    pos_side_expected = [4, 5] if np.dot(mw[:3, 0], n_hat) > 0 else [0, 1]
+    neg_side_expected = [0, 1] if np.dot(mw[:3, 0], n_hat) > 0 else [4, 5]
+    for mag_m in (0.003, 0.010, 0.100):
+        pos_pt = origin_m + mag_m * n_hat + in_plane_shift
+        neg_pt = origin_m - mag_m * n_hat + in_plane_shift
+        got_pos = transfer._filter_midline_side_candidates(pos_pt, all_ids, parent_x_m, pt, n_hat, mid_m)
+        got_neg = transfer._filter_midline_side_candidates(neg_pt, all_ids, parent_x_m, pt, n_hat, mid_m)
+        assert got_pos.tolist() == pos_side_expected, name
+        assert got_neg.tolist() == neg_side_expected, name
+
+
+def test_midline_metric_axis_rejects_degenerate_and_nonfinite_matrices():
+    zero_row = np.eye(4, dtype=np.float64)
+    zero_row[0, :3] = 0.0
+    tiny_row = np.eye(4, dtype=np.float64)
+    tiny_row[0, :3] = [1e-13, 0.0, 0.0]
+    nan_row = np.eye(4, dtype=np.float64)
+    nan_row[0, 0] = np.nan
+    inf_row = np.eye(4, dtype=np.float64)
+    inf_row[0, 1] = np.inf
+    for bad in (zero_row, tiny_row, nan_row, inf_row, np.eye(2), np.zeros((4,))):
+        with pytest.raises(ValueError):
+            transfer._body_midline_metric_axis(bad)
+
+    n_hat = np.array([1.0, 0.0, 0.0])
+    pv = np.array([[-0.1, 0., 0.], [0.1, 0., 0.], [0.1, 0.1, 0.]])
+    pt = np.array([[0, 1, 2]])
+    with pytest.raises(ValueError, match='Nonfinite'):
+        transfer._filter_midline_side_candidates(np.array([np.nan, 0., 0.]), np.array([0]), pv @ n_hat, pt, n_hat, 0.0)
+
+
+def test_midline_metric_callback_with_triangle_frame_binding():
+    for scale in (0.01, 10.0):
+        mw = _make_mw(np.diag([scale, scale, scale]), [0.15, -0.05, 0.02])
+        pinv = np.linalg.inv(mw)
+        n_hat = transfer._body_midline_metric_axis(pinv)
+        bx = (-0.25 / scale, -0.005 / scale, 0.005 / scale, 0.25 / scale)
+        v_local = np.array([(x, y, 0.0) for y in (-0.2 / scale, 0.2 / scale) for x in bx], dtype=np.float64)
+        pt = np.array([f for i in range(3) for f in ((i, i + 1, i + 5), (i, i + 5, i + 4))], dtype=np.int64)
+        pv = v_local @ mw[:3, :3].T + mw[:3, 3]
+        parent_x_m = pv @ n_hat
+        mid_m = 0.5 * (float(parent_x_m.min()) + float(parent_x_m.max()))
+        all_ids = np.arange(len(pt), dtype=np.int64)
+
+        def candidates(point, _cap, _amb):
+            ids = transfer._filter_midline_side_candidates(point, all_ids, parent_x_m, pt, n_hat, mid_m)
+            if not len(ids):
+                raise ValueError('Nearest actual body parent failed same-side binding.')
+            return ids
+
+        origin = mw[:3, 3]
+        src_ok = origin + np.array([[0.010, -0.01, 0.002], [0.020, -0.01, 0.002], [0.010, 0.01, 0.002]])
+        binding = transfer.build_triangle_frame_binding(pv, pt, src_ok, candidate_faces=candidates, max_distance_m=0.015)
+        assert set(binding['face_ids'].tolist()) <= {4, 5}
+        assert binding['rest_error_m'] < 1e-12
+
+        src_midline = origin + np.array([[0.0005, 0.0, 0.002]])
+        with pytest.raises(ValueError, match='ambiguous body midline'):
+            transfer.build_triangle_frame_binding(pv, pt, src_midline, candidate_faces=candidates, max_distance_m=0.015)
+

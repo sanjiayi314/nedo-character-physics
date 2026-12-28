@@ -859,6 +859,41 @@ def attach_thin_follower_pc2(
     info["frame_end"] = f1
     return info
 
+def _body_midline_metric_axis(pinv):
+    """Unit world-space normal to the parent's local YZ symmetry plane.
+
+    Uses the dual normal ``pinv[0, :3]`` so projections of world-meter
+    coordinates measure exact perpendicular meters under arbitrary parent
+    scaling, mirroring, rotation, or shear.
+    """
+    mat = np.asarray(pinv, dtype=np.float64)
+    if mat.ndim != 2 or mat.shape[0] < 3 or mat.shape[1] < 3:
+        raise ValueError("Invalid parent inverse transform matrix.")
+    axis = mat[0, :3]
+    if not np.isfinite(axis).all():
+        raise ValueError("Nonfinite parent inverse transform matrix.")
+    norm = float(np.linalg.norm(axis))
+    if not np.isfinite(norm) or norm <= 1.0e-12:
+        raise ValueError("Degenerate parent transform matrix for body midline axis.")
+    return axis / norm
+
+
+def _filter_midline_side_candidates(
+    point, candidate_ids, parent_x_m, parent_triangles, n_hat, mid_m, *, guard_m=0.002
+):
+    """Reject points within ``guard_m`` of the body midline and keep same-side faces."""
+    x_m = float(np.dot(np.asarray(point, dtype=np.float64), n_hat) - mid_m)
+    if not np.isfinite(x_m):
+        raise ValueError("Nonfinite body midline offset.")
+    if abs(x_m) < guard_m:
+        raise ValueError("Body follower lies on ambiguous body midline.")
+    side = 1 if x_m > 0 else -1
+    ids = np.asarray(candidate_ids, dtype=np.int64)
+    if not len(ids):
+        return ids
+    return ids[np.all(side * (parent_x_m[parent_triangles[ids]] - mid_m) > 0, axis=1)]
+
+
 def _eval_world_triangles(obj, depsgraph, unit=1.0):
     ev=obj.evaluated_get(depsgraph)
     mesh=ev.to_mesh()
@@ -922,22 +957,20 @@ def bake_triangle_frame_pc2(scene, parent, garment, body, out_pc2_path, *,
                 source_faces=gt.copy()
                 tree=BVHTree.FromPolygons(pv.tolist(),pt.tolist(),all_triangles=True)
                 if not len(pt): raise ValueError("Parent has no actual triangles.")
-                mid=None
+                midline_axis=None; parent_x_m=None; mid_m=None
                 if not rigid:
-                    # Body-local X partition from actual coordinates, not
-                    # object names or global world axes. Do not cross midline.
-                    parent_local=pv@pinv[:3,:3].T+pinv[:3,3]*unit
-                    mid=.5*(parent_local[:,0].min()+parent_local[:,0].max())
+                    # World-meter partition along the parent's local YZ symmetry
+                    # plane unit normal (invariant to parent scale/shear/mirroring).
+                    midline_axis=_body_midline_metric_axis(pinv)
+                    parent_x_m=pv@midline_axis
+                    mid_m=.5*(float(parent_x_m.min())+float(parent_x_m.max()))
                 def candidates(point,cap,ambiguity):
                     hit=tree.find_nearest(tuple(point),cap)
                     if hit[0] is None: raise ValueError("No actual parent surface within anchor radius.")
                     near=tree.find_nearest_range(tuple(point),min(cap,float(hit[3])+ambiguity+1.e-7))
                     ids=np.asarray([int(h[2]) for h in near if h[2] is not None],dtype=np.int64)
-                    if mid is not None:
-                        x=float((point@pinv[:3,:3].T+pinv[:3,3]*unit)[0]-mid)
-                        if abs(x)<.002: raise ValueError("Body follower lies on ambiguous body midline.")
-                        side=1 if x>0 else -1
-                        ids=ids[np.all(side*(parent_local[pt[ids],0]-mid)>0,axis=1)]
+                    if mid_m is not None:
+                        ids=_filter_midline_side_candidates(point,ids,parent_x_m,pt,midline_axis,mid_m)
                     if not len(ids): raise ValueError("Nearest actual body parent failed same-side binding.")
                     return ids
                 anchor=None
