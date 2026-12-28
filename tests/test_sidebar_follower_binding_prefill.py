@@ -532,3 +532,19 @@ def test_new_i18n_keys_and_enum_are_nonempty_and_bilingual(addon):
     assert [x[0] for x in en_enum] == ["CLOTH", "BODY"]
     for z_item, e_item in zip(zh_enum, en_enum):
         assert z_item[1] != e_item[1] and z_item[2] != e_item[2]
+
+
+def test_prefill_dirty_overrides_cross_list_and_never_uses_global_objects(addon):
+    st = _make_follower_settings(last_report_json=json.dumps({
+        "skin_conform_candidates": [{"name": "Dirty"}, {"name": "Ambiguous"}, {"name": "OtherScene"}],
+        "rigid_accessory_candidates": [{"name": "Ambiguous"}],
+        "attachment_review_candidates": [{"name": "Dirty", "garment_role": "EXCLUDED_DIRTY"}],
+    }))
+    ctx = _make_ctx(st)
+    ctx.scene.objects = _SceneObjects(Dirty=_make_mesh("Dirty"), Ambiguous=_make_mesh("Ambiguous"))
+    op = addon.operators.NEDO_OT_prefill_detected_followers()
+    op.open_panel, op.report = True, Mock()
+    assert op.execute(ctx) == {"FINISHED"}
+    assert not list(st.skin_conform_items) and not list(st.rigid_accessory_items)
+    message = op.report.call_args.args[1]
+    assert all(label in message for label in ("EXCLUDED_DIRTY", "ambiguous", "OtherScene"))

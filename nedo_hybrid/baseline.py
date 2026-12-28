@@ -11,6 +11,12 @@ import zipfile
 import numpy as np
 
 from .manifest import load_job_npz, save_job_npz, sha256_file
+from .safe_npz import BoundedZipPayloads
+
+_MAX_BASELINE_TOTAL_BYTES = 512_000_000
+# Allow normal container and DEFLATE overhead in addition to the payload limit.
+_MAX_BASELINE_ARCHIVE_BYTES = _MAX_BASELINE_TOTAL_BYTES + 16 * 1024 * 1024
+_BASELINE_NAME = re.compile(r"[a-f0-9]{64}\.(?:mesh|order)\.npz")
 
 
 def signature(obj):
@@ -84,25 +90,35 @@ def run_identity(config, inbox_path, weights_path, mesh_digest, *, input_sha256=
     }
 
 
+def _publish_new_cache_file(tmp_path, destination):
+    """Atomically publish complete bytes; never replace another importer's file."""
+    if os.name == "nt":
+        # Unlike POSIX rename(), Windows rename refuses an existing destination.
+        os.rename(tmp_path, destination)
+    else:
+        os.link(tmp_path, destination)
+
+
 class PortableBaseline:
     """Carry only this job's frozen mesh and release permutations across ephemeral GPU workers."""
-    def __init__(self, root, outbox, source=None):
+    def __init__(self, root, outbox, source=None, *, expected_sha256=None):
         self.root = Path(root)
         self.source = source
         self.files = {}
         self.destination = Path(outbox) / "fixed_baseline.zip"
         self.source_names = set()
         if source is not None:
-            # Isolate imported files from automatically generated caches.
-            self.root /= sha256_file(source)
-            with zipfile.ZipFile(source) as archive:
-                info = archive.infolist()
-                if (not info or len(info) > 1024 or sum(m.file_size for m in info) > 512_000_000
-                        or any(not re.fullmatch(r"[a-f0-9]{64}\.(mesh|order)\.npz", m.filename) for m in info)):
-                    raise ValueError("Invalid fixed baseline archive")
-                self.source_names = set(archive.namelist())
-                if len(info) != len(self.source_names):
-                    raise ValueError("Duplicate baseline payload")
+            try:
+                self._archive = BoundedZipPayloads(
+                    source, name_ok=_BASELINE_NAME.fullmatch, max_members=1024,
+                    max_compressed_bytes=_MAX_BASELINE_ARCHIVE_BYTES,
+                    max_uncompressed_bytes=_MAX_BASELINE_TOTAL_BYTES)
+            except (ValueError, zipfile.BadZipFile) as exc:
+                raise ValueError(f"Invalid fixed baseline archive: {exc}") from exc
+            if expected_sha256 is not None and self._archive.sha256 != expected_sha256:
+                raise ValueError("Missing or incompatible fixed baseline bundle")
+            self.root /= self._archive.sha256
+            self.source_names = self._archive.names
 
     def require(self, name):
         if self.source is None:
@@ -110,16 +126,24 @@ class PortableBaseline:
         if name not in self.source_names:
             raise ValueError(f"Fixed baseline does not match the requested geometry: {name}")
         self.root.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(self.source) as archive:
-            data = archive.read(name)
         path = self.root / name
         if path.is_file():
-            if sha256_file(path) != hashlib.sha256(data).hexdigest():
+            if sha256_file(path) != self._archive.stream(name):
                 raise ValueError(f"Imported baseline mismatch: {name}")
             return
-        with tempfile.NamedTemporaryFile(dir=self.root, delete=False) as tmp:
-            tmp.write(data)
-        os.replace(tmp.name, path)
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=self.root, delete=False) as tmp:
+                tmp_path = Path(tmp.name)
+                digest = self._archive.stream(name, tmp)
+            try:
+                _publish_new_cache_file(tmp_path, path)
+            except FileExistsError:
+                if sha256_file(path) != digest:
+                    raise ValueError(f"Imported baseline mismatch: {name}")
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
 
     def record(self, name):
         self.files[name] = self.root / name

@@ -655,6 +655,32 @@ def _draw_helper_visibility_row(
         layout.label(text=tr(context, "helper_vis_legend"), icon="INFO")
 
 
+def _draw_custom_vgroup_selectors(layout, context: bpy.types.Context, settings) -> None:
+    """Draw custom vertex group selectors (L/Primary and optional R) with safe fallback."""
+    body_obj = getattr(settings, "body_object", None)
+    if body_obj is not None and getattr(body_obj, "type", None) == "MESH":
+        layout.prop_search(
+            settings,
+            "auto_cage_vgroup_l",
+            body_obj,
+            "vertex_groups",
+            text=tr(context, "vg_l"),
+        )
+        layout.prop_search(
+            settings,
+            "auto_cage_vgroup_r",
+            body_obj,
+            "vertex_groups",
+            text=tr(context, "vg_r"),
+        )
+    else:
+        layout.label(text=tr(context, "custom_body_required"), icon="INFO")
+        fields = layout.column()
+        fields.enabled = False
+        fields.prop(settings, "auto_cage_vgroup_l", text=tr(context, "vg_l"))
+        fields.prop(settings, "auto_cage_vgroup_r", text=tr(context, "vg_r"))
+
+
 def _draw_express_panel(
     layout: bpy.types.UILayout,
     context: bpy.types.Context,
@@ -694,6 +720,8 @@ def _draw_express_panel(
         _draw_body_selection_toolbar(soft_col, context, settings)
     elif settings.auto_cage_region == "FROM_SELECTION":
         _draw_manual_selection_guide(soft_col, context, settings, show_build_button=True)
+    elif settings.auto_cage_region == "CUSTOM":
+        _draw_custom_vgroup_selectors(soft_col, context, settings)
     if len(settings.soft_items) > 0:
         if len(settings.soft_items) > 1:
             soft_col.template_list(
@@ -811,6 +839,32 @@ def _draw_express_panel(
         row_gd = card3.row(align=True)
         row_gd.operator("nedo.check_gpudock", text=tr(context, "btn_check_gd"), icon="CHECKMARK")
         row_gd.operator("nedo.release_gpudock", text=tr(context, "btn_release_gd"), icon="CANCEL")
+        if settings.gpudock_status_text:
+            card3.label(text=localize_runtime_text(context, settings.gpudock_status_text), icon="INFO")
+
+        warm_box = card3.box()
+        warm_box.enabled = not settings.is_running
+        warm_box.prop(settings, "keep_remote_runtime", text=tr(context, "keep_remote_runtime"))
+        reuse_name = str(getattr(settings, "reuse_remote_runtime", "") or "").strip()
+        if reuse_name:
+            warm_row = warm_box.row(align=True)
+            warm_row.label(text=f"{tr(context, 'colab_warm_ready')}: {reuse_name}", icon="INFO")
+        reuse_row = warm_box.row(align=True)
+        reuse_row.prop(settings, "reuse_remote_runtime", text=tr(context, "reuse_remote_runtime"))
+        clr_reuse = reuse_row.row(align=True)
+        clr_reuse.enabled = bool(reuse_name) and not settings.is_running
+        clr_reuse.operator("nedo.clear_reuse_runtime", text=tr(context, "btn_clear_reuse_runtime"), icon="X")
+
+        conn_row = warm_box.row()
+        conn_row.prop(
+            settings,
+            "show_advanced_solver",
+            text=tr(context, "colab_resilience_label"),
+            icon="TRIA_DOWN" if settings.show_advanced_solver else "TRIA_RIGHT",
+            emboss=False,
+        )
+        if settings.show_advanced_solver:
+            warm_box.prop(settings, "max_reconnects", text=tr(context, "max_reconnects"))
     else:
         card3.prop(settings, "sync_dir", text=tr(context, "sync_dir"))
 
@@ -905,16 +959,13 @@ def _extract_detected_follower_summary(settings) -> dict[str, int]:
         return {"skin": 0, "rigid": 0, "trim": 0, "review": 0}
     if not isinstance(report, dict):
         return {"skin": 0, "rigid": 0, "trim": 0, "review": 0}
-    skin_rows = [r for r in (report.get("skin_conform_candidates") or ()) if isinstance(r, dict)]
-    rigid_rows = [r for r in (report.get("rigid_accessory_candidates") or ()) if isinstance(r, dict)]
-    trim_rows = [r for r in (report.get("follower_candidates") or ()) if isinstance(r, dict)]
-    review_rows = [r for r in (report.get("attachment_review_candidates") or ()) if isinstance(r, dict)]
-    follow_review = [r for r in (report.get("follow_review_candidates") or ()) if isinstance(r, dict)]
+    def count(key):
+        rows = report.get(key)
+        return sum(isinstance(row, dict) for row in rows) if isinstance(rows, list) else 0
     return {
-        "skin": len(skin_rows),
-        "rigid": len(rigid_rows),
-        "trim": len(trim_rows),
-        "review": len(review_rows) + len(follow_review),
+        "skin": count("skin_conform_candidates"), "rigid": count("rigid_accessory_candidates"),
+        "trim": count("follower_candidates"),
+        "review": count("attachment_review_candidates") + count("follow_review_candidates"),
     }
 
 
@@ -1260,11 +1311,6 @@ class NEDO_PT_main(bpy.types.Panel):
 
         if settings.ui_mode == "EXPRESS":
             _draw_express_panel(layout, context, settings, prefs)
-            if settings.show_advanced_solver and settings.execution_mode == "GPUDOCK_DIRECT":
-                remote = layout.box()
-                remote.label(text=tr(context, "colab_resilience_label"))
-                for field in ("max_reconnects", "keep_remote_runtime", "reuse_remote_runtime"):
-                    remote.prop(settings, field, text=tr(context, field))
             return
 
         # ------------------------------------------------------------------
@@ -1301,24 +1347,7 @@ class NEDO_PT_main(bpy.types.Panel):
         elif settings.auto_cage_region == "FROM_SELECTION":
             _draw_manual_selection_guide(col_auto, context, settings, show_build_button=False)
         elif settings.auto_cage_region == "CUSTOM":
-            if settings.body_object is not None and settings.body_object.type == "MESH":
-                col_auto.prop_search(
-                    settings,
-                    "auto_cage_vgroup_l",
-                    settings.body_object,
-                    "vertex_groups",
-                    text=tr(context, "vg_l"),
-                )
-                col_auto.prop_search(
-                    settings,
-                    "auto_cage_vgroup_r",
-                    settings.body_object,
-                    "vertex_groups",
-                    text=tr(context, "vg_r"),
-                )
-            else:
-                col_auto.prop(settings, "auto_cage_vgroup_l", text=tr(context, "vg_l"))
-                col_auto.prop(settings, "auto_cage_vgroup_r", text=tr(context, "vg_r"))
+            _draw_custom_vgroup_selectors(col_auto, context, settings)
         if len(settings.soft_items) == 0:
             col_preset = box1.column(align=True)
             col_preset.prop(settings, "auto_cage_preset", text=tr(context, "soft_stiffness"))
@@ -1819,7 +1848,11 @@ class NEDO_PT_main(bpy.types.Panel):
                 adv2.label(text=tr(context, "colab_resilience_label"), icon="WORLD")
                 adv2.prop(settings, "max_reconnects", text=tr(context, "max_reconnects"))
                 adv2.prop(settings, "keep_remote_runtime", text=tr(context, "keep_remote_runtime"))
-                adv2.prop(settings, "reuse_remote_runtime", text=tr(context, "reuse_remote_runtime"))
+                pro_reuse_row = adv2.row(align=True)
+                pro_reuse_row.prop(settings, "reuse_remote_runtime", text=tr(context, "reuse_remote_runtime"))
+                pro_clr = pro_reuse_row.row(align=True)
+                pro_clr.enabled = bool(str(getattr(settings, "reuse_remote_runtime", "") or "").strip()) and not settings.is_running
+                pro_clr.operator("nedo.clear_reuse_runtime", text="", icon="X")
         # ------------------------------------------------------------------
         # Step 4: Solve & Playback
         # ------------------------------------------------------------------
