@@ -25,6 +25,7 @@ Defends against CWE-409 decompression bombs and forged ZIP headers using a singl
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import io
 import math
@@ -32,11 +33,12 @@ import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import stat
 import struct
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, TYPE_CHECKING
 import zipfile
 import zlib
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 DEFAULT_MAX_HEADER_SIZE: int = 4096
 DEFAULT_MAX_META_JSON_BYTES: int = 4 * 1024 * 1024
@@ -244,7 +246,7 @@ def _screen_open_handle(
             if name != info.filename:
                 raise ValueError(f"Noncanonical ZIP member name: {name!r}")
             if payload_name_ok is None:
-                if not name.endswith(".npy"):
+                if not name.endswith(".npy") or PurePosixPath(name).name == ".npy":
                     raise ValueError(f"Unexpected non-.npy archive member: {name!r}")
                 key = name[:-4]
             else:
@@ -560,6 +562,7 @@ def _read_npy_header(
     *,
     max_header_size: int,
 ) -> tuple[tuple[int, ...], bool, np.dtype[Any]]:
+    import numpy as np
     version = np.lib.format.read_magic(stream)
     if version not in {(1, 0), (2, 0), (3, 0)}:
         raise ValueError(f"Unsupported NPY format version {version!r}")
@@ -593,6 +596,7 @@ def _read_bounded_npy_member(
     headers_only: bool = False,
     expected: tuple[np.dtype, int] | None = None,
 ) -> np.ndarray | None:
+    import numpy as np
     name = info.filename
     try:
         raw = _RawZipMemberStream(fh, info, *extent)
@@ -779,6 +783,50 @@ class SafeNpzArchive:
     def __contains__(self, key: object) -> bool:
         return isinstance(key, str) and key in self._infos
 
+    def verify_digest(self, expected_sha256: str) -> None:
+        """Bind the already screened descriptor to the caller's manifest."""
+        if self._zf is None or _file_seal(self._fh) != self._seal:
+            raise ValueError("NPZ archive closed or changed")
+        self._fh.seek(0)
+        h = hashlib.sha256()
+        remaining = self._seal[2]
+        while remaining:
+            n = min(remaining, _READ_CHUNK_BYTES)
+            h.update(_exact_read(self._fh, n, "sealed NPZ file"))
+            remaining -= n
+        if _file_seal(self._fh) != self._seal or h.hexdigest() != expected_sha256.lower():
+            raise ValueError("NPZ manifest digest mismatch or archive changed")
+
+    def member_size(self, key: str) -> int:
+        return self._declared_sizes[key]
+
+    def compression(self, key: str) -> int:
+        return self._infos[key].compress_type
+
+    def copy_member_to(self, key: str, sink: Any) -> None:
+        """Stream opaque NPY bytes, sharing the raw EOF, CRC and cumulative budgets."""
+        if self._zf is None or _file_seal(self._fh) != self._seal:
+            raise ValueError("NPZ archive closed or changed")
+        info = self._infos[key]
+        raw = _RawZipMemberStream(self._fh, info, *self._extents[key])
+        stream = _BoundedZipMemberStream(raw, member_limit=self._declared_sizes[key],
+                                         budget=self._budget, member_name=info.filename)
+        while True:
+            chunk = stream.read(_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            if sink.write(chunk) != len(chunk):
+                raise ValueError("Short write while staging NPZ member")
+        if not raw.finished or _file_seal(self._fh) != self._seal:
+            raise ValueError("Incomplete member or changed NPZ archive")
+
+    def read_member_bytes(self, key: str, limit: int) -> bytes:
+        if key not in self or not 0 < self.member_size(key) <= _require_positive_int(limit, "member limit"):
+            raise ValueError(f"Missing, empty or oversized NPZ member {key!r}")
+        sink = io.BytesIO()
+        self.copy_member_to(key, sink)
+        return sink.getvalue()
+
     def check_headers(self, expected=None) -> None:
         """Check every member before allocating job arrays, on the same descriptor."""
         if self._zf is None or _file_seal(self._fh) != self._seal:
@@ -848,3 +896,32 @@ def open_safe_npz(
         max_member_bytes=max_member_bytes,
         max_header_size=max_header_size,
     )
+
+
+def open_job_npz_raw(path, config_limit: int) -> SafeNpzArchive:
+    """NumPy-free archive access for pre-bootstrap workers and Blender rebind."""
+    return open_safe_npz(path, max_compressed_bytes=DEFAULT_JOB_MAX_BYTES,
+                         max_uncompressed_bytes=DEFAULT_JOB_MAX_BYTES, max_members=DEFAULT_JOB_MAX_MEMBERS,
+                         max_member_bytes={"config_json": config_limit})
+
+
+def uint8_npy_payload(raw: bytes, *, allow_v3: bool = False) -> bytes:
+    """Validate the tiny config schema before decoding JSON; never allocates an array."""
+    version = raw[6:8]
+    if (raw[:6] != b"\x93NUMPY" or version not in (b"\x01\x00", b"\x02\x00")
+            and not (allow_v3 and version == b"\x03\x00")):
+        raise ValueError("Invalid job configuration NPY magic or version")
+    off = 10 if version[0] == 1 else 12
+    end = off + int.from_bytes(raw[8:off], "little")
+    if not off < end <= off + DEFAULT_MAX_HEADER_SIZE or end >= len(raw):
+        raise ValueError("Invalid job configuration NPY header length")
+    try:
+        header = ast.literal_eval(raw[off:end].decode("ascii").strip())
+    except (ValueError, SyntaxError, UnicodeError, RecursionError) as exc:
+        raise ValueError("Invalid job configuration NPY header") from exc
+    if (not isinstance(header, dict) or header.keys() != {"descr", "fortran_order", "shape"}
+            or header["descr"] != "|u1" or header["fortran_order"] is not False
+            or type(header["shape"]) is not tuple or len(header["shape"]) != 1
+            or type(header["shape"][0]) is not int or header["shape"][0] != len(raw) - end):
+        raise ValueError("Expected C-order one-dimensional uint8 job configuration")
+    return raw[end:]
