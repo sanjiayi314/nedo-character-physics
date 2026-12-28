@@ -202,7 +202,7 @@ def count_broadphase_candidates(
         raise ValueError("positions must have shape (N, 3)")
     if not np.isfinite(x).all():
         raise ValueError("positions must be finite in float32")
-    if margin > np.finfo(np.float32).max:
+    if margin > float(np.finfo(np.float32).max):
         raise ValueError("margin must be representable in float32")
     m = np.float32(margin)
     if not np.isfinite(m) or m <= np.float32(0):

@@ -674,8 +674,11 @@ def _draw_custom_vgroup_selectors(layout, context: bpy.types.Context, settings) 
             text=tr(context, "vg_r"),
         )
     else:
-        layout.prop(settings, "auto_cage_vgroup_l", text=tr(context, "vg_l"))
-        layout.prop(settings, "auto_cage_vgroup_r", text=tr(context, "vg_r"))
+        layout.label(text=tr(context, "custom_body_required"), icon="INFO")
+        fields = layout.column()
+        fields.enabled = False
+        fields.prop(settings, "auto_cage_vgroup_l", text=tr(context, "vg_l"))
+        fields.prop(settings, "auto_cage_vgroup_r", text=tr(context, "vg_r"))
 
 
 def _draw_express_panel(

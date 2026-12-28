@@ -2894,6 +2894,27 @@ def test_express_prepare_preserves_custom_region_and_validates_vgroups(addon, mo
         assert st.recess_mode == "MONOTONIC_REMESH"
 
 
+def test_express_invalid_custom_is_rejected_before_preview_or_detection(addon, monkeypatch):
+    """An invalid artist-defined region must not stop preview or inspect another body."""
+    ops = addon.operators
+    body = SimpleNamespace(type="MESH", vertex_groups={"Allowed": object()}, name="Body")
+    attempts = []
+    monkeypatch.setattr(ops, "ensure_live_preview_stopped", lambda *a, **k: attempts.append("stop"))
+    api = importlib.import_module(f"{addon.__name__}.api")
+    monkeypatch.setattr(api, "inspect_scene", lambda *a, **k: attempts.append("inspect"))
+    for mesh, group in ((body, ""), (body, "Missing"), (None, "Allowed")):
+        reports = []
+        st = SimpleNamespace(body_object=mesh, cloth_items=[], soft_items=[],
+                             auto_cage_region="CUSTOM", auto_cage_vgroup_l=group, auto_cage_vgroup_r="",
+                             last_report_json="", live_preview_active=True)
+        ctx = SimpleNamespace(scene=SimpleNamespace(nedo_settings=st))
+        op = SimpleNamespace(bl_idname="nedo.express_prepare", report=lambda lvl, msg: reports.append((lvl, msg)))
+        assert ops.NEDO_OT_express_prepare.execute(op, ctx) == {"CANCELLED"}
+        assert st.body_object is mesh and st.live_preview_active
+        assert any("ERROR" in lvl for lvl, _ in reports)
+    assert attempts == []
+
+
 def test_express_panel_renders_custom_vgroup_selectors(addon, monkeypatch):
     """_draw_express_panel renders custom vgroup selectors via prop_search for MESH body and prop fallback when None."""
     ui = addon.ui

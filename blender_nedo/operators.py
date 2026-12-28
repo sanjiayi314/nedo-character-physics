@@ -4831,29 +4831,16 @@ class NEDO_OT_express_prepare(bpy.types.Operator):
         settings = context.scene.nedo_settings
         if _reject_if_owned_cloth_mutation(self, context, settings, require_clean_scene=True):
             return {"CANCELLED"}
-        # 1. Auto-detect body & recommended clothes if body is missing
-        body_obj = settings.body_object
-        if body_obj is None:
-            info = inspect_scene(context)
-            cands = info.get("candidate_bodies") or []
-            if not cands:
-                _store_report_json(
-                    settings,
-                    {"op": self.bl_idname, "ok": False, "error": "No character body mesh detected in the scene."},
-                )
-                self.report({"ERROR"}, "No character body mesh detected in the scene.")
-                return {"CANCELLED"}
-            body_obj = bpy.data.objects.get(str(cands[0]["name"]))
-        if body_obj is None or body_obj.type != "MESH":
-            _store_report_json(
-                settings,
-                {"op": self.bl_idname, "ok": False, "error": "Assign a valid Body Mesh first."},
-            )
-            self.report({"ERROR"}, "Assign a valid Body Mesh first.")
-            return {"CANCELLED"}
-
-        prev_region = str(settings.auto_cage_region)
+        prev_region = str(getattr(settings, "auto_cage_region", ""))
         if prev_region == "CUSTOM":
+            # A custom vertex-group name is meaningful only on the intended mesh.
+            # Reject invalid authoring before stopping an effective live preview.
+            body_obj = settings.body_object
+            if body_obj is None or body_obj.type != "MESH":
+                msg = tr(context, "custom_body_required")
+                _store_report_json(settings, {"op": self.bl_idname, "ok": False, "error": msg})
+                self.report({"ERROR"}, msg)
+                return {"CANCELLED"}
             vg_l = str(getattr(settings, "auto_cage_vgroup_l", "") or "").strip()
             vg_r = str(getattr(settings, "auto_cage_vgroup_r", "") or "").strip()
             vgroups = getattr(body_obj, "vertex_groups", None)
@@ -4884,6 +4871,27 @@ class NEDO_OT_express_prepare(bpy.types.Operator):
                 return {"CANCELLED"}
         lp_guard = ensure_live_preview_stopped(context, reason="express_prepare")
         if not _accept_live_preview_guard(self, settings, lp_guard, "One-Click Prepare"):
+            return {"CANCELLED"}
+
+        # 1. Auto-detect body & recommended clothes if body is missing
+        body_obj = settings.body_object
+        if body_obj is None:
+            info = inspect_scene(context)
+            cands = info.get("candidate_bodies") or []
+            if not cands:
+                _store_report_json(
+                    settings,
+                    {"op": self.bl_idname, "ok": False, "error": "No character body mesh detected in the scene."},
+                )
+                self.report({"ERROR"}, "No character body mesh detected in the scene.")
+                return {"CANCELLED"}
+            body_obj = bpy.data.objects.get(str(cands[0]["name"]))
+        if body_obj is None or body_obj.type != "MESH":
+            _store_report_json(
+                settings,
+                {"op": self.bl_idname, "ok": False, "error": "Assign a valid Body Mesh first."},
+            )
+            self.report({"ERROR"}, "Assign a valid Body Mesh first.")
             return {"CANCELLED"}
 
         if settings.body_object is None:

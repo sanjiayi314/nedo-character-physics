@@ -342,6 +342,7 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "sel_brush_shortcut_hint": ("左键拖动涂抹 · Ctrl+左键临时擦除", "LMB drag to paint · Ctrl+LMB quick erase"),
     "vg_l": ("主/左顶点组", "VG (L / Primary)"),
     "vg_r": ("右顶点组(可选)", "VG (R Optional)"),
+    "custom_body_required": ("自定义选区需先明确指定身体网格", "Assign the intended Body Mesh before choosing a custom region."),
     "soft_stiffness": ("软硬弹性", "Stiffness"),
     "soft_kpa_slider": ("软硬刚度 (kPa，越小越软)", "Stiffness (kPa, lower=softer)"),
     "soft_kpa_hint": ("2-4 kPa 偏软弹性，6-8 kPa 紧实自然", "2-4 kPa soft jiggle, 6-8 kPa natural firm"),
