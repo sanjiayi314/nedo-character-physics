@@ -1847,7 +1847,6 @@ def stage_live_model_materials(
                 _parse_finite_float(raw_seq[1], "tissue_up_axis[1]"),
                 _parse_finite_float(raw_seq[2], "tissue_up_axis[2]"),
             )
-            tissue_dirty = True
 
         tcfg = TissueConfig(
             preset=preset,
@@ -1857,6 +1856,15 @@ def stage_live_model_materials(
             up_axis=up_axis,
             normalize_volume=True,
         )
+
+        # Prepared cages store the canonical unit vector. Keep the last applied
+        # direction when equivalent, so tiny edits cannot accumulate against
+        # a stiffness field built for an older direction.
+        applied_axis = tuple(float(c) for c in cage.tissue_up_axis)
+        if any(abs(a - b) > 1e-12 for a, b in zip(tcfg.up_axis, applied_axis)):
+            applied_axis = tcfg.up_axis
+            if not tcfg.is_uniform:
+                tissue_dirty = True
 
         t0, t1 = model.cage_tet_slices[ci]
         tf_res: TissueFieldResult | None = None
@@ -1871,7 +1879,8 @@ def stage_live_model_materials(
             )
             cand_scale[t0:t1] = tf_res.tet_stiffness_scale
             cand_density[t0:t1] = tf_res.tet_density
-            mass_changed = True
+            if not np.array_equal(tf_res.tet_density, model.tet_density[t0:t1]):
+                mass_changed = True
 
         new_fields = {
             "young_modulus_pa": e_pa,
@@ -1883,7 +1892,7 @@ def stage_live_model_materials(
             "tissue_surface_softness": tcfg.surface_softness,
             "tissue_core_firmness": tcfg.core_firmness,
             "tissue_upper_support": tcfg.upper_support,
-            "tissue_up_axis": tcfg.up_axis,
+            "tissue_up_axis": applied_axis,
         }
         staged_cages.append((ci, new_fields, tf_res))
         summaries.append(

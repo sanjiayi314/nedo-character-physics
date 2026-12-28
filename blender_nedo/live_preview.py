@@ -3030,6 +3030,18 @@ class LivePreviewSession:
                 return True
         return False
 
+    _HOT_PARAM_SNAPSHOT_KEYS: tuple[str, ...] = (
+        "young_modulus_pa",
+        "density",
+        "gravity_scale",
+        "tissue_preset",
+        "tissue_surface_softness",
+        "tissue_core_firmness",
+        "tissue_upper_support",
+        "soft_damping",
+        "poisson_ratio",
+    )
+
     def _capture_param_snapshots(self, settings) -> list[tuple[Any, ...]]:
         snaps: list[tuple[Any, ...]] = []
         g_damp = round(float(getattr(settings, "global_soft_damping", 10.0)), 4)
@@ -3065,12 +3077,22 @@ class LivePreviewSession:
         for ci, s_idx in enumerate(self.soft_item_indices):
             if not (0 <= s_idx < len(settings.soft_items)):
                 continue
-            if ci < len(self._last_param_snapshots) and cur_snaps[ci] == self._last_param_snapshots[ci]:
+            cur = cur_snaps[ci]
+            prev = self._last_param_snapshots[ci] if ci < len(self._last_param_snapshots) else ()
+            if cur == prev:
                 continue
             it = settings.soft_items[s_idx]
-            p = _read_soft_item_params_dict(settings, it, self._up_axis_nedo)
-            p["cage_index"] = ci
-            patches.append(p)
+            full_params = _read_soft_item_params_dict(settings, it, self._up_axis_nedo)
+            p: dict[str, Any] = {"cage_index": ci}
+            if len(prev) == len(cur) == len(self._HOT_PARAM_SNAPSHOT_KEYS):
+                for key, cur_val, prev_val in zip(self._HOT_PARAM_SNAPSHOT_KEYS, cur, prev):
+                    if cur_val != prev_val:
+                        p[key] = full_params[key]
+            else:
+                for key in self._HOT_PARAM_SNAPSHOT_KEYS:
+                    p[key] = full_params[key]
+            if len(p) > 1:
+                patches.append(p)
 
         if not patches:
             self._last_param_snapshots = cur_snaps

@@ -923,6 +923,109 @@ def triangle_pairs_intersect(ta: np.ndarray, tb: np.ndarray, eps: float = 1.0e-9
     return out
 
 
+def is_compliant_pin_stiffness(value: Any) -> bool:
+    """Only valid finite, strictly positive spring stiffness disables hard pin-stab."""
+    return (not isinstance(value, (bool, np.bool_)) and isinstance(value, (int, float, np.number))
+            and np.isrealobj(value) and np.isfinite(value) and value > 0)
+
+
+def _frame_closed(value, *, seam):
+    if value is None:
+        return True
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise ValueError("opening frame must be an integer or null")
+    if seam and value < -1:
+        raise ValueError("seam_open_frame must be -1, null, or a nonnegative frame")
+    return value != 0
+
+
+def _boundary_seam(faces, pairs):
+    """The solver accepts split seam endpoints only, each used once and on a boundary."""
+    if len(np.unique(pairs)) != pairs.size:
+        return False
+    e = np.concatenate([faces[:, [a, b]] for a, b in ((0, 1), (1, 2), (2, 0))])
+    e, counts = np.unique(np.sort(e, axis=1), axis=0, return_counts=True)
+    if np.any(counts > 2) or not np.isin(pairs, e[counts == 1]).all():
+        return False
+    return not (np.isin(e, pairs[:, 0]).any(axis=1) & np.isin(e, pairs[:, 1]).any(axis=1)).any()
+
+
+def _pair_table(raw, na, nb):
+    if raw is None:
+        return np.empty((0, 2), dtype=np.int64)
+    a = np.asarray(raw)
+    if a.size == 0 and a.shape in ((0,), (0, 2)):
+        return np.empty((0, 2), dtype=np.int64)
+    if a.ndim != 2 or a.shape[1] != 2 or a.dtype.kind not in "iu":
+        raise ValueError("pairs must be a table of integer vertex index pairs")
+    if np.any(a < 0) or np.any(a[:, 0] >= na) or np.any(a[:, 1] >= nb):
+        raise ValueError("vertex index outside cloth bounds")
+    return a.astype(np.int64, copy=False)
+
+
+def _bundle_rest_seams(cloths, ids, cross, rests, faces, frames, default_stiffness, errors):
+    """Reindex selected cloths only; never authorize an exclusion from an invalid control."""
+    lut = {slot: i for i, slot in enumerate(ids)}
+    sewn = []
+    def require_default_stiffness():
+        if not is_compliant_pin_stiffness(default_stiffness) or default_stiffness < 1:
+            raise ValueError("solver.stitch_stiffness must be finite and >= 1")
+
+    def require_f0(i):
+        # The actual solver initializes from float32 frames[0], not the material rest array.
+        fr = frames[i]
+        if (fr is None or fr.ndim != 3 or not len(fr) or fr.shape[1:] != rests[i].shape
+                or not np.isfinite(fr[0]).all()
+                or not np.array_equal(fr[0].astype(np.float32), rests[i].astype(np.float32))):
+            raise ValueError("no matching finite initial cloth frame; cannot certify a rest weld")
+    for i, slot in enumerate(ids):
+        cloth = cloths[slot]
+        try:
+            opening = cloth.get("seam_open_frame")
+            closed = _frame_closed(opening, seam=True)
+            pairs = _pair_table(cloth.get("seam_pairs"), len(rests[i]), len(rests[i]))
+            if not len(pairs):
+                if opening is not None and opening >= 0:
+                    raise ValueError("timed seam requires seam_pairs")
+                continue
+            if not _boundary_seam(np.asarray(faces[i]), pairs):
+                raise ValueError("endpoints must be unique and on opposite split boundaries")
+            require_default_stiffness()
+            if closed:
+                require_f0(i)
+                sewn.append((i, i, pairs))
+        except (TypeError, ValueError, OverflowError) as exc:
+            errors.append(f"cloths[{slot}] invalid seam control: {exc}")
+    if not isinstance(cross, list):
+        errors.append("cross_stitches must be a list of objects")
+        return sewn
+    for n, group in enumerate(cross):
+        try:
+            if not isinstance(group, dict):
+                raise ValueError("expected a cross-stitch object")
+            a, b = group.get("cloth_a"), group.get("cloth_b")
+            if any(isinstance(x, bool) or not isinstance(x, int) or x not in lut for x in (a, b)) or a == b:
+                raise ValueError("expected two distinct active cloth indices")
+            ia, ib = lut[a], lut[b]
+            pairs = _pair_table(group.get("pairs"), len(rests[ia]), len(rests[ib]))
+            if not len(pairs):
+                raise ValueError("missing vertex pairs")
+            stiffness = group.get("stiffness")
+            if stiffness is None:
+                require_default_stiffness()
+            elif not is_compliant_pin_stiffness(stiffness):
+                raise ValueError("stiffness must be finite and positive")
+            if not np.isin(pairs[:, 0], faces[ia]).all() or not np.isin(pairs[:, 1], faces[ib]).all():
+                raise ValueError("orphan endpoint")
+            if _frame_closed(group.get("break_frame"), seam=False):
+                require_f0(ia)
+                require_f0(ib)
+                sewn.append((ia, ib, pairs))
+        except (TypeError, ValueError, OverflowError) as exc:
+            errors.append(f"cross_stitches[{n}] invalid control: {exc}")
+    return sewn
+
+
 def find_triangle_intersections(
     verts: np.ndarray,
     faces_a: np.ndarray,
@@ -946,17 +1049,24 @@ def find_triangle_intersections(
     fb = fa if same else np.asarray(faces_b, dtype=np.int64).reshape(-1, 3)
     if len(fa) == 0 or len(fb) == 0:
         return np.zeros((0, 2), dtype=np.int64)
+    # This is the public numerical entry point too: do not trust caller-supplied welds.
+    sp = _pair_table(sewn_pairs, len(v), len(v))
+    sp = sp[(v[sp[:, 0]] == v[sp[:, 1]]).all(axis=1)]
     v = v - v.mean(axis=0)  # local origin keeps the 1e-9 tolerances meaningful at large world offsets
     rep = np.arange(len(v), dtype=np.int64)
-    if sewn_pairs is not None and len(sewn_pairs):
-        sp = np.asarray(sewn_pairs, dtype=np.int64).reshape(-1, 2)
-        for _ in range(8):  # tiny union-find by repeated min-propagation
-            lo = np.minimum(rep[sp[:, 0]], rep[sp[:, 1]])
-            before = rep.copy()
-            np.minimum.at(rep, sp[:, 0], lo)
-            np.minimum.at(rep, sp[:, 1], lo)
-            if np.array_equal(before, rep):
-                break
+    if len(sp):
+        # Full transitive closure, including shared junctions across multiple stitches.
+        def root(i):
+            while rep[i] != i:
+                rep[i] = rep[rep[i]]
+                i = rep[i]
+            return i
+        for i, j in sp:
+            ri, rj = root(i), root(j)
+            if ri != rj:
+                rep[rj] = ri
+        for i in np.unique(sp):
+            rep[i] = root(i)
     ta, tb = v[fa], v[fb]
     lo_a, hi_a, lo_b, hi_b = ta.min(axis=1), ta.max(axis=1), tb.min(axis=1), tb.max(axis=1)
     order = np.argsort(lo_b[:, 0], kind="stable")
@@ -1057,9 +1167,16 @@ def audit_rest_intersections(
     cf = np.concatenate([f + int(o) for f, o in zip(faces, offsets)])
     sew = []
     for a, b, pr in sewn_pairs:
-        pr = np.asarray(pr, dtype=np.int64).reshape(-1, 2)
-        if len(pr) and 0 <= int(a) < len(rests) and 0 <= int(b) < len(rests):
-            sew.append(np.stack([pr[:, 0] + offsets[int(a)], pr[:, 1] + offsets[int(b)]], axis=1))
+        if not (0 <= a < len(rests) and 0 <= b < len(rests)):
+            errors.append("Invalid sewn cloth indices")
+            continue
+        try:
+            pr = _pair_table(pr, len(rests[a]), len(rests[b]))
+        except (ValueError, TypeError, OverflowError) as exc:
+            errors.append(f"Invalid sewn vertex indices: {exc}")
+            continue
+        if len(pr):
+            sew.append(pr + np.array([offsets[a], offsets[b]], dtype=np.int64))
     sew_arr = np.concatenate(sew) if sew else None
     cc = find_triangle_intersections(pos, cf, eps=eps, sewn_pairs=sew_arr)
     report["cloth_cloth"] = int(len(cc))
@@ -1238,26 +1355,11 @@ def _check_v060_config(cfg: dict, arrays: dict[str, np.ndarray], errors: list[st
             errors.append(f"softs[{j}].pin_attachment_mode {am!r} must be one of {VALID_ATTACHMENT_MODES}.")
     for k, c in enumerate(cfg.get("cloths", []) or []):
         ps = c.get("pin_stiffness", 0.0)
-        if not isinstance(ps, (int, float)) or not np.isfinite(ps) or ps < 0:
+        if ps is not None and (isinstance(ps, bool) or not isinstance(ps, (int, float)) or not np.isfinite(ps) or ps < 0):
             errors.append(f"cloths[{k}].pin_stiffness must be finite and >= 0.")
         ax = str(c.get("pin_axes", "XYZ"))
         if not ax or any(ch not in "XYZ" for ch in ax) or len(set(ax)) != len(ax):
             errors.append(f"cloths[{k}].pin_axes {ax!r} must be a non-repeating subset of 'XYZ'.")
-    n_cloth = len(cfg.get("cloths", []) or [])
-    for i, st in enumerate(cfg.get("cross_stitches", []) or []):
-        a, b = st.get("cloth_a"), st.get("cloth_b")
-        if not (isinstance(a, int) and isinstance(b, int) and 0 <= a < n_cloth and 0 <= b < n_cloth and a != b):
-            errors.append(f"cross_stitches[{i}] cloth_a/cloth_b must be distinct valid cloth indices.")
-            continue
-        pairs = np.asarray(st.get("pairs", []), dtype=np.int64).reshape(-1, 2)
-        if len(pairs) == 0:
-            errors.append(f"cross_stitches[{i}] has no vertex pairs.")
-            continue
-        na, nb = len(arrays.get(f"cloth_{a}_rest", [])), len(arrays.get(f"cloth_{b}_rest", []))
-        if pairs[:, 0].min() < 0 or pairs[:, 0].max() >= na or pairs[:, 1].min() < 0 or pairs[:, 1].max() >= nb:
-            errors.append(f"cross_stitches[{i}] pair indices are outside the cloth vertex ranges.")
-        if not isinstance(st.get("stiffness", 0.0), (int, float)) or not st.get("stiffness", 0.0) > 0:
-            errors.append(f"cross_stitches[{i}] stiffness must be > 0.")
 
 
 def audit_exported_job_bundle(
@@ -1290,6 +1392,23 @@ def audit_exported_job_bundle(
         metrics["job_load"] = {"passed": False, "geometry_checks_run": False}
         return {"passed": False, "errors": errors, "warnings": warnings, "metrics": metrics}
     _check_manifest(root, errors, warnings)
+    # Map the runner's explicit cloth array indices into cfg-list order for all downstream gates.
+    clothes_cfg = cfg.get("cloths") or []
+    if not isinstance(clothes_cfg, list) or any(not isinstance(c, dict) for c in clothes_cfg):
+        return {"passed": False, "errors": [*errors, "cloths must be a list of objects"],
+                "warnings": warnings, "metrics": metrics}
+    indices = [c.get("index", k) for k, c in enumerate(clothes_cfg)]
+    if any(type(i) is not int or i < 0 for i in indices) or len(set(indices)) != len(indices):
+        return {"passed": False, "errors": [*errors, "cloth index must be a distinct nonnegative integer"],
+                "warnings": warnings, "metrics": metrics}
+    if any(i != k for k, i in enumerate(indices)):
+        originals = arrays
+        arrays = {name: value for name, value in originals.items() if not name.startswith("cloth_")}
+        for k, idx in enumerate(indices):
+            for field in ("rest", "frames", "faces", "pin_mask"):
+                if (name := f"cloth_{idx}_{field}") in originals:
+                    arrays[f"cloth_{k}_{field}"] = originals[name]
+    fallback_stiffness = (cfg.get("solver") or {}).get("stitch_stiffness", 1000.0)
     _check_v060_config(cfg, arrays, errors, warnings)
 
     solver = cfg.get("solver", {}) or {}
@@ -1356,18 +1475,28 @@ def audit_exported_job_bundle(
     # Gate 4: cloth pins vs cages
     if body_frames is not None and cages and cloths:
         cl_frames, cl_masks, cl_rel = [], [], []
+        compliant_exempted = []
         for k, c in enumerate(cloths):
             fr = arrays.get(f"cloth_{k}_frames")
             if fr is None:
                 continue
+            if fr.ndim != 3 or not len(fr) or fr.shape[-1] != 3 or not np.isfinite(fr).all():
+                errors.append(f"cloths[{k}] invalid cloth sample frames")
+                continue
             cl_frames.append(fr)
-            cl_masks.append(arrays.get(f"cloth_{k}_pin_mask", np.zeros(fr.shape[1], bool)))
+            mask = arrays.get(f"cloth_{k}_pin_mask", np.zeros(fr.shape[1], bool))
+            if is_compliant_pin_stiffness(c.get("pin_stiffness")):
+                mask = np.zeros_like(mask, dtype=bool)
+                compliant_exempted.append({"cloth": k, "name": c.get("name") or f"cloth_{k}",
+                                           "pin_stiffness": c["pin_stiffness"]})
+            cl_masks.append(mask)
             rel = c.get("pin_release_frame")
             cl_rel.append(None if rel is None else int(rel))
         if cl_frames:
             stab = audit_cloth_pin_cage_clearance(
                 cl_frames, cl_masks, cl_rel, body_frames,
                 [(c["verts"], c["faces"]) for c in cages if c["faces"] is not None], max_samples=max_samples * 3)
+            stab["compliant_pin_exempted"] = compliant_exempted
             metrics["cloth_pin_cage_clearance"] = stab
             errors.extend(stab["errors"])
     metrics.setdefault("cloth_pin_cage_clearance", {"skipped": True})
@@ -1431,15 +1560,13 @@ def audit_exported_job_bundle(
     for k in range(len(cloths)):
         r, f = arrays.get(f"cloth_{k}_rest"), arrays.get(f"cloth_{k}_faces")
         if r is not None and f is not None and len(r) and len(f):
-            c_rests.append(r)
+            c_rests.append(np.asarray(r, dtype=np.float32))
             c_faces.append(f)
             c_ids.append(k)
+    cross = cfg.get("cross_stitches")
+    sewn = _bundle_rest_seams(cloths, c_ids, [] if cross is None else cross, c_rests, c_faces,
+                             [arrays.get(f"cloth_{k}_frames") for k in c_ids], fallback_stiffness, errors)
     if c_rests:
-        sewn = []
-        for st in cfg.get("cross_stitches", []) or []:
-            a, b = st.get("cloth_a"), st.get("cloth_b")
-            if a in c_ids and b in c_ids:
-                sewn.append((c_ids.index(a), c_ids.index(b), st.get("pairs", [])))
         proxy_ent = (body_frames[0], body_faces) if body_frames is not None and body_faces is not None else None
         inter = audit_rest_intersections(
             c_rests, c_faces, [(c["verts"], c["faces"]) for c in cages if c["faces"] is not None], proxy_ent,
@@ -1466,7 +1593,8 @@ def _cross_stitch_pairs_scene(settings, cloth_items, cloth_rest_nedo: list[np.nd
     arrays = {f"cloth_{i}_rest": r for i, r in enumerate(cloth_rest_nedo)}
     out = []
     for st in export_cross_stitches(settings, cloth_items, arrays, frame_start):
-        out.append((int(st["cloth_a"]), int(st["cloth_b"]), np.asarray(st["pairs"], dtype=np.int64)))
+        if _frame_closed(st.get("break_frame"), seam=False):
+            out.append((int(st["cloth_a"]), int(st["cloth_b"]), np.asarray(st["pairs"], dtype=np.int64)))
     return out
 
 
@@ -1646,10 +1774,17 @@ def run_deep_preflight_scene(
     if softs and clothes:
         masks = [(_extract_vgroup_weights(c.obj, c.pin_vgroup) > 0.0) if c.pin_vgroup and c.pin_vgroup in c.obj.vertex_groups
                  else np.zeros(len(c.obj.data.vertices), bool) for c in clothes]
+        compliant_exempted = []
+        for i, c in enumerate(clothes):
+            if is_compliant_pin_stiffness(getattr(c, "pin_stiffness", None)):
+                masks[i] = np.zeros_like(masks[i], dtype=bool)
+                compliant_exempted.append({"cloth": cloth_slots[i][0], "name": c.obj.name,
+                                           "pin_stiffness": float(c.pin_stiffness)})
         rels = [pin_release_frame_to_job(getattr(c, "pin_release_frame", -1), f0) for c in clothes]
         stab = audit_cloth_pin_cage_clearance(
             [np.stack(cf) for cf in cloth_f], masks, rels, proxy_a,
             [(cv, tr) for cv, _i, tr in cage_rest], frame_indices=frames - f0)
+        stab["compliant_pin_exempted"] = compliant_exempted
         if owned_cloth_proxies and stab.get("errors"):
             stab["proxy_readonly"] = True
             stab["recovery_op"] = RECOVERY_OP_RESTORE_CLOTH_SOURCES
@@ -1671,10 +1806,27 @@ def run_deep_preflight_scene(
     if clothes:
         rests = [cf[0] for cf in cloth_f]
         try:
+            if getattr(settings, "cross_stitch_items", ()) and len(cloth_slots) != len(settings.cloth_items):
+                raise ValueError("empty cloth slots make cross-stitch target indices ambiguous")
             sewn = _cross_stitch_pairs_scene(settings, clothes, rests, f0)
         except Exception as exc:  # stitches are validated elsewhere; never let them hide the geometry check
             sewn = []
-            warnings.append(f"Rest intersection check ignored cross-stitch exclusions: {exc}")
+            errors.append(f"Rest intersection check ignored cross-stitch exclusions: {exc}")
+        from .cloth_controls import _seam_opening, _weights, _pair_seam
+        for i, c in enumerate(clothes):
+            try:
+                a, b = getattr(c, "seam_group_a", ""), getattr(c, "seam_group_b", "")
+                opening = _seam_opening(getattr(c, "seam_open_frame", -1))
+                if not (a or b or opening >= 0):
+                    continue
+                sides = [np.flatnonzero(_weights(c.obj, group) > 0) for group in (a, b)]
+                pairs = np.asarray(_pair_seam(rests[i], *sides), dtype=np.int64)
+                if not _boundary_seam(np.asarray(cloth_tris[i]), pairs):
+                    raise ValueError("invalid split seam boundary")
+                if opening < 0 or opening > f0:
+                    sewn.append((i, i, pairs))
+            except (TypeError, ValueError, IndexError) as exc:
+                errors.append(f"Rest intersection check ignored seam exclusions for {c.obj.name!r}: {exc}")
         inter = audit_rest_intersections(
             rests, cloth_tris, [(cv, tr) for cv, _i, tr in cage_rest if tr is not None], (proxy_a[0], faces),
             sewn_pairs=sewn, cloth_indices=[i for i, _ in cloth_slots], cloth_names=[c.obj.name for c in clothes])

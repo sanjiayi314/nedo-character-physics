@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import math
-import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -341,20 +340,83 @@ def test_empty_meshes_and_invalid_margin_validation():
             count_broadphase_candidates(pos, empty_f, one_e, empty_k, empty_k, bad_margin)
 
 
-def test_large_sparse_mesh_non_quadratic_performance():
-    # 23,941-edge 3D surface mesh (89x89 grid): quadratic all-pairs takes >5s,
-    # while 1D sort-and-sweep completes in well under 0.5s.
-    pos, faces, edges = _make_grid_3d(89, extent=0.6)
-    assert len(edges) == 23_941
-    empty_k = np.empty(0, dtype=np.int64)
-    margin = estimate_amd_broadphase_margin(0.010, 0.85, 0.0015)
+def test_margin_underflow_fails_closed_and_positive_float32_remains_valid():
+    p = np.zeros((1, 3), dtype=np.float32)
+    f, e = [[0, 0, 0]], [[0, 0], [0, 0]]
+    # Existing host check accepted positive Python numbers subsequently packed
+    # as zero; the locked OpenCL kernel explicitly rejects zero margin.
+    with pytest.raises(ValueError, match="margin.*positive.*float32"):
+        count_broadphase_candidates(p, f, e, [], [], 1e-50)
+    with pytest.raises(ValueError, match="margin.*float32"):
+        count_broadphase_candidates(p, f, e, [], [], 1e39)
+    m = float(np.nextafter(np.float32(0), np.float32(1)))
+    rep = count_broadphase_candidates(p, f, e, [], [], m)
+    assert rep.vt_total == rep.ee_total == 1
 
-    t0 = time.perf_counter()
-    rep = count_broadphase_candidates(pos, faces, edges, empty_k, empty_k, margin)
-    elapsed_s = time.perf_counter() - t0
 
+@pytest.mark.parametrize("faces, edges", [
+    ([[-1, 0, 0]], [[0, 0]]),
+    ([[1, 0, 0]], [[0, 0]]),
+    ([[0, 0, 0]], [[-1, 0]]),
+    ([[0, 0, 0]], [[0, 1]]),
+    ([[0, 0]], [[0, 0]]),
+    ([[0, 0, 0]], [[0, 0, 0]]),
+    ([[0.25, 0., 0.]], [[0, 0]]),
+    ([[0, 0, 0]], [[0, np.nan]]),
+    (np.array([[0.25, 0, 0]], dtype=object), [[0, 0]]),
+    ([[0, 0, 0]], [[0, 0+1j]]),
+    ([[False, False, False]], [[0, 0]]),
+])
+def test_invalid_topology_cannot_produce_a_trusted_budget(faces, edges):
+    with pytest.raises(ValueError, match="faces|edges"):
+        count_broadphase_candidates(np.zeros((1, 3)), faces, edges, [], [], 0.01)
+
+
+def test_empty_and_integral_float_topologies_remain_compatible():
+    a = count_broadphase_candidates([], [], [], [], [], 0.01)
+    b = count_broadphase_candidates(np.empty((0, 3)), np.empty((0, 3)),
+                                    np.empty((0, 2)), [], [], 0.01)
+    assert a == b and a.vt_total == a.ee_total == 0
+    p = np.zeros((1, 3))
+    assert count_broadphase_candidates(p, [[0., 0., 0.]], [[0., 0.]], [], [], 0.01) == \
+        count_broadphase_candidates(p, [[0, 0, 0]], [[0, 0]], [], [], 0.01)
+
+
+@pytest.mark.parametrize("invalid", [np.nan, np.inf, -np.inf])
+def test_nonfinite_bounds_fail_closed(invalid):
+    p = np.array([[0, 0, 0], [1, 2, invalid], [0, 1, 0]], dtype=np.float32)
+    with pytest.raises(ValueError, match="finite"):
+        count_broadphase_candidates(p, [[0, 1, 2]], [[0, 1], [1, 2]], [], [], 0.01)
+
+
+def test_sparse_mesh_skips_quadratic_grid(monkeypatch):
+    # Count actual prefilter tiles independent of machine speed and CI load.
+    pos, faces, edges = _make_grid_3d(48)
+    seen = []
+    orig = bb.np.nonzero
+
+    def nonzero(a):
+        if np.ndim(a) == 2:
+            seen.append(a.size)
+        return orig(a)
+
+    monkeypatch.setattr(bb.np, "nonzero", nonzero)
+    rep = count_broadphase_candidates(pos, faces, edges, [], [], 0.01, block_size=32)
     assert rep.vt_total > 0 and rep.ee_total > 0
-    assert elapsed_s < 1.5, (
-        f"count_broadphase_candidates took {elapsed_s:.3f}s on 23,941-edge mesh; "
-        "possible regression to quadratic all-pairs scan"
-    )
+    assert seen and max(seen) <= bb._PAIR_BATCH_CAP
+    assert sum(seen) < 0.2 * (len(pos) * len(faces) + len(edges) ** 2)
+
+
+def test_long_interval_crosses_nested_short_ones():
+    # Sorting low endpoints alone would miss the long interval ending far to the right.
+    rng = np.random.default_rng(19)
+    lo = rng.integers(-8, 8, size=(64, 3)).astype(np.float32)
+    hi = lo + rng.integers(0, 4, size=lo.shape)
+    lo[0] = [-9, -9, -9]
+    hi[0] = [20, 20, 20]
+    for block in (1, 7, 100):
+        result = list(bb._sweep_overlaps(lo, hi, lo, hi, np.arange(len(lo)), [], block))
+        pairs = [(int(r), int(c)) for ri, ci in result for r, c in zip(ri, ci)]
+        exact = set(zip(*np.nonzero(np.all((lo[:, None] <= hi) & (hi[:, None] >= lo), axis=2))))
+        assert len(pairs) == len(set(pairs))
+        assert set(pairs) == exact
