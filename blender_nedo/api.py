@@ -48,6 +48,9 @@ from .soft_cage_builder import (
 
 __all__ = [
     "describe_capabilities",
+    "apply_bake_preset",
+    "restore_bake_preset",
+    "measure_closeup",
     "detect_gpu_hardware",
     "install_managed_runtime",
     "cancel_managed_runtime_install",
@@ -869,6 +872,75 @@ def _parse_saved_preflight_issues(settings) -> list[dict[str, object]]:
     return []
 
 
+def apply_bake_preset(preset_name: str, *, context=None) -> dict[str, object]:
+    """Apply the same preset transaction as the human sidebar; return its undo receipt."""
+    from .bake_presets import apply_bake_preset as apply
+    ctx = _resolve_context(context)
+    settings = ctx.scene.nedo_settings
+    try:
+        result = apply(ctx, settings, preset_name)
+    except Exception as exc:
+        result = {"ok": False, "error": str(exc)}
+    return _store_last_report(settings, {"op": "api.apply_bake_preset", **result})
+
+
+def restore_bake_preset(receipt: dict, *, context=None) -> dict[str, object]:
+    """Undo an explicit API apply using its receipt; reject unsafe or stale changes."""
+    from .bake_presets import restore_bake_preset as restore
+    ctx = _resolve_context(context)
+    settings = ctx.scene.nedo_settings
+    try:
+        result = restore(ctx, settings, receipt)
+    except Exception as exc:
+        result = {"ok": False, "error": str(exc)}
+    return _store_last_report(settings, {"op": "api.restore_bake_preset", **result})
+
+
+def measure_closeup(*, rest_positions_m, positions_m, tet_indices, pin_indices,
+                    pin_targets_m, load_frame_indices, release_frame_indices,
+                    band_indices=None, lower_shoulder_indices=None,
+                    upper_shoulder_indices=None, radial_unit_vectors=None,
+                    surface_indices=None, axis_origin_m=None, axis_direction=None,
+                    band_center_m=None, band_width_m=None, shoulder_width_m=None,
+                    cloth_positions_m=None, cloth_triangles=None,
+                    sample_source="user supplied", context=None) -> dict[str, object]:
+    """Measure supplied source samples (meters), not a simulation or release verdict.
+
+    Specify either fixed material cohorts or an axis, surface, and axial band.
+    """
+    ctx = _resolve_context(context)
+    settings = ctx.scene.nedo_settings
+    try:
+        if (Path(__file__).resolve().parent / "_bundled_runtime" / "nedo_hybrid").is_dir():
+            from ._bundled_runtime.nedo_hybrid import closeup_metrics
+        else:
+            from nedo_hybrid import closeup_metrics
+
+        cohorts = dict(band_indices=band_indices, lower_shoulder_indices=lower_shoulder_indices,
+                       upper_shoulder_indices=upper_shoulder_indices, radial_unit_vectors=radial_unit_vectors)
+        automatic = dict(surface_indices=surface_indices, axis_origin_m=axis_origin_m,
+                         axis_direction=axis_direction, band_center_m=band_center_m, band_width_m=band_width_m)
+        if all(v is None for v in cohorts.values()):
+            if any(v is None for v in automatic.values()):
+                raise ValueError("Supply all axis/band inputs or all explicit material cohort inputs.")
+            cohorts = closeup_metrics.select_material_cohorts(
+                rest_positions_m=rest_positions_m, pin_indices=pin_indices,
+                shoulder_width_m=shoulder_width_m, **automatic)
+        elif any(v is None for v in cohorts.values()) or any(v is not None for v in automatic.values()) or shoulder_width_m is not None:
+            raise ValueError("Specify exactly one complete material cohort input mode.")
+        result = closeup_metrics.evaluate_closeup_metrics(
+            rest_positions_m=rest_positions_m, positions_m=positions_m,
+            tet_indices=tet_indices, pin_indices=pin_indices, pin_targets_m=pin_targets_m,
+            **cohorts, load_frame_indices=load_frame_indices, release_frame_indices=release_frame_indices,
+            cloth_positions_m=cloth_positions_m, cloth_triangles=cloth_triangles,
+            sample_source=sample_source)
+        # Evaluation completed; no physical acceptance is implied.
+        result = {"ok": True, **result}
+    except Exception as exc:
+        result = {"ok": False, "error": str(exc)}
+    return _store_last_report(settings, {"op": "api.measure_closeup", **result})
+
+
 def _enum_keys_from_i18n(key: str, fallback: tuple[str, ...]) -> list[str]:
     try:
         from . import i18n  # noqa: PLC0415
@@ -882,6 +954,21 @@ def _enum_keys_from_i18n(key: str, fallback: tuple[str, ...]) -> list[str]:
 
 
 _API_FUNCTION_CATALOG: dict[str, dict[str, object]] = {
+    "apply_bake_preset": {
+        "category": "offline bake",
+        "purpose": "Explicitly apply an offline preset to scene controls; does not build geometry or start a bake.",
+        "key_args": ["preset_name", "context"],
+    },
+    "restore_bake_preset": {
+        "category": "offline bake",
+        "purpose": "Restore the controlled fields using a successful apply receipt, with safety guards.",
+        "key_args": ["receipt", "context"],
+    },
+    "measure_closeup": {
+        "category": "diagnostics",
+        "purpose": "Measure supplied sampled trajectories in meters, with explicit band, shoulder, pin and load/release samples; read-only and not a solver.",
+        "key_args": ["rest_positions_m", "positions_m", "tet_indices", "pin_indices", "pin_targets_m", "load_frame_indices", "release_frame_indices", "band_indices", "lower_shoulder_indices", "upper_shoulder_indices", "radial_unit_vectors", "surface_indices", "axis_origin_m", "axis_direction", "band_center_m", "band_width_m", "shoulder_width_m", "cloth_positions_m", "cloth_triangles", "sample_source", "context"],
+    },
     "detect_gpu_hardware": {
         "category": "environment",
         "purpose": "Inspect local hardware, available uv, managed Python paths and backend recommendations; no downloads.",
@@ -1147,6 +1234,7 @@ def describe_capabilities(*, context: bpy.types.Context | None = None) -> dict[s
                 "proxy_collider_scope",
                 ("FULL_BODY", "TORSO_AND_ARMS", "INCLUDE_VGROUP", "EXCLUDE_VGROUP", "HEIGHT_RANGE"),
             ),
+            "bake_preset": ["STANDARD", "LONG_DANCE", "CLOSEUP_HIGH_PRECISION"],
             "managed_runtime_profile": _enum_keys_from_i18n("managed_runtime_profile", ("LIVE_PREVIEW", "LOCAL_CUDA", "LOCAL_AMD_OPENCL", "LOCAL_CPU")),
             "execution_mode": _enum_keys_from_i18n("execution_mode", _EXECUTION_MODES),
             "local_device": _enum_keys_from_i18n("local_device", ("AUTO", "CUDA", "CPU", "AMD_OPENCL")),

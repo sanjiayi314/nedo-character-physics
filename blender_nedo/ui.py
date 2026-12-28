@@ -885,6 +885,7 @@ def _draw_express_panel(
     else:
         card3.prop(settings, "sync_dir", text=tr(context, "sync_dir"))
 
+    _draw_bake_presets(card3, context, settings)
     card3.prop(settings, "draft_mode", text=tr(context, "draft_mode"))
     card3.operator("nedo.preflight_check", text=tr(context, "btn_preflight"), icon="CHECKMARK")
 
@@ -952,6 +953,34 @@ def _draw_express_panel(
     clr = util_row.row(align=True)
     clr.enabled = not settings.is_running
     clr.operator("nedo.clear_caches", text="", icon="TRASH")
+
+
+def _draw_bake_presets(parent, context, settings):
+    box = parent.box()
+    box.label(text=tr(context, "bake_preset_title"))
+    col = box.column(align=True)
+    col.enabled = not settings.is_running
+    for name in ("STANDARD", "LONG_DANCE", "CLOSEUP_HIGH_PRECISION"):
+        op = col.operator("nedo.apply_bake_preset", text=tr(context, "bake_preset_" + name))
+        op.preset_name = name
+    box.label(text=tr(context, "bake_preset_hint"), icon="INFO")
+    box.operator("nedo.measure_closeup", text=tr(context, "closeup_measure"), icon="FILE_FOLDER")
+    try:
+        receipt = json.loads(getattr(settings, "last_report_json", "") or "{}")
+    except (ValueError, TypeError):
+        receipt = {}
+    if isinstance(receipt, dict) and receipt.get("op") == "api.measure_closeup":
+        box.label(text=tr(context, "closeup_measure_done" if receipt.get("ok") else "closeup_measure_failed"),
+                  icon="INFO" if receipt.get("ok") else "ERROR")
+        if receipt.get("ok"):
+            for key in ("band_indentation", "lower_shoulder_bulge", "upper_shoulder_bulge"):
+                value = receipt.get(key, {}).get("peak_mm")
+                if isinstance(value, (float, int)):
+                    box.label(text=f"{tr(context, key)}: {value:.3f} mm")
+            rebound = receipt.get("release_rebound") or {}
+            if isinstance(rebound.get("percent"), (float, int)):
+                box.label(text=f"{tr(context, 'release_rebound')}: {rebound['percent']:.2f}%")
+            box.label(text=tr(context, "closeup_sampled_only"), icon="INFO")
 
 
 def _draw_long_dance_controls(parent, context, settings):
@@ -1810,6 +1839,7 @@ class NEDO_PT_main(bpy.types.Panel):
         else:
             box3.prop(settings, "sync_dir", text=tr(context, "sync_dir"))
 
+        _draw_bake_presets(box3, context, settings)
         box3.prop(settings, "draft_mode", text=tr(context, "draft_mode"))
         _draw_live_preview_controls(box3, context, settings)
 

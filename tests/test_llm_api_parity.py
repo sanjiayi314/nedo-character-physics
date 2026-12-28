@@ -5033,8 +5033,8 @@ def test_ast_cloth_and_solver_property_parity(addon):
         f"extra={sorted(solver_api_props - scene_solver_props)}"
     )
 
-    # 3. _API_FUNCTION_CATALOG key_args stay 100% aligned with signatures & __all__ stays 46 functions
-    assert len(addon.api.__all__) == 46
+    # 3. _API_FUNCTION_CATALOG key_args stay 100% aligned with signatures & __all__ stays 49 functions
+    assert len(addon.api.__all__) == 49
     caps = addon.api.describe_capabilities(context=_make_ctx())
     cloth_catalog_args = set(caps["functions"]["configure_cloth"]["key_args"])
     assert cloth_catalog_args == (cloth_pos | cloth_api_props)
@@ -5349,3 +5349,47 @@ def test_managed_runtime_blender_offline_preference_never_schedules_install(addo
     assert not receipt["ok"] and receipt["reason"] == "ONLINE_ACCESS_DISABLED"
     assert receipt["offline_guidance"]
     request.assert_not_called()
+
+
+def test_bake_preset_and_closeup_api_discovery_and_shared_operator(addon, monkeypatch):
+    import inspect
+    from importlib import import_module
+    api = addon.api
+    caps = api.describe_capabilities(context=_make_ctx())
+    assert caps["enums"]["bake_preset"] == ["STANDARD", "LONG_DANCE", "CLOSEUP_HIGH_PRECISION"]
+    for name in ("apply_bake_preset", "restore_bake_preset", "measure_closeup"):
+        assert set(caps["functions"][name]["key_args"]) == set(inspect.signature(getattr(api, name)).parameters)
+    core = import_module(addon.__name__ + ".bake_presets")
+    ctx = _make_ctx()
+    apply = MagicMock(return_value={"ok": True, "preset": "LONG_DANCE", "before": {}, "after": {}})
+    monkeypatch.setattr(core, "apply_bake_preset", apply)
+    receipt = api.apply_bake_preset("LONG_DANCE", context=ctx)
+    assert receipt["ok"] and json.loads(ctx.scene.nedo_settings.last_report_json) == receipt
+    apply.assert_called_once_with(ctx, ctx.scene.nedo_settings, "LONG_DANCE")
+    cls = addon.operators.NEDO_OT_apply_bake_preset
+    assert "UNDO" in cls.bl_options
+    operator = cls()
+    operator.preset_name = "LONG_DANCE"
+    operator.report = MagicMock()
+    assert operator.execute(ctx) == {"FINISHED"}
+    assert apply.call_count == 2
+    assert cls.poll(ctx)
+    ctx.scene.nedo_settings.is_running = True
+    assert not cls.poll(ctx)
+
+
+def test_closeup_metric_api_is_measurement_not_acceptance(addon):
+    api = addon.api
+    rest = [[1., 0., 0.], [1., 0., .01], [1., 0., .02], [0., 1., 0.], [0., 0., 0.]]
+    pos = [rest, rest]
+    args = dict(rest_positions_m=rest, positions_m=pos, tet_indices=[[0, 3, 4, 1]],
+                pin_indices=[4], pin_targets_m=[[0., 0., 0.]], load_frame_indices=[0],
+                release_frame_indices=[1], surface_indices=[0, 1, 2, 3],
+                axis_origin_m=[0.,0.,0.], axis_direction=[0.,0.,1.],
+                band_center_m=.01, band_width_m=.01, sample_source="static test")
+    r = api.measure_closeup(**args, context=_make_ctx())
+    assert r["ok"], r
+    assert r["sampled_only"] and not r["swept_verified"]
+    assert r["band_indentation"]["peak_mm"] == 0.
+    assert "accepted" not in r
+    assert not api.measure_closeup(**(args | {"band_indices":[1]}), context=_make_ctx())["ok"]

@@ -299,6 +299,20 @@ def get_enum_items(key: str, context: bpy.types.Context | None) -> tuple[tuple[s
 # ---------------------------------------------------------------------------
 
 _STRINGS: dict[str, tuple[str, str]] = {
+    "bake_preset_title": ("\u79bb\u7ebf\u70d8\u7119\u9884\u8bbe", "Offline bake presets"),
+    "bake_preset_STANDARD": ("\u6807\u51c6", "Standard"),
+    "bake_preset_LONG_DANCE": ("\u957f\u821e\u8e48", "Long Dance"),
+    "bake_preset_CLOSEUP_HIGH_PRECISION": ("\u7279\u5199\u9ad8\u7cbe\u5ea6", "Closeup High Precision"),
+    "bake_preset_hint": ("\u53ea\u4fee\u6539\u8bbe\u7f6e\uff0c\u4e0d\u4f1a\u542f\u52a8\u6c42\u89e3\u3002", "Only changes settings; does not start a solve."),
+    "bake_preset_applied": ("\u70d8\u7119\u9884\u8bbe\u5df2\u5e94\u7528", "Bake preset applied"),
+    "closeup_measure": ("\u4ece JSON \u6d4b\u91cf\u7279\u5199\u6837\u672c", "Measure closeup samples from JSON"),
+    "closeup_measure_done": ("\u6d4b\u91cf\u5b8c\u6210\uff1a\u8bf7\u67e5\u770b JSON \u62a5\u544a", "Measurement complete: see JSON report"),
+    "band_indentation": ("\u5e26\u5185\u51f9\u9677", "Band indentation"),
+    "lower_shoulder_bulge": ("\u4e0b\u4fa7\u9686\u8d77", "Lower shoulder bulge"),
+    "upper_shoulder_bulge": ("\u4e0a\u4fa7\u9686\u8d77", "Upper shoulder bulge"),
+    "release_rebound": ("\u91ca\u653e\u56de\u5f39", "Release rebound"),
+    "closeup_sampled_only": ("\u4ec5\u6837\u672c\u6d4b\u91cf\uff0c\u975e\u9a8c\u6536", "Sample metrics only, not acceptance"),
+    "closeup_measure_failed": ("\u6d4b\u91cf\u5931\u8d25", "Measurement failed"),
     "managed_preference_applied": ("已将通过自检的 Python 路径填入偏好设置。", "Verified Python path applied to Preferences."),
     "managed_online_disabled": ("Blender 已禁用网络访问，未开始下载。可使用离线资源后手动设置已验证的 Python 路径。", "Blender online access is disabled; downloads were not started. Use offline resources and manually set the verified Python path."),
     "managed_refresh": ("刷新安装状态", "Refresh installation status"),

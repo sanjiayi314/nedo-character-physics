@@ -30,7 +30,7 @@ import zipfile
 # Exact, case-sensitive inventories; no globs, suffix-only allowances, untracked
 # assets, vendor runtime directories, dynamic Git inventory, or local config.
 _ADDON = """
-__init__.py amd_opencl_client.py amd_rebind.py api.py bake_exporter.py blender_manifest.toml
+__init__.py amd_opencl_client.py amd_rebind.py api.py bake_exporter.py bake_presets.py blender_manifest.toml
 cloth_controls.py deep_preflight.py exporter.py express_tools.py garment_transfer.py
 _amd_budget_sanitize.py amd_broadphase_preflight.py garment_roles.py cloth_proxy.py cloth_proxy_effects.py ring_centerline.py soft_tie_transport.py
 gpudock_client.py i18n.py importer.py live_preview.py operators.py properties.py
@@ -39,7 +39,7 @@ normal_transport.py preview_normal_adapter.py preroll.py proxy_preprocess.py
 capsule_anatomy.py runtime_bootstrap.py runtime_hardware.py runtime_panel.py runtime_process.py
 """.split()
 _HYBRID = """
-__init__.py baseline.py broadphase_budget.py cloth_controls.py coords.py cpu_reference.py dynamic_pins.py
+__init__.py baseline.py broadphase_budget.py cloth_controls.py closeup_metrics.py coords.py cpu_reference.py dynamic_pins.py
 hybrid_model.py hybrid_solver.py initial_overlap.py lab_frame_state.py live_protocol.py manifest.py
 native_attachment_input.py native_checkpoint.py pc2.py pinch_recovery.py relative_damping.py runner.py
 safe_npz.py sanitizer.py skin_transfer.py soft_gravity.py sparse_transport.py stability.py tet_builder.py tissue_field.py
