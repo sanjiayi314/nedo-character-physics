@@ -131,7 +131,82 @@ def _strict_triangle_tet(tri, normals, offsets, tolerance):
     return bool(scale > tolerance * tolerance)
 
 
-def triangle_tet_penetration(positions_m, tet_indices, cloth_positions_m, cloth_triangles, *, tolerance_m=1e-9):
+def _coplanar_face_overlap(tri, face, normal, tolerance):
+    """Positive-area common planar region, excluding point/edge touching."""
+    if np.any(np.abs((tri-face[0]) @ normal) > tolerance):
+        return False
+    poly = tri
+    center = face.mean(axis=0)
+    for i, p in enumerate(face):
+        q = face[(i+1)%3]
+        inward = np.cross(normal, q-p)
+        inward /= np.linalg.norm(inward)
+        if (center-p) @ inward < 0:
+            inward = -inward
+        if not len(poly):
+            return False
+        signed = (poly-p) @ inward - tolerance
+        clipped = []
+        for j, v in enumerate(poly):
+            k = (j+1)%len(poly)
+            sv, sw = signed[j], signed[k]
+            if sv >= 0:
+                clipped.append(v)
+            if (sv >= 0) != (sw >= 0):
+                clipped.append(v+(poly[k]-v)*(sv/(sv-sw)))
+        poly = np.asarray(clipped)
+    if len(poly) < 3:
+        return False
+    area2 = np.linalg.norm(np.cross(poly[1:-1]-poly[0], poly[2:]-poly[0]), axis=1).sum()
+    return bool(area2 > tolerance*tolerance)
+
+
+def _shared_face_topology(t):
+    # Canonical topological face ownership, not coordinate-based welding.
+    raw = np.sort(t[:, [[1,2,3],[0,2,3],[0,1,3],[0,1,2]]].reshape(-1,3),axis=1)
+    face_ids, inv, counts = np.unique(raw,axis=0,return_inverse=True,return_counts=True)
+    if np.any(counts > 2):
+        raise ValueError("nonmanifold tetrahedron face ownership")
+    shared = np.flatnonzero(counts == 2)
+    if not len(shared):
+        return (np.empty((0,3),dtype=np.int64),np.empty((0,2),dtype=np.int64),np.empty((0,2),dtype=np.int64))
+    owner_order = np.argsort(inv,kind="stable")
+    starts = np.r_[0,np.cumsum(counts)]
+    owner = np.stack((owner_order[starts[shared]]//4,owner_order[starts[shared]+1]//4),axis=1)
+    opposite = np.stack((owner_order[starts[shared]]%4,owner_order[starts[shared]+1]%4),axis=1)
+    return face_ids[shared],owner,opposite
+
+def _shared_face_intrusions(pos, t, tri, tolerance, topology):
+    face_ids,owner,opposite = topology
+    if not len(face_ids):
+        return []
+    faces = pos[face_ids]
+    normals = np.cross(faces[:,1]-faces[:,0],faces[:,2]-faces[:,0])
+    normals /= np.linalg.norm(normals,axis=1)[:,None]
+    side = np.einsum("ikj,ij->ik",pos[t[owner,opposite]]-faces[:,0,None,:],normals)
+    # A folded pair no longer has an interior common face; never call that
+    # geometry an empty/successful intrusion check.
+    if np.any(side[:,0]*side[:,1] >= 0):
+        raise ValueError("shared tetrahedron faces lack opposite-side owners")
+    lo,hi = faces.min(axis=1),faces.max(axis=1)
+    order = np.argsort(lo[:,0],kind="stable")
+    starts_x = lo[order,0]
+    hits = []
+    for i, vertices in enumerate(tri):
+        qlo,qhi = vertices.min(axis=0),vertices.max(axis=0)
+        ids = order[:np.searchsorted(starts_x,qhi[0]+tolerance,side="right")]
+        ids = ids[np.all((hi[ids]>=qlo-tolerance)&(lo[ids]<=qhi+tolerance),axis=1)]
+        if len(ids):
+            plane_dist = np.einsum("ikj,ij->ik",vertices[None]-faces[ids,0,None,:],normals[ids])
+            ids = ids[np.all(np.abs(plane_dist)<=tolerance,axis=1)]
+        for j in ids:
+            if _coplanar_face_overlap(vertices,faces[j],normals[j],tolerance):
+                hits.append({"triangle_id":i,"face_vertex_ids":face_ids[j].tolist(),
+                             "neighbor_tet_ids":sorted(owner[j].tolist())})
+    return hits
+
+
+def triangle_tet_penetration(positions_m, tet_indices, cloth_positions_m, cloth_triangles, *, tolerance_m=1e-9, _shared_topology=None):
     """Count strict-interior triangle/tet pairs and distinct intersecting IDs.
 
     Sweep AABBs in one axis and vectorize candidate filtering; no all-pair
@@ -184,8 +259,20 @@ def triangle_tet_penetration(positions_m, tet_indices, cloth_positions_m, cloth_
                 pairs += 1
                 hit_tri.add(i)
                 hit_tet.add(int(j))
+    if _shared_topology is None:
+        _shared_topology = _shared_face_topology(t)
+    shared_hits = _shared_face_intrusions(pos,t,tri,tol,_shared_topology)
+    shared_tri = {x["triangle_id"] for x in shared_hits}
+    shared_tet = {i for x in shared_hits for i in x["neighbor_tet_ids"]}
     return {"pair_count": pairs, "triangle_count": len(hit_tri), "tet_count": len(hit_tet),
-            "triangle_ids": sorted(hit_tri), "tet_ids": sorted(hit_tet)}
+            "triangle_ids": sorted(hit_tri), "tet_ids": sorted(hit_tet),
+            "solid_intrusion": {"strict_tet_pairs": pairs,
+                "shared_face_pairs": len(shared_hits),
+                "contact_record_count": pairs+len(shared_hits),
+                "triangle_count": len(hit_tri|shared_tri),
+                "triangle_ids": sorted(hit_tri|shared_tri),
+                "tet_ids": sorted(hit_tet|shared_tet),
+                "shared_face_hits": shared_hits}}
 
 
 def evaluate_closeup_metrics(*, rest_positions_m, positions_m, tet_indices,
@@ -271,12 +358,13 @@ def evaluate_closeup_metrics(*, rest_positions_m, positions_m, tet_indices,
         fc = _ids(cloth_triangles, cp.shape[1], "cloth_triangles", 3)
         nan_cloth = int((~np.isfinite(cp)).sum())
         per_frame = []
+        shared = _shared_face_topology(t)
         for i in range(nf):
             if not np.isfinite(pos[i]).all() or not np.isfinite(cp[i]).all():
                 per_frame.append({"frame": i, "valid": False, "reason": "nonfinite"})
                 continue
             try:
-                result = triangle_tet_penetration(pos[i], t, cp[i], fc)
+                result = triangle_tet_penetration(pos[i], t, cp[i], fc, _shared_topology=shared)
             except ValueError as e:
                 per_frame.append({"frame": i, "valid": False, "reason": str(e)})
             else:
@@ -284,6 +372,12 @@ def evaluate_closeup_metrics(*, rest_positions_m, positions_m, tet_indices,
         counts = [x["pair_count"] for x in per_frame if x["valid"]]
         contacts = {"sampled_only": True, "valid_frames": len(counts),
                     "total_pairs": sum(counts), "max_pairs_per_frame": max(counts) if counts else None,
+                    "solid_intrusion": {
+                        "total_shared_face_pairs": sum(x["solid_intrusion"]["shared_face_pairs"] for x in per_frame if x["valid"]),
+                        "total_contact_records": sum(x["solid_intrusion"]["contact_record_count"] for x in per_frame if x["valid"]),
+                        "total_triangle_frame_hits": sum(x["solid_intrusion"]["triangle_count"] for x in per_frame if x["valid"]),
+                        "unique_triangle_ids": sorted({i for x in per_frame if x["valid"] for i in x["solid_intrusion"]["triangle_ids"]}),
+                        "complete": len(counts)==nf},
                     "per_frame": per_frame}
     exact_nan = int(np.isnan(pos).sum()+np.isnan(pt).sum())
     if cloth_positions_m is not None:
@@ -296,6 +390,8 @@ def evaluate_closeup_metrics(*, rest_positions_m, positions_m, tet_indices,
             "rebound_mm": None if rebound is None else rebound["recovered_mm"],
             "post_release_residual_mm": None if _summary(residual) is None else float(residual.max()),
             "cloth_tet_intersections": None if contacts is None or contacts["valid_frames"] != nf else contacts["total_pairs"],
+            "solid_intrusion": None if contacts is None else contacts["solid_intrusion"],
+            "solid_intrusions": None if contacts is None or contacts["valid_frames"] != nf else contacts["solid_intrusion"]["total_triangle_frame_hits"],
             "inverted_tets": sum(x["inverted"] for x in inversion),
             "max_pin_drift_mm": None if not np.isfinite(drift).all() else (float(drift.max()) if drift.size else 0.),
             "nan_count": exact_nan,

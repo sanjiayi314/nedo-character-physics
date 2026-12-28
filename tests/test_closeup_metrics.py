@@ -66,8 +66,10 @@ def test_penetration_including_contained_crossing_tangent_and_outside():
                       [.1,.1,0],[.2,.1,0],[.1,.2,0],
                       [2,2,2],[3,2,2],[2,3,2]])*.01
     out = triangle_tet_penetration(r, [[0,1,2,3]], cloth, np.arange(12).reshape(4,3))
-    assert out == {"pair_count":2, "triangle_count":2,"tet_count":1,
+    assert {k:v for k,v in out.items() if k!="solid_intrusion"} == {"pair_count":2, "triangle_count":2,"tet_count":1,
                    "triangle_ids":[0,1],"tet_ids":[0]}
+    assert out["solid_intrusion"]["triangle_count"] == 2
+    assert out["solid_intrusion"]["shared_face_pairs"] == 0
     s = sample()
     s.update(cloth_positions_m=np.repeat(cloth[None],5,axis=0),
              cloth_triangles=np.arange(12).reshape(4,3))
@@ -111,3 +113,35 @@ def test_no_pins_legal():
     s = sample()
     s.update(pin_indices=[],pin_targets_m=[])
     assert evaluate_closeup_metrics(**s)["max_pin_drift_mm"] == 0
+
+
+def test_shared_interior_face_counts_one_cloth_triangle_not_two_tet_punctures():
+    r=np.array([[0,0,0],[1,0,0],[0,1,0],[0,0,1],[0,0,-1]])*.01
+    t=np.array([[0,1,2,3],[0,2,1,4]])
+    # Triangle in shared face, triangle overlapping only common edge, triangle
+    # lying exactly on outer boundary face.
+    c=np.array([[.1,.1,0],[.3,.1,0],[.1,.3,0],
+                [0,0,0],[.5,0,0],[.5,-1,0],
+                [.1,0,.1],[.3,0,.1],[.1,0,.3]])*.01
+    a=triangle_tet_penetration(r,t,c,np.arange(9).reshape(3,3))
+    assert a["pair_count"]==0
+    z=a["solid_intrusion"]
+    assert z["triangle_count"]==1 and z["contact_record_count"]==1
+    assert z["shared_face_pairs"]==1
+    assert z["shared_face_hits"]==[{"triangle_id":0,"face_vertex_ids":[0,1,2],"neighbor_tet_ids":[0,1]}]
+
+
+def test_shared_face_crossing_counts_unique_cloth_triangle():
+    r=np.array([[0,0,0],[1,0,0],[0,1,0],[0,0,1],[0,0,-1]])*.01
+    c=np.array([[.1,.1,.1],[.3,.1,-.1],[.1,.3,0]])*.01
+    a=triangle_tet_penetration(r,[[0,1,2,3],[0,2,1,4]],c,[[0,1,2]])
+    assert a["pair_count"]==2
+    assert a["solid_intrusion"]["triangle_count"]==1
+    assert a["solid_intrusion"]["shared_face_pairs"]==0
+
+
+def test_nonmanifold_tet_face_ownership_fails():
+    r=np.array([[0,0,0],[1,0,0],[0,1,0],[0,0,1],[0,0,-1],[.2,.2,2]])*.01
+    c=np.array([[.1,.1,0],[.2,.1,0],[.1,.2,0]])*.01
+    with pytest.raises(ValueError,match="nonmanifold"):
+        triangle_tet_penetration(r,[[0,1,2,3],[0,2,1,4],[0,1,2,5]],c,[[0,1,2]])
