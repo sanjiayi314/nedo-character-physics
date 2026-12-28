@@ -919,6 +919,7 @@ def _draw_express_panel(
 
     status_disp = localize_runtime_text(context, settings.status_text)
     _draw_wrapped_label(card3, f"{tr(context, 'status_lbl')}: {status_disp}", context=context)
+    _draw_pinch_receipt(card3, context, settings)
     if settings.is_running or settings.progress > 0.0:
         card3.prop(settings, "progress", text=tr(context, "progress_lbl"), slider=True)
 
@@ -951,6 +952,30 @@ def _draw_express_panel(
     clr.operator("nedo.clear_caches", text="", icon="TRASH")
 
 
+def _draw_long_dance_controls(parent, context, settings):
+    col = parent.column()
+    col.enabled = not settings.is_running and not getattr(settings, "live_preview_active", False)
+    col.prop(settings, "broadphase_pair_capacity", text=tr(context, "broadphase_pair_capacity"))
+    preset = col.operator("wm.context_set_int", text=tr(context, "dense_dance_preset"))
+    preset.data_path = "scene.nedo_settings.broadphase_pair_capacity"
+    preset.value = 1048576
+    col.prop(settings, "broadphase_component_filter", text=tr(context, "broadphase_component_filter"))
+    col.prop(settings, "soft_pinch_recovery", text=tr(context, "soft_pinch_recovery"))
+
+
+def _draw_pinch_receipt(parent, context, settings):
+    from .importer import current_pinch_recovery
+    receipt = current_pinch_recovery(settings)
+    if not receipt:
+        return
+    box = parent.box()
+    count = len(receipt["frames"])
+    depth = receipt["max_residual_penetration_mm"]
+    box.label(text=f"{tr(context, 'pinch_receipt')}: {count} / {depth:.4f}", icon="ERROR" if count else "INFO")
+    if receipt["global_fuse"]:
+        box.label(text=tr(context, "pinch_fuse"), icon="ERROR")
+
+
 def _draw_cloth_proxy_tools(parent, context, settings):
     from .cloth_proxy import owned_proxy_state
     if hasattr(settings, "preroll_frames"):
@@ -963,6 +988,8 @@ def _draw_cloth_proxy_tools(parent, context, settings):
         preset.data_path = "scene.nedo_settings.preroll_frames"
         preset.value = 15
         dance.prop(settings, "initial_overlap_exemption", text=tr(context, "initial_overlap_exemption"))
+        if hasattr(settings, "broadphase_pair_capacity"):
+            _draw_long_dance_controls(dance, context, settings)
         idx = getattr(settings, "cloth_active_index", -1)
         if 0 <= idx < len(settings.cloth_items):
             slot = settings.cloth_items[idx]
@@ -1805,6 +1832,8 @@ class NEDO_PT_main(bpy.types.Panel):
             adv2.prop(settings, "substeps", text=tr(context, "substeps"))
             adv2.prop(settings, "pre_roll_seconds", text=tr(context, "preroll"))
             adv2.prop(settings, "iterations", text=tr(context, "iterations"))
+            if hasattr(settings, "broadphase_pair_capacity"):
+                _draw_long_dance_controls(adv2, context, settings)
             adv2.prop(settings, "normalization_mode", text=tr(context, "opt_mode"))
             for key in ("fixed_baseline", "cage_diagnostics", "pin_mode", "relative_damping",
                         "short_tet_contact_filter", "sparse_target_transfer", "ground_enabled"):
@@ -1950,6 +1979,7 @@ class NEDO_PT_main(bpy.types.Panel):
             box4.label(text=f"{tr(context, 'job_lbl')}: {settings.active_job_id[:16]}")
         status_disp = localize_runtime_text(context, settings.status_text)
         _draw_wrapped_label(box4, f"{tr(context, 'status_lbl')}: {status_disp}", context=context)
+        _draw_pinch_receipt(box4, context, settings)
         if settings.is_running or settings.progress > 0.0:
             box4.prop(settings, "progress", text=tr(context, "progress_lbl"), slider=True)
 

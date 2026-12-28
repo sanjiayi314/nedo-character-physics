@@ -88,6 +88,7 @@ def _make_settings(**overrides):
         ground_friction=0.6,
         stitch_stiffness=1000.0,
         pre_roll_seconds=0.6,
+        broadphase_pair_capacity=524288, broadphase_component_filter=False, soft_pinch_recovery=False, pinch_recovery_json="",
         global_friction=0.6,
         global_damping_rate=1.5,
         use_post_release_friction=False,
@@ -4966,6 +4967,7 @@ def test_ast_cloth_and_solver_property_parity(addon):
         "last_preflight_issues_json",
         "last_cloth_triage_json",
         "last_report_json",
+        "pinch_recovery_json",  # read-only job receipt, not solver configuration
         # Scene object pointers & proxy / collider / auto-cage / selection setup
         "body_object",
         "proxy_collider",
@@ -5021,7 +5023,7 @@ def test_ast_cloth_and_solver_property_parity(addon):
     }
     scene_all_props = _class_ann_props(props_tree, "NedoSceneSettings")
     scene_solver_props = scene_all_props - scene_non_solver_props
-    assert len(scene_solver_props) == 36
+    assert len(scene_solver_props) == 39
 
     solver_pos, solver_kw = _fn_all_args(api_tree, "configure_solver")
     solver_api_props = solver_kw - {"context"}
@@ -5189,15 +5191,73 @@ def test_dance_clearance_fix_builds_hidden_proxy_then_forces_deep_audit(addon, m
 
 
 
+def test_long_dance_controls_and_receipt(addon):
+    st = _make_settings()
+    ctx = _make_ctx(st)
+    api = addon.api
+    from importlib import import_module
+    control = import_module(addon.__name__ + ".cloth_controls")
+    assert "broadphase_pair_capacity" not in control.export_solver_controls(st)
+    assert "broadphase_component_filter" not in control.export_solver_controls(st)
+    assert "soft_pinch_recovery" not in control.export_solver_controls(st)
+    for bad in ({"broadphase_pair_capacity":524287}, {"broadphase_pair_capacity":2097153},
+                {"broadphase_pair_capacity":True}, {"broadphase_component_filter":1}, {"soft_pinch_recovery":1}):
+        with pytest.raises(ValueError):
+            api.configure_solver(context=ctx, **bad)
+        assert st.broadphase_pair_capacity == 524288 and st.soft_pinch_recovery is False
+    report = api.configure_solver(context=ctx, broadphase_pair_capacity=1048576, broadphase_component_filter=True, soft_pinch_recovery=True)
+    assert report["broadphase_pair_capacity"] == 1048576 and report["soft_pinch_recovery"]
+    assert control.export_solver_controls(st)["broadphase_pair_capacity"] == 1048576
+    assert control.export_solver_controls(st)["broadphase_component_filter"] is True
+    assert control.export_solver_controls(st)["soft_pinch_recovery"] is True
+    row = {"frame":3, "substep":2, "reduced_pair_count":4, "max_residual_penetration_mm":.1,
+           "max_affected_residual_penetration_mm":.1,"max_other_cloth_residual_penetration_mm":0.,
+           "max_step_displacement_mm":.02}
+    rec = {"frames":[3], "entries":[row], "max_residual_penetration_mm":.1, "global_fuse":False, "policy":"unit"}
+    st.active_job_id = "a"*32
+    st.pinch_recovery_json = json.dumps({"job_id":st.active_job_id, "receipt":rec})
+    assert api.get_status(context=ctx)["pinch_recovery_receipt"] == rec
+    st.active_job_id = "b"*32
+    assert api.get_status(context=ctx)["pinch_recovery_receipt"] is None
+    importer = import_module(addon.__name__ + ".importer")
+    fused = {**rec, "global_fuse":True}
+    importer.reported_pinch_failure(st, {"job_id":"a"*32, "pinch_recovery_receipt":fused})
+    assert api.get_status(context=ctx)["pinch_recovery_receipt"] is None
+    importer.reported_pinch_failure(st, {"job_id":st.active_job_id, "pinch_recovery_receipt":fused})
+    assert api.get_status(context=ctx)["pinch_recovery_receipt"] == fused
+    with pytest.raises(ValueError, match="fused job"):
+        importer.validate_pinch_recovery(fused, {"frame_start":1,"num_frames":100})
+    invalid = {**row,"max_other_cloth_residual_penetration_mm":10.0}
+    with pytest.raises(ValueError, match="measurement"):
+        importer.validate_pinch_recovery({**rec,"entries":[invalid]})
+
+
 def test_native_amd_submission_guard_checks_poised_overlap_array_not_metadata(addon, tmp_path):
     import numpy as np
     job = tmp_path / "job.npz"
     check = addon.express_tools.require_amd_overlap_compatible
-    np.savez(job, ignored_self_pairs=np.empty((0,3), dtype="<i4"))
+    from importlib import import_module
+    dp = import_module(addon.__name__ + ".deep_preflight")
+    v = np.array([[0,0,0],[2,0,0],[0,2,0],[.5,.5,-.125],[.5,.5,.5],[.5,1,.5]],np.float32)
+    f = np.arange(6,dtype="int32").reshape(2,3)
+    arrays = {"cloth_7_rest":v,"cloth_7_frames":v[None],"cloth_7_faces":f}
+    config = {"cloths":[{"index":7}]}
+    dp.write_initial_overlap_receipt(arrays, config)
+    def pack():
+        np.savez(job, config_json=np.frombuffer(json.dumps(config).encode(),dtype=np.uint8), **arrays)
+    pack()
     check(tmp_path)
-    np.savez(job, ignored_self_pairs=np.array([[0,1,2]], dtype="<i4"))
-    with pytest.raises(ValueError, match="does not implement"):
+    arrays["ignored_self_pairs"] = np.array([[7,1,0]],dtype="<i4")
+    pack()
+    with pytest.raises(ValueError, match="noncanonical"):
         check(tmp_path)
-    np.savez(job, config_json=np.array([], dtype="uint8"))
+    arrays["ignored_self_pairs"] = np.array([[7,0,1]],dtype="<i4")
+    arrays["cloth_7_frames"] = v[None].copy()
+    arrays["cloth_7_frames"][0,3:,2] += 4
+    pack()
+    with pytest.raises(ValueError):
+        check(tmp_path)
+    arrays.pop("ignored_self_pairs")
+    pack()
     with pytest.raises(ValueError, match="Missing"):
         check(tmp_path)

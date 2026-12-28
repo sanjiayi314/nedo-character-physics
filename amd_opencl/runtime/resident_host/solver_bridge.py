@@ -63,6 +63,9 @@ def fileback(root):
 
 class OpenCLBridge:
     backend_name="opencl_rx6650xt"
+    supports_animation_preroll=True
+    supports_animation_overlap=True
+    supports_soft_pinch_recovery=True
     supported_normalization_modes=frozenset(("per_cage","dual_domain","unified"))
     def __init__(self,root,*,adapter,cancel_check=None):
         self.adapter=adapter
@@ -217,8 +220,12 @@ class OpenCLBridge:
         # Same conservative envelope as CpuDetector. Keep the DAT radius itself unchanged.
         radius=float(cfg.query_radius)
         margin=max(radius,float(cfg.dat_gamma)*radius+float(c.cloth_contact_radius))
+        capacity=getattr(sv,"broadphase_pair_capacity",524288)
+        opts={} if capacity==524288 else dict(vt_capacity=capacity,ee_capacity=capacity)
+        if getattr(sv,"broadphase_component_filter",False):
+            opts["component_filter"]=True
         broad=BroadSpec.from_keys(n,faces,edges,surf,cpu(filtered.vertex_triangle_filter,"<i8"),
-                                  cpu(filtered.edge_edge_filter,"<i8"),margin)
+                                  cpu(filtered.edge_edge_filter,"<i8"),margin,**opts)
         cloth_mu=float(m.material.tri_ke)
         bulk=cloth_mu+float(m.material.tri_ka)
         slope=(bulk*(1e-10-1.)-cloth_mu)/(2e-10)
@@ -265,7 +272,17 @@ class OpenCLBridge:
         clean=body_arrays(body)
         chain=self._wrappers(solver)
         base,order,ground,stitch,pins,gravity,kkt_tags=chain
+        guard=getattr(solver,"_initial_overlap_guard",None)
         key=self._signature(solver,clean)+(order,id(base),id(ground),id(stitch),id(pins),id(gravity))
+        if guard is not None:
+            from nedo_hybrid.initial_overlap import OverlapDAT
+            if type(guard) is not OverlapDAT or guard.base is not solver.dat:
+                raise ValueError("Unverified native overlap guard")
+            key+=("overlap",id(guard))
+        cap=getattr(solver,"broadphase_pair_capacity",524288)
+        if cap!=524288:key+=("broadphase_pair_capacity",cap)
+        if getattr(solver,"broadphase_component_filter",False):
+            key+=("broadphase_component_filter",True)
         if ground is not None:
             _,free,level,mu,dt,g,eps=ground.args
             key+=(signature(free),float(level),float(mu),dt,g,eps,
@@ -289,7 +306,8 @@ class OpenCLBridge:
                 layout["force_stage_order"]=list(order)
             if spec.force.stitch_plan is not None:
                 layout["ordered_stitch"]=spec.force.stitch_plan.metrics()
-            self.last={"key":key,"epoch":Epoch(spec,adapter=self.adapter),"dm_epoch":dm._version,
+            self.last={"key":key,"epoch":Epoch(spec,adapter=self.adapter,
+                       **({} if guard is None else {"overlap_guard":guard})),"dm_epoch":dm._version,
                        "dm_refreshes":0,"optimizer_layout":layout}
             self.bind_seconds+=time.perf_counter()-start
         info=self.last;epoch=info["epoch"]

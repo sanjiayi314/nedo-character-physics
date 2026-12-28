@@ -5,7 +5,7 @@ Mirrors the locked OpenCL broad-phase enumeration (`ordered_broadphase.cl`:
 `bp_count_rows`) bit-for-bit on CPU using a bounded 1D NumPy sweep (no dense
 `E x E` allocation), reporting exact VT/EE candidate counts and domain
 breakdowns (same-cage, inter-cage, cloth-cage, cloth-cloth) BEFORE dispatching
-an epoch to the 524,288-pair resident AMD OpenCL runtime.
+an epoch to a bounded resident AMD OpenCL pair pool (legacy default 524,288).
 """
 
 from __future__ import annotations
@@ -17,8 +17,24 @@ from typing import Any
 import numpy as np
 
 AMD_PAIR_CAPACITY: int = 524_288
+AMD_PAIR_CAPACITY_MAX: int = 2_097_152
 AMD_PAIR_TARGET: int = 419_430    # 80% of locked capacity (leaves headroom for deformation)
-AMD_PAIR_WARNING: int = 471_859   # 90% of locked capacity
+AMD_PAIR_WARNING: int = 471_859   # Legacy 90% capacity
+
+
+def validate_amd_pair_capacity(value: Any) -> int:
+    """User-requested per-pool ceiling, not an allocation guarantee.
+
+    The legacy value retains exact algorithm/ordering. Any expansion is
+    independently checked against real physical OpenCL memory at the owning
+    Arena boundary, with overflow and failed allocation still fatal.
+    """
+    if isinstance(value,(bool,np.bool_)) or not isinstance(value,(int,np.integer)):
+        raise ValueError("broadphase_pair_capacity must be an integer")
+    cap=int(value)
+    if not AMD_PAIR_CAPACITY <= cap <= AMD_PAIR_CAPACITY_MAX:
+        raise ValueError("broadphase_pair_capacity outside [524288,2097152]")
+    return cap
 
 
 # Upper bound on row/column combinations per vectorized tile, including
@@ -40,6 +56,8 @@ class BroadphaseBudgetReport:
     margin: float
     capacity: int = AMD_PAIR_CAPACITY
     target: int = AMD_PAIR_TARGET
+    component_rejected_vt: int | None = None
+    component_rejected_ee: int | None = None
 
     @property
     def fits_capacity(self) -> bool:
@@ -50,7 +68,7 @@ class BroadphaseBudgetReport:
         return self.vt_total <= self.target and self.ee_total <= self.target
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "vt_total": int(self.vt_total),
             "ee_total": int(self.ee_total),
             "ee_same_cage": int(self.ee_same_cage),
@@ -66,6 +84,10 @@ class BroadphaseBudgetReport:
             "fits_capacity": bool(self.fits_capacity),
             "fits_target": bool(self.fits_target),
         }
+        if self.component_rejected_vt is not None:
+            data["component_rejected_raw_combinations"]={
+                "VT":int(self.component_rejected_vt),"EE":int(self.component_rejected_ee)}
+        return data
 
     def format_diagnostic(self) -> str:
         return (
@@ -115,7 +137,53 @@ def _effective_margin(query_radius: float, dat_gamma: float, cloth_contact_radiu
     return max(r, float(dat_gamma) * r + float(cloth_contact_radius))
 
 
-def _sweep_overlaps(qlo, qhi, tlo, thi, row_ids, excludes, block_size, *, triangular=False):
+def component_labels(n,faces,edges):
+    """Exact topology components, not collision exclusions."""
+    parent=np.arange(n,dtype=np.int64)
+    size=np.ones(n,dtype=np.int64)
+    def root(a):
+        while a!=parent[a]:
+            parent[a]=parent[parent[a]]
+            a=int(parent[a])
+        return a
+    def join(a,b):
+        a,b=root(int(a)),root(int(b))
+        if a==b:return
+        if size[a]<size[b]:a,b=b,a
+        parent[b]=a;size[a]+=size[b]
+    for a,b in edges:join(a,b)
+    for a,b,c in faces:join(a,b);join(a,c)
+    _,labels=np.unique(np.fromiter((root(i) for i in range(n)),dtype=np.int64,count=n),return_inverse=True)
+    return labels.astype(np.int32)
+
+
+def component_bounds(x,labels):
+    """Fresh FP32 group bounds for this catalogue reference."""
+    n=int(labels.max())+1 if len(labels) else 0
+    lo=np.full((n,3),np.inf,dtype=np.float32)
+    hi=np.full((n,3),-np.inf,dtype=np.float32)
+    np.minimum.at(lo,labels,x)
+    np.maximum.at(hi,labels,x)
+    return lo,hi
+
+
+def component_overlap_mask(q_labels,t_labels,lo,hi,margin):
+    """Conservative B×C subgroup overlap under original signed FP32 expansion.
+
+    False can only reject if the original primitive pair (same asymmetric
+    source role, margin and rounding) cannot be enumerated. Recompute on
+    each actual reference; no permanent ID-based exclusion.
+    """
+    m=np.float32(margin)
+    qlo=lo[q_labels]-m;qhi=hi[q_labels]+m
+    mask=np.ones((len(q_labels),len(t_labels)),dtype=bool)
+    for d in range(3):
+        mask &= (qlo[:,d,None]<=hi[t_labels,d]) & (qhi[:,d,None]>=lo[t_labels,d])
+    return mask
+
+
+def _sweep_overlaps(qlo, qhi, tlo, thi, row_ids, excludes, block_size, *, triangular=False,
+                    component=None):
     """Yield exact overlap IDs. Geometry stays float32; only sort-axis choice uses float64.
 
     After stable sorting on target lower bounds, prefix maxima of upper bounds
@@ -154,7 +222,14 @@ def _sweep_overlaps(qlo, qhi, tlo, thi, row_ids, excludes, block_size, *, triang
         for col in range(lo, hi, chunk):
             sl = slice(col, min(col + chunk, hi))
             d = (axis + 1) % 3
-            keep = (qlo[batch, d, None] <= shi[d, sl]) & (qhi[batch, d, None] >= slo[d, sl])
+            if component is None:
+                keep = (qlo[batch, d, None] <= shi[d, sl]) & (qhi[batch, d, None] >= slo[d, sl])
+            else:
+                qg,tg,clo,chi,m,stats=component
+                keep=component_overlap_mask(qg[batch],tg[order[sl]],clo,chi,m)
+                stats[0]+=int(keep.size-np.count_nonzero(keep))
+                if not keep.any(): continue
+                keep &= (qlo[batch,d,None]<=shi[d,sl]) & (qhi[batch,d,None]>=slo[d,sl])
             ii, jj = np.nonzero(keep)
             qi, kk = batch[ii], col + jj
             d = (axis + 2) % 3
@@ -186,6 +261,7 @@ def count_broadphase_candidates(
     capacity: int = AMD_PAIR_CAPACITY,
     target: int = AMD_PAIR_TARGET,
     block_size: int = 256,
+    component_filter: bool = False,
 ) -> BroadphaseBudgetReport:
     """Count exact OpenCL broad-phase VT and EE candidate pairs after filter exclusion.
 
@@ -217,6 +293,16 @@ def count_broadphase_candidates(
     surf = np.unique(f).astype(np.int64) if nf > 0 else np.empty(0, dtype=np.int64)
     ns = int(len(surf))
     blk = max(1, int(block_size))
+    if type(component_filter) is not bool:
+        raise ValueError("component_filter must be boolean")
+    ev=ee=None
+    rv,re=[0],[0]
+    if component_filter:
+        labels=component_labels(len(x),f,e)
+        cl,ch=component_bounds(x,labels)
+        fg=labels[f[:,0]];eg=labels[e[:,0]]
+        ev=(labels[surf],fg,cl,ch,m,rv)
+        ee=(eg,eg,cl,ch,m,re)
 
     # Classify edges by domain/cage for actionable breakdown
     edge_is_cloth = np.zeros(ne, dtype=bool)
@@ -246,7 +332,7 @@ def count_broadphase_candidates(
         e_hi = np.maximum(e_pts[:, 0, :], e_pts[:, 1, :])
         rows = np.arange(ne, dtype=np.int64)
         for r_ids, c_ids in _sweep_overlaps(e_lo - m, e_hi + m, e_lo, e_hi,
-                                            rows, ee_excl, blk, triangular=True):
+                                            rows, ee_excl, blk, triangular=True,component=ee):
             n_keep = len(r_ids)
             ee_total += n_keep
             rc = edge_is_cloth[r_ids]
@@ -270,7 +356,7 @@ def count_broadphase_candidates(
         f_hi = f_pts.max(axis=1)
 
         for r_ids, _ in _sweep_overlaps(x[surf] - m, x[surf] + m, f_lo, f_hi,
-                                        surf, vt_excl, blk):
+                                        surf, vt_excl, blk,component=ev):
             vt_total += len(r_ids)
 
     return BroadphaseBudgetReport(
@@ -286,6 +372,8 @@ def count_broadphase_candidates(
         margin=float(margin),
         capacity=int(capacity),
         target=int(target),
+        component_rejected_vt=rv[0] if component_filter else None,
+        component_rejected_ee=re[0] if component_filter else None,
     )
 
 

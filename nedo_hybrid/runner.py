@@ -108,6 +108,7 @@ def _write_status(
     total_frames: int = 0,
     error: str | None = None,
     stage: str | None = None,
+    pinch_recovery_receipt: dict[str,Any] | None = None,
 ) -> None:
     payload: dict[str, Any] = {
         "job_id": job_id,
@@ -120,6 +121,8 @@ def _write_status(
     }
     if error is not None:
         payload["error"] = str(error)
+    if pinch_recovery_receipt is not None:
+        payload["pinch_recovery_receipt"] = pinch_recovery_receipt
     if stage is not None:
         payload["stage"] = stage
     _atomic_write_json(outbox_dir / "status.json", payload)
@@ -1496,8 +1499,16 @@ def _run_neural_solve(
     from .hybrid_solver import HybridSolver, default_hybrid_solver_config, transfer_state_to_new_ordering
 
     num_frames = int(config["num_frames"])
+    pinch_option = solver_cfg_dict.get("soft_pinch_recovery", False)
+    if type(pinch_option) is not bool:
+        raise ValueError("soft_pinch_recovery must be boolean")
+    from .pinch_recovery import PinchRecovery
+    component_filter = solver_cfg_dict.get("broadphase_component_filter",False)
+    if type(component_filter) is not bool:
+        raise ValueError("broadphase_component_filter must be boolean")
     fps = max(float(config.get("fps", 30.0)), 1.0)
     substeps, iterations, draft = _solver_budget(solver_cfg_dict)
+    pinch_policy = PinchRecovery(pinch_option, int(config.get("frame_start",0)),num_frames,substeps)
     dt = 1.0 / (fps * substeps)
     pre_roll_seconds = float(solver_cfg_dict.get("pre_roll_seconds", 0.6))
     global_friction = float(solver_cfg_dict.get("global_friction", 0.6))
@@ -1567,6 +1578,9 @@ def _run_neural_solve(
             estimate_amd_broadphase_margin,
         )
 
+        pair_capacity = solver_cfg_dict.get("broadphase_pair_capacity", AMD_PAIR_CAPACITY)
+        if type(pair_capacity) is not int or not AMD_PAIR_CAPACITY <= pair_capacity <= 2_097_152:
+            raise ValueError("broadphase_pair_capacity must be an integer from 524288 to 2097152")
         dat_gamma = 0.85
         explicit_amd_r = solver_cfg_dict.get("amd_query_radius")
         if explicit_amd_r is not None:
@@ -1585,7 +1599,7 @@ def _run_neural_solve(
             model.vertex_triangle_filter,
             model.edge_edge_filter,
             bp_margin,
-            domain_info=domain_info,
+            domain_info=domain_info, capacity=pair_capacity, target=pair_capacity*4//5, component_filter=component_filter,
         )
 
         # Policy A (collision-preserving): expand strictly same-cage tet surface filter rings
@@ -1608,7 +1622,7 @@ def _run_neural_solve(
                     cand_model.vertex_triangle_filter,
                     cand_model.edge_edge_filter,
                     bp_margin,
-                    domain_info=cand_info,
+                    domain_info=cand_info, capacity=pair_capacity, target=pair_capacity*4//5, component_filter=component_filter,
                 )
                 model, domain_info, bp_report = cand_model, cand_info, cand_bp
                 eff_tet_self_rings = cand_rings
@@ -1626,7 +1640,7 @@ def _run_neural_solve(
                     model.vertex_triangle_filter,
                     model.edge_edge_filter,
                     m_try,
-                    domain_info=domain_info,
+                    domain_info=domain_info, capacity=pair_capacity, target=pair_capacity*4//5, component_filter=component_filter,
                 )
                 bp_report = cand_bp
                 eff_query_radius = cand_r
@@ -1635,7 +1649,7 @@ def _run_neural_solve(
 
         if not bp_report.fits_capacity:
             raise ValueError(
-                f"{bp_report.format_diagnostic()} — exceeds locked {AMD_PAIR_CAPACITY:,} pair capacity. "
+                f"{bp_report.format_diagnostic()} — exceeds locked {pair_capacity:,} pair capacity. "
                 "Rebuild soft cages with Cage Voxel Size >= 0.010 m (recommended) or reduce cloth triangles."
             )
 
@@ -1652,8 +1666,8 @@ def _run_neural_solve(
     overlap_opts = {}
     if overlap_stencils is not None and len(overlap_stencils):
         from .initial_overlap import OverlapDAT, as_numpy, solver_face_ids
-        if resident_backend is not None or resume_hint:
-            raise ValueError("Cannot resume or run native OpenCL with active initial overlap receipts")
+        if resume_hint or (resident_backend is not None and not getattr(resident_backend,"supports_animation_overlap",False)):
+            raise ValueError("Cannot resume or run native backend without validated initial overlap support")
         guarded = as_numpy(inv_perm)[overlap_stencils]
         overlap_opts["allowed_initial_face_pairs"] = solver_face_ids(guarded,as_numpy(model.faces[:ncf]))
     initial_clearance = validate_initial_gpu_geometry(
@@ -1691,13 +1705,20 @@ def _run_neural_solve(
                 runtime, model, body_faces_t, config=cfg, resident_backend=resident_backend,
                 normalization_mode=norm_mode,
             )
+            if resident_backend is not None:
+                created.broadphase_pair_capacity = pair_capacity
+            created.broadphase_component_filter = component_filter
+            if component_filter:
+                created.detector.enable_component_filter()
             if created.normalization_mode != norm_mode:
                 raise RuntimeError(f"CPU host silently changed normalization_mode={norm_mode!r}")
             return created
+        if component_filter:
+            raise ValueError("Component broadphase filter currently requires CPU or AMD OpenCL backend")
         # Pin updates must pass through the predictor and DAT.
         return HybridSolver(model, network, body_faces_t,
                             config=default_hybrid_solver_config(iterations=iterations, allow_draft=draft,
-                                 **({"cuda_graph":False,"reuse_contacts":False} if overlap_opts else {})),
+                                 **({"cuda_graph":False,"reuse_contacts":False} if overlap_opts or pinch_option else {})),
                             prescribe_pins=False, normalization_mode=norm_mode, domain_info=domain_info)
 
     solver = new_solver()
@@ -1715,12 +1736,28 @@ def _run_neural_solve(
             solver.enable_relative_damping(softs, nc, perm, soft_damping)
         _enable_soft_gravity(solver, softs, nc, perm)
         cloth_controls.bind(solver, inv_perm, positions=positions, frame=frame)
+        # Strict and omitted fields are identical. The narrow moving-body
+        # witness is only possible for a disconnected collider.
+        if pinch_option or len(getattr(getattr(solver,"body_query",None),"components",()))>1:
+            solver._pinch_policy = pinch_policy
+            if not getattr(solver.config,"cuda_graph",False) or pinch_option:
+                solver.iteration_graph = None
+            else:
+                # Graph-captured inference may not execute the per-substep
+                # Python witness. Multi-body jobs with strict semantics use
+                # eager steps as opt-in jobs do.
+                from dataclasses import replace as _replace_config
+                solver.config = _replace_config(solver.config,cuda_graph=False,reuse_contacts=False)
         if overlap_opts:
             previous = None if guard is None else guard.active.copy()
             guard = OverlapDAT(solver.dat,model,as_numpy(inv_perm)[overlap_stencils],bundle.initial_positions)
             if previous is not None:
                 guard.active[:] = previous
-            solver.dat = guard
+            solver._initial_overlap_guard = guard
+            if resident_backend is None:
+                solver.dat = guard
+            else:
+                solver.narrow_pairs = False
         if native_attachment is not None:
             native_attachment_targets = native_attachment.bind(
                 solver, inv_perm, stitch_filter_keys=attachment_filter, attachment_targets=attachment_target,
@@ -2007,6 +2044,7 @@ def _run_neural_solve(
             is_diag = (f == 0) or (f == num_frames - 1) or (f % diag_stride == 0)
 
             if f > 0:
+                pinch_policy.set_step(f,0)
                 controls = []
                 prev_body = body_frames_t[f - 1]
                 for s_idx in range(1, substeps + 1):
@@ -2031,8 +2069,10 @@ def _run_neural_solve(
                         if bool(np.any(soft_accel_np[f, soft_pos] != 0.0)):
                             active_kicks.append((free_mask_s, soft_accel_t[f, soft_pos] * dt))
 
-                if active_kicks or cloth_controls.active or monitor_enabled:
+                if active_kicks or cloth_controls.active or monitor_enabled or pinch_option:
                     for s_idx, ctrl in enumerate(controls):
+                        if pinch_policy is not None:
+                            pinch_policy.set_step(f,s_idx+1)
                         if cloth_controls.active:
                             cloth_controls.before_step(state, f, (s_idx + 1) / len(controls))
                         for free_mask_s, dv in active_kicks:
@@ -2188,6 +2228,8 @@ def _run_neural_solve(
         metrics["tissue_fields"] = tissue_summary
     if amd_broadphase_meta is not None:
         metrics["amd_broadphase"] = amd_broadphase_meta
+    if pinch_option:
+        metrics["pinch_recovery_receipt"] = pinch_policy.receipt()
     return out_frames, metrics
 
 
@@ -2281,10 +2323,22 @@ def run_job_dir(
             config, arrays = load_job_npz(inbox_dir / "job.npz")
 
         validate_sparse_targets(config, arrays)
-        if resident_backend is not None and config.get("preroll_frames",0):
+        k = config.get("preroll_frames",0)
+        has_overlap = bool(len(arrays.get("ignored_self_pairs",())))
+        cfg_solver = config.get("solver") or {}
+        pinch_enabled = cfg_solver.get("soft_pinch_recovery",False)
+        if type(pinch_enabled) is not bool:
+            raise ValueError("soft_pinch_recovery must be boolean")
+        if resident_backend is not None and k and not getattr(resident_backend,"supports_animation_preroll",False):
             raise ValueError("AMD OpenCL cache receipts do not support animation preroll frames")
-        if len(arrays.get("ignored_self_pairs",())) and (resident_backend is not None or mock_solve):
-            raise ValueError("initial overlap exceptions require the checked CPU/CUDA DAT solver, not mock/native OpenCL")
+        if has_overlap and (mock_solve or (resident_backend is not None and not getattr(resident_backend,"supports_animation_overlap",False))):
+            raise ValueError("initial overlap exceptions require validated exact DAT (CPU/CUDA or certified OpenCL, not mock)")
+        if pinch_enabled and (mock_solve or (resident_backend is not None and not getattr(resident_backend,"supports_soft_pinch_recovery",False))):
+            raise ValueError("soft pinch recovery requires validated geometric solver support")
+        # Retirement/recovery ledgers must survive checkpoint restart; this
+        # opt-in path deliberately rejects checkpointing until serialized.
+        if (has_overlap or pinch_enabled) and (checkpoint_dir is not None or pause_after is not None or native_checkpoint is not None) or (k and native_checkpoint is not None):
+            raise ValueError("Checkpoint/resume unsupported with animation preroll, active overlap or pinch recovery")
         attachment_input = parse_native_attachment(config, arrays, allow=experimental_native_stitch_attachments)
         cfg_job_id = config.get("job_id")
         if cfg_job_id is not None and str(cfg_job_id) != job_id:
@@ -2680,6 +2734,7 @@ def run_job_dir(
             progress=0.0,
             message=err_msg,
             error=err_msg,
+            **({"pinch_recovery_receipt":exc.pinch_recovery_receipt} if hasattr(exc,"pinch_recovery_receipt") else {}),
         )
         raise
 

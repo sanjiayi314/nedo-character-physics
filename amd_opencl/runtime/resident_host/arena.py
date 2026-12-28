@@ -68,9 +68,12 @@ class Arena:
             raise RuntimeError("Missing required rounding/FP64 capabilities")
         self.owner=threading.get_ident()
         self.limit=max_bytes
+        self.single_limit=max_bytes
+        self.capacity_receipt=None
         self.used=0
         self.buffers={}
         self.kernels={}
+        self._arg_cache={}
         self.program_ids=[]
         self.resources=[]
         self._write_stage={}
@@ -103,9 +106,46 @@ class Arena:
         if self.inside:
             self.denied[op]+=1
             raise RuntimeError(f"{op} forbidden while NeDO iteration is resident")
+    def qualify_expanded_capacity(self):
+        """Fail closed if this ICD cannot substantiate a larger pair arena.
+
+        Free VRAM is a snapshot, not a reservation. Leave >=75% headroom,
+        enforce each subsequent allocation before it reaches the driver, and
+        propagate clCreateBuffer failure. Never substitute board marketing VRAM.
+        """
+        self._boundary("qualify_expanded_capacity")
+        if self.capacity_receipt is not None:
+            return dict(self.capacity_receipt)
+        glob=int(cl.attr(self.device,0x101f,C.c_uint64))
+        single=int(cl.attr(self.device,0x1010,C.c_uint64))
+        length=cl.n()
+        has_amd="cl_amd_device_attribute_query" in self.identity.get("extensions",())
+        rc=cl.get_info(self.device,0x4039,0,None,C.byref(length)) if has_amd else -30
+        if rc!=0:
+            raise RuntimeError(f"Free VRAM telemetry unavailable on selected AMD device ({rc})")
+        if length.value not in (8,16):
+            raise RuntimeError("Unsupported AMD free VRAM report size")
+        words=(C.c_uint64*(length.value//8))()
+        cl.ok(cl.get_info(self.device,0x4039,length.value,words,None),"AMD free VRAM")
+        free=int(words[0])*1024
+        # Some AMD ICDs report only the total. Do not label that figure as
+        # a measured contiguous block; clCreateBuffer/runtime must still succeed.
+        largest=int(words[1])*1024 if len(words)==2 else None
+        bound=free if largest is None else largest
+        if not (0<bound<=free<=glob and 0<single<=glob):
+            raise RuntimeError("Invalid AMD physical memory report")
+        total_limit=min(self.limit,glob//4,free//4)
+        single_limit=min(total_limit,single,bound//4)
+        if self.used>total_limit or any(b.size>single_limit for b in self.buffers.values()):
+            raise RuntimeError("Existing arena exceeds safe expanded physical budget")
+        self.limit,self.single_limit=total_limit,single_limit
+        self.capacity_receipt=dict(source="CL_DEVICE_GLOBAL_FREE_MEMORY_AMD",global_bytes=glob,max_allocation_bytes=single,
+            free_bytes_at_qualification=free,reported_largest_contiguous_bytes=largest,
+            budget_bytes=total_limit,single_budget_bytes=single_limit)
+        return dict(self.capacity_receipt)
     def reserve(self,name,size):
         self._boundary("allocate")
-        if type(size) is not int or not 0<size<=self.limit or name in self.buffers or self.used+size>self.limit:
+        if type(size) is not int or not 0<size<=self.single_limit or name in self.buffers or self.used+size>self.limit:
             raise ValueError((name,size,self.used,self.limit))
         b=Buffer(name,size,self._new("MemObject",cl.mk_buffer,self.ctx,1,size,None))
         self.buffers[name]=b
@@ -208,14 +248,33 @@ class Arena:
         k=self.kernels[name]
         if type(count) is not int or count<=0: raise ValueError("Invalid NDRANGE")
         t=time.monotonic()
+        # OpenCL retains argument *bytes* on the kernel object. This arena is
+        # their sole writer and uses a single owner thread. Keep bindings for
+        # the object's lifetime, not per animation frame; never reuse a foreign
+        # buffer or compare floating-point values numerically (+0/-0 differ).
+        cache=self._arg_cache.setdefault(name,{})
+        reused=0
         for ix,arg in enumerate(args):
             if isinstance(arg,Buffer):
                 self._owned_buffer(arg)
+                if cache.get(ix) is arg:
+                    reused+=1
+                    continue
+                token=arg
                 tmp=cl.p(arg.handle)
             elif isinstance(arg,Scalar) and arg.ctype in (C.c_uint32,C.c_int32,C.c_float,C.c_double,C.c_uint64):
                 tmp=arg.ctype(arg.value)
+                token=(arg.ctype,bytes(tmp))
+                if cache.get(ix)==token:
+                    reused+=1
+                    continue
             else: raise ValueError("All parameter types must be explicit")
+            # On a driver exception do not assume which old value survived.
+            cache.pop(ix,None)
             cl.ok(cl.set_arg(k,ix,C.sizeof(tmp),C.byref(tmp)),(name,ix))
+            cache[ix]=token
+        self.total["kernel_arg_reuse"]+=reused
+        self.total["kernel_arg_bind"]+=len(args)-reused
         r=cl.n(count)
         cl.ok(cl.ndrange(self.queue,k,1,None,C.byref(r),None,0,None,None),name)
         self.total["dispatch"]+=1
@@ -236,6 +295,7 @@ class Arena:
                 "physical_dispatches":dict(self.enqueues),"actual_operations":dict(self.total),
                 "forbidden_operations_blocked_before_driver":dict(self.denied),
                 "inner_dispatch_count":self.inner["dispatch"],"inner_transfer":0,"inner_wait":0,
+                "expanded_capacity":dict(self.capacity_receipt) if self.capacity_receipt else None,
                 "peak_device_bytes_reserved":self.used,"program_sha256":self.program_ids,
                 "build_options":self.OPTIONS.decode(),"timing_host_s":dict(self.wall),
                 "recorded_command_buffers":False,"cpu_fallback":False}
@@ -257,6 +317,7 @@ class Arena:
             raise
         self._write_stage.clear()
         self._read_stage.clear()
+        self._arg_cache.clear()
         if self in _FAILED_DRAINS:_FAILED_DRAINS.remove(self)
         self.closed=True
     def __enter__(self): return self

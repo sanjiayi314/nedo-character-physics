@@ -353,12 +353,11 @@ class OverlapDAT:
         ix=torch.as_tensor(self.pairs,dtype=torch.long,device=tensor.device)
         return as_numpy(tensor[ix]).astype(np.float64)
 
-    def project(self,snapshot,proposed,current,**kwargs):
-        import torch
-        if kwargs.get("pair_counts") is not None:
-            raise ValueError("initial overlap requires exact unpacked VT/EE contact buffers")
-        old=self._coords(current)
-        new=self._coords(proposed)
+    def certified_exclusions_coords(self,old,new):
+        """Certify sparse primitive keys for one proposal only (CPU or native gather)."""
+        old,new = np.asarray(old,dtype=np.float64),np.asarray(new,dtype=np.float64)
+        if old.shape != self.reference.shape or new.shape != old.shape or not np.isfinite(old).all() or not np.isfinite(new).all():
+            raise ValueError("invalid initial overlap proposal coordinates")
         shift=(new-old).reshape(len(old),6,3)
         unchanged=(shift == shift[:,:1]).all(axis=(1,2))
         skip=np.flatnonzero(self.active & unchanged)
@@ -366,11 +365,60 @@ class OverlapDAT:
         drop_e=[k for i in skip for k in self.eek[i]]
         for i in np.flatnonzero(self.active & ~unchanged):
             x,y=old[i],new[i]
-            if not (_same_material_contact(x,y) or _rounded_common_motion(self.reference[i],x,y)):
+            common=(_same_material_contact(x,y) or _rounded_common_motion(self.reference[i],x,y))
+            exiting=not common and (_translation_exit(x,y)[0] or _strict_halfspace_exit(x,y))
+            if not (common or exiting):
                 continue
+            xx,yy=x.reshape(6,3),y.reshape(6,3)
             for kind,key,a,b,in_band in self.features[i]:
-                if in_band or _certified_clear_feature(x.reshape(6,3),y.reshape(6,3),a,b,self.contact_radius):
+                # A rigid relative exit with a strictly increasing separating
+                # axis may need to traverse *existing* overlap features.
+                # Require the exact primitive's original and current contact
+                # band, or a swept-clear proof. Never exempt an unrelated or
+                # newly touching primitive pair just because its owner face
+                # participates in an authored fold.
+                live_band=in_band and (common or np.linalg.norm(_feature_gap_vector(xx[a],xx[b]))<=self.contact_radius+1.e-10)
+                if live_band or _certified_clear_feature(xx,yy,a,b,self.contact_radius):
                     (drop_v if kind=="vt" else drop_e).append(key)
+        return drop_v,drop_e
+
+    def certified_exclusions(self,proposed,current):
+        return self.certified_exclusions_coords(self._coords(current),self._coords(proposed))
+
+    def certify_accepted_coords(self,old,accepted):
+        """Check actual accepted geometry, then commit the monotonic retirement mask."""
+        old,accepted = np.asarray(old,dtype=np.float64),np.asarray(accepted,dtype=np.float64)
+        if old.shape != self.reference.shape or accepted.shape != old.shape or not np.isfinite(old).all() or not np.isfinite(accepted).all():
+            raise ValueError("invalid initial overlap acceptance coordinates")
+        active = self.active.copy()
+        for i,(x,y) in enumerate(zip(old,accepted)):
+            d=(y-x).reshape(6,3)
+            if (d == d[:1]).all():
+                continue
+            if active[i]:
+                if _same_material_contact(x,y) or _rounded_common_motion(self.reference[i],x,y):
+                    continue
+                cert, separated = _translation_exit(x,y)
+                if cert:
+                    active[i] = not separated
+                elif _strict_halfspace_exit(x,y):
+                    active[i] = False
+                else:
+                    raise ValueError("initial overlap: changed contact cannot certify non-worsening swept geometry")
+            elif not _strict_halfspace_exit(x,y):
+                raise ValueError("new dynamic crossing of retired initial overlap; cache not accepted")
+        self.active[:] = active
+
+    def certify_accepted(self,current,accepted):
+        self.certify_accepted_coords(self._coords(current),self._coords(accepted))
+
+    def project(self,snapshot,proposed,current,**kwargs):
+        import torch
+        if kwargs.get("pair_counts") is not None:
+            raise ValueError("initial overlap requires exact unpacked VT/EE contact buffers")
+        old=self._coords(current)
+        new=self._coords(proposed)
+        drop_v,drop_e=self.certified_exclusions_coords(old,new)
         if drop_v or drop_e:
             contacts=snapshot.contacts
             def keep(keys, excluded):
@@ -383,21 +431,5 @@ class OverlapDAT:
             contacts=contacts.select(keep(vk,drop_v),keep(ek,drop_e))
             snapshot=replace(snapshot,contacts=contacts)
         out=self.base.project(snapshot,proposed,current,**kwargs)
-        accepted=self._coords(out.positions)
-        for i,(x,y) in enumerate(zip(old,accepted)):
-            d=(y-x).reshape(6,3)
-            if (d == d[:1]).all():
-                continue
-            if self.active[i]:
-                if _same_material_contact(x,y) or _rounded_common_motion(self.reference[i],x,y):
-                    continue
-                cert, separated = _translation_exit(x,y)
-                if cert:
-                    self.active[i] = not separated
-                elif _strict_halfspace_exit(x,y):
-                    self.active[i] = False
-                else:
-                    raise ValueError("initial overlap: changed contact cannot certify non-worsening swept geometry")
-            elif not _strict_halfspace_exit(x,y):
-                raise ValueError("new dynamic crossing of retired initial overlap; cache not accepted")
+        self.certify_accepted_coords(old,self._coords(out.positions))
         return out

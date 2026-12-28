@@ -2500,16 +2500,14 @@ def proxy_operator_options(op, context):
 
 
 def require_amd_overlap_compatible(inbox):
-    """Read only the bounded optional A4 table before queuing a verified AMD job."""
-    from .safe_npz import DEFAULT_JOB_MAX_BYTES, DEFAULT_JOB_MAX_MEMBERS, open_safe_npz
-    with open_safe_npz(Path(inbox) / "job.npz", max_compressed_bytes=DEFAULT_JOB_MAX_BYTES,
-                       max_uncompressed_bytes=DEFAULT_JOB_MAX_BYTES, max_members=DEFAULT_JOB_MAX_MEMBERS,
-                       max_member_bytes={"ignored_self_pairs":7168}) as z:
-        if "ignored_self_pairs" not in z:
-            raise ValueError("Missing audited initial-overlap receipt; refusing AMD submission.")
-        pairs = z["ignored_self_pairs"]
-        if pairs.dtype != np.dtype("<i4") or pairs.shape != (0, 3):
-            raise ValueError("Verified AMD OpenCL does not implement initial-overlap exemptions. Use CPU/CUDA or repair the initial folds.")
+    """Re-audit the bounded A4 table before queuing the native exact-DAT guard."""
+    from .deep_preflight import _load_job, _overlap_module, _bundle_overlap_rows
+    cfg, arrays = _load_job(Path(inbox))
+    if cfg.get("initial_overlap_exemption") is not True or "ignored_self_pairs" not in arrays:
+        raise ValueError("Missing audited initial-overlap receipt; refusing AMD submission.")
+    approved = _overlap_module().rows(cfg, arrays)
+    if approved != _bundle_overlap_rows(arrays, cfg):
+        raise ValueError("Invalid AMD initial-overlap receipt: exact rest/F0 geometry changed.")
 
 
 def _clearance_repair_request(settings, code, target, requested):

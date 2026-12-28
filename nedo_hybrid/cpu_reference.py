@@ -47,7 +47,7 @@ class CpuPairs:
 _PAIR_BATCH_CAP = 524288
 
 
-def _pairs(lo, hi, other_lo, other_hi, ids, exclusion_keys, radius, *, triangular=False):
+def _pairs(lo, hi, other_lo, other_hi, ids, exclusion_keys, radius, *, triangular=False, component=None):
     """Memory-bounded 1D sort-and-sweep AABB broad phase. Keep extra pairs for DAT's swept motion test."""
     n = len(other_lo)
     if (not math.isfinite(radius) or radius < 0 or lo.ndim != 2 or lo.shape[1] != 3
@@ -68,6 +68,10 @@ def _pairs(lo, hi, other_lo, other_hi, ids, exclusion_keys, radius, *, triangula
                                   for t in (lo, hi, other_lo, other_hi))
     ids = np.asarray(ids.numpy(), dtype=np.int32)
     keys = exclusion_keys.numpy()
+    if component is not None:
+        from .broadphase_budget import component_overlap_mask
+        query_labels,target_labels,comp_lo,comp_hi=component
+        query_labels=query_labels[ids]
     q_lo = lo[:, ids] - radius
     q_hi = hi[:, ids] + radius
     if not (np.isfinite(q_lo).all() and np.isfinite(q_hi).all()):
@@ -110,6 +114,9 @@ def _pairs(lo, hi, other_lo, other_hi, ids, exclusion_keys, radius, *, triangula
             for k_start in range(min_l, max_r, _PAIR_BATCH_CAP):
                 k_end = min(k_start + _PAIR_BATCH_CAP, max_r)
                 mask = (q_lo1[r] <= sorted_hi1[k_start:k_end]) & (q_hi1[r] >= sorted_lo1[k_start:k_end])
+                if component is not None:
+                    mask &= component_overlap_mask(query_labels[r:r+1],target_labels[order[k_start:k_end]],
+                                                    comp_lo,comp_hi,radius)[0]
                 hit = np.flatnonzero(mask)
                 if len(hit) == 0:
                     continue
@@ -146,6 +153,8 @@ def _pairs(lo, hi, other_lo, other_hi, ids, exclusion_keys, radius, *, triangula
         b_rows = s_rows[pos:end]
         sl = slice(min_l, max_r)
         ov = (q_lo1[b_rows, None] <= sorted_hi1[sl]) & (q_hi1[b_rows, None] >= sorted_lo1[sl])
+        if component is not None:
+            ov &= component_overlap_mask(query_labels[b_rows],target_labels[order[sl]],comp_lo,comp_hi,radius)
         ri, cj = ov.nonzero()
         if len(ri):
             kept_r = b_rows[ri]
@@ -191,6 +200,11 @@ class CpuDetector:
         self.edge_ids = torch.arange(len(model.edges))
         self.vt = model.vertex_triangle_filter.sort().values
         self.ee = model.edge_edge_filter.sort().values
+        self.component_labels = None
+
+    def enable_component_filter(self):
+        from .broadphase_budget import component_labels
+        self.component_labels = component_labels(len(self.model.rest),self.model.faces.numpy(),self.model.edges.numpy())
 
     @torch.no_grad()
     def detect(self, positions, radius, *, capture=False, motion_budget=None):
@@ -216,8 +230,16 @@ class CpuDetector:
             pad = (2 * b + 24 * eps + .01 * extent) / .94 + 1e-5 * scale
             local = 2 * b + max(2 * pad, self.model.config.cloth_contact_radius) + 64 * eps
             margin = min(margin, local)
-        vt = _pairs(positions, positions, face_lo, face_hi, self.surface, self.vt, margin)
-        ee = _pairs(lo, hi, lo, hi, self.edge_ids, self.ee, margin, triangular=True)
+        vt_opts,ee_opts={},{}
+        if self.component_labels is not None:
+            from .broadphase_budget import component_bounds
+            cb=component_bounds(positions.numpy(),self.component_labels)
+            fl=self.component_labels[self.model.faces[:,0].numpy()]
+            el=self.component_labels[self.model.edges[:,0].numpy()]
+            vt_opts["component"]=(self.component_labels,fl,*cb)
+            ee_opts["component"]=(el,el,*cb)
+        vt = _pairs(positions, positions, face_lo, face_hi, self.surface, self.vt, margin,**vt_opts)
+        ee = _pairs(lo, hi, lo, hi, self.edge_ids, self.ee, margin, triangular=True,**ee_opts)
         return CpuPairs(*vt, *ee)
 
 
@@ -417,7 +439,13 @@ class CpuReferenceSolver:
     def step_many(self, state, controls, *, compute_last_energy=False):
         terms = {}
         for i, ctrl in enumerate(controls):
-            terms = self.step(state, ctrl, compute_energy=compute_last_energy and i + 1 == len(controls))
+            try:
+                terms = self.step(state, ctrl, compute_energy=compute_last_energy and i + 1 == len(controls))
+            except Exception as error:
+                policy=getattr(self,"_pinch_policy",None)
+                if policy is not None and policy.enabled:
+                    policy.note_failure(error,state,ctrl)
+                raise
         return terms
 
     def enable_relative_damping(self, softs, nc, perm, rate):
@@ -498,6 +526,9 @@ class CpuReferenceSolver:
 
         if self._relative_damping is not None:
             self._relative_damping.apply(state, inertia, target)
+        pinch = getattr(self, "_pinch_policy", None)
+        if pinch is not None:
+            body = pinch.begin(self, x, control, body, inertia, target)
         stiffness = dict(body_stiffness=body_stiffness, cloth_stiffness=cloth_stiffness)
         if self._resident_backend is not None:
             candidate, history, snapshot = self._resident_backend.substep(
@@ -566,6 +597,8 @@ class CpuReferenceSolver:
                 terms = {name: float(term) for name, term in terms.items()}
 
             velocity = _vectors((candidate - x) / dt, n, "result velocity")
+            if pinch is not None:
+                velocity = pinch.finish(self, candidate, velocity, control)
         except BaseException:
             reject=getattr(self._resident_backend,"reject_substep",None)
             if callable(reject):reject()

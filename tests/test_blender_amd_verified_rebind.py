@@ -73,7 +73,8 @@ def manifest(directory, jid, names):
 
 
 @pytest.fixture
-def completed(modules, monkeypatch, tmp_path):
+def completed(modules, monkeypatch, tmp_path, request):
+    k = getattr(request, 'param', 0)
     client, ops, _, _ = modules
     rebind = ops.amd_rebind
     importer = importlib.import_module(ops.__package__ + ".importer")
@@ -96,6 +97,7 @@ def completed(modules, monkeypatch, tmp_path):
                        NS(cage_obj=b,target_body_obj=t,pin_vgroup="",target_vgroup="R")])
     scene = Scene()
     scene.name, scene.objects, scene.nedo_settings = "Neutral", {x.name:x for x in (c,t,a,b)},s
+    s.preroll_frames = k
     scene.render,scene.frame_start,scene.frame_end = NS(fps=30,fps_base=1.),3,6
     context = NS(scene=scene,view_layer=mock.Mock())
     monkeypatch.setattr(ops.bpy,"context",context)
@@ -109,6 +111,9 @@ def completed(modules, monkeypatch, tmp_path):
            "softs":[{"index":i,"cage_name":n,"target_body_name":t.name,"pin_vgroup":"","target_vgroup":g,
                      "num_cage_vertices":8,"num_target_vertices":8,"output_pc2":f"soft_{i}_body.pc2"}
                     for i,(n,g) in enumerate([("left","L"),("right","R")])]}
+    if k:
+        cfg.update(frame_start=3-k, num_frames=4+k, preroll_frames=k,
+                   job_meta={"preroll_frames":k, "original_frame_start":3, "original_frame_end":6})
     np.savez_compressed(src/"job.npz",config_json=np.frombuffer(json.dumps(cfg).encode("utf8"),dtype=np.uint8))
     manifest(src,jid,["job.npz"])
     (src/"ready.flag").write_text(jid)
@@ -122,10 +127,11 @@ def completed(modules, monkeypatch, tmp_path):
     jwrite(out/"status.json",{"job_id":jid,"state":"done","stage":"done","progress":1.})
     (out/"done.flag").write_text(jid)
     jwrite(out/"run_identity.json",{"mode":"amd_opencl_native","input_sha256":md(src/"job.npz"),"solver":cfg["solver"]})
-    jwrite(out/"metrics.json",{"job_id":jid,"frame_start":3,"num_frames":4,"combined_soft_targets":{}})
+    jwrite(out/"metrics.json",{"job_id":jid,"frame_start":3-k,"num_frames":4+k,"combined_soft_targets":{},
+                              **({key:cfg[key] for key in ("preroll_frames","job_meta")} if k else {})})
     leaves = ("cloth_0.pc2","soft_0_body.pc2","soft_1_body.pc2")
     for i, name in enumerate(leaves):
-        (out/name).write_bytes(struct.pack("<12siiffi",b"POINTCACHE2\0",1,8,0.,1.,4)+struct.pack("<96f",*(i+j/100 for j in range(96))))
+        (out/name).write_bytes(struct.pack("<12siiffi",b"POINTCACHE2\0",1,8,0.,1.,4+k)+struct.pack("<%df"%(24*(4+k)),*(i+j/100 for j in range(24*(4+k)))))
     m = manifest(out,jid,[*leaves,client.RECEIPT_FILENAME,"run_identity.json","metrics.json"])
 
     def ordinary_auto_attach(_context, _s, where, *, expected_manifest_sha256, expected_cache_root):
@@ -154,6 +160,24 @@ def invoke(d, *, explicit="", verified=False):
     op.verified_amd_rebind=verified
     op.report=mock.Mock()
     return op.execute(d.context), json.loads(d.s.last_report_json)
+
+
+@pytest.mark.parametrize("completed", [2], indirect=True)
+def test_verified_preroll_crops_and_rebinds_exact_suffix(completed):
+    d = completed
+    full = d.cache/"cloth_0.pc2"
+    cropped = d.cache/"preroll_playback"/"cloth_0.pc2"
+    assert full.read_bytes() == (d.out/"cloth_0.pc2").read_bytes()
+    assert cropped.read_bytes()[32:] == full.read_bytes()[32+2*8*12:]
+    mod = d.c.modifiers.get("NeDO_Cloth_Cache")
+    assert mod.frame_start == 3 and Path(mod.filepath) == cropped
+    d.c.modifiers.remove(mod)
+    assert invoke(d)[0] == {"FINISHED"}
+    assert Path(d.c.modifiers.get("NeDO_Cloth_Cache").filepath) == cropped
+    raw = bytearray(cropped.read_bytes())
+    raw[-1] ^= 1
+    cropped.write_bytes(raw)
+    assert invoke(d)[0] == {"CANCELLED"}
 
 
 def test_actual_import_entry_restores_only_removed_slot_in_original_order(completed):

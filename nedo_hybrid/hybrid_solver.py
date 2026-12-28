@@ -1171,7 +1171,28 @@ class HybridSolver:
         damping = getattr(self, "_relative_damping", None)
         if damping is not None:
             damping.apply(state, inertial, target)
+        pinch = getattr(self, "_pinch_policy", None)
+        if pinch is not None:
+            self._pinch_control = control
+            state.body_contact = pinch.begin(self,state.positions,control,state.body_contact,inertial,target)
         return inertial, target
+
+    def step(self,state,control,**kwargs):
+        try:
+            return super().step(state,control,**kwargs)
+        except Exception as error:
+            policy=getattr(self,"_pinch_policy",None)
+            if policy is not None and policy.enabled:
+                policy.note_failure(error,state,control)
+            raise
+
+    def finish(self, state, *, velocity=None):
+        pinch = getattr(self, "_pinch_policy", None)
+        if pinch is not None:
+            if velocity is None:
+                velocity = (state.candidate-state.positions)/self.model.config.dt
+            velocity = pinch.finish(self,state.candidate,velocity,self._pinch_control)
+        return super().finish(state, velocity=velocity)
 
     def _base_physical_energy(self):
         energy = self.energy

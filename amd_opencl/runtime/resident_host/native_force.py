@@ -140,6 +140,7 @@ class NativeForce:
         self.faces=self.up("faces",s.faces);self.edges=self.up("edges",s.edges)
         self.dm=self.up("dm",s.dm)
         self.body=[arena.reserve(tag+k,max(4,12*s.n*self.bc)) for k in ("points","displacements","normals")]
+        self._body_bytes=[None]*3
         arena.compile(read_source("vertex_grad_221.cl"),("vertex_gradient",))
         self.ix=OrderedContact(arena,scalar,n=s.n,face_count=len(s.faces),edge_count=len(s.edges),
                                vt_capacity=vc,ee_capacity=ec,prefix=tag+"contact",compile_kernels=True)
@@ -181,8 +182,20 @@ class NativeForce:
             a.write(self.dm,expected(changed_metric,(len(self.s.faces),2,2),F,"changed cloth rest",True).tobytes())
         if self.bc:
             if len(body)!=3:raise ValueError("Missing body planes")
-            for b,c in zip(self.body,body):
-                a.write(b,expected(c,(self.n,self.bc,3),F,"body input",True).tobytes())
+            # Only these three buffers are read-only by all kernels. Their
+            # ctypes staging is not an equality oracle: retain an independent
+            # immutable snapshot and compare bytes, not NumPy/Torch identity.
+            # Cap *extra* host memory: very large moving collider batches stream.
+            cache=(self.n*self.bc*36 <= (16<<20))
+            for index,(b,c) in enumerate(zip(self.body,body)):
+                raw=expected(c,(self.n,self.bc,3),F,"body input",True).tobytes()
+                if cache and self._body_bytes[index]==raw:
+                    a.total["body_input_writes_elided"]+=1
+                    a.total["body_input_bytes_elided"]+=len(raw)
+                    continue
+                self._body_bytes[index]=None
+                a.write(b,raw)
+                if cache:self._body_bytes[index]=raw
         elif len(body):raise ValueError("Declared no body planes for epoch")
     def begin(self,body,changed_metric=None,*,pin_boundary=None,attachment_targets=None):
         self.ar.write(self.sticky,bytes(4))

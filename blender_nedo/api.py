@@ -949,7 +949,7 @@ _API_FUNCTION_CATALOG: dict[str, dict[str, object]] = {
             "execution_mode", "frame_start", "frame_end", "global_soft_damping", "global_poisson",
             "substeps", "iterations", "normalization_mode", "recess_mode", "soft_cache_influence",
             "draft_mode", "body_contact_radius", "cloth_contact_radius", "ground_enabled", "ground_z",
-            "ground_friction", "stitch_stiffness", "pre_roll_seconds", "preroll_frames", "initial_overlap_exemption", "global_friction",
+            "ground_friction", "stitch_stiffness", "pre_roll_seconds", "preroll_frames", "initial_overlap_exemption", "broadphase_pair_capacity", "broadphase_component_filter", "soft_pinch_recovery", "global_friction",
             "global_damping_rate", "use_post_release_friction", "post_release_friction",
             "post_release_frame", "cloth_clearance_gap_mm", "pin_mode", "relative_damping",
             "short_tet_contact_filter", "cage_diagnostics", "sparse_target_transfer",
@@ -1140,6 +1140,7 @@ def describe_capabilities(*, context: bpy.types.Context | None = None) -> dict[s
         }
         bounds: dict[str, list[float | int | None]] = {
             "preroll_frames": [0, 30], "auto_clearance_mm": [0.0, 20.0],
+            "broadphase_pair_capacity": [524288, 2097152],
             "merge_distance_m": [0.0, 0.001], "target_tris": [4, 2147483647],
             "kPa": [float(_SOFT_KPA_MIN), float(_SOFT_KPA_MAX)],
             "young_modulus_kpa": [float(_SOFT_KPA_MIN), float(_SOFT_KPA_MAX)],
@@ -4352,6 +4353,9 @@ def configure_solver(
     pre_roll_seconds: float | None = None,
     preroll_frames: int | None = None,
     initial_overlap_exemption: bool | None = None,
+    broadphase_pair_capacity: int | None = None,
+    broadphase_component_filter: bool | None = None,
+    soft_pinch_recovery: bool | None = None,
     global_friction: float | None = None,
     global_damping_rate: float | None = None,
     use_post_release_friction: bool | None = None,
@@ -4392,6 +4396,7 @@ def configure_solver(
             ("iterations", iterations, _SOLVER_ITERATIONS_MIN, _SOLVER_ITERATIONS_MAX),
             ("post_release_frame", post_release_frame, -1, _BLENDER_MAXFRAME),
             ("preroll_frames", preroll_frames, 0, 30),
+            ("broadphase_pair_capacity", broadphase_pair_capacity, 524288, 2097152),
         ):
             if val is not None:
                 validated[name] = _validated_int(val, name, min_val=lo, max_val=hi)
@@ -4420,6 +4425,8 @@ def configure_solver(
             ("draft_mode", draft_mode),
             ("ground_enabled", ground_enabled),
             ("initial_overlap_exemption", initial_overlap_exemption),
+            ("broadphase_component_filter", broadphase_component_filter),
+            ("soft_pinch_recovery", soft_pinch_recovery),
             ("use_post_release_friction", use_post_release_friction),
             ("relative_damping", relative_damping),
             ("short_tet_contact_filter", short_tet_contact_filter),
@@ -4431,6 +4438,10 @@ def configure_solver(
         ):
             if val is not None:
                 validated[name] = _validated_bool(val, name)
+        if getattr(settings, "is_running", False) and any(
+                k in validated and validated[k] != getattr(settings, k)
+                for k in ("broadphase_pair_capacity", "broadphase_component_filter", "soft_pinch_recovery")):
+            raise ValueError("Cannot change offline safety controls during a solve.")
         # Warm runtime configuration only updates local scene preferences. It must
         # never create/release a GPU or change the handle of an in-flight job.
         if reuse_remote_runtime is not None:
@@ -4500,6 +4511,9 @@ def configure_solver(
                 "stitch_stiffness": round(float(getattr(settings, "stitch_stiffness", 1000.0)), 4),
                 "preroll_frames": int(getattr(settings, "preroll_frames", 0)),
                 "initial_overlap_exemption": bool(getattr(settings, "initial_overlap_exemption", False)),
+                "broadphase_pair_capacity": int(getattr(settings, "broadphase_pair_capacity", 524288)),
+                "broadphase_component_filter": bool(getattr(settings, "broadphase_component_filter", False)),
+                "soft_pinch_recovery": bool(getattr(settings, "soft_pinch_recovery", False)),
                 "pre_roll_seconds": round(float(getattr(settings, "pre_roll_seconds", 0.6)), 4),
                 "global_friction": round(float(getattr(settings, "global_friction", 0.6)), 4),
                 "global_damping_rate": round(float(getattr(settings, "global_damping_rate", 1.5)), 4),
@@ -6175,6 +6189,11 @@ def get_status(context: bpy.types.Context | None = None) -> dict[str, object]:
             "helper_visibility": _collect_helper_visibility(ctx, settings),
             "preflight_issues": _parse_saved_preflight_issues(settings),
         }
+        from .importer import current_pinch_recovery
+        result.update(broadphase_pair_capacity=int(getattr(settings, "broadphase_pair_capacity", 524288)),
+                      broadphase_component_filter=bool(getattr(settings, "broadphase_component_filter", False)),
+                      soft_pinch_recovery=bool(getattr(settings, "soft_pinch_recovery", False)),
+                      pinch_recovery_receipt=current_pinch_recovery(settings))
         return _store_last_report(settings, {"op": "api.get_status", "ok": True, **result})
     except Exception as exc:
         _store_last_report(settings, {"op": "api.get_status", "ok": False, "error": str(exc)})

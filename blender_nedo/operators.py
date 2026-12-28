@@ -764,6 +764,9 @@ def _watch_outbox_worker(
                                 "error_code": str(payload.get("error_code") or ""),
                                 "invalid_reuse_runtime": str(payload.get("invalid_reuse_runtime") or ""),
                                 "reuse_runtime_usable": payload.get("reuse_runtime_usable"),
+                                "pinch_recovery_receipt": (payload.get("pinch_recovery_receipt")
+                                    if payload.get("job_id") == job_id and
+                                    (opencl_job is None or verified_worker_payload(payload, opencl_job)) else None),
                             }
                         )
                         return
@@ -1030,6 +1033,8 @@ def _poll_watcher_timer() -> float | None:
                 _spawn_post_exit_release_check(done_proc, done_outbox, done_py, done_br)
             keep_running = False
         elif kind == "error":
+            from .importer import reported_pinch_failure
+            reported_pinch_failure(settings, msg)
             err_msg = str(msg.get("message", "unknown error"))
             if opencl_job is not None:
                 settings.status_text = f"Failed: {err_msg}"
@@ -4095,8 +4100,6 @@ class NEDO_OT_submit_solve(bpy.types.Operator):
         submitted_amd_scene = None
         if is_amd:
             try:
-                if getattr(settings, "preroll_frames", 0):
-                    raise ValueError("Verified AMD OpenCL caches do not support pre-roll trimming. Use CPU/CUDA or set preroll_frames=0.")
                 if getattr(settings, "sparse_target_transfer", False) and len(settings.soft_items):
                     raise ValueError("AMD cache binding requires ordinary PC2 target transfer. Turn off sparse target transfer.")
                 submitted_amd_pointer = _amd_scene_pointer(context.scene)

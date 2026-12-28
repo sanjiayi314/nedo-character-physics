@@ -1589,6 +1589,24 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
 
     preroll_frames: IntProperty(name="Dance pre-roll frames", default=0, min=0, max=30)
     initial_overlap_exemption: BoolProperty(name="Audit initial cloth overlaps", default=False)
+    broadphase_pair_capacity: IntProperty(
+        name="Broadphase pair capacity request",
+        description="Offline broadphase cap request; subject to verified device and memory limits",
+        min=524288, max=2097152, default=524288,
+    )
+    broadphase_component_filter: BoolProperty(
+        name="Live component bounds filter",
+        description="Skip only provably disjoint live component bounds; never disable an interacting pair",
+        default=False,
+    )
+    soft_pinch_recovery: BoolProperty(
+        name="Bounded local cloth pinch recovery",
+        description="Opt in to bounded local recovery; invalid or globally unsafe states still fail",
+        default=False,
+    )
+    pinch_recovery_json: StringProperty(
+        name="Last verified pinch recovery receipt", default="", options={'HIDDEN'},
+    )
 
     pre_roll_seconds: FloatProperty(
         name="Pre-Roll (s)",

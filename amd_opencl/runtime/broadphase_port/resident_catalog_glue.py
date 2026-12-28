@@ -6,7 +6,7 @@ Scalar from its owner thread. All flight queues and memory stay with that Arena.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import ctypes as C
 import hashlib
 import math
@@ -19,12 +19,14 @@ from types import MappingProxyType
 import numpy as np
 
 
-MAX_PAIR_CAPACITY = 524288
+LEGACY_PAIR_CAPACITY = 524288
+MAX_PAIR_CAPACITY = 2097152
 MAX_STAGE_BYTES = 512 << 20
 I32_MAX = (1 << 31) - 1
 UNZIP_LANES = 8192
-KERNEL_NAMES = ("bp_gate", "bp_bounds", "bp_count_rows", "bp_prefix_guard", "bp_scatter", "bp_unzip_checked")
-_CORE_SHA = "39dbf95ad18e8e70f90ceaa2af68fa1f98544271f4c12f62c0625c0f42e605fc"
+KERNEL_NAMES = ("bp_gate", "bp_bounds", "bp_count_rows", "bp_prefix_guard", "bp_scatter", "bp_unzip_checked",
+                "bp_component_bounds", "bp_count_rows_component")
+_CORE_SHA = "42424ce7b77aa2f4b3146f510bfda8a7388c8dbbb6d95bab5ce7cfeec313080d"
 _UNZIP_SHA = "56bf117b4166339c63397de2249115f3b0ffa5ea6dd57ea44b78dc9bb2a9e945"
 HERE = Path(__file__).resolve().parent
 I32, U32 = np.dtype("<i4"), np.dtype("<u4")
@@ -32,6 +34,9 @@ _STATIC = ("faces", "edges", "surface", "excluded_vt", "excluded_ee")
 _PUBLIC = ("reference", "face_boxes", "edge_boxes", "vt_pairs", "ee_pairs",
            "v_ids", "f_ids", "e_a", "e_b", "counts", "fault")
 
+
+_COMP_STATIC=("component_offsets","component_members","vertex_group","face_group","edge_group",
+              "face_tile_group","edge_tile_group")
 
 def source_bytes() -> bytes:
     """Exact previously verified five-kernel source followed by checked unzip."""
@@ -137,6 +142,38 @@ def _pack(rows, cols, r, j):
     return out
 
 
+def _component_tables(n,faces,edges):
+    """Stable connected groups; IDs never determine whether contact is enabled."""
+    parent=np.arange(n,dtype=np.int64)
+    size=np.ones(n,dtype=np.int64)
+    def root(a):
+        while a!=parent[a]:
+            parent[a]=parent[parent[a]]
+            a=int(parent[a])
+        return a
+    def join(a,b):
+        a,b=root(int(a)),root(int(b))
+        if a==b:return
+        if size[a]<size[b]:a,b=b,a
+        parent[b]=a
+        size[a]+=size[b]
+    for a,b in edges: join(a,b)
+    # Include all face adjacency even if an edge list is incomplete.
+    for a,b,c in faces: join(a,b);join(a,c)
+    _,groups=np.unique(np.fromiter((root(i) for i in range(n)),dtype=np.int64,count=n),return_inverse=True)
+    groups=groups.astype(I32)
+    nf=groups[faces[:,0]]; ne=groups[edges[:,0]]
+    def tile_groups(ids):
+        if not len(ids):return np.empty(0,dtype=I32)
+        starts=np.arange(0,len(ids),32,dtype=np.int64)
+        a=np.minimum.reduceat(ids,starts);b=np.maximum.reduceat(ids,starts)
+        return np.where(a==b,a,-1).astype(I32)
+    offsets=np.r_[0,np.cumsum(np.bincount(groups))].astype(I32)
+    members=np.argsort(groups,kind="stable").astype(I32)
+    return MappingProxyType({name:_freeze(a) for name,a in zip(_COMP_STATIC,
+        (offsets,members,groups,nf,ne,tile_groups(nf),tile_groups(ne)),strict=True)})
+
+
 @dataclass(frozen=True, slots=True)
 class BroadSpec:
     """One collision epoch in global solver IDs and old original filter order."""
@@ -148,9 +185,11 @@ class BroadSpec:
     excluded_vt: np.ndarray
     excluded_ee: np.ndarray
     margin: float
-    vt_capacity: int = MAX_PAIR_CAPACITY
-    ee_capacity: int = MAX_PAIR_CAPACITY
+    vt_capacity: int = LEGACY_PAIR_CAPACITY
+    ee_capacity: int = LEGACY_PAIR_CAPACITY
     memory_budget: int = MAX_STAGE_BYTES
+    component_filter: bool = False
+    _components: object = field(init=False,repr=False,compare=False,default=None)
 
     def __post_init__(self):
         if sys.byteorder != "little":
@@ -176,6 +215,14 @@ class BroadSpec:
         m = struct.unpack("<f", struct.pack("<f", m))[0]
         if m == 0.0:
             raise ValueError("FP32 margin underflowed")
+        if type(self.component_filter) is not bool:
+            raise ValueError("component_filter must be boolean")
+        if self.component_filter:
+            # Bound worst-case topology tables before building them.
+            aux_max=4*(3*n+2+nf+ne+_tile(nf)+_tile(ne)+6*n+ns+ne+8)
+            if sum(_layout(n,nf,ne,ns,cv,ce).values())+aux_max>budget:
+                raise ValueError("Component hierarchy exceeds bounded broad-phase memory")
+            object.__setattr__(self,"_components",_component_tables(n,face,edge))
         for name, value in zip(_STATIC, (face, edge, vs, vmask, emask), strict=True):
             object.__setattr__(self, name, _freeze(value))
         for name, value in (("nverts", n), ("vt_capacity", cv), ("ee_capacity", ce), ("memory_budget", budget), ("margin", m)):
@@ -192,14 +239,24 @@ class BroadSpec:
 
     @property
     def buffer_sizes(self):
-        return MappingProxyType(_layout(self.nverts, self.nfaces, self.nedges, self.nsurface, self.vt_capacity, self.ee_capacity))
+        result=_layout(self.nverts,self.nfaces,self.nedges,self.nsurface,self.vt_capacity,self.ee_capacity)
+        if self.component_filter:
+            comp=self._components
+            result.update({name:max(4,arr.nbytes) for name,arr in comp.items()})
+            result.update(component_boxes=24*self.component_count,
+                          rejected_vt=max(4,4*self.nsurface),rejected_ee=max(4,4*self.nedges))
+        return MappingProxyType(result)
+
+    @property
+    def component_count(self):
+        return len(self._components["component_offsets"])-1 if self.component_filter else 0
 
     @property
     def device_bytes(self): return sum(self.buffer_sizes.values())
 
     @classmethod
     def from_keys(cls, nverts, faces, edges, surface, vt_keys, ee_keys, margin, *,
-                  vt_capacity=MAX_PAIR_CAPACITY, ee_capacity=MAX_PAIR_CAPACITY, memory_budget=MAX_STAGE_BYTES):
+                  vt_capacity=LEGACY_PAIR_CAPACITY, ee_capacity=LEGACY_PAIR_CAPACITY, memory_budget=MAX_STAGE_BYTES, component_filter=False):
         """Original flat keys: global vertex*F+face / edge*E+edge.
 
         Non-surface VT rows and non-upper EE directions are valid upstream
@@ -227,7 +284,7 @@ class BroadSpec:
             r, f = v[:0], f[:0]
         keep = e < k
         return cls(n, faces, edges, surface, _pack(ns, nf, r, f), _pack(ne, ne, e[keep], k[keep]),
-                   margin, cv, ce, bd)
+                   margin, cv, ce, bd, component_filter)
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,6 +317,11 @@ class BroadStage:
         self._at_boundary()
         if not all(name in arena.kernels for name in KERNEL_NAMES):
             raise ValueError("Compile source_bytes()/KERNEL_NAMES once into the same Arena")
+        if max(spec.vt_capacity, spec.ee_capacity) > LEGACY_PAIR_CAPACITY:
+            # This opt-in must be qualified against the owning physical device.
+            # All consumer allocations (including gradient scratch) subsequently
+            # respect the tightened aggregate and per-allocation Arena limits.
+            arena.qualify_expanded_capacity()
         if spec.device_bytes > arena.limit - arena.used:
             raise ValueError("Broad-phase exceeds remaining Arena budget; no reservation attempted")
         if any(prefix + "." + name in arena.buffers for name in self._capacity):
@@ -307,6 +369,9 @@ class BroadStage:
     def _bind_static(self, spec):
         for name in _STATIC:
             self._write(name, getattr(spec, name).tobytes(order="C"))
+        if spec.component_filter:
+            for name,arr in spec._components.items():
+                self._write(name,arr.tobytes(order="C"))
 
     def _invalidate_counts(self):
         self._write("gate", bytes(4))
@@ -333,9 +398,16 @@ class BroadStage:
             d("bp_gate", 1, request, b["fault"], b["gate"])
             d("bp_bounds", tiles, x, i(n), b["faces"], i(nf), b["edges"], i(ne), b["gate"],
               b["reference"], b["face_boxes"], b["edge_boxes"], b["face_tiles"], b["edge_tiles"], b["fault"])
-            d("bp_count_rows", rows, b["reference"], i(n), f(s.margin), b["surface"], i(ns), i(nf), i(ne),
+            count_args=(rows, b["reference"], i(n), f(s.margin), b["surface"], i(ns), i(nf), i(ne),
               b["face_boxes"], b["edge_boxes"], b["face_tiles"], b["edge_tiles"], b["excluded_vt"], b["excluded_ee"],
               b["mask_vt"], b["mask_ee"], b["row_vt"], b["row_ee"], b["gate"], b["fault"])
+            if s.component_filter:
+                d("bp_component_bounds",s.component_count,b["reference"],i(n),b["component_offsets"],
+                  b["component_members"],i(s.component_count),b["gate"],b["component_boxes"],b["fault"])
+                d("bp_count_rows_component",*count_args,b["vertex_group"],b["face_group"],b["edge_group"],
+                  b["face_tile_group"],b["edge_tile_group"],b["component_boxes"],b["rejected_vt"],b["rejected_ee"])
+            else:
+                d("bp_count_rows",*count_args)
             d("bp_prefix_guard", 1, b["row_vt"], i(ns), b["row_ee"], i(ne), b["offset_vt"], b["offset_ee"],
               i(cv), i(ce), b["gate"], b["candidate_counts"], b["fault"])
             d("bp_scatter", rows, b["surface"], i(ns), i(nf), i(ne), b["mask_vt"], b["mask_ee"],
@@ -398,6 +470,15 @@ class BroadStage:
             raise RuntimeError("Broad-phase enqueue or rebinding failed; discard the substep")
         return self.check_boundary_status(*struct.unpack("<3i", self.arena.read(self._buffers["fault"])))
 
+    def component_rejection_counts(self):
+        """Boundary diagnostic, not per-iteration sync or permanent ignored pairs."""
+        self._at_boundary()
+        if not self._spec.component_filter or not self._primed:
+            raise ValueError("No accepted component hierarchy catalogue")
+        self.check_boundary()
+        return tuple(int(np.frombuffer(self.arena.read(self._buffers[name]),dtype=I32)[:num].sum(dtype=np.int64))
+                     for name,num in (("rejected_vt",self._spec.nsurface),("rejected_ee",self._spec.nedges)))
+
     def rebind(self, spec: BroadSpec):
         """Rebuild epoch tables in the same allocation when geometry limits fit.
 
@@ -408,7 +489,7 @@ class BroadStage:
         self._at_boundary()
         if not isinstance(spec, BroadSpec):
             raise TypeError("BroadSpec required")
-        if any(size > self._capacity[name] for name, size in spec.buffer_sizes.items()):
+        if spec.component_filter!=self._spec.component_filter or any(size > self._capacity[name] for name, size in spec.buffer_sizes.items()):
             raise ValueError("New epoch exceeds reserved broad-phase shape; restart in a fresh Arena")
         self.check_boundary()
         self._trusted = False
