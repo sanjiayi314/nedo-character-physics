@@ -8,8 +8,12 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import stat
+import struct
 import threading
+import tracemalloc
 from types import SimpleNamespace
+import warnings
 import zipfile
 
 import numpy as np
@@ -520,3 +524,210 @@ def test_transient_websocket_errors(error):
 ])
 def test_non_transient_errors(error):
     assert not bridge._is_transient_ws_error(error)
+
+
+def _make_npy_u1(payload: bytes) -> bytes:
+    header = repr(
+        {"descr": "|u1", "fortran_order": False, "shape": (len(payload),)}
+    ).encode("ascii")
+    header += b" " * (-(10 + len(header) + 1) % 64) + b"\n"
+    return b"\x93NUMPY\x01\x00" + len(header).to_bytes(2, "little") + header + payload
+
+
+def _patch_zip_member_uncompressed_size(zip_path: Path, member_name: str, fake_size: int) -> None:
+    """Forge both local and central directory uncompressed file_size for a member."""
+    raw = bytearray(zip_path.read_bytes())
+    name_bytes = member_name.encode("utf-8")
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        info = zf.getinfo(member_name)
+        local_off = info.header_offset
+        cd_start = zf.start_dir
+
+    # Patch local file header (PK\x03\x04): uncompressed size is at offset +22 (<I)
+    assert raw[local_off : local_off + 4] == b"PK\x03\x04"
+    struct.pack_into("<I", raw, local_off + 22, fake_size)
+
+    # Patch matching central directory record (PK\x01\x02): uncompressed size at offset +24 (<I)
+    pos = cd_start
+    patched_cd = False
+    while pos < len(raw) and raw[pos : pos + 4] == b"PK\x01\x02":
+        nlen, xlen, clen = struct.unpack_from("<HHH", raw, pos + 28)
+        entry_name = bytes(raw[pos + 46 : pos + 46 + nlen])
+        if entry_name == name_bytes:
+            struct.pack_into("<I", raw, pos + 24, fake_size)
+            patched_cd = True
+            break
+        pos += 46 + nlen + xlen + clen
+    assert patched_cd
+    zip_path.write_bytes(raw)
+
+
+def test_draft_stage_rejects_oversized_high_ratio_config_without_large_allocation(tmp_path):
+    inbox_dir = tmp_path / "inbox" / "job_zip_bomb_cfg"
+    outbox_dir = tmp_path / "outbox" / "job_zip_bomb_cfg"
+    inbox_dir.mkdir(parents=True)
+
+    base_cfg = b'{"solver":{"substeps":8,"iterations":40}}'
+    padded_cfg = base_cfg + (b" " * (16 * 1024 * 1024 - len(base_cfg)))
+    job_npz = inbox_dir / "job.npz"
+    with zipfile.ZipFile(job_npz, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        zf.writestr("config_json.npy", _make_npy_u1(padded_cfg))
+        zf.writestr("extra_zeros.npy", _make_npy_u1(b"\x00" * (16 * 1024 * 1024)))
+
+    # Confirm the archive is genuinely high-compression (~33 KiB on disk)
+    assert job_npz.stat().st_size < 128 * 1024
+    write_manifest(inbox_dir, ["job.npz"], inbox_dir.name)
+    manifest = bridge.verify_manifest(inbox_dir)
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError, match="config_json\\.npy"):
+            bridge._stage_draft_inbox(inbox_dir, manifest, tmp_path / "stage_direct")
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak_bytes < 2 * 1024 * 1024
+    assert not (tmp_path / "stage_direct" / "draft" / inbox_dir.name / "job.npz").exists()
+
+    rc = bridge.run_solve_bridge(
+        inbox_dir=inbox_dir,
+        outbox_dir=outbox_dir,
+        repo_dir=tmp_path,
+        mock_bridge=True,
+        draft_mode=True,
+    )
+    assert rc == 1
+    assert not (outbox_dir / "done.flag").exists()
+    status = json.loads((outbox_dir / "status.json").read_text(encoding="utf-8"))
+    assert status["state"] == "failed"
+    assert "config_json.npy" in status["error"]
+
+
+@pytest.mark.parametrize("forged_member", ["config_json.npy", "extra_zeros.npy"])
+def test_draft_stage_rejects_forged_file_size_during_streaming(tmp_path, forged_member):
+    inbox_dir = tmp_path / "inbox" / f"job_forged_{forged_member.replace('.', '_')}"
+    inbox_dir.mkdir(parents=True)
+
+    small_cfg = b'{"solver":{"substeps":8,"iterations":40}}'
+    if forged_member == "config_json.npy":
+        cfg_payload = small_cfg + (b" " * (8 * 1024 * 1024 - len(small_cfg)))
+        extra_payload = b"\x00" * 64
+    else:
+        cfg_payload = small_cfg
+        extra_payload = b"\x00" * (8 * 1024 * 1024)
+
+    job_npz = inbox_dir / "job.npz"
+    with zipfile.ZipFile(job_npz, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        zf.writestr("config_json.npy", _make_npy_u1(cfg_payload))
+        zf.writestr("extra_zeros.npy", _make_npy_u1(extra_payload))
+
+    # Forge declared uncompressed size to 128 bytes so preflight passes, forcing streaming guard to catch it.
+    _patch_zip_member_uncompressed_size(job_npz, forged_member, fake_size=128)
+    write_manifest(inbox_dir, ["job.npz"], inbox_dir.name)
+    manifest = bridge.verify_manifest(inbox_dir)
+
+    stage_tmp = tmp_path / "stage_forged"
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError, match="exceed declared file_size|Bad CRC-32"):
+            bridge._stage_draft_inbox(inbox_dir, manifest, stage_tmp)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak_bytes < 2 * 1024 * 1024
+    assert not (stage_tmp / "draft" / inbox_dir.name / "job.npz").exists()
+
+
+def test_bounded_zip_helpers_abort_mid_stream_when_budget_exceeded(tmp_path):
+    zip_path = tmp_path / "stream_cap.npz"
+    payload = _make_npy_u1(b"\x00" * (256 * 1024))
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        zf.writestr("big.npy", payload)
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        member = zf.getinfo("big.npy")
+        with pytest.raises(ValueError, match="exceeds limit="):
+            bridge._read_bounded_zip_member(
+                zf, member, max_bytes=4096, total_budget_remaining=1024 * 1024
+            )
+        out_path = tmp_path / "out.bin"
+        with out_path.open("wb") as dst, pytest.raises(ValueError, match="exceed limit="):
+            bridge._copy_bounded_zip_member(zf, member, dst, total_budget_remaining=4096)
+
+
+def test_draft_stage_rejects_total_uncompressed_limit_and_member_count_limit(tmp_path, monkeypatch):
+    # 1. Exceed total uncompressed byte limit across members
+    inbox_total = tmp_path / "inbox" / "job_over_total"
+    inbox_total.mkdir(parents=True)
+    with zipfile.ZipFile(inbox_total / "job.npz", "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("config_json.npy", _make_npy_u1(b'{"solver":{"substeps":5,"iterations":30}}'))
+        zf.writestr("a.npy", _make_npy_u1(b"\x00" * (128 * 1024)))
+        zf.writestr("b.npy", _make_npy_u1(b"\x00" * (128 * 1024)))
+    write_manifest(inbox_total, ["job.npz"], inbox_total.name)
+    manifest_total = bridge.verify_manifest(inbox_total)
+
+    monkeypatch.setattr(bridge, "_DRAFT_JOB_MAX_UNCOMPRESSED_BYTES", 200 * 1024)
+    with pytest.raises(ValueError, match="exceeds limit="):
+        bridge._stage_draft_inbox(inbox_total, manifest_total, tmp_path / "stage_total")
+
+    # 2. Exceed member count limit
+    monkeypatch.setattr(bridge, "_DRAFT_JOB_MAX_UNCOMPRESSED_BYTES", 2_000_000_000)
+    monkeypatch.setattr(bridge, "_DRAFT_JOB_MAX_MEMBERS", 2)
+    with pytest.raises(ValueError, match="member count"):
+        bridge._stage_draft_inbox(inbox_total, manifest_total, tmp_path / "stage_members")
+
+
+@pytest.mark.parametrize(
+    ("case", "match"),
+    [
+        ("duplicate", "Duplicate job\\.npz member"),
+        ("traversal", "Unsafe path component"),
+        ("non_npy", "Unexpected non-\\.npy"),
+        ("symlink_attr", "Non-regular job\\.npz member"),
+        ("encrypted", "Encrypted job\\.npz member"),
+        ("unsupported_compress", "Unsupported compression type"),
+    ],
+)
+def test_draft_stage_preflight_rejects_malformed_zip_entries(tmp_path, case, match):
+    inbox_dir = tmp_path / "inbox" / f"job_bad_{case}"
+    inbox_dir.mkdir(parents=True)
+    job_npz = inbox_dir / "job.npz"
+    cfg_bytes = _make_npy_u1(b'{"solver":{"substeps":5,"iterations":30}}')
+
+    with zipfile.ZipFile(job_npz, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("config_json.npy", cfg_bytes)
+        if case == "duplicate":
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                zf.writestr("extra.npy", _make_npy_u1(b"1"))
+                zf.writestr("extra.npy", _make_npy_u1(b"2"))
+        elif case == "traversal":
+            zf.writestr("../escape.npy", _make_npy_u1(b"1"))
+        elif case == "non_npy":
+            zf.writestr("readme.txt", b"hello")
+        elif case == "symlink_attr":
+            info = zipfile.ZipInfo("link.npy")
+            info.external_attr = (stat.S_IFLNK | 0o777) << 16
+            zf.writestr(info, _make_npy_u1(b"1"))
+        elif case == "encrypted":
+            zf.writestr("secret.npy", _make_npy_u1(b"1"))
+        elif case == "unsupported_compress":
+            zf.writestr("other.npy", _make_npy_u1(b"1"), compress_type=zipfile.ZIP_BZIP2)
+
+    if case == "encrypted":
+        raw = bytearray(job_npz.read_bytes())
+        # Set encryption bit (bit 0) on central directory record for secret.npy
+        cd_pos = raw.rfind(b"PK\x01\x02")
+        assert cd_pos >= 0
+        flags = struct.unpack_from("<H", raw, cd_pos + 8)[0]
+        struct.pack_into("<H", raw, cd_pos + 8, flags | 1)
+        job_npz.write_bytes(raw)
+
+    write_manifest(inbox_dir, ["job.npz"], inbox_dir.name)
+    manifest = bridge.verify_manifest(inbox_dir)
+    with pytest.raises(ValueError, match=match):
+        bridge._stage_draft_inbox(inbox_dir, manifest, tmp_path / f"stage_{case}")
+

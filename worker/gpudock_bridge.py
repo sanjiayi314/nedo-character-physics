@@ -34,10 +34,11 @@ import hashlib
 import hmac
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import signal
+import stat
 import sys
 import tempfile
 import threading
@@ -46,6 +47,7 @@ import traceback
 from typing import Any
 import uuid
 import zipfile
+import zlib
 
 # Ensure repo root is importable when invoked as a script path (needed only for --mock-bridge)
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -465,12 +467,206 @@ def _pack_inbox_zip(inbox_dir: Path, manifest: dict[str, Any], dst_zip: Path) ->
     return count
 
 
+_DRAFT_JOB_MAX_COMPRESSED_BYTES: int = 2_000_000_000
+_DRAFT_JOB_MAX_UNCOMPRESSED_BYTES: int = 2_000_000_000
+_DRAFT_JOB_MAX_MEMBERS: int = 1024
+_DRAFT_CONFIG_MAX_BYTES: int = 4 * 1024 * 1024
+_DRAFT_ALLOWED_COMPRESS_TYPES: frozenset[int] = frozenset(
+    {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
+)
+_DRAFT_STREAM_CHUNK_BYTES: int = 64 * 1024
+
+
+def _validate_draft_npz_member_name(name: str) -> str:
+    """Validate that a draft job.npz member name is a safe canonical relative .npy path."""
+    if not isinstance(name, str) or not name or "\x00" in name:
+        raise ValueError(f"Invalid job.npz member filename: {name!r}")
+    if "\\" in name:
+        raise ValueError(f"Backslashes not permitted in job.npz member filename: {name!r}")
+    if name.startswith("/") or name.startswith("~") or name.endswith("/"):
+        raise ValueError(f"Unsafe job.npz member filename: {name!r}")
+
+    win_path = PureWindowsPath(name)
+    if win_path.is_absolute() or win_path.drive or win_path.root:
+        raise ValueError(f"Absolute or drive-qualified job.npz member path not permitted: {name!r}")
+
+    if any(p in {"", ".", ".."} for p in name.split("/")):
+        raise ValueError(f"Unsafe path component in job.npz member filename: {name!r}")
+    posix = PurePosixPath(name)
+    if posix.is_absolute() or not posix.parts:
+        raise ValueError(f"Invalid relative job.npz member path: {name!r}")
+
+    for part in posix.parts:
+        if part in {"", ".", ".."} or ":" in part:
+            raise ValueError(f"Unsafe path component {part!r} in job.npz member filename: {name!r}")
+
+    if not name.endswith(".npy") or name == ".npy" or posix.name == ".npy":
+        raise ValueError(f"Unexpected non-.npy member in job.npz: {name!r}")
+    return name
+
+
+def _preflight_draft_job_zip(
+    zf: zipfile.ZipFile,
+    *,
+    compressed_size: int,
+    config_name: str,
+) -> tuple[list[zipfile.ZipInfo], zipfile.ZipInfo]:
+    """Pre-screen job.npz central directory metadata before decompressing any member."""
+    infos = zf.infolist()
+    if not 1 <= len(infos) <= _DRAFT_JOB_MAX_MEMBERS:
+        raise ValueError(
+            f"job.npz member count {len(infos)} outside allowed range [1, {_DRAFT_JOB_MAX_MEMBERS}]"
+        )
+
+    seen_names: set[str] = set()
+    seen_offsets: set[int] = set()
+    total_declared = 0
+    config_info: zipfile.ZipInfo | None = None
+
+    for member in infos:
+        raw_name = member.orig_filename
+        _validate_draft_npz_member_name(raw_name)
+        if raw_name != member.filename:
+            raise ValueError(f"Non-canonical job.npz member filename: {raw_name!r}")
+        if raw_name in seen_names:
+            raise ValueError(f"Duplicate job.npz member: {raw_name!r}")
+        seen_names.add(raw_name)
+
+        if member.flag_bits & 1:
+            raise ValueError(f"Encrypted job.npz member is forbidden: {raw_name!r}")
+        if member.compress_type not in _DRAFT_ALLOWED_COMPRESS_TYPES:
+            raise ValueError(
+                f"Unsupported compression type {member.compress_type} for job.npz member {raw_name!r}"
+            )
+        if stat.S_IFMT(member.external_attr >> 16) not in (0, stat.S_IFREG):
+            raise ValueError(f"Non-regular job.npz member is forbidden: {raw_name!r}")
+        if (
+            member.header_offset in seen_offsets
+            or member.header_offset < 0
+            or member.file_size < 0
+            or not 0 <= member.compress_size <= compressed_size
+        ):
+            raise ValueError(f"Invalid job.npz member extent: {raw_name!r}")
+        if member.compress_type == zipfile.ZIP_STORED and member.compress_size != member.file_size:
+            raise ValueError(f"Stored job.npz member size mismatch: {raw_name!r}")
+        seen_offsets.add(member.header_offset)
+
+        if raw_name == config_name:
+            if member.file_size > _DRAFT_CONFIG_MAX_BYTES:
+                raise ValueError(
+                    f"job.npz member {raw_name!r} declared size ({member.file_size} bytes) "
+                    f"exceeds limit={_DRAFT_CONFIG_MAX_BYTES}"
+                )
+            config_info = member
+
+        total_declared += member.file_size
+        if total_declared > _DRAFT_JOB_MAX_UNCOMPRESSED_BYTES:
+            raise ValueError(
+                f"Declared uncompressed job.npz payload ({total_declared} bytes) "
+                f"exceeds limit={_DRAFT_JOB_MAX_UNCOMPRESSED_BYTES}"
+            )
+
+    if config_info is None:
+        raise ValueError(f"job.npz missing required {config_name!r}")
+
+    return infos, config_info
+
+
+def _read_bounded_zip_member(
+    zf: zipfile.ZipFile,
+    member: zipfile.ZipInfo,
+    *,
+    max_bytes: int,
+    total_budget_remaining: int,
+) -> bytes:
+    """Stream-read a ZIP member with strict per-member and archive-wide byte caps."""
+    effective_limit = min(member.file_size, max_bytes, total_budget_remaining)
+    if effective_limit < 0:
+        raise ValueError(
+            f"Decompressed job.npz bytes exceed limit={_DRAFT_JOB_MAX_UNCOMPRESSED_BYTES} "
+            f"before reading {member.filename!r}"
+        )
+    buf = bytearray()
+    with zf.open(member, "r") as src:
+        while True:
+            remaining = effective_limit - len(buf)
+            to_read = min(_DRAFT_STREAM_CHUNK_BYTES, remaining + 1)
+            chunk = src.read(to_read)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > member.file_size:
+                raise ValueError(
+                    f"Actual decompressed bytes ({len(buf)}) for {member.filename!r} "
+                    f"exceed declared file_size={member.file_size}"
+                )
+            if len(buf) > max_bytes:
+                raise ValueError(
+                    f"Decompressed size of {member.filename!r} exceeds limit={max_bytes}"
+                )
+            if len(buf) > total_budget_remaining:
+                raise ValueError(
+                    f"Decompressed job.npz bytes exceed limit={_DRAFT_JOB_MAX_UNCOMPRESSED_BYTES} "
+                    f"while reading {member.filename!r}"
+                )
+    if len(buf) != member.file_size:
+        raise ValueError(
+            f"Decompressed size mismatch for {member.filename!r}: "
+            f"expected {member.file_size}, got {len(buf)}"
+        )
+    return bytes(buf)
+
+
+def _copy_bounded_zip_member(
+    zf: zipfile.ZipFile,
+    member: zipfile.ZipInfo,
+    dst: Any,
+    *,
+    total_budget_remaining: int,
+) -> int:
+    """Stream-copy a ZIP member while enforcing declared size and archive-wide budget."""
+    effective_limit = min(member.file_size, total_budget_remaining)
+    if effective_limit < 0:
+        raise ValueError(
+            f"Decompressed job.npz bytes exceed limit={_DRAFT_JOB_MAX_UNCOMPRESSED_BYTES} "
+            f"before copying {member.filename!r}"
+        )
+    copied = 0
+    with zf.open(member, "r") as src:
+        while True:
+            remaining = effective_limit - copied
+            to_read = min(_DRAFT_STREAM_CHUNK_BYTES, remaining + 1)
+            chunk = src.read(to_read)
+            if not chunk:
+                break
+            copied += len(chunk)
+            if copied > member.file_size:
+                raise ValueError(
+                    f"Actual decompressed bytes ({copied}) for {member.filename!r} "
+                    f"exceed declared file_size={member.file_size}"
+                )
+            if copied > total_budget_remaining:
+                raise ValueError(
+                    f"Decompressed job.npz bytes exceed limit={_DRAFT_JOB_MAX_UNCOMPRESSED_BYTES} "
+                    f"while copying {member.filename!r}"
+                )
+            dst.write(chunk)
+    if copied != member.file_size:
+        raise ValueError(
+            f"Decompressed size mismatch for {member.filename!r}: "
+            f"expected {member.file_size}, got {copied}"
+        )
+    return copied
+
+
 def _draft_config_npy(data: bytes) -> bytes:
     """Patch the exported UTF-8 uint8 config without NumPy in the GPUDock environment."""
     if data[:6] != b"\x93NUMPY" or data[6:8] not in (b"\x01\x00", b"\x02\x00", b"\x03\x00"):
         raise ValueError("Invalid config_json.npy format in job.npz")
     header_start = 10 if data[6] == 1 else 12
     header_end = header_start + int.from_bytes(data[8:header_start], "little")
+    if header_end > len(data):
+        raise ValueError("Truncated config_json.npy header in job.npz")
     header = ast.literal_eval(data[header_start:header_end].decode("ascii"))
     payload = data[header_end:]
     if header["descr"] != "|u1" or header["shape"] != (len(payload),):
@@ -505,17 +701,56 @@ def _stage_draft_inbox(
         if name != "job.npz":
             shutil.copyfile(source, dest)
             continue
-        with zipfile.ZipFile(source) as original, zipfile.ZipFile(dest, "w") as patched:
-            config_name = "config_json.npy"
-            config_data = _draft_config_npy(original.read(config_name))
-            for member in original.infolist():
-                dest_info = zipfile.ZipInfo(filename=member.filename, date_time=member.date_time)
-                dest_info.compress_type = member.compress_type
-                if member.filename == config_name:
-                    patched.writestr(dest_info, config_data)
-                else:
-                    with original.open(member) as src, patched.open(dest_info, "w", force_zip64=True) as dst:
-                        shutil.copyfileobj(src, dst, length=1024 * 1024)
+        st = source.stat()
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"job.npz must be a regular file: {source}")
+        compressed_size = int(st.st_size)
+        if not 0 < compressed_size <= _DRAFT_JOB_MAX_COMPRESSED_BYTES:
+            raise ValueError(
+                f"job.npz compressed size ({compressed_size} bytes) outside allowed range "
+                f"(0, {_DRAFT_JOB_MAX_COMPRESSED_BYTES}]"
+            )
+        config_name = "config_json.npy"
+        try:
+            with zipfile.ZipFile(source, "r") as original:
+                infos, config_info = _preflight_draft_job_zip(
+                    original,
+                    compressed_size=compressed_size,
+                    config_name=config_name,
+                )
+                total_decompressed = 0
+                raw_config = _read_bounded_zip_member(
+                    original,
+                    config_info,
+                    max_bytes=_DRAFT_CONFIG_MAX_BYTES,
+                    total_budget_remaining=_DRAFT_JOB_MAX_UNCOMPRESSED_BYTES - total_decompressed,
+                )
+                total_decompressed += len(raw_config)
+                config_data = _draft_config_npy(raw_config)
+                with zipfile.ZipFile(dest, "w") as patched:
+                    for member in infos:
+                        dest_info = zipfile.ZipInfo(
+                            filename=member.filename, date_time=member.date_time
+                        )
+                        dest_info.compress_type = member.compress_type
+                        if member.filename == config_name:
+                            patched.writestr(dest_info, config_data)
+                        else:
+                            with patched.open(dest_info, "w", force_zip64=True) as dst:
+                                total_decompressed += _copy_bounded_zip_member(
+                                    original,
+                                    member,
+                                    dst,
+                                    total_budget_remaining=(
+                                        _DRAFT_JOB_MAX_UNCOMPRESSED_BYTES - total_decompressed
+                                    ),
+                                )
+        except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
+            dest.unlink(missing_ok=True)
+            raise ValueError(f"Invalid or corrupted job.npz archive: {exc}") from exc
+        except BaseException:
+            dest.unlink(missing_ok=True)
+            raise
         entry.update(size=dest.stat().st_size, sha256=_sha256_file(dest))
     if (inbox_dir / "ready.flag").is_file():
         shutil.copyfile(inbox_dir / "ready.flag", staged / "ready.flag")
