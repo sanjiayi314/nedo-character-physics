@@ -1,6 +1,7 @@
 
 """Actual archive-level and pre-copy security regressions for hardened NPZ."""
 import builtins, io, os, pathlib, struct, zipfile, zlib
+import pytest
 import numpy as np
 from nedo_hybrid import safe_npz as m
 from nedo_hybrid import live_protocol as lp
@@ -95,3 +96,49 @@ def test_live_materialization_preflight_before_coercion(monkeypatch):
         reject('copy allocation budget before conversion',lambda:helper(raw,meta))
     finally:np.ascontiguousarray=old
     assert not calls
+
+@pytest.mark.parametrize("compression", [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED])
+def test_stdlib_config_and_opaque_stream_in_isolated_worker(tmp_path, compression):
+    import io
+    import subprocess
+    import sys
+    config_file = io.BytesIO()
+    np.save(config_file, np.frombuffer(b'{"n":2}', dtype=np.uint8), allow_pickle=False)
+    sample = io.BytesIO()
+    np.save(sample, np.arange(300, dtype=np.int16), allow_pickle=False)
+    path = tmp_path / "job.npz"
+    with zipfile.ZipFile(path, "x", compression) as z:
+        z.writestr("config_json.npy", config_file.getvalue())
+        z.writestr("sample.npy", sample.getvalue())
+    code = """
+import hashlib, io, runpy, sys
+m = runpy.run_path(sys.argv[1])
+with m['open_job_npz_raw'](sys.argv[2], 256) as a:
+    raw = a.read_member_bytes('config_json', 256)
+    assert m['uint8_npy_payload'](raw) == b'{"n":2}'
+    sink = io.BytesIO()
+    a.copy_member_to('sample', sink)
+    assert hashlib.sha256(sink.getvalue()).hexdigest() == sys.argv[3]
+assert 'numpy' not in sys.modules
+"""
+    import hashlib
+    subprocess.run([sys.executable, "-I", "-S", "-B", "-c", code, str(REPO / "nedo_hybrid/safe_npz.py"),
+                    str(path), hashlib.sha256(sample.getvalue()).hexdigest()], check=True, timeout=12)
+    from nedo_hybrid.safe_npz import open_job_npz_raw
+    with pytest.raises(ValueError):
+        open_job_npz_raw(path, config_file.tell() - 1)
+
+
+def test_raw_config_parser_keeps_strict_single_dimension_and_version_policy():
+    import io
+    from nedo_hybrid.safe_npz import uint8_npy_payload
+    for arr in (np.array([[1]], dtype=np.uint8), np.array([4], dtype=np.uint16), np.array([], dtype=np.uint8)):
+        buf = io.BytesIO()
+        np.save(buf, arr, allow_pickle=False)
+        with pytest.raises(ValueError):
+            uint8_npy_payload(buf.getvalue())
+    buf = io.BytesIO()
+    np.lib.format.write_array(buf, np.array([42], dtype=np.uint8), version=(3, 0), allow_pickle=False)
+    with pytest.raises(ValueError):
+        uint8_npy_payload(buf.getvalue())
+    assert uint8_npy_payload(buf.getvalue(), allow_v3=True) == bytes([42])

@@ -594,6 +594,31 @@ def _run_backend_lifecycle_suite(
     assert int(stats.get("param_rev", 0)) >= 1
     print(f"[PASS] [{label}] 3. Live hot-update (3.5 kPa + damping 4.0 + ANATOMICAL_LAYERED): param_rev={stats.get('param_rev')}, device_creations={stats.get('device_creations', 0)}")
 
+    # 5b. Regression guard: non-tissue scalar slider drags send incremental diffs without tissue_up_axis
+    recorded_patches: list[dict[str, Any]] = []
+    orig_update_params = session.client.update_params
+
+    def _spy_update_params(params: dict[str, Any], *args: Any, **kwargs: Any):
+        recorded_patches.append(params)
+        return orig_update_params(params, *args, **kwargs)
+
+    session.client.update_params = _spy_update_params  # type: ignore[method-assign]
+    try:
+        settings.soft_items[0].young_modulus_kpa = 4.25
+        settings.global_soft_damping = 6.5
+        assert session._sync_hot_params_if_changed(settings) is True, (
+            f"[{label}] Expected incremental hot-param sync to fire"
+        )
+    finally:
+        session.client.update_params = orig_update_params  # type: ignore[method-assign]
+    assert len(recorded_patches) == 1, f"[{label}] Expected 1 update_params call, got {recorded_patches}"
+    for cage_patch in recorded_patches[0].get("cages", ()):
+        assert "tissue_up_axis" not in cage_patch, f"[{label}] Static tissue_up_axis leaked into incremental patch: {cage_patch}"
+        assert set(cage_patch.keys()) <= {"cage_index", "young_modulus_pa", "soft_damping"}, (
+            f"[{label}] Unexpected unchanged keys in incremental patch: {cage_patch}"
+        )
+    print(f"[PASS] [{label}] 3b. Incremental hot-param diff omits tissue_up_axis and unchanged keys: {recorded_patches[0]}")
+
     # 6. RESET_JUMP on backward & large forward scrub + explicit Reset + INTERACTIVE_CLOCK bone drag
     scene.frame_set(5)
     ctx.view_layer.update()

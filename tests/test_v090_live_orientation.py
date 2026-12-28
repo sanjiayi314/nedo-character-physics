@@ -157,8 +157,11 @@ def _native_capture_scaled_proof(q,u,t,r,alpha):
 def test_real_frame41_trial15_uncertainty_shrinks_without_sticky_and_trial8_clips():
     import hashlib, json
     packet=BASE/'tests/fixtures/v090_orientation_native_capture.json'
-    assert hashlib.sha256(packet.read_bytes()).hexdigest()=="ed2293f137327c29c421c02fb95c4fab3e7e3f3c53d45f7a63d703a62d1bca3f"
-    z=json.loads(packet.read_bytes())
+    raw=packet.read_bytes()
+    # Preserve the original capture digest regardless of checkout EOL.
+    canonical = raw.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    assert hashlib.sha256(canonical).hexdigest()=="ed2293f137327c29c421c02fb95c4fab3e7e3f3c53d45f7a63d703a62d1bca3f"
+    z=json.loads(raw)
     assert z["source_capture_sha256"]=="1af740bbbf7d77a83528f51790395e9a88dcabe2b0358610c25f36ae6c064f4e"
     q,u,t=np.asarray(z['q'],dtype=F),np.asarray(z['u'],dtype=F),np.asarray(z['tets'],dtype=np.int64)
     r=(6*np.asarray(z['rest_volume'],dtype=np.float64)).astype(F)

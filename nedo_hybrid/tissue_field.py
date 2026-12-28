@@ -165,10 +165,15 @@ class TissueConfig:
         axis = tuple(float(c) for c in self.up_axis)
         if len(axis) != 3 or not all(math.isfinite(c) for c in axis):
             raise ValueError(f"up_axis must be a finite 3-vector, got {self.up_axis!r}")
-        axis_norm = math.sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2])
-        if axis_norm <= 1e-12:
+        # Finite components may overflow x*x or an unscaled Euclidean norm.
+        scale = max(abs(c) for c in axis)
+        if scale == 0.0:
             raise ValueError(f"up_axis must have non-zero norm, got {self.up_axis!r}")
-        object.__setattr__(self, "up_axis", (axis[0] / axis_norm, axis[1] / axis_norm, axis[2] / axis_norm))
+        scaled = tuple(c / scale for c in axis)
+        norm = math.hypot(*scaled)
+        if scale <= 1e-12 / norm:
+            raise ValueError(f"up_axis must have non-zero norm, got {self.up_axis!r}")
+        object.__setattr__(self, "up_axis", tuple(c / norm for c in scaled))
         object.__setattr__(self, "normalize_volume", bool(self.normalize_volume))
 
     @property

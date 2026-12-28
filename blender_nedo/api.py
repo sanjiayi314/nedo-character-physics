@@ -179,7 +179,7 @@ _BUILD_SOFT_REGION_MODES = (
 
 
 def _addon_version() -> str:
-    """Read plugin version from sibling blender_manifest.toml (fallback '0.8.2')."""
+    """Read plugin version from sibling blender_manifest.toml (fallback '0.8.3')."""
     manifest_path = Path(__file__).resolve().parent / "blender_manifest.toml"
     try:
         raw = manifest_path.read_text(encoding="utf-8")
@@ -195,7 +195,7 @@ def _addon_version() -> str:
                 return m.group(1).strip()
     except OSError:
         pass
-    return "0.8.2"
+    return "0.8.3"
 
 
 def _validated_enum(value: object, name: str, choices: Sequence[str]) -> str:
@@ -954,6 +954,7 @@ _API_FUNCTION_CATALOG: dict[str, dict[str, object]] = {
             "post_release_frame", "cloth_clearance_gap_mm", "pin_mode", "relative_damping",
             "short_tet_contact_filter", "cage_diagnostics", "sparse_target_transfer",
             "fixed_baseline", "fixed_baseline_path", "live_preview_transport_normals",
+            "keep_remote_runtime", "reuse_remote_runtime",
         ],
     },
     "add_cloth": {
@@ -1014,7 +1015,7 @@ _API_FUNCTION_CATALOG: dict[str, dict[str, object]] = {
     "fix_preflight_issue": {
         "category": "validation",
         "purpose": "Apply the automated 1-click fix for one preflight issue code + optional target and re-check.",
-        "key_args": ["code", "target", "context"],
+        "key_args": ["code", "target", "context", "allow_destructive"],
     },
     "fix_all_preflight_issues": {
         "category": "validation",
@@ -1563,10 +1564,6 @@ _IGNORE_CLOTH_CJK = (
 )
 
 
-_RIGID_OVERLAP_IGNORE_WORDS = frozenset({"ring"})
-_NON_RIGID_IGNORE_CLOTH_WORDS = _IGNORE_CLOTH_WORDS - _RIGID_OVERLAP_IGNORE_WORDS
-
-
 def _name_tokens(name: str) -> set[str]:
     spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(name or ""))
     return set(re.findall(r"[a-z]+|[0-9]+", spaced.lower()))
@@ -1574,13 +1571,8 @@ def _name_tokens(name: str) -> set[str]:
 
 def _is_only_ring_ignored_cloth(name: str) -> bool:
     """Return True when ignore-word matching comes solely from 'ring' (rigid overlap)."""
-    tokens = _name_tokens(name)
-    if not (tokens & _RIGID_OVERLAP_IGNORE_WORDS):
-        return False
-    return not (
-        bool(tokens & _NON_RIGID_IGNORE_CLOTH_WORDS)
-        or any(cjk in name for cjk in _IGNORE_CLOTH_CJK)
-    )
+    return (_name_tokens(name) & _IGNORE_CLOTH_WORDS == {"ring"}
+            and not any(cjk in name for cjk in _IGNORE_CLOTH_CJK))
 
 
 def _build_world_bvh(obj: bpy.types.Object) -> BVHTree | None:
@@ -1746,7 +1738,7 @@ def restore_cloth_sources(*, context=None):
 
 def _inspect_scene_impl(ctx: bpy.types.Context, scene, settings) -> dict[str, object]:
 
-    from .garment_roles import authored_secondary_role, classify_scene_rows, garment_name_head
+    from .garment_roles import authored_secondary_role, classify_scene_rows, garment_name_head, may_be_automatic_body
     raw_items: list[tuple[bpy.types.Object, dict[str, object], bool, bool, bool]] = []
     for obj in scene.objects:
         if obj.type != "MESH" or _is_helper_mesh(obj) or obj.data is None:
@@ -1795,7 +1787,7 @@ def _inspect_scene_impl(ctx: bpy.types.Context, scene, settings) -> dict[str, ob
         else None
     )
     if primary_body is None and raw_items:
-        body_candidates = [it for it in raw_items if authored_secondary_role(it[0]) is None]
+        body_candidates = [it for it in raw_items if may_be_automatic_body(it[0])]
         if body_candidates:
             body_ranked = sorted(
                 body_candidates,
@@ -1830,7 +1822,8 @@ def _inspect_scene_impl(ctx: bpy.types.Context, scene, settings) -> dict[str, ob
         if is_ignored_cloth and not is_cloth_name:
             continue
         if is_body_name and not is_cloth_name:
-            candidate_bodies.append(entry)
+            if may_be_automatic_body(obj):
+                candidate_bodies.append(entry)
             continue
 
         prox = _surface_proximity_ratio(obj, body_bvh) if body_bvh is not None else 0.0
@@ -1855,7 +1848,7 @@ def _inspect_scene_impl(ctx: bpy.types.Context, scene, settings) -> dict[str, ob
 
         if is_likely_cloth:
             candidate_clothes.append(entry)
-        else:
+        elif may_be_automatic_body(obj):
             candidate_bodies.append(entry)
 
     # Sort bodies: prefer current active body / body-named / humanoid height / rigged / watertight
@@ -4323,6 +4316,8 @@ def configure_solver(
     fixed_baseline: bool | None = None,
     fixed_baseline_path: str | None = None,
     live_preview_transport_normals: bool | None = None,
+    keep_remote_runtime: bool | None = None,
+    reuse_remote_runtime: str | None = None,
     context: bpy.types.Context | None = None,
 ) -> dict[str, object]:
     """Strictly validate and update scene-level solver settings atomically (all-or-nothing)."""
@@ -4379,10 +4374,24 @@ def configure_solver(
             ("cage_diagnostics", cage_diagnostics),
             ("sparse_target_transfer", sparse_target_transfer),
             ("fixed_baseline", fixed_baseline),
+            ("keep_remote_runtime", keep_remote_runtime),
             ("live_preview_transport_normals", live_preview_transport_normals),
         ):
             if val is not None:
                 validated[name] = _validated_bool(val, name)
+        # Warm runtime configuration only updates local scene preferences. It must
+        # never create/release a GPU or change the handle of an in-flight job.
+        if reuse_remote_runtime is not None:
+            from .gpudock_client import normalize_saved_runtime
+            raw = _validated_str(reuse_remote_runtime, "reuse_remote_runtime").strip()
+            handle = normalize_saved_runtime(raw)
+            if raw and not handle:
+                raise ValueError("Invalid Colab runtime name.")
+            validated["reuse_remote_runtime"] = handle
+        warm_fields = {"keep_remote_runtime", "reuse_remote_runtime"}
+        if getattr(settings, "is_running", False) and any(
+                key in validated and validated[key] != getattr(settings, key) for key in warm_fields):
+            raise ValueError("Cannot change saved runtime configuration during a solve.")
         if fixed_baseline_path is not None:
             validated["fixed_baseline_path"] = _validated_str(fixed_baseline_path, "fixed_baseline_path")
 
@@ -4391,7 +4400,7 @@ def configure_solver(
         hot_fields = {"global_soft_damping", "global_poisson"}
         changed = {k for k, v in validated.items() if getattr(settings, k) != v}
         lp_guard = {"was_active": False}
-        if changed - hot_fields:
+        if changed - hot_fields - warm_fields:
             lp_guard = ensure_live_preview_stopped(ctx, reason="api.configure_solver")
             _require_live_preview_stopped_ok("configure_solver", lp_guard)
             start = int(validated.get("frame_start", settings.frame_start))
@@ -4452,6 +4461,8 @@ def configure_solver(
                 "fixed_baseline": bool(getattr(settings, "fixed_baseline", False)),
                 "fixed_baseline_path": str(getattr(settings, "fixed_baseline_path", "")),
                 "live_preview_transport_normals": bool(getattr(settings, "live_preview_transport_normals", False)),
+                "keep_remote_runtime": bool(getattr(settings, "keep_remote_runtime", False)),
+                "reuse_remote_runtime": str(getattr(settings, "reuse_remote_runtime", "")),
             },
         )
     except Exception as exc:
@@ -5308,6 +5319,7 @@ def fix_preflight_issue(
     code: str,
     *,
     target: str = "",
+    allow_destructive: bool = False,
     context: bpy.types.Context | None = None,
 ) -> dict[str, object]:
     """Run an automated 1-click fix for a structured preflight issue code and re-check."""
@@ -5316,12 +5328,14 @@ def fix_preflight_issue(
     ctx = _resolve_context(context)
     settings = ctx.scene.nedo_settings
     try:
-        refusal = preflight_proxy_refusal(ctx, settings, code, target)
+        destructive_ok = _validated_bool(allow_destructive, "allow_destructive")
+        flags = {"allow_destructive": destructive_ok} if str(code).strip().upper() == "CLOTH_SELF_INTERSECT" else {}
+        refusal = preflight_proxy_refusal(ctx, settings, code, target, **flags)
         if refusal:
             return _store_last_report(settings, {"op": "api.fix_preflight_issue", **refusal})
         lp_guard = ensure_live_preview_stopped(ctx, reason="api.fix_preflight_issue")
         _require_live_preview_stopped_ok("fix_preflight_issue", lp_guard)
-        res = run_preflight_fix_and_recheck(ctx, settings, str(code), target=str(target or ""))
+        res = run_preflight_fix_and_recheck(ctx, settings, str(code), target=str(target or ""), **flags)
         return _store_last_report(
             settings,
             {
@@ -5420,7 +5434,7 @@ def fix_all_preflight_issues(
                     continue
                 if not (bool(it.get("can_auto_fix", False)) and code):
                     continue
-                if not destructive_ok and (code in _DESTRUCTIVE_FIX_CODES or it.get("fix_label_key") == "fix_soft_only"):
+                if not destructive_ok and (code in _DESTRUCTIVE_FIX_CODES or it.get("fix_label_key") in {"fix_soft_only", "fix_remove_cloth"}):
                     skipped.setdefault(pair, {"code": code, "target": target,
                                               "reason": "destructive_fix_requires_opt_in"})
                     continue
@@ -5439,7 +5453,8 @@ def fix_all_preflight_issues(
                 try:
                     if has_pref and old_pref != deep_flag:
                         settings.deep_preflight = deep_flag
-                    res = fix_preflight_issue(code, target=target, context=ctx)
+                    flags = {"allow_destructive": destructive_ok} if code in _DESTRUCTIVE_FIX_CODES else {}
+                    res = fix_preflight_issue(code, target=target, context=ctx, **flags)
                 finally:
                     if has_pref and old_pref != deep_flag:
                         settings.deep_preflight = old_pref

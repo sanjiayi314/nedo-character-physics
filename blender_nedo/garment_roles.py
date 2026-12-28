@@ -12,12 +12,13 @@ SKIN_CONFORM = "SKIN_CONFORM"
 FIXED_KINEMATIC = "FIXED_KINEMATIC"
 EXCLUDED_DIRTY = "EXCLUDED_DIRTY"
 _SECONDARY_ROLES = (SKIN_CONFORM, RIGID_ACCESSORY, FOLLOWER_TRIM)
+_SECONDARY_HEADS = frozenset(("skin", "rigid", "trim", "collar"))
 
 
 def authored_secondary_role(obj):
     """Return an explicitly authored secondary garment role, or None."""
     explicit = getattr(obj, "get", lambda *_: None)("nedo_garment_role")
-    return explicit if explicit in _SECONDARY_ROLES else None
+    return explicit if isinstance(explicit, str) and explicit in _SECONDARY_ROLES else None
 
 _EN = {
     "main": "dress skirt shirt jacket coat cloth outfit top bodice bodysuit jumpsuit swimsuit leotard unitard catsuit pants trousers shorts cape vest bra bikini hoodie sweater blouse kimono robe apron scarf shawl tunic corset garment wear uniform lingerie duduo doudu bandeau qipao cheongsam camisole panel silk",
@@ -50,6 +51,11 @@ def garment_name_head(name):
     for token in _TOKENS.findall(value):
         head = _LOOKUP.get(token, head)
     return head
+
+
+def may_be_automatic_body(obj):
+    """Exact part nouns/explicit follower roles must not win body auto-selection."""
+    return authored_secondary_role(obj) is None and garment_name_head(obj.name) not in _SECONDARY_HEADS
 
 
 def _pin_stats(obj, pin_vgroup):
@@ -100,7 +106,7 @@ def classify_blender_garment(obj, *, boundary_edges, height_m, self_intersection
     has_pin, pin_count, nv = _pin_stats(obj, pin_vgroup)
     dirty = self_intersections is not None and self_intersections > 0
     reasons = [why]
-    if explicit is not None and explicit not in (SIM_CLOTH, *_SECONDARY_ROLES, FIXED_KINEMATIC, EXCLUDED_DIRTY):
+    if explicit is not None and (not isinstance(explicit, str) or explicit not in (SIM_CLOTH, *_SECONDARY_ROLES, FIXED_KINEMATIC, EXCLUDED_DIRTY)):
         reasons.append("invalid_authored_role_ignored_for_review")
     if dirty:
         reasons.append("rest_self_intersection")
@@ -313,20 +319,15 @@ def classify_scene_rows(raw_items, primary_body, candidate_clothes, *, context, 
         if obj == primary_body or obj.get("nedo_cloth_proxy_owner"):
             continue
         authored = authored_secondary_role(obj)
-        if authored is None:
-            family = any(garment_name_head(tok) == "main" for tok in re.split(r"[_ .-]+", name))
-            only_ring_ignored = ignored and _is_only_ring_ignored_cloth(name)
-            hard_ignored = ignored and not only_ring_ignored
-            if hard_ignored and not (
-                cloth_name
-                or (head in ("trim", "rigid", "collar", "skin") and (family or head == "skin"))
-            ):
+        if authored is None and (body_name or ignored) and not cloth_name:
+            if head not in _SECONDARY_HEADS:
                 continue
-            if (body_name or only_ring_ignored) and not (
-                cloth_name
-                or (body_name and not only_ring_ignored and head in ("trim", "rigid", "collar", "skin"))
-                or (only_ring_ignored and head == "rigid")
-            ):
+            # Body vocabulary alone (Character_Cuff) does not disqualify a
+            # named part. Keep the legacy family/skin exceptions to prop
+            # filters, and narrowly admit e.g. Gold_Ring but not Sword_Ring.
+            family = any(garment_name_head(tok) == "main" for tok in re.split(r"[_ .-]+", name))
+            if ignored and not (family or head == "skin" or
+                                (head == "rigid" and _is_only_ring_ignored_cloth(name))):
                 continue
         b = entry["boundary_edges"]
         # The old inventory rounds height in Blender units. Use unrounded world Z in meters.
