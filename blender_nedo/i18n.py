@@ -152,6 +152,10 @@ _ENUMS_ZH: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("METAL", "Metal (macOS)", "强制使用 Apple Metal WebGPU 后端"),
         ("MOCK", "CPU 模拟回退 (仅测试)", "纯 CPU 弹性模拟回退，无需 WebGPU 驱动（用于测试或无显卡环境）"),
     ),
+    "rigid_accessory_parent": (
+        ("CLOTH", "主布料 (Cloth)", "刚性配饰跟随主布料或仿真代理的三角面运动"),
+        ("BODY", "身体 (Body)", "刚性配饰跟随角色身体网格的三角面运动"),
+    ),
 }
 
 _ENUMS_EN: dict[str, tuple[tuple[str, str, str], ...]] = {
@@ -266,6 +270,10 @@ _ENUMS_EN: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("METAL", "Metal (macOS)", "Force Apple Metal WebGPU backend"),
         ("MOCK", "CPU Mock Fallback (Test Only)", "Pure-CPU elastic mock fallback without WebGPU driver"),
     ),
+    "rigid_accessory_parent": (
+        ("CLOTH", "Main Cloth", "Rigid accessory follows the main cloth or simulation proxy triangle frame"),
+        ("BODY", "Character Body", "Rigid accessory follows the character body triangle frame"),
+    ),
 }
 
 
@@ -334,6 +342,7 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "sel_brush_shortcut_hint": ("左键拖动涂抹 · Ctrl+左键临时擦除", "LMB drag to paint · Ctrl+LMB quick erase"),
     "vg_l": ("主/左顶点组", "VG (L / Primary)"),
     "vg_r": ("右顶点组(可选)", "VG (R Optional)"),
+    "custom_body_required": ("自定义选区需先明确指定身体网格", "Assign the intended Body Mesh before choosing a custom region."),
     "soft_stiffness": ("软硬弹性", "Stiffness"),
     "soft_kpa_slider": ("软硬刚度 (kPa，越小越软)", "Stiffness (kPa, lower=softer)"),
     "soft_kpa_hint": ("2-4 kPa 偏软弹性，6-8 kPa 紧实自然", "2-4 kPa soft jiggle, 6-8 kPa natural firm"),
@@ -547,6 +556,8 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "max_reconnects": ("断线重连次数", "WebSocket Reconnects"),
     "keep_remote_runtime": ("解算后保持 Colab 运行时", "Keep Colab Runtime Warm"),
     "reuse_remote_runtime": ("复用运行时名称", "Reuse Runtime Name"),
+    "colab_warm_ready": ("已保存运行时（未检查在线状态）", "Saved runtime (availability not checked)"),
+    "btn_clear_reuse_runtime": ("清空", "Clear"),
 
     # Express Easy Mode & One-Click Ergonomics
     "exp_sec_1": ("① 角色与测试动作", "1. Character & Motion"),
@@ -600,6 +611,48 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "btn_build_cloth_proxy": ("建立低模仿真代理", "Build simulation proxy"),
     "btn_bind_cloth_followers": ("绑定服装跟随件", "Bind garment followers"),
     "btn_restore_cloth_source": ("撤销代理和跟随", "Restore garment source"),
+    "cloth_follower_drawer": ("代理与随动高级参数", "Proxy & Follower Options"),
+    "use_strict_rest_clearance": ("启用严格静息间隙校验", "Strict Rest Clearance Check"),
+    "minimum_rest_clearance_mm": ("最小静息间隙 (mm)", "Min Rest Clearance (mm)"),
+    "btn_prefill_followers": ("载入检测候选", "Load Detected Candidates"),
+    "btn_exp_prefill_followers": ("载入候选并配置", "Load & Configure Candidates"),
+    "exp_follower_banner_title": ("检测到可绑定的随动衣物与配饰", "Detected Bindable Followers & Accessories"),
+    "exp_follower_banner_summary": (
+        "贴身 {skin} · 刚性配饰 {rigid} · 滚边/饰带 {trim}",
+        "Skin-conform {skin} · Rigid {rigid} · Trims {trim}",
+    ),
+    "exp_follower_review_hint": (
+        "含 {review} 个待人工确认或脏网格候选（请确认父级或先清理穿插）",
+        "{review} candidate(s) need manual review (confirm parent or fix intersections)",
+    ),
+    "follower_body_override": ("随动身体覆写 (可选)", "Follower Body Override (Optional)"),
+    "skin_conform_label": ("贴身随动衣物 (丝袜/紧身件)", "Skin-Conform Garments (Stockings/Socks)"),
+    "skin_conform_obj": ("贴身网格", "Skin-Conform Mesh"),
+    "rigid_accessory_label": ("刚性配饰 (铃铛/胸针/扣件)", "Rigid Accessories (Bells/Brooches/Clasps)"),
+    "rigid_accessory_obj": ("配饰网格", "Accessory Mesh"),
+    "rigid_accessory_parent": ("附着父级", "Attach Parent"),
+    "rigid_accessory_anchor_vg": ("锚点顶点组 (可选)", "Anchor Vertex Group (Optional)"),
+    "follower_ring_names": ("滚边/饰环 (分号分隔)", "Ring Trims (semicolon-separated)"),
+    "follower_soft_tie_names": ("身体随动系带 (分号分隔)", "Soft Ties (semicolon-separated)"),
+    "soft_tie_anchor_label": ("系带锚点 (扣眼/挂点)", "Soft-Tie Anchors (Eyelets/Attachments)"),
+    "soft_tie_obj": ("系带网格", "Soft Tie Mesh"),
+    "soft_tie_anchor_obj": ("锚点对象", "Anchor Object"),
+    "soft_tie_anchor_vg": ("锚点顶点组 (可选)", "Anchor Vertex Group (Optional)"),
+    "follower_anti_poke_group": ("胸颈防穿模顶点组", "Anti-Poke Vertex Group"),
+    "follower_clearance_mm": ("局部防穿模间隙 (mm)", "Local Clearance (mm)"),
+    "local_smooth_iterations": ("局部平滑迭代次数", "Local Smooth Iterations"),
+    "local_smooth_req_hint": (
+        "需先指定防穿模顶点组且间隙 > 0 mm 才能启用局部平滑",
+        "Requires an anti-poke vertex group and clearance > 0 mm",
+    ),
+    "follower_allow_visual_self_intersection": (
+        "允许已审查的视觉自穿插",
+        "Allow Reviewed Visual Self-Intersections",
+    ),
+    "err_solver_running_follower_edit": (
+        "解算器正在运行，暂不可修改随动配置。",
+        "Cannot edit follower configuration while the solver is running.",
+    ),
     "err_cloth_proxy_readonly": (
         "服装模拟代理处于激活状态（只读）。请先执行「撤销代理和跟随 / 还原服装源网格」(nedo.restore_cloth_sources) 再修改布料。",
         "Cloth simulation proxy is active (read-only). Run Restore Cloth Sources (nedo.restore_cloth_sources) before modifying cloth.",
@@ -622,6 +675,8 @@ _STRINGS: dict[str, tuple[str, str]] = {
     ),
     "fix_soft_only": ("清空布料及缝合，仅保留软体", "Clear cloth and stitches (soft-body only)"),
     "fix_push_cloth": ("推离软体笼", "Push Outward"),
+    "fix_remove_cloth": ("移除冲突衣物", "Remove Conflicting Garment"),
+    "fix_manual_pin": ("请手动调整固定组或启用弹性固定", "Adjust manual pin group or enable pin stiffness"),
     "fix_repin": ("重新避笼固定", "Re-Pin Away"),
     "issue_AMD_REQUIRES_PER_CAGE": ("AMD 多软体笼需使用逐笼归一化", "AMD multi-cage requires Per-Cage mode"),
     "issue_PROXY_DIVERGENCE": ("碰撞代理未跟随身体移动", "Proxy collider diverged from body"),
@@ -702,6 +757,15 @@ _ZH_STATUS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^AMD OpenCL Preview blocked:\s*(.+)$"), r"AMD OpenCL 预览已阻止提交：\1"),
     (re.compile(r"^AMD OpenCL Preview requested \((.+)\).+$"), r"已请求 AMD OpenCL 预览（\1），正在验证工作进程。"),
     (re.compile(r"^Idle$"), "空闲"),
+    (re.compile(r"^Colab GPU released; saved warm runtime cleared$"), "已释放 Colab 显卡，并清空已保存的暖机名称"),
+    (
+        re.compile(r"^Cleared saved warm runtime; next solve will allocate a fresh GPU$"),
+        "已清空暖机复用名称，下次提交将重新申请 GPU",
+    ),
+    (
+        re.compile(r"^Cancelled:\s*(.+?)\s*\|\s*Cleared released warm runtime; next submit will allocate a fresh GPU$"),
+        r"已取消：\1 | 已清空失效暖机名称，下次提交将重新申请 GPU",
+    ),
     (re.compile(r"^Cancelled$"), "已取消"),
     (re.compile(r"^Cancelled:\s*(.+)$"), r"已取消：\1"),
     (re.compile(r"^Pre-flight:\s*(.+)$"), r"导出体检：\1"),
@@ -711,6 +775,10 @@ _ZH_STATUS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r"未通过（\1 个错误，\2 条警告）",
     ),
     (re.compile(r"^FAILED\s*\((\d+)\s+error\(s\)\)$"), r"未通过（\1 个错误）"),
+    (
+        re.compile(r"^Done:\s*imported\s+(\d+)\s+cache\(s\)\s*\|\s*Warm GPU kept:\s*(.+)$"),
+        r"完成：已导入 \1 个缓存 | 已保留暖机：\2",
+    ),
     (re.compile(r"^Done:\s*imported\s+(\d+)\s+cache\(s\)$"), r"完成：已导入 \1 个缓存"),
     (re.compile(r"^Imported\s+(\d+)\s+cache\(s\)$"), r"已导入 \1 个缓存"),
     (re.compile(r"^Cleared\s+(\d+)\s+cache\(s\)$"), r"已清除 \1 个缓存"),
@@ -756,6 +824,14 @@ _ZH_STATUS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(r"^Finish or cancel the active solver before modifying cloth\.$"),
         "解算器正在运行，请先完成或取消当前解算再修改布料。",
+    ),
+    (
+        re.compile(r"^Failed:\s*(.+?)\s*\|\s*Cleared unavailable warm runtime \((.+?)\); submit again to allocate a fresh GPU$"),
+        r"失败：\1 | 已自动清空失效暖机（\2），下次提交将重新申请 GPU",
+    ),
+    (
+        re.compile(r"^Failed:\s*(.+?)\s*\|\s*Cleared released warm runtime; next submit will allocate a fresh GPU$"),
+        r"失败：\1 | 已自动清空已释放暖机，下次提交将重新申请 GPU",
     ),
     (re.compile(r"^Failed:\s*(.+)$"), r"失败：\1"),
 )

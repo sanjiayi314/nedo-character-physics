@@ -2317,7 +2317,7 @@ def test_stage_live_model_materials_skips_tissue_recompute_on_unchanged_up_axis(
     assert sum_fast[0]["tissue_summary"] is None
 
     # Full 10-field patch with exact unit vector AND unnormalized equivalent [0.0, 2.0, 0.0]
-    for up_vec in ([0.0, 1.0, 0.0], [0.0, 2.0, 0.0]):
+    for up_vec in ([0.0, 1.0, 0.0], [0.0, 2.0, 0.0], [0.0, 1e308, 0.0]):
         full_patch = {
             "cages": [
                 {
@@ -2525,4 +2525,3 @@ def test_sync_hot_params_if_changed_sends_incremental_diff_without_tissue_up_axi
             if k == "blender_nedo" or k.startswith("blender_nedo.") or k in stubs:
                 sys.modules.pop(k, None)
         sys.modules.update(saved)
-

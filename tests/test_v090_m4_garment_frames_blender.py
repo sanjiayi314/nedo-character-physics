@@ -88,6 +88,72 @@ def native_fixture(work):
     return {"strict":strict,"followers":rows,"actual_visible_transport_max_error":actual,"restored":True}
 
 
+def scaled_skin_conform_fixture(work):
+    """Verify bake_triangle_frame_pc2 midline guard and transport under non-unit parent scales."""
+    import blender_nedo
+    from blender_nedo import importer, cloth_proxy as cp
+    from blender_nedo.garment_transfer import bake_triangle_frame_pc2, write_pc2, _eval_world_triangles
+    bpy.context.preferences.use_preferences_save=False
+    if not hasattr(bpy.types.Scene,"nedo_settings"):
+        blender_nedo.register()
+    ctx=bpy.context;sc=ctx.scene
+    sc.unit_settings.scale_length=1.
+    def mesh(name,vertices,faces,scale):
+        m=bpy.data.meshes.new(name+"Mesh");m.from_pydata(vertices,[],faces);m.update()
+        ob=bpy.data.objects.new(name,m);ob.scale=scale;sc.collection.objects.link(ob);return ob
+    results={}
+    for label,scale,stock_x_m in (("scale_001",0.01,0.09),("scale_10",10.0,0.010)):
+        inv=1.0/scale
+        bx=(-0.30*inv,-0.005*inv,0.005*inv,0.30*inv)
+        bv=[(x,y,0.) for y in (-0.30*inv,0.30*inv) for x in bx]
+        bt=[face for i in range(3) for face in ((i,i+1,i+5),(i,i+5,i+4))]
+        body=mesh(f"ScaledBody_{label}",bv,bt,(scale,scale,scale))
+        body_arr,_=cp._arrays(body.data)
+        dz_local=0.002*inv
+        body_file=write_pc2(work/f"body_{label}.pc2",np.stack([body_arr,body_arr+[0,0,dz_local]]))
+        importer.attach_pc2_mesh_cache(ctx,body,body_file,mod_name=f"NeDO_SoftBody_{label}")
+        stock=mesh(
+            f"ScaledStock_{label}",
+            [(stock_x_m*inv,-0.10*inv,0.002*inv),((stock_x_m+0.015)*inv,-0.10*inv,0.002*inv),(stock_x_m*inv,-0.085*inv,0.002*inv)],
+            [(0,1,2)],
+            (scale,scale,scale),
+        )
+        sc.frame_set(1);ctx.view_layer.update();dg=ctx.evaluated_depsgraph_get()
+        stock_world_init=_eval_world_triangles(stock,dg)[0].copy()
+        rec=bake_triangle_frame_pc2(
+            sc,body,stock,body,work/f"stock_{label}.pc2",
+            context=ctx,frame_start=1,frame_end=2,mod_name=f"NeDO_ScaledStock_{label}",rigid=False,
+        )
+        assert rec["anchor_count"]==3 and rec["body_crossing_pairs"]==0,rec
+        assert rec["base_body_checked_frames"]==2 and rec["visible_body_checked_frames"]==2,rec
+        frame_err={}
+        for frame in (1,2):
+            sc.frame_set(frame);ctx.view_layer.update();dg=ctx.evaluated_depsgraph_get()
+            actual=_eval_world_triangles(stock,dg)[0]
+            err=float(np.max(np.abs(actual-stock_world_init-[0,0,0.002*(frame-1)])))
+            assert err<2e-6,(label,frame,err)
+            frame_err[str(frame)]=err
+        # A 0.5 mm near-midline vertex must be rejected regardless of parent scale.
+        mid_stock=mesh(
+            f"ScaledMidline_{label}",
+            [(0.0005*inv,-0.05*inv,0.002*inv),(0.015*inv,-0.05*inv,0.002*inv),(0.015*inv,-0.035*inv,0.002*inv)],
+            [(0,1,2)],
+            (scale,scale,scale),
+        )
+        midline_rejected=False
+        try:
+            bake_triangle_frame_pc2(
+                sc,body,mid_stock,body,work/f"midline_{label}.pc2",
+                context=ctx,frame_start=1,frame_end=2,mod_name=f"NeDO_ScaledMidline_{label}",rigid=False,
+            )
+        except ValueError as exc:
+            assert "ambiguous body midline" in str(exc).lower(),str(exc)
+            midline_rejected=True
+        assert midline_rejected,f"{label}: expected ambiguous body midline rejection"
+        results[label]={"transport_max_error_m":frame_err,"midline_rejected":midline_rejected}
+    return results
+
+
 def sha(p):
     h=hashlib.sha256()
     with p.open("rb") as f:
@@ -113,7 +179,7 @@ def main():
     args=sys.argv[sys.argv.index("--")+1:] if "--" in sys.argv else []
     work=Path(args[0]).resolve()
     work.mkdir(parents=True,exist_ok=False)
-    rec={"fixture":native_fixture(work),"sources":[]}
+    rec={"fixture":native_fixture(work),"scaled_skin_conform":scaled_skin_conform_fixture(work),"sources":[]}
     (work/"fixture_receipt.json").write_text(json.dumps(rec,indent=2,default=str),encoding="utf-8")
     for filename in args[1:]:
         r=source_read(Path(filename).resolve())

@@ -69,7 +69,7 @@ def test_explicit_destructive_opt_in_works(addon, monkeypatch, mode):
         r = addon.api.fix_all_preflight_issues(context=ctx, allow_destructive=True)
         assert not r["skipped"] and r["fixed"][0]["fix"]["removed_clothes"] == 2
     else:
-        r = addon.api.fix_preflight_issue("CLOTH_SELF_INTERSECT", context=ctx)
+        r = addon.api.fix_preflight_issue("CLOTH_SELF_INTERSECT", context=ctx, allow_destructive=True)
         assert r["fix"]["removed_clothes"] == 2
     assert r["ok"] and r["preflight_ok"] and not st.cloth_items and not st.cross_stitch_items
 
@@ -116,4 +116,4 @@ def test_object_pairs_preserve_aggregate_and_face_witnesses(addon):
     assert all(word in r["errors"][0] for word in ("intra_cloth", "inter_cloth", "Qipao", "Bead"))
     json.dumps(r)
     sewn = gp.audit_rest_intersections([a,b], [tri,tri], sewn_pairs=[(0,1,[[0,0]])])
-    assert sewn["ok"] and sewn["cloth_cloth"] == 0 and sewn["pair_summary"]["inter_cloth"] == []
+    assert not sewn["ok"] and sewn["cloth_cloth"] == 1  # noncoincident links must not hide a crossing

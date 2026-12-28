@@ -1263,7 +1263,14 @@
       inset-inline-end: max(0.75rem, env(safe-area-inset-right, 0px));
       inset-block-end: max(0.75rem, env(safe-area-inset-bottom, 0px));
       inline-size: auto;
-      max-block-size: min(56dvh, 460px);
+      max-block-size: min(
+        56dvh,
+        460px,
+        calc(
+          100dvh - max(0.875rem, env(safe-area-inset-top, 0px)) - var(--topbar-height) -
+            max(0.75rem, env(safe-area-inset-bottom, 0px))
+        )
+      );
     }
 
     .studio-rail[data-collapsed='true'] {
@@ -1272,13 +1279,21 @@
 
     .hint-pill {
       inset-block-end: auto;
-      inset-block-start: calc(max(0.875rem, env(safe-area-inset-top, 0px)) + 52px);
+      inset-block-start: calc(max(0.875rem, env(safe-area-inset-top, 0px)) + var(--topbar-height));
       max-inline-size: calc(100vw - 1.5rem);
+    }
+
+    .studio-rail[data-collapsed='false'] ~ .hint-pill {
+      display: none;
     }
   }
 
-  /* Reflow topbar cleanly on narrow viewports (e.g. 320px / 400% zoom) */
-  @media (max-width: 480px) {
+  /* Reflow topbar cleanly on narrow viewports (e.g. 320px / 400% zoom & wrapped FPS row) */
+  @media (max-width: 540px) {
+    :root {
+      --topbar-height: calc(max(var(--target-min), 38px) + 64px);
+    }
+
     .studio-topbar {
       gap: 0.5rem;
     }
@@ -1302,7 +1317,6 @@
 
     .hint-pill {
       inset-block-end: auto;
-      inset-block-start: calc(max(0.875rem, env(safe-area-inset-top, 0px)) + max(var(--target-min), 38px) + 64px);
       inset-inline-start: max(0.75rem, env(safe-area-inset-left, 0px));
       inset-inline-end: max(0.75rem, env(safe-area-inset-right, 0px));
       max-inline-size: none;
