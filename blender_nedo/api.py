@@ -1568,6 +1568,12 @@ def _name_tokens(name: str) -> set[str]:
     return set(re.findall(r"[a-z]+|[0-9]+", spaced.lower()))
 
 
+def _is_only_ring_ignored_cloth(name: str) -> bool:
+    """Return True when ignore-word matching comes solely from 'ring' (rigid overlap)."""
+    return (_name_tokens(name) & _IGNORE_CLOTH_WORDS == {"ring"}
+            and not any(cjk in name for cjk in _IGNORE_CLOTH_CJK))
+
+
 def _build_world_bvh(obj: bpy.types.Object) -> BVHTree | None:
     if obj.type != "MESH" or obj.data is None or len(obj.data.polygons) == 0:
         return None
@@ -1731,14 +1737,16 @@ def restore_cloth_sources(*, context=None):
 
 def _inspect_scene_impl(ctx: bpy.types.Context, scene, settings) -> dict[str, object]:
 
-    from .garment_roles import classify_scene_rows, garment_name_head
+    from .garment_roles import authored_secondary_role, classify_scene_rows, garment_name_head, may_be_automatic_body
     raw_items: list[tuple[bpy.types.Object, dict[str, object], bool, bool, bool]] = []
     for obj in scene.objects:
         if obj.type != "MESH" or _is_helper_mesh(obj) or obj.data is None:
             continue
         nv = len(obj.data.vertices)
         nf = len(obj.data.polygons)
-        if (nv < 24 and not garment_name_head(obj.name)) or nf == 0:
+        head = garment_name_head(obj.name)
+        authored_role = authored_secondary_role(obj)
+        if (nv < 24 and not head and authored_role is None) or nf == 0:
             continue
         b_edges, nm_edges, _ = inspect_mesh_manifold(obj.data)
         has_arm = any(m.type == "ARMATURE" and m.object is not None for m in obj.modifiers)
@@ -1746,7 +1754,7 @@ def _inspect_scene_impl(ctx: bpy.types.Context, scene, settings) -> dict[str, ob
         tokens = _name_tokens(obj.name)
         low_name = obj.name.lower()
         is_cloth_name = (
-            garment_name_head(obj.name) == "main"
+            head == "main"
             or bool(tokens & _CLOTH_WORDS)
             or any(sub in low_name for sub in _CLOTH_SUBSTRINGS)
             or any(cjk in obj.name for cjk in _CLOTH_CJK)
@@ -1778,21 +1786,23 @@ def _inspect_scene_impl(ctx: bpy.types.Context, scene, settings) -> dict[str, ob
         else None
     )
     if primary_body is None and raw_items:
-        body_ranked = sorted(
-            raw_items,
-            key=lambda it: (
-                1 if (it[3] and not it[2]) else 0,
-                0 if (it[2] or it[4]) else 1,
-                1 if (1.05 <= float(it[1]["height_m"]) <= 2.35) else 0,
-                1 if it[1]["has_armature"] else 0,
-                1 if int(it[1]["boundary_edges"]) == 0 else 0,
-                int(it[1]["verts"]),
-            ),
-            reverse=True,
-        )
-        top_obj, _top_entry, top_is_cloth, _top_is_body, top_is_ignored = body_ranked[0]
-        if not (top_is_cloth and not _top_is_body) and not top_is_ignored:
-            primary_body = top_obj
+        body_candidates = [it for it in raw_items if may_be_automatic_body(it[0])]
+        if body_candidates:
+            body_ranked = sorted(
+                body_candidates,
+                key=lambda it: (
+                    1 if (it[3] and not it[2]) else 0,
+                    0 if (it[2] or it[4]) else 1,
+                    1 if (1.05 <= float(it[1]["height_m"]) <= 2.35) else 0,
+                    1 if it[1]["has_armature"] else 0,
+                    1 if int(it[1]["boundary_edges"]) == 0 else 0,
+                    int(it[1]["verts"]),
+                ),
+                reverse=True,
+            )
+            top_obj, _top_entry, top_is_cloth, _top_is_body, top_is_ignored = body_ranked[0]
+            if not (top_is_cloth and not _top_is_body) and not top_is_ignored:
+                primary_body = top_obj
 
     body_bvh = _build_world_bvh(primary_body) if primary_body is not None else None
     primary_height = _world_z_span(primary_body)[2] if primary_body is not None else 0.0
@@ -1806,10 +1816,13 @@ def _inspect_scene_impl(ctx: bpy.types.Context, scene, settings) -> dict[str, ob
         if primary_body is not None and obj == primary_body:
             candidate_bodies.append(entry)
             continue
+        if authored_secondary_role(obj) is not None:
+            continue
         if is_ignored_cloth and not is_cloth_name:
             continue
         if is_body_name and not is_cloth_name:
-            candidate_bodies.append(entry)
+            if may_be_automatic_body(obj):
+                candidate_bodies.append(entry)
             continue
 
         prox = _surface_proximity_ratio(obj, body_bvh) if body_bvh is not None else 0.0
@@ -1834,7 +1847,7 @@ def _inspect_scene_impl(ctx: bpy.types.Context, scene, settings) -> dict[str, ob
 
         if is_likely_cloth:
             candidate_clothes.append(entry)
-        else:
+        elif may_be_automatic_body(obj):
             candidate_bodies.append(entry)
 
     # Sort bodies: prefer current active body / body-named / humanoid height / rigged / watertight
