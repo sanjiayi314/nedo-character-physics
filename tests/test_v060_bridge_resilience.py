@@ -399,6 +399,9 @@ def test_failed_cli_reuse_lookup_does_not_release_runtime(tmp_path, colab, monke
         "--repo-dir", str(tmp_path), "--reuse-runtime", runtime,
     ])
     assert result != 0 and colab.statuses[-1]["state"] == "failed"
+    assert colab.statuses[-1]["error_code"] == "REUSE_RUNTIME_UNAVAILABLE"
+    assert colab.statuses[-1]["invalid_reuse_runtime"] == runtime
+    assert colab.statuses[-1]["reuse_runtime_usable"] is False
     assert colab.events["deleted"] == [] and runtime in colab.events["active_runtimes"]
     assert not (colab.outbox / "runtime.json").exists()
 

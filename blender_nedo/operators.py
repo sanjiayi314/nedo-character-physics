@@ -69,6 +69,8 @@ from .express_tools import (
 from .gpudock_client import (
     check_gpudock_status,
     probe_local_env,
+    read_kept_runtime,
+    read_runtime_record,
     read_unreleased_runtime,
     release_gpudock_runtimes,
     resolve_gpudock_python,
@@ -1032,7 +1034,11 @@ def _watch_outbox_worker(
                             {
                                 "kind": "error",
                                 "job_id": job_id,
+                                "outbox_dir": str(outbox_dir),
                                 "message": message or "NeDO worker reported failure.",
+                                "error_code": str(payload.get("error_code") or ""),
+                                "invalid_reuse_runtime": str(payload.get("invalid_reuse_runtime") or ""),
+                                "reuse_runtime_usable": payload.get("reuse_runtime_usable"),
                             }
                         )
                         return
@@ -1041,6 +1047,7 @@ def _watch_outbox_worker(
                             {
                                 "kind": "cancelled",
                                 "job_id": job_id,
+                                "outbox_dir": str(outbox_dir),
                                 "message": message or "Job cancelled by worker.",
                             }
                         )
@@ -1152,6 +1159,31 @@ def _poll_amd_opencl_probe() -> float | None:
     return 0.25 if opencl_probe_pending() else None
 
 
+def _read_status_record(outbox_job_dir: Path | str | None) -> dict[str, object] | None:
+    """Read `<outbox_job_dir>/status.json` as a dict, or return None if absent/invalid."""
+    if outbox_job_dir is None:
+        return None
+    status_path = Path(outbox_job_dir) / "status.json"
+    if not status_path.is_file():
+        return None
+    try:
+        data = json.loads(status_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _merge_report_json(settings, updates: dict[str, object]) -> None:
+    """Merge fields into `settings.last_report_json` safely without clobbering prior context."""
+    try:
+        base = json.loads(settings.last_report_json or "{}")
+        if not isinstance(base, dict):
+            base = {}
+    except (TypeError, ValueError, AttributeError):
+        base = {}
+    _store_report_json(settings, {**base, **updates})
+
+
 def _poll_watcher_timer() -> float | None:
     """Main-thread timer callback draining watcher queue and triggering PC2 import."""
     with _WATCHER.lock:
@@ -1244,7 +1276,45 @@ def _poll_watcher_timer() -> float | None:
                         } if opencl_job.normalization_mode is not None else {}),
                     })
                 else:
-                    settings.status_text = f"Done: imported {len(attached)} cache(s)"
+                    kept_runtime = read_kept_runtime(outbox_dir)
+                    rt_record = read_runtime_record(outbox_dir)
+                    if kept_runtime:
+                        settings.reuse_remote_runtime = kept_runtime
+                        settings.status_text = (
+                            f"Done: imported {len(attached)} cache(s) | Warm GPU kept: {kept_runtime}"
+                        )
+                        _merge_report_json(
+                            settings,
+                            {
+                                "op": "nedo.submit_solve",
+                                "ok": True,
+                                "job_id": str(msg["job_id"]),
+                                "outbox_dir": str(outbox_dir),
+                                "cache_count": len(attached),
+                                "kept_runtime_name": kept_runtime,
+                            },
+                        )
+                    else:
+                        settings.status_text = f"Done: imported {len(attached)} cache(s)"
+                        if (
+                            rt_record is not None
+                            and bool(rt_record.get("released", False))
+                            and not bool(rt_record.get("kept_for_reuse", False))
+                        ):
+                            prev_reuse = str(getattr(settings, "reuse_remote_runtime", "") or "").strip()
+                            if prev_reuse:
+                                settings.reuse_remote_runtime = ""
+                                _merge_report_json(
+                                    settings,
+                                    {
+                                        "op": "nedo.submit_solve",
+                                        "ok": True,
+                                        "job_id": str(msg["job_id"]),
+                                        "outbox_dir": str(outbox_dir),
+                                        "cache_count": len(attached),
+                                        "cleared_reuse_runtime": prev_reuse,
+                                    },
+                                )
                 # This is strictly downstream of all solver import / completion checks.
                 from .importer import refresh_visual_followers
                 visual = refresh_visual_followers(bpy.context, settings)
@@ -1276,13 +1346,73 @@ def _poll_watcher_timer() -> float | None:
                 _spawn_post_exit_release_check(done_proc, done_outbox, done_py, done_br)
             keep_running = False
         elif kind == "error":
-            settings.status_text = f"Failed: {msg.get('message', 'unknown error')}"
+            err_msg = str(msg.get("message", "unknown error"))
             if opencl_job is not None:
+                settings.status_text = f"Failed: {err_msg}"
                 _store_report_json(settings, {
                     "op": "nedo.submit_solve", "ok": False, "job_id": opencl_job.job_id,
                     "requested_backend": AMD_OPENCL_BACKEND,
-                    "error": str(msg.get("message", "unknown error")), "bound_caches": 0,
+                    "error": err_msg, "bound_caches": 0,
                 })
+            else:
+                err_outbox_path = (
+                    Path(str(msg["outbox_dir"]))
+                    if msg.get("outbox_dir")
+                    else _WATCHER.outbox_job_dir
+                )
+                error_code = str(msg.get("error_code") or "")
+                invalid_reuse = str(msg.get("invalid_reuse_runtime") or "").strip()
+                reuse_usable = msg.get("reuse_runtime_usable")
+                if not error_code and not invalid_reuse and reuse_usable is not False and err_outbox_path is not None:
+                    status_rec = _read_status_record(err_outbox_path)
+                    if status_rec is not None:
+                        error_code = str(status_rec.get("error_code") or "")
+                        invalid_reuse = str(status_rec.get("invalid_reuse_runtime") or "").strip()
+                        reuse_usable = status_rec.get("reuse_runtime_usable")
+                is_invalid_reuse = (
+                    error_code == "REUSE_RUNTIME_UNAVAILABLE"
+                    or reuse_usable is False
+                    or bool(invalid_reuse)
+                )
+                rt_record = read_runtime_record(err_outbox_path) if err_outbox_path is not None else None
+                rt_released = bool(
+                    rt_record is not None
+                    and bool(rt_record.get("released", False))
+                    and not bool(rt_record.get("kept_for_reuse", False))
+                )
+                prev_reuse = str(getattr(settings, "reuse_remote_runtime", "") or "").strip()
+                if is_invalid_reuse:
+                    cleared_rt = prev_reuse or invalid_reuse
+                    settings.reuse_remote_runtime = ""
+                    settings.status_text = (
+                        f"Failed: {err_msg} | Cleared unavailable warm runtime ({cleared_rt}); "
+                        "submit again to allocate a fresh GPU"
+                    )
+                    _merge_report_json(
+                        settings,
+                        {
+                            "ok": False,
+                            "error": err_msg,
+                            "error_code": error_code or "REUSE_RUNTIME_UNAVAILABLE",
+                            "cleared_reuse_runtime": cleared_rt,
+                        },
+                    )
+                elif rt_released and prev_reuse:
+                    settings.reuse_remote_runtime = ""
+                    settings.status_text = (
+                        f"Failed: {err_msg} | Cleared released warm runtime; "
+                        "next submit will allocate a fresh GPU"
+                    )
+                    _merge_report_json(
+                        settings,
+                        {
+                            "ok": False,
+                            "error": err_msg,
+                            "cleared_reuse_runtime": prev_reuse,
+                        },
+                    )
+                else:
+                    settings.status_text = f"Failed: {err_msg}"
             settings.is_running = False
             stop_event.set()
             with _WATCHER.lock:
@@ -1301,12 +1431,43 @@ def _poll_watcher_timer() -> float | None:
                 _spawn_post_exit_release_check(err_proc, err_outbox, err_py, err_br)
             keep_running = False
         elif kind == "cancelled":
-            settings.status_text = f"Cancelled: {msg.get('message', '')}".strip(": ")
+            can_msg = str(msg.get("message", "") or "").strip()
+            base_cancel = f"Cancelled: {can_msg}" if can_msg else "Cancelled"
             if opencl_job is not None:
+                settings.status_text = base_cancel
                 _store_report_json(settings, {
                     "op": "nedo.submit_solve", "ok": False, "job_id": opencl_job.job_id,
                     "requested_backend": AMD_OPENCL_BACKEND, "cancelled": True, "bound_caches": 0,
                 })
+            else:
+                can_outbox_path = (
+                    Path(str(msg["outbox_dir"]))
+                    if msg.get("outbox_dir")
+                    else _WATCHER.outbox_job_dir
+                )
+                rt_record = read_runtime_record(can_outbox_path) if can_outbox_path is not None else None
+                rt_released = bool(
+                    rt_record is not None
+                    and bool(rt_record.get("released", False))
+                    and not bool(rt_record.get("kept_for_reuse", False))
+                )
+                prev_reuse = str(getattr(settings, "reuse_remote_runtime", "") or "").strip()
+                if rt_released and prev_reuse:
+                    settings.reuse_remote_runtime = ""
+                    settings.status_text = (
+                        f"{base_cancel} | Cleared released warm runtime; "
+                        "next submit will allocate a fresh GPU"
+                    )
+                    _merge_report_json(
+                        settings,
+                        {
+                            "ok": False,
+                            "cancelled": True,
+                            "cleared_reuse_runtime": prev_reuse,
+                        },
+                    )
+                else:
+                    settings.status_text = base_cancel
             settings.is_running = False
             stop_event.set()
             with _WATCHER.lock:
@@ -2171,10 +2332,24 @@ class NEDO_OT_release_gpudock(bpy.types.Operator):
         info = release_gpudock_runtimes(context)
         if info.get("ok"):
             msg = str(info.get("message", "Released Colab runtimes"))
+            prev_reuse = str(getattr(settings, "reuse_remote_runtime", "") or "").strip()
+            settings.reuse_remote_runtime = ""
             settings.gpudock_status_text = msg
+            if (
+                prev_reuse
+                and not settings.is_running
+                and "Warm GPU kept" in str(getattr(settings, "status_text", "") or "")
+            ):
+                settings.status_text = "Colab GPU released; saved warm runtime cleared"
             _store_report_json(
                 settings,
-                {"op": self.bl_idname, "ok": True, "message": msg, "info": info},
+                {
+                    "op": self.bl_idname,
+                    "ok": True,
+                    "message": msg,
+                    "cleared_reuse_runtime": prev_reuse,
+                    "info": info,
+                },
             )
             self.report({"INFO"}, f"GPUDock: {msg}")
             return {"FINISHED"}
@@ -2186,6 +2361,35 @@ class NEDO_OT_release_gpudock(bpy.types.Operator):
         )
         self.report({"ERROR"}, f"GPUDock release failed: {err}")
         return {"CANCELLED"}
+
+
+class NEDO_OT_clear_reuse_runtime(bpy.types.Operator):
+    bl_idname = "nedo.clear_reuse_runtime"
+    bl_label = "Clear Reuse Runtime"
+    bl_description = "Clear the saved Colab warm runtime name so the next solve allocates a fresh GPU"
+    bl_options = {"REGISTER"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.nedo_settings
+        prev_reuse = str(getattr(settings, "reuse_remote_runtime", "") or "").strip()
+        settings.reuse_remote_runtime = ""
+        settings.gpudock_status_text = "Cleared saved warm runtime; next solve will allocate a fresh GPU"
+        if (
+            prev_reuse
+            and not settings.is_running
+            and "Warm GPU kept" in str(getattr(settings, "status_text", "") or "")
+        ):
+            settings.status_text = "Cleared saved warm runtime; next solve will allocate a fresh GPU"
+        _store_report_json(
+            settings,
+            {
+                "op": self.bl_idname,
+                "ok": True,
+                "cleared_reuse_runtime": prev_reuse,
+            },
+        )
+        self.report({"INFO"}, "Cleared saved Colab warm runtime name.")
+        return {"FINISHED"}
 
 
 # ---------------------------------------------------------------------------
@@ -4305,7 +4509,17 @@ class NEDO_OT_cancel_job(bpy.types.Operator):
 
         stop_active_watcher(terminate_bridge=True, sync_wait=False)
         settings.is_running = False
-        settings.status_text = "Cancelled"
+        cleared_reuse = ""
+        if watcher_mode == "GPUDOCK_DIRECT" or str(settings.execution_mode) == "GPUDOCK_DIRECT":
+            prev_reuse = str(getattr(settings, "reuse_remote_runtime", "") or "").strip()
+            if prev_reuse:
+                settings.reuse_remote_runtime = ""
+                cleared_reuse = prev_reuse
+        settings.status_text = (
+            "Cancelled: job stopped | Cleared released warm runtime; next submit will allocate a fresh GPU"
+            if cleared_reuse
+            else "Cancelled"
+        )
         if opencl_job is not None:
             settings.status_text = "Cancelled: AMD OpenCL watcher stopped; no result attached"
             _store_report_json(settings, {
@@ -4314,7 +4528,10 @@ class NEDO_OT_cancel_job(bpy.types.Operator):
             })
             self.report({"INFO"}, "AMD OpenCL cancellation requested; cache binding stopped.")
             return {"FINISHED"}
-        _store_report_json(settings, {"op": self.bl_idname, "ok": True, "job_id": job_id})
+        report_payload: dict[str, object] = {"op": self.bl_idname, "ok": True, "job_id": job_id}
+        if cleared_reuse:
+            report_payload["cleared_reuse_runtime"] = cleared_reuse
+        _store_report_json(settings, report_payload)
         if watcher_mode == "LOCAL_SOLVE" or str(settings.execution_mode) == "LOCAL_SOLVE":
             self.report({"INFO"}, "Cancelled active NeDO local solve.")
         else:
@@ -5742,6 +5959,7 @@ _CLASSES = (
     NEDO_OT_toggle_helpers,
     NEDO_OT_check_gpudock,
     NEDO_OT_release_gpudock,
+    NEDO_OT_clear_reuse_runtime,
     NEDO_OT_build_cloth_sim_proxy, NEDO_OT_bind_cloth_followers, NEDO_OT_restore_cloth_sources,
     NEDO_OT_smart_detect_scene,
     NEDO_OT_set_selection_brush,

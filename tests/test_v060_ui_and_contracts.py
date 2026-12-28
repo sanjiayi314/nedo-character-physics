@@ -1074,6 +1074,436 @@ def test_blender_full_roundtrip_exporter_to_solver():
 
 
 # ---------------------------------------------------------------------------
+# Colab warm runtime full lifecycle & Express mode UI regression tests
+# ---------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def _mock_blender_pkg(pkg_name: str = "_nedo_warm_lifecycle_mock"):
+    """Import blender_nedo modules with a lightweight mocked bpy for offline pytest runs."""
+    saved_modules = {
+        n: sys.modules.get(n)
+        for n in ("bpy", "bpy.props", "bmesh", "mathutils", "mathutils.bvhtree", pkg_name)
+    }
+    saved_sub = {n: m for n, m in sys.modules.items() if n.startswith(pkg_name + ".")}
+    bpy_mock = mock.MagicMock(name="bpy")
+    bpy_mock.types = SimpleNamespace(**{
+        n: type(n, (), {}) for n in ("Operator", "PropertyGroup", "AddonPreferences", "UIList", "Panel")
+    })
+    pkg = types.ModuleType(pkg_name)
+    pkg.__path__ = [str(PKG_DIR)]
+    sys.modules[pkg_name] = pkg
+    sys.modules["bpy"] = bpy_mock
+    for n in ("bpy.props", "bmesh", "mathutils", "mathutils.bvhtree"):
+        sys.modules[n] = mock.MagicMock(name=n)
+    try:
+        mods = SimpleNamespace(
+            bpy=bpy_mock,
+            i18n=importlib.import_module(f"{pkg_name}.i18n"),
+            gpudock_client=importlib.import_module(f"{pkg_name}.gpudock_client"),
+            operators=importlib.import_module(f"{pkg_name}.operators"),
+            ui=importlib.import_module(f"{pkg_name}.ui"),
+        )
+        yield mods
+    finally:
+        for n in list(sys.modules):
+            if n == pkg_name or n.startswith(pkg_name + "."):
+                sys.modules.pop(n, None)
+        for n, m in saved_modules.items():
+            if m is None:
+                sys.modules.pop(n, None)
+            else:
+                sys.modules[n] = m
+        for n, m in saved_sub.items():
+            sys.modules[n] = m
+
+
+def _make_express_settings(**overrides):
+    defaults = dict(
+        ui_mode="EXPRESS",
+        ui_language="EN",
+        show_advanced_solver=False,
+        show_advanced_setup=False,
+        show_advanced_tissue=False,
+        execution_mode="GPUDOCK_DIRECT",
+        keep_remote_runtime=False,
+        reuse_remote_runtime="",
+        max_reconnects=5,
+        gpudock_status_text="",
+        local_status_text="",
+        local_env_ready=False,
+        status_text="Idle",
+        progress=0.0,
+        is_running=False,
+        active_job_id="",
+        last_preflight_ok=True,
+        last_preflight_summary="",
+        last_preflight_issues_json="",
+        last_cloth_triage_json="",
+        last_report_json="",
+        body_object=None,
+        proxy_collider=None,
+        auto_cage_region="BUST_AUTO",
+        auto_cage_preset="SOFT_4KPA",
+        auto_cage_young_kpa=4.0,
+        auto_cage_tissue_preset="ANATOMICAL_LAYERED",
+        global_soft_damping=1.0,
+        soft_items=[],
+        soft_active_index=0,
+        cloth_items=[],
+        cloth_active_index=0,
+        cross_stitch_items=[],
+        cross_stitch_active_index=0,
+        draft_mode=False,
+        frame_start=1,
+        frame_end=30,
+        soft_cache_influence=1.0,
+        sync_dir="",
+        express_test_motion="BOUNCE",
+        express_camera_framing="FULL",
+        live_preview_active=False,
+        live_preview_state="IDLE",
+        live_preview_status="",
+        live_preview_env_ready=False,
+        live_preview_env_status="",
+    )
+    defaults.update(overrides)
+    return SimpleNamespace(**defaults)
+
+
+def test_colab_warm_runtime_i18n_keys_and_status_patterns():
+    _zh, _en, strings = _i18n_tables()
+    for key in ("colab_warm_ready", "btn_clear_reuse_runtime"):
+        assert key in strings, key
+        zh_text, en_text = strings[key]
+        assert re.search(r"[\u4e00-\u9fff]", zh_text), key
+        assert en_text and not re.search(r"[\u4e00-\u9fff]", en_text), key
+    with _mock_blender_pkg() as m:
+        ctx_zh = SimpleNamespace(scene=SimpleNamespace(nedo_settings=SimpleNamespace(ui_language="ZH")))
+        ctx_en = SimpleNamespace(scene=SimpleNamespace(nedo_settings=SimpleNamespace(ui_language="EN")))
+        samples = [
+            "Done: imported 2 cache(s) | Warm GPU kept: runtimes/nedo-warm-1",
+            "Colab GPU released; saved warm runtime cleared",
+            "Cleared saved warm runtime; next solve will allocate a fresh GPU",
+            "Failed: expired | Cleared unavailable warm runtime (runtimes/nedo-old); submit again to allocate a fresh GPU",
+            "Failed: crashed | Cleared released warm runtime; next submit will allocate a fresh GPU",
+            "Cancelled: user stop | Cleared released warm runtime; next submit will allocate a fresh GPU",
+        ]
+        for msg in samples:
+            zh_out = m.i18n.localize_runtime_text(ctx_zh, msg)
+            en_out = m.i18n.localize_runtime_text(ctx_en, msg)
+            assert en_out == msg
+            assert zh_out != msg and re.search(r"[\u4e00-\u9fff]", zh_out), (msg, zh_out)
+
+
+def test_express_mode_exposes_colab_warm_controls_without_advanced_solver():
+    with _mock_blender_pkg() as m:
+        for lang in ("EN", "ZH"):
+            for show_adv in (False, True):
+                settings = _make_express_settings(
+                    ui_mode="EXPRESS",
+                    ui_language=lang,
+                    show_advanced_solver=show_adv,
+                    execution_mode="GPUDOCK_DIRECT",
+                    reuse_remote_runtime="runtimes/nedo-warm-42",
+                )
+                ctx = SimpleNamespace(
+                    scene=SimpleNamespace(nedo_settings=settings, name="Scene", objects={}),
+                    preferences=SimpleNamespace(addons={}),
+                )
+                used_keys: list[str] = []
+                props_drawn: list[str] = []
+                ops_drawn: list[str] = []
+
+                class _FakeLayout:
+                    enabled = True
+                    scale_x = 1.0
+                    scale_y = 1.0
+
+                    def box(self):
+                        return _FakeLayout()
+
+                    def row(self, **_kw):
+                        return _FakeLayout()
+
+                    def column(self, **_kw):
+                        return _FakeLayout()
+
+                    def split(self, **_kw):
+                        return _FakeLayout()
+
+                    def label(self, **_kw):
+                        return None
+
+                    def separator(self, **_kw):
+                        return None
+
+                    def template_list(self, *_a, **_kw):
+                        return None
+
+                    def prop(self, _data, prop_name, **_kw):
+                        props_drawn.append(prop_name)
+                        return None
+
+                    def operator(self, op_id, **_kw):
+                        ops_drawn.append(op_id)
+                        return SimpleNamespace(
+                            assign_clothes=False,
+                            expand_delta=0,
+                            framing="",
+                            module="",
+                            verified_amd_rebind=False,
+                        )
+
+                def _rec_tr(c, key):
+                    used_keys.append(key)
+                    return m.i18n.tr(c, key)
+
+                panel = SimpleNamespace(layout=_FakeLayout())
+                with mock.patch.object(m.ui, "tr", side_effect=_rec_tr):
+                    with mock.patch.object(m.ui, "get_addon_preferences", return_value=None):
+                        with mock.patch.object(m.ui, "_draw_cloth_proxy_tools"):
+                            with mock.patch.object(m.ui, "_draw_live_preview_controls"):
+                                with mock.patch.object(m.ui, "_draw_helper_visibility_row"):
+                                    with mock.patch.object(m.ui, "scene_claim", return_value=None):
+                                        m.ui.NEDO_PT_main.draw(panel, ctx)
+
+                missing = {k for k in used_keys if k not in m.i18n._STRINGS}
+                assert not missing, missing
+                # Always visible in Express mode even when show_advanced_solver is False
+                assert "keep_remote_runtime" in props_drawn
+                assert "reuse_remote_runtime" in props_drawn
+                assert "nedo.clear_reuse_runtime" in ops_drawn
+                assert "colab_warm_ready" in used_keys
+                assert "btn_clear_reuse_runtime" in used_keys
+                assert "colab_resilience_label" in used_keys
+                # max_reconnects lives in the collapsible cloud connection sub-section
+                assert ("max_reconnects" in props_drawn) is show_adv
+
+
+def test_read_kept_runtime_vs_read_unreleased_runtime_contract():
+    with _mock_blender_pkg() as m:
+        gc = m.gpudock_client
+        with tempfile.TemporaryDirectory() as tmp:
+            outbox = Path(tmp)
+            assert gc.read_kept_runtime(outbox) == ""
+            assert gc.read_runtime_record(outbox) is None
+
+            # Committed warm runtime: read_kept_runtime returns name; read_unreleased_runtime skips it
+            (outbox / "runtime.json").write_text(json.dumps({
+                "runtime_name": "runtimes/nedo-warm-1",
+                "released": False,
+                "pending_create": False,
+                "kept_for_reuse": True,
+            }), encoding="utf-8")
+            (outbox / "done.flag").write_text("done", encoding="utf-8")
+            assert gc.read_kept_runtime(outbox) == "runtimes/nedo-warm-1"
+            assert gc.read_unreleased_runtime(outbox) == ""
+            assert gc.read_unreleased_runtime(outbox, include_kept=True) == "runtimes/nedo-warm-1"
+
+            # Released runtime: both helpers return ""
+            (outbox / "runtime.json").write_text(json.dumps({
+                "runtime_name": "runtimes/nedo-warm-1",
+                "released": True,
+                "kept_for_reuse": False,
+            }), encoding="utf-8")
+            assert gc.read_kept_runtime(outbox) == ""
+            assert gc.read_unreleased_runtime(outbox) == ""
+
+            # Pending create runtime: read_kept_runtime returns ""
+            (outbox / "runtime.json").write_text(json.dumps({
+                "runtime_name": "runtimes/nedo-pending",
+                "released": False,
+                "pending_create": True,
+                "kept_for_reuse": True,
+            }), encoding="utf-8")
+            assert gc.read_kept_runtime(outbox) == ""
+
+
+def test_watcher_done_backfills_kept_runtime_and_clears_released_runtime():
+    import queue as _queue
+    import threading as _threading
+
+    with _mock_blender_pkg() as m:
+        ops = m.operators
+        with tempfile.TemporaryDirectory() as tmp:
+            # Case 1: kept_for_reuse=True -> auto-fill reuse_remote_runtime, status hint & report
+            outbox_kept = Path(tmp) / "job_kept"
+            outbox_kept.mkdir()
+            (outbox_kept / "runtime.json").write_text(json.dumps({
+                "runtime_name": "runtimes/nedo-warm-99",
+                "released": False,
+                "kept_for_reuse": True,
+            }), encoding="utf-8")
+            (outbox_kept / "done.flag").write_text("ok", encoding="utf-8")
+
+            settings = _make_express_settings(is_running=True, reuse_remote_runtime="")
+            scene = SimpleNamespace(nedo_settings=settings, name="Scene")
+            m.bpy.data.scenes.get.return_value = scene
+
+            q = _queue.Queue()
+            q.put({"kind": "done", "job_id": "job-1", "outbox_dir": str(outbox_kept)})
+            ops._WATCHER.job_id = "job-1"
+            ops._WATCHER.scene_name = "Scene"
+            ops._WATCHER.event_queue = q
+            ops._WATCHER.stop_event = _threading.Event()
+            ops._WATCHER.opencl_job = None
+            ops._WATCHER.amd_rebind_pending = None
+            ops._WATCHER.bridge_proc = None
+            ops._WATCHER.outbox_job_dir = outbox_kept
+            ops._WATCHER.execution_mode = "GPUDOCK_DIRECT"
+
+            with mock.patch.object(ops, "_require_ordinary_outbox"):
+                with mock.patch.object(ops, "import_job_result", return_value=["Cloth_A"]):
+                    with mock.patch.object(ops, "_tag_view3d_redraw"):
+                        with mock.patch(f"{m.operators.__package__}.importer.refresh_visual_followers", return_value=None):
+                            assert ops._poll_watcher_timer() is None
+
+            assert settings.reuse_remote_runtime == "runtimes/nedo-warm-99"
+            assert "Warm GPU kept: runtimes/nedo-warm-99" in settings.status_text
+            rep = json.loads(settings.last_report_json)
+            assert rep["kept_runtime_name"] == "runtimes/nedo-warm-99"
+            assert settings.is_running is False
+
+            # Case 2: non-kept released solve -> clears stale reuse_remote_runtime
+            outbox_rel = Path(tmp) / "job_rel"
+            outbox_rel.mkdir()
+            (outbox_rel / "runtime.json").write_text(json.dumps({
+                "runtime_name": "runtimes/nedo-warm-99",
+                "released": True,
+                "kept_for_reuse": False,
+            }), encoding="utf-8")
+            (outbox_rel / "done.flag").write_text("ok", encoding="utf-8")
+
+            settings.is_running = True
+            q2 = _queue.Queue()
+            q2.put({"kind": "done", "job_id": "job-2", "outbox_dir": str(outbox_rel)})
+            ops._WATCHER.job_id = "job-2"
+            ops._WATCHER.event_queue = q2
+            ops._WATCHER.stop_event = _threading.Event()
+            ops._WATCHER.outbox_job_dir = outbox_rel
+
+            with mock.patch.object(ops, "_require_ordinary_outbox"):
+                with mock.patch.object(ops, "import_job_result", return_value=["Cloth_A"]):
+                    with mock.patch.object(ops, "_tag_view3d_redraw"):
+                        with mock.patch(f"{m.operators.__package__}.importer.refresh_visual_followers", return_value=None):
+                            assert ops._poll_watcher_timer() is None
+
+            assert settings.reuse_remote_runtime == ""
+            assert settings.status_text == "Done: imported 1 cache(s)"
+            rep2 = json.loads(settings.last_report_json)
+            assert rep2["cleared_reuse_runtime"] == "runtimes/nedo-warm-99"
+
+
+def test_release_and_clear_operators_reset_reuse_remote_runtime():
+    with _mock_blender_pkg() as m:
+        ops = m.operators
+        settings = _make_express_settings(
+            reuse_remote_runtime="runtimes/nedo-warm-7",
+            status_text="Done: imported 1 cache(s) | Warm GPU kept: runtimes/nedo-warm-7",
+        )
+        ctx = SimpleNamespace(scene=SimpleNamespace(nedo_settings=settings))
+
+        rel_op = ops.NEDO_OT_release_gpudock()
+        rel_op.report = mock.Mock()
+        with mock.patch.object(ops, "release_gpudock_runtimes", return_value={"ok": True, "message": "Released 1 runtime"}):
+            res = rel_op.execute(ctx)
+        assert res == {"FINISHED"}
+        assert settings.reuse_remote_runtime == ""
+        assert settings.status_text == "Colab GPU released; saved warm runtime cleared"
+        rep = json.loads(settings.last_report_json)
+        assert rep["ok"] is True and rep["cleared_reuse_runtime"] == "runtimes/nedo-warm-7"
+
+        # Clear operator resets saved reuse name independently
+        settings.reuse_remote_runtime = "runtimes/nedo-warm-8"
+        clr_op = ops.NEDO_OT_clear_reuse_runtime()
+        clr_op.report = mock.Mock()
+        res2 = clr_op.execute(ctx)
+        assert res2 == {"FINISHED"}
+        assert settings.reuse_remote_runtime == ""
+        rep2 = json.loads(settings.last_report_json)
+        assert rep2["ok"] is True and rep2["cleared_reuse_runtime"] == "runtimes/nedo-warm-8"
+
+
+def test_watcher_error_and_cancelled_clear_unavailable_or_released_reuse_runtime():
+    import queue as _queue
+    import threading as _threading
+
+    with _mock_blender_pkg() as m:
+        ops = m.operators
+        with tempfile.TemporaryDirectory() as tmp:
+            # Case 1: Bridge reports structured REUSE_RUNTIME_UNAVAILABLE
+            outbox_err = Path(tmp) / "job_err"
+            outbox_err.mkdir()
+            settings = _make_express_settings(
+                is_running=True,
+                reuse_remote_runtime="runtimes/nedo-expired",
+            )
+            scene = SimpleNamespace(nedo_settings=settings, name="Scene")
+            m.bpy.data.scenes.get.return_value = scene
+
+            q = _queue.Queue()
+            q.put({
+                "kind": "error",
+                "job_id": "job-err",
+                "outbox_dir": str(outbox_err),
+                "message": "Warm Colab runtime 'runtimes/nedo-expired' is unavailable or expired",
+                "error_code": "REUSE_RUNTIME_UNAVAILABLE",
+                "invalid_reuse_runtime": "runtimes/nedo-expired",
+                "reuse_runtime_usable": False,
+            })
+            ops._WATCHER.job_id = "job-err"
+            ops._WATCHER.scene_name = "Scene"
+            ops._WATCHER.event_queue = q
+            ops._WATCHER.stop_event = _threading.Event()
+            ops._WATCHER.opencl_job = None
+            ops._WATCHER.amd_rebind_pending = None
+            ops._WATCHER.bridge_proc = None
+            ops._WATCHER.outbox_job_dir = outbox_err
+            ops._WATCHER.execution_mode = "GPUDOCK_DIRECT"
+
+            with mock.patch.object(ops, "_tag_view3d_redraw"):
+                assert ops._poll_watcher_timer() is None
+
+            assert settings.reuse_remote_runtime == ""
+            assert "Cleared unavailable warm runtime (runtimes/nedo-expired)" in settings.status_text
+            rep = json.loads(settings.last_report_json)
+            assert rep["error_code"] == "REUSE_RUNTIME_UNAVAILABLE"
+            assert rep["cleared_reuse_runtime"] == "runtimes/nedo-expired"
+
+            # Case 2: Cancelled job whose runtime.json was released -> clears reuse_remote_runtime
+            outbox_can = Path(tmp) / "job_can"
+            outbox_can.mkdir()
+            (outbox_can / "runtime.json").write_text(json.dumps({
+                "runtime_name": "runtimes/nedo-cancelled",
+                "released": True,
+                "kept_for_reuse": False,
+            }), encoding="utf-8")
+            settings.is_running = True
+            settings.reuse_remote_runtime = "runtimes/nedo-cancelled"
+
+            q2 = _queue.Queue()
+            q2.put({
+                "kind": "cancelled",
+                "job_id": "job-can",
+                "outbox_dir": str(outbox_can),
+                "message": "cancel.flag detected",
+            })
+            ops._WATCHER.job_id = "job-can"
+            ops._WATCHER.event_queue = q2
+            ops._WATCHER.stop_event = _threading.Event()
+            ops._WATCHER.outbox_job_dir = outbox_can
+
+            with mock.patch.object(ops, "_tag_view3d_redraw"):
+                assert ops._poll_watcher_timer() is None
+
+            assert settings.reuse_remote_runtime == ""
+            assert "Cleared released warm runtime" in settings.status_text
+            rep2 = json.loads(settings.last_report_json)
+            assert rep2["cleared_reuse_runtime"] == "runtimes/nedo-cancelled"
+
+
+# ---------------------------------------------------------------------------
 # Script runner (Blender has no pytest)
 # ---------------------------------------------------------------------------
 

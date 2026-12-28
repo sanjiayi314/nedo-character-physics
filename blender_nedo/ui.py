@@ -810,6 +810,34 @@ def _draw_express_panel(
         row_gd = card3.row(align=True)
         row_gd.operator("nedo.check_gpudock", text=tr(context, "btn_check_gd"), icon="CHECKMARK")
         row_gd.operator("nedo.release_gpudock", text=tr(context, "btn_release_gd"), icon="CANCEL")
+        if settings.gpudock_status_text:
+            card3.label(text=localize_runtime_text(context, settings.gpudock_status_text), icon="INFO")
+
+        warm_box = card3.box()
+        warm_box.prop(settings, "keep_remote_runtime", text=tr(context, "keep_remote_runtime"))
+        reuse_name = str(getattr(settings, "reuse_remote_runtime", "") or "").strip()
+        if reuse_name:
+            warm_row = warm_box.row(align=True)
+            warm_row.label(text=f"{tr(context, 'colab_warm_ready')}: {reuse_name}", icon="CHECKMARK")
+            clr_btn = warm_row.row(align=True)
+            clr_btn.enabled = not settings.is_running
+            clr_btn.operator("nedo.clear_reuse_runtime", text=tr(context, "btn_clear_reuse_runtime"), icon="X")
+        reuse_row = warm_box.row(align=True)
+        reuse_row.prop(settings, "reuse_remote_runtime", text=tr(context, "reuse_remote_runtime"))
+        clr_reuse = reuse_row.row(align=True)
+        clr_reuse.enabled = bool(reuse_name) and not settings.is_running
+        clr_reuse.operator("nedo.clear_reuse_runtime", text="", icon="X")
+
+        conn_row = warm_box.row()
+        conn_row.prop(
+            settings,
+            "show_advanced_solver",
+            text=tr(context, "colab_resilience_label"),
+            icon="TRIA_DOWN" if settings.show_advanced_solver else "TRIA_RIGHT",
+            emboss=False,
+        )
+        if settings.show_advanced_solver:
+            warm_box.prop(settings, "max_reconnects", text=tr(context, "max_reconnects"))
     else:
         card3.prop(settings, "sync_dir", text=tr(context, "sync_dir"))
 
@@ -998,11 +1026,6 @@ class NEDO_PT_main(bpy.types.Panel):
 
         if settings.ui_mode == "EXPRESS":
             _draw_express_panel(layout, context, settings, prefs)
-            if settings.show_advanced_solver and settings.execution_mode == "GPUDOCK_DIRECT":
-                remote = layout.box()
-                remote.label(text=tr(context, "colab_resilience_label"))
-                for field in ("max_reconnects", "keep_remote_runtime", "reuse_remote_runtime"):
-                    remote.prop(settings, field, text=tr(context, field))
             return
 
         # ------------------------------------------------------------------
@@ -1556,7 +1579,11 @@ class NEDO_PT_main(bpy.types.Panel):
                 adv2.label(text=tr(context, "colab_resilience_label"), icon="WORLD")
                 adv2.prop(settings, "max_reconnects", text=tr(context, "max_reconnects"))
                 adv2.prop(settings, "keep_remote_runtime", text=tr(context, "keep_remote_runtime"))
-                adv2.prop(settings, "reuse_remote_runtime", text=tr(context, "reuse_remote_runtime"))
+                pro_reuse_row = adv2.row(align=True)
+                pro_reuse_row.prop(settings, "reuse_remote_runtime", text=tr(context, "reuse_remote_runtime"))
+                pro_clr = pro_reuse_row.row(align=True)
+                pro_clr.enabled = bool(str(getattr(settings, "reuse_remote_runtime", "") or "").strip()) and not settings.is_running
+                pro_clr.operator("nedo.clear_reuse_runtime", text="", icon="X")
         # ------------------------------------------------------------------
         # Step 4: Solve & Playback
         # ------------------------------------------------------------------

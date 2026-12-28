@@ -547,6 +547,8 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "max_reconnects": ("断线重连次数", "WebSocket Reconnects"),
     "keep_remote_runtime": ("解算后保持 Colab 运行时", "Keep Colab Runtime Warm"),
     "reuse_remote_runtime": ("复用运行时名称", "Reuse Runtime Name"),
+    "colab_warm_ready": ("已保留暖机", "Warm GPU Ready"),
+    "btn_clear_reuse_runtime": ("清空", "Clear"),
 
     # Express Easy Mode & One-Click Ergonomics
     "exp_sec_1": ("① 角色与测试动作", "1. Character & Motion"),
@@ -702,6 +704,15 @@ _ZH_STATUS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^AMD OpenCL Preview blocked:\s*(.+)$"), r"AMD OpenCL 预览已阻止提交：\1"),
     (re.compile(r"^AMD OpenCL Preview requested \((.+)\).+$"), r"已请求 AMD OpenCL 预览（\1），正在验证工作进程。"),
     (re.compile(r"^Idle$"), "空闲"),
+    (re.compile(r"^Colab GPU released; saved warm runtime cleared$"), "已释放 Colab 显卡，并清空已保存的暖机名称"),
+    (
+        re.compile(r"^Cleared saved warm runtime; next solve will allocate a fresh GPU$"),
+        "已清空暖机复用名称，下次提交将重新申请 GPU",
+    ),
+    (
+        re.compile(r"^Cancelled:\s*(.+?)\s*\|\s*Cleared released warm runtime; next submit will allocate a fresh GPU$"),
+        r"已取消：\1 | 已清空失效暖机名称，下次提交将重新申请 GPU",
+    ),
     (re.compile(r"^Cancelled$"), "已取消"),
     (re.compile(r"^Cancelled:\s*(.+)$"), r"已取消：\1"),
     (re.compile(r"^Pre-flight:\s*(.+)$"), r"导出体检：\1"),
@@ -711,6 +722,10 @@ _ZH_STATUS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r"未通过（\1 个错误，\2 条警告）",
     ),
     (re.compile(r"^FAILED\s*\((\d+)\s+error\(s\)\)$"), r"未通过（\1 个错误）"),
+    (
+        re.compile(r"^Done:\s*imported\s+(\d+)\s+cache\(s\)\s*\|\s*Warm GPU kept:\s*(.+)$"),
+        r"完成：已导入 \1 个缓存 | 已保留暖机：\2",
+    ),
     (re.compile(r"^Done:\s*imported\s+(\d+)\s+cache\(s\)$"), r"完成：已导入 \1 个缓存"),
     (re.compile(r"^Imported\s+(\d+)\s+cache\(s\)$"), r"已导入 \1 个缓存"),
     (re.compile(r"^Cleared\s+(\d+)\s+cache\(s\)$"), r"已清除 \1 个缓存"),
@@ -756,6 +771,14 @@ _ZH_STATUS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(r"^Finish or cancel the active solver before modifying cloth\.$"),
         "解算器正在运行，请先完成或取消当前解算再修改布料。",
+    ),
+    (
+        re.compile(r"^Failed:\s*(.+?)\s*\|\s*Cleared unavailable warm runtime \((.+?)\); submit again to allocate a fresh GPU$"),
+        r"失败：\1 | 已自动清空失效暖机（\2），下次提交将重新申请 GPU",
+    ),
+    (
+        re.compile(r"^Failed:\s*(.+?)\s*\|\s*Cleared released warm runtime; next submit will allocate a fresh GPU$"),
+        r"失败：\1 | 已自动清空已释放暖机，下次提交将重新申请 GPU",
     ),
     (re.compile(r"^Failed:\s*(.+)$"), r"失败：\1"),
 )

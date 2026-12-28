@@ -224,6 +224,17 @@ class _SolveDeadlineExceeded(TimeoutError):
     """The bridge's overall solve deadline expired."""
 
 
+class _InvalidReuseRuntimeError(RuntimeError):
+    """Raised when a requested warm Colab runtime is unavailable, expired, or invalid."""
+
+    def __init__(self, runtime_name: str, detail: str) -> None:
+        self.runtime_name = str(runtime_name)
+        self.detail = str(detail)
+        super().__init__(
+            f"Warm Colab runtime '{self.runtime_name}' is unavailable or expired: {self.detail}"
+        )
+
+
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
@@ -253,6 +264,8 @@ def write_bridge_status(
     frame: int = 0,
     total_frames: int = 0,
     error: str | None = None,
+    error_code: str | None = None,
+    invalid_reuse_runtime: str | None = None,
     reconnect_count: int = 0,
 ) -> Path:
     """Write `<outbox_dir>/status.json` using the shared folder_watcher/Blender schema."""
@@ -268,6 +281,11 @@ def write_bridge_status(
     }
     if error is not None:
         payload["error"] = str(error)
+    if error_code is not None:
+        payload["error_code"] = str(error_code)
+    if invalid_reuse_runtime is not None:
+        payload["invalid_reuse_runtime"] = str(invalid_reuse_runtime)
+        payload["reuse_runtime_usable"] = False
     target = outbox_dir / "status.json"
     _atomic_write_json(target, payload)
     return target
@@ -1505,6 +1523,8 @@ def run_solve_bridge(
     final_progress = 0.0
     final_message = ""
     final_error: str | None = None
+    final_error_code: str | None = None
+    invalid_reuse_runtime: str | None = None
     should_commit_done = False
     remote_solving = False
     exit_code = 1
@@ -1518,10 +1538,18 @@ def run_solve_bridge(
         requested_reuse_runtime = _normalize_runtime_name(reuse_runtime) if reuse_runtime else None
         if requested_reuse_runtime:
             print(f"[gpudock-bridge] Reusing Colab runtime {requested_reuse_runtime}...", flush=True)
-            rt = api.get_runtime(requested_reuse_runtime)
+            try:
+                rt = api.get_runtime(requested_reuse_runtime)
+            except BridgeCancelled:
+                raise
+            except Exception as exc:
+                raise _InvalidReuseRuntimeError(requested_reuse_runtime, str(exc)) from exc
             if (getattr(rt, "connection", None) is None
                     or _normalize_runtime_name(getattr(rt, "name", "")) != requested_reuse_runtime):
-                raise RuntimeError(f"Invalid runtime returned for {requested_reuse_runtime}")
+                raise _InvalidReuseRuntimeError(
+                    requested_reuse_runtime,
+                    f"Invalid runtime returned for {requested_reuse_runtime}",
+                )
             runtime_name = requested_reuse_runtime
             runtime_id = runtime_name.split("/", 1)[-1]
             runtime_created_at = time.time()
@@ -2152,6 +2180,9 @@ PY
     except Exception as exc:
         traceback.print_exc(file=sys.stderr)
         err_str = str(exc)
+        if isinstance(exc, _InvalidReuseRuntimeError):
+            final_error_code = "REUSE_RUNTIME_UNAVAILABLE"
+            invalid_reuse_runtime = exc.runtime_name
         pre_msg = f"{err_str} (releasing Colab GPU...)" if runtime_name is not None else err_str
         write_bridge_status(
             outbox_dir,
@@ -2160,6 +2191,8 @@ PY
             progress=0.0,
             message=pre_msg,
             error=err_str,
+            error_code=final_error_code,
+            invalid_reuse_runtime=invalid_reuse_runtime,
             reconnect_count=reconnect_count,
         )
         final_state = "failed"
@@ -2287,6 +2320,8 @@ PY
                     progress=final_progress,
                     message=post_message,
                     error=final_error,
+                    error_code=final_error_code,
+                    invalid_reuse_runtime=invalid_reuse_runtime,
                     reconnect_count=reconnect_count,
                 )
                 if should_commit_done:

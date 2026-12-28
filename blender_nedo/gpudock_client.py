@@ -520,19 +520,39 @@ def resolve_gpudock_work_dir(context: bpy.types.Context, settings) -> str:
     return str(base)
 
 
+def read_runtime_record(outbox_job_dir: Path | str | None) -> dict[str, object] | None:
+    """Read `<outbox_job_dir>/runtime.json` as a dict, or return None if absent/invalid."""
+    if outbox_job_dir is None:
+        return None
+    runtime_path = Path(outbox_job_dir) / "runtime.json"
+    if not runtime_path.is_file():
+        return None
+    try:
+        data = json.loads(runtime_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def read_kept_runtime(outbox_job_dir: Path | str | None) -> str:
+    """Read the warm runtime name strictly when `kept_for_reuse` is True and not released."""
+    data = read_runtime_record(outbox_job_dir)
+    if data is None:
+        return ""
+    if not bool(data.get("kept_for_reuse", False)):
+        return ""
+    if bool(data.get("released", False)) or bool(data.get("pending_create", False)):
+        return ""
+    return str(data.get("runtime_name") or data.get("runtime_id") or "").strip()
+
+
 def read_unreleased_runtime(outbox_job_dir: Path | str | None, *, include_kept: bool = False) -> str:
     """Read the runtime name for cleanup, skipping successful warm runtimes by default."""
     if outbox_job_dir is None:
         return ""
     job_dir = Path(outbox_job_dir)
-    runtime_path = job_dir / "runtime.json"
-    if not runtime_path.is_file():
-        return ""
-    try:
-        data = json.loads(runtime_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return ""
-    if not isinstance(data, dict):
+    data = read_runtime_record(job_dir)
+    if data is None:
         return ""
     if bool(data.get("released", False)) and not bool(data.get("pending_create", False)):
         return ""
