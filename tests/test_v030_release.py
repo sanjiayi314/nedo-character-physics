@@ -120,7 +120,20 @@ def test_addon_ui_operator_property_i18n_contracts() -> None:
     ops_tree = ast.parse(ops_src)
     op_class_to_id: dict[str, str] = {}
     registered_classes: set[str] = set()
-    for node in ops_tree.body:
+    # Registration remains centralized; follow only the explicit, reviewed
+    # sibling import. Do not count unimported classes, wildcard imports or
+    # coincidental matching strings as registered Blender operators.
+    split_module = "bake_preset_ops"
+    declarations = []
+    for item in ops_tree.body:
+        if isinstance(item, ast.ImportFrom) and item.level == 1 and item.module == split_module:
+            declarations.extend(item.names)
+    names = {alias.name for alias in declarations}
+    assert names and all(a.asname is None and a.name.startswith("NEDO_OT_") for a in declarations)
+    split = ast.parse((addon_dir / (split_module + ".py")).read_text(encoding="utf-8"))
+    split_classes = [n for n in split.body if isinstance(n, ast.ClassDef)]
+    assert names == {n.name for n in split_classes}, "Unimported, missing or renamed preset operator"
+    for node in [*ops_tree.body, *split_classes]:
         if isinstance(node, ast.ClassDef):
             for stmt in node.body:
                 if isinstance(stmt, ast.Assign):
