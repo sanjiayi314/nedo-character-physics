@@ -340,6 +340,48 @@ def test_empty_meshes_and_invalid_margin_validation():
             count_broadphase_candidates(pos, empty_f, one_e, empty_k, empty_k, bad_margin)
 
 
+def test_margin_underflow_fails_closed_and_positive_float32_remains_valid():
+    p = np.zeros((1, 3), dtype=np.float32)
+    f, e = [[0, 0, 0]], [[0, 0], [0, 0]]
+    # Existing host check accepted positive Python numbers subsequently packed
+    # as zero; the locked OpenCL kernel explicitly rejects zero margin.
+    with pytest.raises(ValueError, match="margin.*positive.*float32"):
+        count_broadphase_candidates(p, f, e, [], [], 1e-50)
+    with pytest.raises(ValueError, match="margin.*float32"):
+        count_broadphase_candidates(p, f, e, [], [], 1e39)
+    m = float(np.nextafter(np.float32(0), np.float32(1)))
+    rep = count_broadphase_candidates(p, f, e, [], [], m)
+    assert rep.vt_total == rep.ee_total == 1
+
+
+@pytest.mark.parametrize("faces, edges", [
+    ([[-1, 0, 0]], [[0, 0]]),
+    ([[1, 0, 0]], [[0, 0]]),
+    ([[0, 0, 0]], [[-1, 0]]),
+    ([[0, 0, 0]], [[0, 1]]),
+    ([[0, 0]], [[0, 0]]),
+    ([[0, 0, 0]], [[0, 0, 0]]),
+    ([[0.25, 0., 0.]], [[0, 0]]),
+    ([[0, 0, 0]], [[0, np.nan]]),
+    (np.array([[0.25, 0, 0]], dtype=object), [[0, 0]]),
+    ([[0, 0, 0]], [[0, 0+1j]]),
+    ([[False, False, False]], [[0, 0]]),
+])
+def test_invalid_topology_cannot_produce_a_trusted_budget(faces, edges):
+    with pytest.raises(ValueError, match="faces|edges"):
+        count_broadphase_candidates(np.zeros((1, 3)), faces, edges, [], [], 0.01)
+
+
+def test_empty_and_integral_float_topologies_remain_compatible():
+    a = count_broadphase_candidates([], [], [], [], [], 0.01)
+    b = count_broadphase_candidates(np.empty((0, 3)), np.empty((0, 3)),
+                                    np.empty((0, 2)), [], [], 0.01)
+    assert a == b and a.vt_total == a.ee_total == 0
+    p = np.zeros((1, 3))
+    assert count_broadphase_candidates(p, [[0., 0., 0.]], [[0., 0.]], [], [], 0.01) == \
+        count_broadphase_candidates(p, [[0, 0, 0]], [[0, 0]], [], [], 0.01)
+
+
 @pytest.mark.parametrize("invalid", [np.nan, np.inf, -np.inf])
 def test_nonfinite_bounds_fail_closed(invalid):
     p = np.array([[0, 0, 0], [1, 2, invalid], [0, 1, 0]], dtype=np.float32)

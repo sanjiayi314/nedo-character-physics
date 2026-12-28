@@ -83,6 +83,33 @@ def _to_np(arr: Any, dtype: Any) -> np.ndarray:
     return np.ascontiguousarray(arr, dtype=dtype)
 
 
+def _checked_topology(arr: Any, arity: int, n: int, name: str) -> np.ndarray:
+    if hasattr(arr, "detach"):
+        arr = arr.detach().cpu().numpy()
+    raw = np.asarray(arr)
+    # Preserve callers' ordinary empty lists as well as shaped empty arrays.
+    if raw.shape == (0,):
+        return np.empty((0, arity), dtype=np.int64)
+    if raw.ndim != 2 or raw.shape[1] != arity:
+        raise ValueError(f"{name} must have shape (N, {arity})")
+    if raw.size == 0:
+        return np.empty((0, arity), dtype=np.int64)
+    # Boolean, complex, string and object arrays are not vertex ID arrays.
+    if raw.dtype.kind not in "iuf":
+        raise ValueError(f"{name} must contain numeric integer vertex IDs")
+    # Exact integer-valued floating arrays remain supported. Do not silently
+    # truncate fractional or nonfinite indices into different vertices.
+    if raw.dtype.kind == "f" and (not np.isfinite(raw).all()
+                                   or np.any(raw < 0) or np.any(raw >= n)
+                                   or np.any(raw != np.floor(raw))):
+        raise ValueError(f"{name} vertex IDs must be integers in [0, {n})")
+    out = np.ascontiguousarray(raw, dtype=np.int64)
+    # In particular NumPy's negative indexing is not legal on the OpenCL side.
+    if np.any(out < 0) or np.any(out >= n):
+        raise ValueError(f"{name} vertex IDs must be integers in [0, {n})")
+    return out
+
+
 def _effective_margin(query_radius: float, dat_gamma: float, cloth_contact_radius: float) -> float:
     r = float(query_radius)
     return max(r, float(dat_gamma) * r + float(cloth_contact_radius))
@@ -169,21 +196,26 @@ def count_broadphase_candidates(
         raise ValueError(f"margin must be finite and positive, got {margin!r}")
 
     x = _to_np(positions, np.float32)
-    f = _to_np(faces, np.int64)
-    e = _to_np(edges, np.int64)
-    vt_excl = np.sort(_to_np(vt_filter, np.int64).reshape(-1))
-    ee_excl = np.sort(_to_np(ee_filter, np.int64).reshape(-1))
-
+    if x.shape == (0,):
+        x = x.reshape(0, 3)
+    if x.ndim != 2 or x.shape[1] != 3:
+        raise ValueError("positions must have shape (N, 3)")
     if not np.isfinite(x).all():
         raise ValueError("positions must be finite in float32")
     if margin > np.finfo(np.float32).max:
         raise ValueError("margin must be representable in float32")
+    m = np.float32(margin)
+    if not np.isfinite(m) or m <= np.float32(0):
+        raise ValueError("margin must remain finite and positive in float32")
+    f = _checked_topology(faces, 3, len(x), "faces")
+    e = _checked_topology(edges, 2, len(x), "edges")
+    vt_excl = np.sort(_to_np(vt_filter, np.int64).reshape(-1))
+    ee_excl = np.sort(_to_np(ee_filter, np.int64).reshape(-1))
 
     nf = int(len(f))
     ne = int(len(e))
     surf = np.unique(f).astype(np.int64) if nf > 0 else np.empty(0, dtype=np.int64)
     ns = int(len(surf))
-    m = np.float32(margin)
     blk = max(1, int(block_size))
 
     # Classify edges by domain/cage for actionable breakdown
