@@ -5,7 +5,7 @@ Keep the ordinary CPU/CUDA/GPUDock workers and the opt-in native OpenCL entry po
 
     python -B scripts/build_release.py --output-dir dist
     python -B scripts/build_release.py --refresh-opencl-source-manifest
-    python -B scripts/build_release.py --verify-archive dist/blender_nedo-0.8.3.zip
+    python -B scripts/build_release.py --verify-archive dist/blender_nedo-0.9.0.zip
     python -B scripts/build_release.py --output-dir dist --blender /path/to/blender
 """
 
