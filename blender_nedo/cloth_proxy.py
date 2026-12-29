@@ -32,41 +32,66 @@ def proxy_subset(x, triangles, pins, target=4500, extra=(), *, face_accept=None)
             or isinstance(target, bool) or not isinstance(target, (int, np.integer)) or target < 1):
         raise ValueError('Invalid metric coordinates, triangles, pins, or target_tris.')
     from math import sqrt, cos, radians
-    xyz = x.tolist()
+    n_verts = len(x)
+    n_tris = len(t)
+    t64 = np.asarray(t, dtype=np.int64)
+    if ((t64[:, 0] == t64[:, 1]).any() or (t64[:, 1] == t64[:, 2]).any()
+            or (t64[:, 2] == t64[:, 0]).any()):
+        raise ValueError('Duplicate or degenerate input face.')
+    v0 = x[t64[:, 0]]; v1 = x[t64[:, 1]]; v2 = x[t64[:, 2]]
+    u_vec = v1 - v0; g_vec = v2 - v0; bc_vec = v2 - v1
+    normals = np.cross(u_vec, g_vec)
+    area2_arr = np.linalg.norm(normals, axis=1)
+    if (area2_arr <= 0.).any():
+        raise ValueError('Duplicate or degenerate input face.')
+    if len(np.unique(np.sort(t64, axis=1), axis=0)) != n_tris:
+        raise ValueError('Duplicate or degenerate input face.')
+    e1_arr = (u_vec * u_vec).sum(axis=1)
+    e2_arr = (bc_vec * bc_vec).sum(axis=1)
+    e3_arr = (g_vec * g_vec).sum(axis=1)
+    longest_arr = np.maximum(np.maximum(e1_arr, e2_arr), e3_arr)
+    quality_arr = 3.4641016151377544 * area2_arr / (e1_arr + e2_arr + e3_arr)
+    ar_arr = longest_arr / area2_arr
+
+    xyz = [tuple(row) for row in x.tolist()]
     def key(a,b):
         return (a,b) if a<b else (b,a)
-    distances = {}
-    def l2(a,b):
-        e=key(a,b)
-        value=distances.get(e)
-        if value is None:
-            u,v=xyz[a],xyz[b]
-            value=(u[0]-v[0])**2+(u[1]-v[1])**2+(u[2]-v[2])**2
-            distances[e]=value
-        return value
     def measure(q):
         i,j,k=q
-        a,b,c=xyz[i],xyz[j],xyz[k]
-        u,v,w=b[0]-a[0],b[1]-a[1],b[2]-a[2]
-        g,h,kz=c[0]-a[0],c[1]-a[1],c[2]-a[2]
-        n=(v*kz-w*h,w*g-u*kz,u*h-v*g)
-        area2=sqrt(n[0]**2+n[1]**2+n[2]**2)
-        e1,e2,e3=l2(i,j),l2(j,k),l2(i,k)
-        longest=max(e1,e2,e3)
-        if area2<=0: return n,0.,0.,float('inf'),longest
-        return n,area2,3.4641016151377544*area2/(e1+e2+e3),longest/area2,longest
-    inc=[set() for _ in xyz]; adj=[set() for _ in xyz]
-    faces={}; ms={}; orig_q={}; edge_inc={}; seen=set()
-    for f,row in enumerate(t.tolist()):
-        q=tuple(row); ident=tuple(sorted(q)); m=measure(q)
-        if ident in seen or len(set(q))!=3 or m[1]<=0:
-            raise ValueError('Duplicate or degenerate input face.')
-        seen.add(ident); faces[f]=q; ms[f]=m; orig_q[f]=m[2]
-        for i in q: inc[i].add(f)
-        for a,b in zip(q,q[1:]+q[:1]):
-            e=key(a,b);count,winding=edge_inc.get(e,(0,0))
-            edge_inc[e]=count+1,winding+(1 if a<b else -1)
-            adj[a].add(b);adj[b].add(a)
+        ax,ay,az=xyz[i];bx,by,bz=xyz[j];cx,cy,cz=xyz[k]
+        u=bx-ax;v=by-ay;w=bz-az
+        g=cx-ax;h=cy-ay;kz=cz-az
+        nx=v*kz-w*h;ny=w*g-u*kz;nz=u*h-v*g
+        area2=sqrt(nx*nx+ny*ny+nz*nz)
+        e1=u*u+v*v+w*w
+        dx=cx-bx;dy=cy-by;dz=cz-bz
+        e2=dx*dx+dy*dy+dz*dz
+        e3=g*g+h*h+kz*kz
+        longest=e1 if e1>=e2 else e2
+        if e3>longest:longest=e3
+        if area2<=0.: return (nx,ny,nz),0.,0.,float('inf'),longest
+        return (nx,ny,nz),area2,3.4641016151377544*area2/(e1+e2+e3),longest/area2,longest
+    inc=[set() for _ in range(n_verts)]; adj=[set() for _ in range(n_verts)]
+    faces=[tuple(row) for row in t.tolist()]
+    n_list=normals.tolist()
+    a2_list=area2_arr.tolist()
+    q_list=quality_arr.tolist()
+    ar_list=ar_arr.tolist()
+    l_list=longest_arr.tolist()
+    ms=[(tuple(n_list[f]),a2_list[f],q_list[f],ar_list[f],l_list[f]) for f in range(n_tris)]
+    orig_q=q_list[:]
+    alive_faces=n_tris
+    edge_inc={}
+    for f,(i,j,k) in enumerate(faces):
+        inc[i].add(f);inc[j].add(f);inc[k].add(f)
+        for a,b in ((i,j),(j,k),(k,i)):
+            e=(a,b) if a<b else (b,a)
+            cw=edge_inc.get(e)
+            if cw is None:
+                edge_inc[e]=(1,1 if a<b else -1)
+                adj[a].add(b);adj[b].add(a)
+            else:
+                edge_inc[e]=(cw[0]+1,cw[1]+(1 if a<b else -1))
     if any(c>2 or (c==2 and w!=0) for c,w in edge_inc.values()):
         raise ValueError('Inconsistent winding or non-manifold simulation surface.')
     if any(not row for row in inc):
@@ -74,36 +99,43 @@ def proxy_subset(x, triangles, pins, target=4500, extra=(), *, face_accept=None)
     lock=set(map(int,extra))
     if any(i<0 or i>=len(x) for i in lock): raise ValueError('Invalid protected source vertex.')
     for i in np.flatnonzero(p): lock.update(adj[i]);lock.add(int(i))
-    boundary=[set() for _ in xyz]; path={}
+    boundary=[set() for _ in range(n_verts)]; path={}
     for (a,b),(count,_) in edge_inc.items():
         if count==1:
             boundary[a].add(b);boundary[b].add(a)
     cs=cos(radians(8.)); tol2=.0005**2
     def straight(a,s,b):
-        A,S,B=xyz[a],xyz[s],xyz[b]
-        u=[S[i]-A[i] for i in (0,1,2)];v=[B[i]-S[i] for i in (0,1,2)]
-        return sum(i*j for i,j in zip(u,v))>cs*sqrt(l2(a,s)*l2(s,b))
+        ax,ay,az=xyz[a];sx,sy,sz=xyz[s];bx,by,bz=xyz[b]
+        ux=sx-ax;uy=sy-ay;uz=sz-az
+        vx=bx-sx;vy=by-sy;vz=bz-sz
+        return ux*vx+uy*vy+uz*vz>cs*sqrt((ux*ux+uy*uy+uz*uz)*(vx*vx+vy*vy+vz*vz))
     def chord_ok(a,b,verts):
-        A,B=xyz[a],xyz[b];v=[B[i]-A[i] for i in (0,1,2)]
-        L=l2(a,b)
-        if L<=0:return False
+        ax,ay,az=xyz[a];bx,by,bz=xyz[b]
+        vx=bx-ax;vy=by-ay;vz=bz-az
+        L=vx*vx+vy*vy+vz*vz
+        if L<=0.:return False
+        inv_L=1./L
         for i in verts:
-            P=xyz[i];u=[P[j]-A[j] for j in (0,1,2)]
-            h=min(1.,max(0.,sum(i*j for i,j in zip(u,v))/L))
-            if sum((u[j]-h*v[j])**2 for j in (0,1,2))>=tol2:return False
+            px,py,pz=xyz[i]
+            ux=px-ax;uy=py-ay;uz=pz-az
+            h=(ux*vx+uy*vy+uz*vz)*inv_L
+            if h<0.:h=0.
+            elif h>1.:h=1.
+            dx=ux-h*vx;dy=uy-h*vy;dz=uz-h*vz
+            if dx*dx+dy*dy+dz*dz>=tol2:return False
         return True
     for s,row in enumerate(boundary):
         if row and (len(row)!=2 or not straight(min(row),s,max(row))):
             lock.add(s)
     # Equilateral edge length for the unchanged physical area and target face count.
-    target2=2.*sum(m[1] for m in ms.values())/(sqrt(3.)*min(len(t),target))
+    target2=2.*float(area2_arr.sum())/(sqrt(3.)*min(n_tris,target))
     max2=min(.025**2,16.*target2)
     # Repair poor *source* diagonals before their alternative endpoints can be
     # removed. Each flip removes at least one offending face and creates no
     # offending face; all original pin-star triangles are immutable.
-    immutable={f for f,q in faces.items() if any(p[i]>0 for i in q)}
+    immutable={f for f,q in enumerate(faces) if any(p[i]>0 for i in q)}
     def repair_source_diagonals():
-        for f in sorted(faces,key=lambda j:(-ms[j][3],j)):
+        for f in sorted(range(n_tris),key=lambda j:(-ms[j][3],j)):
             m0=ms[f]
             if f in immutable or (m0[3]<=12. and m0[4]<=max2):continue
             original=faces[f]
@@ -119,7 +151,7 @@ def proxy_subset(x, triangles, pins, target=4500, extra=(), *, face_accept=None)
                 if d in adj[c]:continue
                 m1=ms[g]; qs=((c,a,d),(c,d,b));new=tuple(measure(q) for q in qs)
                 if any(m[3]>12. or m[4]>max2 or m[2]<min(.15,.5*max(m0[2],m1[2])) for m in new):continue
-                if any(sum(i*j for i,j in zip(m[0],old[0]))<=.1*m[1]*old[1]
+                if any(m[0][0]*old[0][0]+m[0][1]*old[0][1]+m[0][2]*old[0][2]<=.1*m[1]*old[1]
                        for m in new for old in (m0,m1)):continue
                 candidates.append((max(m[3] for m in new),max(m[4] for m in new),
                                    g,a,b,c,d,qs,new))
@@ -131,86 +163,248 @@ def proxy_subset(x, triangles, pins, target=4500, extra=(), *, face_accept=None)
                     for v in q:inc[v].add(j)
                 adj[a].remove(b);adj[b].remove(a);adj[c].add(d);adj[d].add(c)
                 break
-    if len(t)>target:repair_source_diagonals()
-    heap=[]; active={}; clock=0
-    def plan(s,d,joint):
-        if s in lock or not inc[s]:return None
-        if boundary[s]:
-            if len(joint)!=1 or d not in boundary[s] or len(boundary[s])!=2:return None
-            a,=boundary[s]-{d}
+    if n_tris>target:repair_source_diagonals()
+    heap=[]; active={}; cached={}; rejected_at_ver={}; ver=[0]*n_verts
+    inv_target2=1./target2
+    def plan(s,d,joint,n_joint,build=False,_inc=inc,_faces=faces,_ms=ms,_orig_q=orig_q,
+             _xyz=xyz,_adj=adj,_lock=lock,_boundary=boundary,_sqrt=sqrt,
+             _max2=max2,_inv_t2=inv_target2):
+        inc_s=_inc[s]
+        if s in _lock or not inc_s:return None
+        bnd_s=_boundary[s]
+        if bnd_s:
+            if n_joint!=1 or d not in bnd_s or len(bnd_s)!=2:return None
+            a=next(iter(bnd_s-{d}))
             if not straight(a,s,d) or not chord_ok(a,d,(*path.get(key(a,s),()),s,*path.get(key(s,d),()))):return None
-        elif len(joint)!=2:return None
-        changed={}
+        elif n_joint!=2:return None
+        changed={} if build else None
         minq=1.;worst_ar=1.;worst_len=0.;unhealthy=False
-        for f in inc[s]:
-            old=ms[f]
-            if old[3]>12. or old[4]>max2:unhealthy=True
+        inc_d=_inc[d]
+        dx0,dy0,dz0=_xyz[d]
+        for f in inc_s:
+            old=_ms[f]
+            if old[3]>12. or old[4]>_max2:unhealthy=True
             if f in joint:continue
-            q=tuple(d if j==s else j for j in faces[f])
-            if inc[q[0]] & inc[q[1]] & inc[q[2]]:return None  # tetrahedron / duplicate destination face
-            m=measure(q)
-            n,area,quality,ar,emax=m
-            if (ar>12. or emax>max2 or quality<min(.15,.5*max(orig_q[f],old[2]))
-                    or sum(i*j for i,j in zip(n,old[0]))<=.1*area*old[1]):
+            i0,i1,i2=_faces[f]
+            if i0==s:
+                o1=i1;o2=i2
+                ax,ay,az=dx0,dy0,dz0
+                bx,by,bz=_xyz[i1]
+                cx,cy,cz=_xyz[i2]
+            elif i1==s:
+                o1=i0;o2=i2
+                ax,ay,az=_xyz[i0]
+                bx,by,bz=dx0,dy0,dz0
+                cx,cy,cz=_xyz[i2]
+            else:
+                o1=i0;o2=i1
+                ax,ay,az=_xyz[i0]
+                bx,by,bz=_xyz[i1]
+                cx,cy,cz=dx0,dy0,dz0
+            inc_o1=_inc[o1];inc_o2=_inc[o2]
+            for g in inc_o1:
+                if g in inc_o2 and g in inc_d:
+                    return None  # tetrahedron / duplicate destination face
+            u=bx-ax;v=by-ay;w=bz-az
+            g1=cx-ax;h1=cy-ay;k1=cz-az
+            e1=u*u+v*v+w*w
+            ex=cx-bx;ey=cy-by;ez=cz-bz
+            e2=ex*ex+ey*ey+ez*ez
+            e3=g1*g1+h1*h1+k1*k1
+            longest=e1 if e1>=e2 else e2
+            if e3>longest:longest=e3
+            if longest>_max2:return None
+            nx=v*k1-w*h1;ny=w*g1-u*k1;nz=u*h1-v*g1
+            area2=_sqrt(nx*nx+ny*ny+nz*nz)
+            if area2<=0.:return None
+            ar=longest/area2
+            if ar>12.:return None
+            quality=3.4641016151377544*area2/(e1+e2+e3)
+            oq=_orig_q[f]
+            ref_q=oq if oq>=old[2] else old[2]
+            min_allowed=.15 if .5*ref_q>=.15 else .5*ref_q
+            if quality<min_allowed:return None
+            on=old[0]
+            if nx*on[0]+ny*on[1]+nz*on[2]<=.1*area2*old[1]:
                 return None
-            changed[f]=(q,m)
-            minq=min(minq,quality);worst_ar=max(worst_ar,ar);worst_len=max(worst_len,emax)
+            if build:
+                q=(d,i1,i2) if i0==s else ((i0,d,i2) if i1==s else (i0,i1,d))
+                changed[f]=(q,((nx,ny,nz),area2,quality,ar,longest))
+            if quality<minq:minq=quality
+            if ar>worst_ar:worst_ar=ar
+            if longest>worst_len:worst_len=longest
         # Penalize concentration (long chords, irregular target valence) as well as shape.
-        val=len(adj[s]|adj[d])-2-len(joint)
-        val_goal=4 if boundary[d] else 6
-        score=(.42*l2(s,d)/target2+.36*worst_len/target2+.65*(1.-minq)**2
-               +.18*(worst_ar/4.)**2+.035*(val-val_goal)**2-(40. if unhealthy else 0.))
+        val=len(_adj[s])+len(_adj[d])-2-2*n_joint
+        val_goal=4 if _boundary[d] else 6
+        dv=val-val_goal
+        q_pen=1.-minq
+        ar_pen=worst_ar*.25
+        sx,sy,sz=_xyz[s]
+        dsx=sx-dx0;dsy=sy-dy0;dsz=sz-dz0
+        sd2=dsx*dsx+dsy*dsy+dsz*dsz
+        score=(.42*sd2*_inv_t2+.36*worst_len*_inv_t2+.65*q_pen*q_pen
+               +.18*ar_pen*ar_pen+.035*dv*dv-(40. if unhealthy else 0.))
         return score,changed
-    def options(a,b):
-        if not inc[a] or b not in adj[a] or (a in lock and b in lock):return ()
-        both=inc[a]&inc[b]
-        if not both or len(both)>2 or len(faces)-len(both)<target:return ()
-        if (adj[a]&adj[b])!={i for f in both for i in faces[f] if i not in (a,b)}:return ()
-        out=[]
-        for s,d in ((a,b),(b,a)):
-            res=plan(s,d,both)
-            if res is not None:out.append((res[0],s,d,res[1],both))
-        return sorted(out,key=lambda it:it[:3])
-    def submit(a,b):
-        nonlocal clock
-        e=key(a,b);active.pop(e,None)
-        opts=options(*e)
+    def options(a,b,build=False,_inc=inc,_adj=adj,_lock=lock,_faces=faces):
+        inc_a=_inc[a]
+        if not inc_a or b not in _adj[a] or (a in _lock and b in _lock):return ()
+        both=inc_a&_inc[b]
+        n_both=len(both)
+        if not n_both or n_both>2 or alive_faces-n_both<target:return ()
+        adj_a=_adj[a];adj_b=_adj[b]
+        small,large=(adj_a,adj_b) if len(adj_a)<=len(adj_b) else (adj_b,adj_a)
+        if n_both==1:
+            f0=next(iter(both))
+            i0,i1,i2=_faces[f0]
+            w0=i0 if (i0!=a and i0!=b) else (i1 if (i1!=a and i1!=b) else i2)
+            cnt=0
+            for v in small:
+                if v in large:
+                    if v!=w0:return ()
+                    cnt+=1
+            if cnt!=1:return ()
+        else:
+            it=iter(both)
+            f0=next(it);f1=next(it)
+            i0,i1,i2=_faces[f0]
+            w0=i0 if (i0!=a and i0!=b) else (i1 if (i1!=a and i1!=b) else i2)
+            i0,i1,i2=_faces[f1]
+            w1=i0 if (i0!=a and i0!=b) else (i1 if (i1!=a and i1!=b) else i2)
+            if w0==w1:return ()
+            cnt=0
+            for v in small:
+                if v in large:
+                    if v!=w0 and v!=w1:return ()
+                    cnt+=1
+            if cnt!=2:return ()
+        res_ab=plan(a,b,both,n_both,build)
+        res_ba=plan(b,a,both,n_both,build)
+        if res_ab is None and res_ba is None:return ()
+        if res_ba is None:return ((res_ab[0],a,b,res_ab[1],both),)
+        if res_ab is None:return ((res_ba[0],b,a,res_ba[1],both),)
+        o1=(res_ab[0],a,b,res_ab[1],both)
+        o2=(res_ba[0],b,a,res_ba[1],both)
+        return (o1,o2) if o1[:3]<=o2[:3] else (o2,o1)
+    for a,b in edge_inc:
+        if a in lock and b in lock:continue
+        opts=options(a,b,False)
         if opts:
-            clock+=1;active[e]=clock
-            heapq.heappush(heap,(opts[0][0],e,clock))
-    for a,neighbors in enumerate(adj):
-        for b in sorted(neighbors):
-            if a<b:submit(a,b)
-    while len(faces)>target and heap:
-        _,e,token=heapq.heappop(heap)
-        if active.get(e)!=token:continue
-        del active[e]
-        for _,s,d,changed,both in options(*e):
-            if face_accept is not None and not face_accept([q for q,m in changed.values()]):continue
-            if boundary[s]:
-                a,=boundary[s]-{d}
-                path[key(a,d)]=(*path.pop(key(a,s),()),s,*path.pop(key(s,d),()))
-                boundary[a].remove(s);boundary[d].remove(s)
-                boundary[a].add(d);boundary[d].add(a);boundary[s].clear()
-            touched=adj[s]|adj[d]|{s,d}
-            for f in list(inc[s]):
-                for i in faces.pop(f):inc[i].remove(f)
-                del ms[f]
-            for f,(q,m) in changed.items():
-                faces[f]=q;ms[f]=m
-                for i in q:inc[i].add(f)
-            for v in touched:adj[v]={i for f in inc[v] for i in faces[f] if i!=v}
-            for edge in {key(a,b) for a in touched for b in adj[a]}:submit(*edge)
-            break
+            active[(a,b)]=(0,0)
+            heap.append((opts[0][0],(a,b),0,0))
+    heapq.heapify(heap)
+    heappop=heapq.heappop; heappush=heapq.heappush
+    while alive_faces>target:
+        while alive_faces>target and heap:
+            _,e,va,vb=heappop(heap)
+            if active.get(e)!=(va,vb):continue
+            a,b=e
+            if not inc[a] or b not in adj[a]:
+                del active[e];cached.pop(e,None)
+                continue
+            if ver[a]!=va or ver[b]!=vb:
+                opts=options(a,b,True)
+                if not opts:
+                    del active[e];cached.pop(e,None)
+                    continue
+                new_score=opts[0][0]
+                nva=ver[a];nvb=ver[b]
+                if heap and (new_score>heap[0][0] or (new_score==heap[0][0] and e>heap[0][1])):
+                    active[e]=(nva,nvb);cached[e]=opts
+                    heappush(heap,(new_score,e,nva,nvb))
+                    continue
+            else:
+                opts=cached.pop(e,None)
+                if opts is None:
+                    opts=options(a,b,True)
+                    if not opts:
+                        del active[e]
+                        continue
+            del active[e];cached.pop(e,None)
+            collapsed=False
+            for _,s,d,changed,both in opts:
+                if alive_faces-len(both)<target:continue
+                if face_accept is not None and not face_accept([q for q,_ in changed.values()]):continue
+                collapsed=True
+                if boundary[s]:
+                    bnd_a=next(iter(boundary[s]-{d}))
+                    path[key(bnd_a,d)]=(*path.pop(key(bnd_a,s),()),s,*path.pop(key(s,d),()))
+                    boundary[bnd_a].remove(s);boundary[d].remove(s)
+                    boundary[bnd_a].add(d);boundary[d].add(bnd_a);boundary[s].clear()
+                old_adj_s=list(adj[s])
+                touched=adj[s]|adj[d]|{s,d}
+                opp_both=[]
+                for f in both:
+                    for i in faces[f]:
+                        if i!=s and i!=d:opp_both.append(i)
+                for f in list(inc[s]):
+                    i0,i1,i2=faces[f]
+                    inc[i0].remove(f);inc[i1].remove(f);inc[i2].remove(f)
+                    faces[f]=None;ms[f]=None
+                    alive_faces-=1
+                for f,(q,m) in changed.items():
+                    faces[f]=q;ms[f]=m
+                    inc[q[0]].add(f);inc[q[1]].add(f);inc[q[2]].add(f)
+                    alive_faces+=1
+                # Incremental adjacency maintenance for s -> d collapse.
+                for v in old_adj_s:
+                    adj[v].remove(s)
+                    ek=(s,v) if s<v else (v,s)
+                    active.pop(ek,None);cached.pop(ek,None)
+                    if rejected_at_ver:rejected_at_ver.pop(ek,None)
+                adj[s].clear()
+                adj_d=adj[d]
+                for q,_ in changed.values():
+                    for v in q:
+                        if v!=d:
+                            adj_d.add(v);adj[v].add(d)
+                for w in opp_both:
+                    if not (inc[d]&inc[w]):
+                        adj_d.discard(w);adj[w].discard(d)
+                for v in touched:
+                    ver[v]+=1
+                # Edges already in `active` are invalidated lazily via `ver[v]`;
+                # submit newly created / inactive edges incident to `d`.
+                d_locked=d in lock
+                for v in adj_d:
+                    if d_locked and v in lock:continue
+                    ek=(d,v) if d<v else (v,d)
+                    if ek not in active:
+                        nopts=options(ek[0],ek[1],False)
+                        if nopts:
+                            nva=ver[ek[0]];nvb=ver[ek[1]]
+                            active[ek]=(nva,nvb)
+                            heappush(heap,(nopts[0][0],ek,nva,nvb))
+                break
+            if not collapsed:
+                rejected_at_ver[e]=(ver[a],ver[b])
+        if alive_faces<=target:break
+        # Fallback sweep: recover any previously invalid or rejected edge whose endpoints changed.
+        refilled=False
+        for u,neighbors in enumerate(adj):
+            if not neighbors:continue
+            u_locked=u in lock
+            for v in neighbors:
+                if u<v and not (u_locked and v in lock):
+                    ek=(u,v)
+                    if ek in active or rejected_at_ver.get(ek)==(ver[u],ver[v]):continue
+                    nopts=options(u,v,False)
+                    if nopts:
+                        nva=ver[u];nvb=ver[v]
+                        active[ek]=(nva,nvb)
+                        heap.append((nopts[0][0],ek,nva,nvb))
+                        refilled=True
+        if not refilled:break
+        heapq.heapify(heap)
     # A shortest *endpoint fan* is not the only legal triangulation of a vertex
     # star. On coarse metric grids its long diagonal can exceed the hard cap even
     # though another triangulation of exactly the same rim fits. Retriangulate
     # only as a fallback: no moved/created points, no changed material interface.
     def retriangulate_star(s):
+        nonlocal alive_faces
         old=sorted(inc[s]);rim={};incoming=set()
         if s in lock or not 3<=len(old)<=16:return False
         boundary_vertex=bool(boundary[s])
-        if len(faces)-(1 if boundary_vertex else 2)<target:return False
+        if alive_faces-(1 if boundary_vertex else 2)<target:return False
         nref=[0.,0.,0.]
         for f in old:
             q=faces[f];k=q.index(s)
@@ -254,7 +448,7 @@ def proxy_subset(x, triangles, pins, target=4500, extra=(), *, face_accept=None)
                 if m[3]>12. or m[4]>max2 or m[2]<.15 or orient(a,b,c)<=0:continue
                 if inc[a]&inc[b]&inc[c]:continue
                 if key(a,c) not in rim_edges and c in adj[a]:continue
-                if any(sum(j*k for j,k in zip(m[0],ms[f][0]))<=.1*m[1]*ms[f][1] for f in old):continue
+                if any(m[0][0]*ms[f][0][0]+m[0][1]*ms[f][0][1]+m[0][2]*ms[f][0][2]<=.1*m[1]*ms[f][1] for f in old):continue
                 if any(min(orient(a,b,v),orient(b,c,v),orient(c,a,v))>=-1.e-19
                        for v in poly if v not in tri):continue
                 opts.append((m[3],i,tri,m))
@@ -271,25 +465,27 @@ def proxy_subset(x, triangles, pins, target=4500, extra=(), *, face_accept=None)
             path[key(a,b)]=(*path.pop(key(a,s),()),s,*path.pop(key(s,b),()))
             boundary[a].remove(s);boundary[b].remove(s);boundary[a].add(b);boundary[b].add(a);boundary[s].clear()
         for f in old:
-            for v in faces.pop(f):inc[v].remove(f)
-            del ms[f]
+            for v in faces[f]:inc[v].remove(f)
+            faces[f]=None;ms[f]=None
+            alive_faces-=1
         for f,(q,m) in zip(old,new):
             faces[f]=q;ms[f]=m
             for v in q:inc[v].add(f)
+            alive_faces+=1
         for v in [s,*ring]:adj[v]={j for f in inc[v] for j in faces[f] if j!=v}
         return True
-    while len(faces)>target:
-        before=len(faces)
-        for s in sorted(range(len(x)),key=lambda i:(len(inc[i]),i)):
-            if len(faces)<=target:break
+    while alive_faces>target:
+        before=alive_faces
+        for s in sorted(range(n_verts),key=lambda i:(len(inc[i]),i)):
+            if alive_faces<=target:break
             retriangulate_star(s)
-        if len(faces)==before:break
-    if len(faces)!=target and len(t)>target:
-        raise ValueError(f'Budget {target} unreachable without sacrificing protected geometry or triangle quality; {len(faces)} faces remain.')
-    fids=np.asarray(sorted(faces),dtype=np.int32)
+        if alive_faces==before:break
+    if alive_faces!=target and n_tris>target:
+        raise ValueError(f'Budget {target} unreachable without sacrificing protected geometry or triangle quality; {alive_faces} faces remain.')
+    fids=np.asarray([f for f,q in enumerate(faces) if q is not None],dtype=np.int32)
     tri=np.asarray([faces[k] for k in fids],dtype=np.int32);src=np.unique(tri)
     if not lock.issubset(set(map(int,src))):raise ValueError('A locked source point disappeared.')
-    remap=np.full(len(x),-1,dtype=np.int32);remap[src]=np.arange(len(src),dtype=np.int32)
+    remap=np.full(n_verts,-1,dtype=np.int32);remap[src]=np.arange(len(src),dtype=np.int32)
     return src,remap[tri],fids
 
 
@@ -667,23 +863,79 @@ def _f0_contacts(context,settings,source,*,strict_clearance=False):
     if not obstacles:
         return None,h,[],report
     xyz=[];polys=[];offset=0
+    obs_tri_chunks=[]
     for name,v,t in obstacles:
         if not len(t) or not np.isfinite(v).all():
             raise ValueError(f'Invalid F0 collision surface: {name}.')
         xyz.extend(v.tolist());polys.extend((t+offset).tolist());offset+=len(v)
+        obs_tri_chunks.append(np.asarray(v,dtype=np.float64)[t])
     bvh=BVHTree.FromPolygons(xyz,polys,all_triangles=True)
-    points=h.tolist()
+    obs_tris=np.concatenate(obs_tri_chunks,axis=0)
+    accept=_make_static_bvh_face_accept(bvh,h,obs_tris,report)
+    return accept,h,obstacles,report
+
+
+def _make_static_bvh_face_accept(bvh,h,obs_tris,report,*,triangle_intersect=None):
+    """Build a zero-rebuild F0 candidate-batch filter against a static obstacle BVH."""
+    from math import sqrt
+    if triangle_intersect is None:
+        if __package__:
+            from .deep_preflight import triangle_pairs_intersect as triangle_intersect
+        else:
+            import importlib.util
+            dp_spec=importlib.util.spec_from_file_location(
+                '_nedo_deep_preflight_pure',
+                Path(__file__).with_name('deep_preflight.py'),
+            )
+            dp_mod=importlib.util.module_from_spec(dp_spec)
+            dp_spec.loader.exec_module(dp_mod)
+            triangle_intersect=dp_mod.triangle_pairs_intersect
+    obs_tris=np.asarray(obs_tris,dtype=np.float64)
+    points=[tuple(row) for row in np.asarray(h,dtype=np.float64).tolist()]
+    find_nearest_range=bvh.find_nearest_range
+    inv3=1.0/3.0
     def accept(faces):
         if not faces:
             return True
-        coords=[points[i] for f in faces for i in f]
-        local=BVHTree.FromPolygons(coords,[(i,i+1,i+2) for i in range(0,len(coords),3)],all_triangles=True)
         report['candidate_batches']+=1
-        if local.overlap(bvh):
-            report['rejected_batches']+=1
-            return False
+        for f in faces:
+            i0,i1,i2=f
+            p0=points[i0];p1=points[i1];p2=points[i2]
+            cx=(p0[0]+p1[0]+p2[0])*inv3
+            cy=(p0[1]+p1[1]+p2[1])*inv3
+            cz=(p0[2]+p1[2]+p2[2])*inv3
+            dx=p0[0]-cx;dy=p0[1]-cy;dz=p0[2]-cz
+            r2=dx*dx+dy*dy+dz*dz
+            dx=p1[0]-cx;dy=p1[1]-cy;dz=p1[2]-cz
+            d1=dx*dx+dy*dy+dz*dz
+            if d1>r2:r2=d1
+            dx=p2[0]-cx;dy=p2[1]-cy;dz=p2[2]-cz
+            d2=dx*dx+dy*dy+dz*dz
+            if d2>r2:r2=d2
+            radius=sqrt(r2)
+            scale=radius
+            acx=cx if cx>=0. else -cx
+            acy=cy if cy>=0. else -cy
+            acz=cz if cz>=0. else -cz
+            if acx>scale:scale=acx
+            if acy>scale:scale=acy
+            if acz>scale:scale=acz
+            eps=1.0e-5+1.0e-5*scale
+            hits=find_nearest_range((cx,cy,cz),radius+eps)
+            if not hits:
+                continue
+            hit_ids=[hit[2] for hit in hits]
+            origin=np.array((cx,cy,cz),dtype=np.float64)
+            cand_tri=np.broadcast_to(
+                np.array((p0,p1,p2),dtype=np.float64)-origin,
+                (len(hit_ids),3,3),
+            )
+            obs_sub=obs_tris[hit_ids]-origin
+            if triangle_intersect(cand_tri,obs_sub).any():
+                report['rejected_batches']+=1
+                return False
         return True
-    return accept,h,obstacles,report
+    return accept
 
 
 def _actual_proxy_f0(context,settings,proxy):

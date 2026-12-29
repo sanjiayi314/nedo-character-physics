@@ -134,3 +134,113 @@ def test_original_pin_star_sliver_remains_visible_in_overall_verdict():
     q=proxy._proxy_quality(x,t,ids,tri,fids,w)
     assert not q['passed'] and q['inherited_locked']['over_15_source_face_ids']==[0]
     assert q['inherited_locked']['over_20']==1 and q['new']['faces']==0
+
+
+def test_static_bvh_face_accept_rejects_intersecting_triangle_without_rebuilding_bvh():
+    dp_spec=importlib.util.spec_from_file_location(
+        'nedo_dp_pure_test',Path(__file__).parents[1]/'blender_nedo'/'deep_preflight.py'
+    )
+    dp=importlib.util.module_from_spec(dp_spec)
+    dp_spec.loader.exec_module(dp)
+
+    class CountingStaticBVH:
+        from_polygons_calls=0
+
+        def __init__(self,tris):
+            self.tris=np.asarray(tris,dtype=np.float64)
+            self.lo=self.tris.min(axis=1)
+            self.hi=self.tris.max(axis=1)
+            self.range_queries=0
+
+        @classmethod
+        def FromPolygons(cls,xyz,polys,all_triangles=True):
+            cls.from_polygons_calls+=1
+            pts=np.asarray(xyz,dtype=np.float64)
+            idx=np.asarray(polys,dtype=np.int64)
+            return cls(pts[idx])
+
+        def find_nearest_range(self,co,distance):
+            self.range_queries+=1
+            c=np.asarray(co,dtype=np.float64)
+            clamped=np.clip(c,self.lo,self.hi)
+            d2=((clamped-c)**2).sum(axis=1)
+            hits=np.flatnonzero(d2<=distance*distance)
+            return [(None,None,int(i),float(np.sqrt(d2[i]))) for i in hits]
+
+    # Build a curved cloth grid and run once without obstacles to find a new replacement triangle.
+    x,t=grid(16)
+    p=np.zeros(len(x))
+    src0,tri0,_=proxy.proxy_subset(x,t,p,220)
+    originals={tuple(sorted(q)) for q in t.tolist()}
+    target_face=next(tuple(q) for q in src0[tri0].tolist() if tuple(sorted(q)) not in originals)
+    # Place a small vertical obstacle triangle piercing the centroid of `target_face`,
+    # shifted slightly so it does not intersect any original source triangle.
+    tri_pts=x[list(target_face)]
+    center=tri_pts.mean(axis=0)
+    obs_verts=np.array([
+        center+np.array([0.,0.,-0.002]),
+        center+np.array([0.,0.,0.002]),
+        center+np.array([0.001,0.001,0.0]),
+    ],dtype=np.float64)
+    obs_faces=np.array([[0,1,2]],dtype=np.int32)
+    obs_tris=obs_verts[obs_faces]
+
+    bvh=CountingStaticBVH.FromPolygons(obs_verts.tolist(),obs_faces.tolist(),all_triangles=True)
+    exact_calls=[0]
+    def counting_intersect(ta,tb,eps=1.0e-9):
+        exact_calls[0]+=1
+        return dp.triangle_pairs_intersect(ta,tb,eps)
+
+    report={'candidate_batches':0,'rejected_batches':0,'exact_final_pairs':{}}
+    accept=proxy._make_static_bvh_face_accept(bvh,x,obs_tris,report,triangle_intersect=counting_intersect)
+
+    # 1. Far candidate triangle: accepted without calling exact triangle intersection.
+    far_pts=np.vstack((x,np.array([[10.,10.,10.],[10.01,10.,10.],[10.,10.01,10.]])))
+    far_accept=proxy._make_static_bvh_face_accept(bvh,far_pts,obs_tris,report,triangle_intersect=counting_intersect)
+    n0=len(x)
+    assert far_accept([(n0,n0+1,n0+2)]) is True
+    assert exact_calls[0]==0
+
+    # 2. Near non-intersecting candidate triangle: broad-phase hit, exact miss -> accepted.
+    near_pts=np.vstack((x,np.array([
+        center+np.array([0.004,0.,0.003]),
+        center+np.array([0.005,0.,0.003]),
+        center+np.array([0.004,0.001,0.003]),
+    ])))
+    near_accept=proxy._make_static_bvh_face_accept(bvh,near_pts,obs_tris,report,triangle_intersect=counting_intersect)
+    assert near_accept([(n0,n0+1,n0+2)]) is True
+
+    # 3. Directly intersecting candidate triangle: rejected, rejected_batches incremented, 0 BVH rebuilds.
+    before_rej=report['rejected_batches']
+    assert accept([target_face]) is False
+    assert report['rejected_batches']==before_rej+1
+    assert exact_calls[0]>0
+    assert CountingStaticBVH.from_polygons_calls==1
+
+    # 4. Full proxy_subset run with static BVH callback: routes around the obstacle with 0 BVH rebuilds.
+    report2={'candidate_batches':0,'rejected_batches':0,'exact_final_pairs':{}}
+    accept2=proxy._make_static_bvh_face_accept(bvh,x,obs_tris,report2,triangle_intersect=counting_intersect)
+    ids,tris,_=proxy.proxy_subset(x,t,p,220,face_accept=accept2)
+    assert len(tris)==220
+    assert report2['candidate_batches']>0
+    assert report2['rejected_batches']>0
+    assert CountingStaticBVH.from_polygons_calls==1
+    assert tuple(sorted(target_face)) not in {tuple(sorted(q)) for q in ids[tris].tolist()}
+
+
+def test_proxy_subset_lazy_reeval_bounds_calls():
+    import cProfile, pstats
+    x,t=grid(60)
+    p=np.zeros(len(x))
+    pr=cProfile.Profile()
+    pr.enable()
+    src,tri,fids=proxy.proxy_subset(x,t,p,4500)
+    pr.disable()
+    assert len(tri)==4500
+    assert proxy._proxy_quality(x,t,src,tri,fids,p)['passed']
+    stats=pstats.Stats(pr)
+    # Eager neighborhood re-evaluation baseline on 60x60 was ~12.33M total calls and ~109.6k plan calls.
+    assert stats.total_calls<2_000_000, f"Too many Python calls ({stats.total_calls}); lazy re-evaluation regressed."
+    plan_calls=sum(cc for (_,_,name),(cc,_,_,_,_) in stats.stats.items() if name=='plan')
+    assert plan_calls<50_000, f"Too many plan() calls ({plan_calls}); lazy re-evaluation regressed."
+
