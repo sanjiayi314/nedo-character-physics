@@ -50,6 +50,21 @@ def _structure(mesh):
     return h.hexdigest(),(lv,starts,sizes,smooth,edges[sharp],edges[seam],tuple(v for _,v in uv))
 
 
+def _structure_meta(mesh):
+    """Lightweight O(1) structural metadata guard for steady-state M5 display frames."""
+    attr=mesh.attributes.get("custom_normal")
+    custom_meta=(str(attr.domain),str(attr.data_type)) if attr is not None else None
+    return (
+        int(len(mesh.vertices)),
+        int(len(mesh.edges)),
+        int(len(mesh.polygons)),
+        int(len(mesh.loops)),
+        tuple(str(layer.name) for layer in mesh.uv_layers),
+        tuple(int(mat.as_pointer()) if mat else 0 for mat in mesh.materials),
+        custom_meta,
+    )
+
+
 def _coords(mesh):return _get(mesh.vertices,"co",(len(mesh.vertices),3),np.float32)
 def _normals(mesh):return _get(mesh.corner_normals,"vector",(len(mesh.loops),3),np.float32)
 
@@ -90,6 +105,8 @@ class PreviewNormalAdapter:
         self.mesh=mesh;self.owner=ownership_check
         self.ptr=int(mesh.as_pointer());self.closed=False
         self.signature,top=_structure(mesh);self.rest=_coords(mesh)
+        self.meta_signature=_structure_meta(mesh)
+        self._setter_structure_verified=False
         self.base_encoded=_encoded(mesh)
         self.authored=_normals(mesh)
         self.fans=build_fans(len(mesh.vertices),*top[:4],
@@ -116,7 +133,7 @@ class PreviewNormalAdapter:
                     del self.scratch[key]
             self.scratch.name="NeDO M5 normal scratch"
             self.scratch.use_fake_user=False
-            if _structure(self.scratch)[0]!=self.signature:
+            if _structure(self.scratch)[0]!=self.signature or _structure_meta(self.scratch)!=self.meta_signature:
                 raise ValueError("scratch topology or data signature changed on copy")
         except Exception:
             self.close()
@@ -134,14 +151,14 @@ class PreviewNormalAdapter:
             raise ValueError("M5 stale/foreign accepted epoch; recreate adapter at generation change")
         self.generation=generation;self.last_frame=frame;self.last_accepted_seq=accepted
         current=_coords(mesh);before=_encoded(mesh)
-        if _structure(mesh)[0]!=self.signature:
+        if _structure_meta(mesh)!=self.meta_signature:
             raise ValueError("M5 topology/material/UV/seams changed")
         s=self.scratch
         report={"displayRevision":frame,"acceptedSolverSeq":int(accepted_solver_seq),"sceneGenId":generation,"applied":False}
         try:
             if (int(s.as_pointer())!=self.scratch_ptr or s.users!=0
                 or s.get("_nedo_m5_scratch_token")!=self.scratch_token
-                or _structure(s)[0]!=self.signature):
+                or _structure_meta(s)!=self.meta_signature):
                 raise ValueError("M5 scratch identity or structure changed")
             s.vertices.foreach_set("co",current.ravel());s.update();_set_encoded(s,self.base_encoded)
             fallback=_normals(s)
@@ -154,7 +171,11 @@ class PreviewNormalAdapter:
                 # Any unsupported Blender custom-normal setter behavior must
                 # fail on scratch before modifying the real preview.
                 s.normals_split_custom_set(result.normals.tolist());s.update()
-                if _structure(s)[0]!=self.signature or not np.array_equal(_coords(s),current):
+                if not self._setter_structure_verified:
+                    if _structure(s)[0]!=self.signature or _structure_meta(s)!=self.meta_signature or not np.array_equal(_coords(s),current):
+                        raise ValueError("Blender custom-normal setter modified structural data")
+                    self._setter_structure_verified=True
+                elif _structure_meta(s)!=self.meta_signature or not np.array_equal(_coords(s),current):
                     raise ValueError("Blender custom-normal setter modified structural data")
                 decoded=_normals(s)
                 max_error=float(_angles(decoded[result.updated],result.normals[result.updated]).max(initial=0))
@@ -166,7 +187,7 @@ class PreviewNormalAdapter:
             target=self.target
             new[target & ~result.updated]=self.base_encoded[target & ~result.updated]
             _set_encoded(mesh,new)
-            if _structure(mesh)[0]!=self.signature or not np.array_equal(_coords(mesh),current) or not np.array_equal(_encoded(mesh)[~target],before[~target]):
+            if _structure_meta(mesh)!=self.meta_signature or not np.array_equal(_coords(mesh),current) or not np.array_equal(_encoded(mesh)[~target],before[~target]):
                 raise ValueError("M5 actual preview structural/position/non-target exact guard failed")
             actual=_normals(mesh)
             max_error=float(_angles(actual[result.updated],result.normals[result.updated]).max(initial=0))

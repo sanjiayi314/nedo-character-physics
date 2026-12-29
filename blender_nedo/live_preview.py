@@ -1169,6 +1169,16 @@ def _mesh_connectivity_hash(mesh: bpy.types.Mesh) -> str:
     return h.hexdigest()
 
 
+def _depsgraph_update_is_geometry(upd: Any) -> bool:
+    """Return True if DepsgraphUpdate signals a geometry change, or conservatively True if attr is absent."""
+    if not hasattr(upd, "is_updated_geometry"):
+        return True
+    val = getattr(upd, "is_updated_geometry", None)
+    if val is None:
+        return True
+    return bool(val)
+
+
 def _runtime_builder_digest(runtime_root: Path) -> str:
     """Compute a content digest of runtime tet-builder & live asset manifest for cache isolation."""
     h = hashlib.sha256()
@@ -2667,6 +2677,9 @@ class LivePreviewSession:
         self._preview_collection_names: list[str] = []
         self._preview_collection_ptrs: list[int] = []
         self._topology_check_needed: bool = False
+        self._dirty_topology_mesh_ptrs: set[int] = set()
+        self._tracked_object_modes: dict[int, str] = {}
+        self._preview_self_write_pending: bool = False
         self._body_vis_snapshot: dict[str, Any] | None = None
         self._orig_proxy_vis: dict[str, Any] | None = None
         self._saved_soft_cache_mods: list[tuple[int, str, bool]] = []
@@ -2837,6 +2850,23 @@ class LivePreviewSession:
         self.frame_dirty = True
         self.pose_dirty = True
 
+    def _check_tracked_mode_transitions(self, tracked_objects: list[Any]) -> bool:
+        """Return True if any tracked mesh object is in EDIT mode or entered/exited EDIT mode."""
+        force_full = False
+        for obj in tracked_objects:
+            if obj is None:
+                continue
+            try:
+                ptr = int(obj.as_pointer())
+            except Exception:
+                continue
+            cur_mode = str(getattr(obj, "mode", "OBJECT") or "OBJECT")
+            prev_mode = self._tracked_object_modes.get(ptr)
+            self._tracked_object_modes[ptr] = cur_mode
+            if cur_mode == "EDIT" or (prev_mode is not None and prev_mode != cur_mode and (prev_mode == "EDIT" or cur_mode == "EDIT")):
+                force_full = True
+        return force_full
+
     def _on_depsgraph_update_post(self, scene: bpy.types.Scene, depsgraph: bpy.types.Depsgraph) -> None:
         if self._preparing_guard or self.state != STATE_RUNNING:
             return
@@ -2849,8 +2879,14 @@ class LivePreviewSession:
 
         preview_obj = self._get_preview_obj()
         preview_mesh = preview_obj.data if preview_obj is not None else None
+        preview_mesh_ptr = self._preview_mesh_ptr
+        if preview_mesh is not None:
+            try:
+                preview_mesh_ptr = int(preview_mesh.as_pointer())
+            except Exception:
+                pass
         ignored_ids = {obj for obj in (preview_obj, preview_mesh) if obj is not None}
-        ignored_ptrs = {p for p in (self._preview_obj_ptr, self._preview_mesh_ptr) if p}
+        ignored_ptrs = {p for p in (self._preview_obj_ptr, self._preview_mesh_ptr, preview_mesh_ptr) if p}
         for obj in ignored_ids:
             try:
                 ignored_ptrs.add(int(obj.as_pointer()))
@@ -2860,27 +2896,66 @@ class LivePreviewSession:
         body_obj = self._get_body()
         collider_obj = self._get_collider()
         arm_obj = self._get_arm()
-        tracked_sources = {
+
+        arm_ids = {
             obj
-            for obj in (
-                body_obj,
-                (body_obj.data if body_obj is not None else None),
-                collider_obj,
-                (collider_obj.data if collider_obj is not None else None),
-                arm_obj,
-                (arm_obj.data if arm_obj is not None else None),
-            )
+            for obj in (arm_obj, (arm_obj.data if arm_obj is not None else None))
             if obj is not None
         }
-        for _s_idx, cname, cptr, _cmptr, _ctopo, _cconn in self._cage_bindings:
-            cobj = _find_object_by_ptr_or_name(cptr, cname)
-            if cobj is not None:
-                tracked_sources.add(cobj)
-                if cobj.data is not None:
-                    tracked_sources.add(cobj.data)
+        arm_ptrs = {p for p in (self._arm_obj_ptr, self._arm_data_ptr) if p}
+        for obj in arm_ids:
+            try:
+                arm_ptrs.add(int(obj.as_pointer()))
+            except Exception:
+                pass
 
-        saw_preview_only = False
+        tracked_obj_mesh_ptr: dict[Any, int] = {}
+        tracked_obj_ptr_to_mesh_ptr: dict[int, int] = {}
+        tracked_mesh_to_ptr: dict[Any, int] = {}
+        tracked_mesh_ptrs: set[int] = set()
+        tracked_mode_objs: list[Any] = []
+        if preview_obj is not None:
+            tracked_mode_objs.append(preview_obj)
+
+        def _register_tracked_mesh_obj(obj: Any, fallback_mesh_ptr: int) -> None:
+            if obj is None:
+                return
+            tracked_mode_objs.append(obj)
+            m_data = getattr(obj, "data", None)
+            m_ptr = fallback_mesh_ptr
+            if m_data is not None:
+                try:
+                    m_ptr = int(m_data.as_pointer())
+                except Exception:
+                    pass
+                tracked_mesh_to_ptr[m_data] = m_ptr
+            if m_ptr:
+                tracked_mesh_ptrs.add(m_ptr)
+            tracked_obj_mesh_ptr[obj] = m_ptr
+            try:
+                o_ptr = int(obj.as_pointer())
+                if o_ptr:
+                    tracked_obj_ptr_to_mesh_ptr[o_ptr] = m_ptr
+            except Exception:
+                pass
+
+        _register_tracked_mesh_obj(body_obj, self._body_mesh_ptr)
+        _register_tracked_mesh_obj(collider_obj, self._collider_mesh_ptr)
+        for _s_idx, cname, cptr, cmptr, _ctopo, _cconn in self._cage_bindings:
+            cobj = _find_object_by_ptr_or_name(cptr, cname)
+            _register_tracked_mesh_obj(cobj, cmptr)
+
+        if self._check_tracked_mode_transitions(tracked_mode_objs):
+            self._topology_check_needed = True
+
+        preview_mode = str(getattr(preview_obj, "mode", "OBJECT") or "OBJECT") if preview_obj is not None else "OBJECT"
+        saw_preview = False
+        saw_preview_external_geom = False
+        saw_armature = False
         saw_source = False
+        mesh_geom_dirty_ptrs: set[int] = set()
+        object_geom_dirty_ptrs: set[int] = set()
+
         for upd in depsgraph.updates:
             orig_id = getattr(upd.id, "original", upd.id)
             ptr = 0
@@ -2888,19 +2963,51 @@ class LivePreviewSession:
                 ptr = int(orig_id.as_pointer())
             except Exception:
                 ptr = 0
+
             if orig_id in ignored_ids or (ptr and ptr in ignored_ptrs):
-                saw_preview_only = True
+                saw_preview = True
+                if preview_mode != "OBJECT":
+                    if preview_mesh_ptr:
+                        mesh_geom_dirty_ptrs.add(preview_mesh_ptr)
+                elif not self._preview_self_write_pending and _depsgraph_update_is_geometry(upd):
+                    saw_preview_external_geom = True
                 continue
-            if orig_id in tracked_sources:
+
+            if orig_id in arm_ids or (ptr and ptr in arm_ptrs):
+                saw_armature = True
                 saw_source = True
+                continue
+
+            if orig_id in tracked_mesh_to_ptr or (ptr and ptr in tracked_mesh_ptrs):
+                saw_source = True
+                if _depsgraph_update_is_geometry(upd):
+                    m_ptr = tracked_mesh_to_ptr.get(orig_id, ptr)
+                    if m_ptr:
+                        mesh_geom_dirty_ptrs.add(m_ptr)
+                continue
+
+            if orig_id in tracked_obj_mesh_ptr or (ptr and ptr in tracked_obj_ptr_to_mesh_ptr):
+                saw_source = True
+                if _depsgraph_update_is_geometry(upd):
+                    m_ptr = tracked_obj_mesh_ptr.get(orig_id, tracked_obj_ptr_to_mesh_ptr.get(ptr, 0))
+                    if m_ptr:
+                        object_geom_dirty_ptrs.add(m_ptr)
+
+        if saw_preview:
+            self._preview_self_write_pending = False
+            if saw_preview_external_geom and preview_mesh_ptr:
+                mesh_geom_dirty_ptrs.add(preview_mesh_ptr)
+
+        if mesh_geom_dirty_ptrs:
+            self._dirty_topology_mesh_ptrs.update(mesh_geom_dirty_ptrs)
+        if object_geom_dirty_ptrs and not saw_armature:
+            self._dirty_topology_mesh_ptrs.update(object_geom_dirty_ptrs)
 
         if saw_source:
             self.dg_source_triggers += 1
             self.pose_dirty = True
-            self._topology_check_needed = True
-        elif saw_preview_only:
+        elif saw_preview:
             self.dg_filtered_preview_self += 1
-            self._topology_check_needed = True
 
     def _on_undo_pre(self, *_args: Any) -> None:
         self.undo_pre_triggered = True
@@ -3311,6 +3418,9 @@ class LivePreviewSession:
         self._preview_collection_names = []
         self._preview_collection_ptrs = []
         self._topology_check_needed = False
+        self._dirty_topology_mesh_ptrs = set()
+        self._tracked_object_modes = {}
+        self._preview_self_write_pending = False
         self._body_vis_snapshot = None
         self._orig_proxy_vis = None
         self._saved_soft_cache_mods = []
@@ -3502,6 +3612,13 @@ class LivePreviewSession:
             scene[PREVIEW_SCENE_OBJ_REF_PROP] = preview_obj
             scene[PREVIEW_SCENE_TOKEN_PROP] = self._session_token
             self._init_m5_normals(body_obj, preview_obj, settings)
+
+            init_mode_objs: list[Any] = [body_obj, preview_obj, collider_obj]
+            for _s_idx, cname, cptr, _cmptr, _ctopo, _cconn in self._cage_bindings:
+                cobj_m = _find_object_by_ptr_or_name(cptr, cname)
+                if cobj_m is not None:
+                    init_mode_objs.append(cobj_m)
+            self._check_tracked_mode_transitions(init_mode_objs)
 
             # Temporarily mute any existing baked NeDO_SoftBody* MESH_CACHE modifiers on body_obj
             self._saved_soft_cache_mods = []
@@ -3873,17 +3990,38 @@ class LivePreviewSession:
             self.stop(reason="topology_changed", error_message="Collider topology changed — stopped Live Preview.")
             return None
 
-        check_conn = bool(self._topology_check_needed)
-        if check_conn:
+        tracked_mode_objs: list[Any] = [body_obj, preview_obj, collider_obj]
+        for s_idx, _cage_name, _cage_ptr, _cage_mesh_ptr, _cage_topo, _cage_conn in self._cage_bindings:
+            if 0 <= s_idx < len(settings.soft_items):
+                c_obj_m = getattr(settings.soft_items[s_idx], "cage_obj", None)
+                if c_obj_m is not None:
+                    tracked_mode_objs.append(c_obj_m)
+        if self._check_tracked_mode_transitions(tracked_mode_objs):
+            self._topology_check_needed = True
+
+        check_all_conn = bool(self._topology_check_needed)
+        dirty_ptrs = self._dirty_topology_mesh_ptrs
+
+        body_mesh_ptr = int(body_obj.data.as_pointer())
+        if check_all_conn or body_mesh_ptr in dirty_ptrs:
             if _mesh_connectivity_hash(body_obj.data) != self._body_conn_hash:
                 self.stop(reason="topology_changed", error_message="Body mesh connectivity changed — stopped Live Preview.")
                 return None
+            dirty_ptrs.discard(body_mesh_ptr)
+
+        preview_mesh_ptr = int(preview_obj.data.as_pointer())
+        if check_all_conn or preview_mesh_ptr in dirty_ptrs:
             if _mesh_connectivity_hash(preview_obj.data) != self._preview_conn_hash:
                 self.stop(reason="topology_changed", error_message="Preview mesh connectivity changed — stopped Live Preview.")
                 return None
+            dirty_ptrs.discard(preview_mesh_ptr)
+
+        collider_mesh_ptr = int(collider_obj.data.as_pointer())
+        if check_all_conn or collider_mesh_ptr in dirty_ptrs:
             if _mesh_connectivity_hash(collider_obj.data) != self._collider_conn_hash:
                 self.stop(reason="topology_changed", error_message="Collider connectivity changed — stopped Live Preview.")
                 return None
+            dirty_ptrs.discard(collider_mesh_ptr)
 
         # Verify every bound cage still exists, points to same body, matches pointers & topology/connectivity
         for s_idx, cage_name, cage_ptr, cage_mesh_ptr, cage_topo, cage_conn in self._cage_bindings:
@@ -3905,12 +4043,16 @@ class LivePreviewSession:
             if _mesh_topology_fingerprint(c_obj.data) != cage_topo:
                 self.stop(reason="topology_changed", error_message=f"Soft cage '{cage_name}' topology changed — stopped Live Preview.")
                 return None
-            if check_conn and _mesh_connectivity_hash(c_obj.data) != cage_conn:
-                self.stop(reason="topology_changed", error_message=f"Soft cage '{cage_name}' connectivity changed — stopped Live Preview.")
-                return None
+            c_mesh_ptr = int(c_obj.data.as_pointer())
+            if check_all_conn or c_mesh_ptr in dirty_ptrs:
+                if _mesh_connectivity_hash(c_obj.data) != cage_conn:
+                    self.stop(reason="topology_changed", error_message=f"Soft cage '{cage_name}' connectivity changed — stopped Live Preview.")
+                    return None
+                dirty_ptrs.discard(c_mesh_ptr)
 
-        if check_conn:
+        if check_all_conn:
             self._topology_check_needed = False
+            dirty_ptrs.clear()
         return body_obj, preview_obj
 
     def _handle_worker_failure(self, message: str) -> None:
@@ -4003,6 +4145,7 @@ class LivePreviewSession:
             _write_mesh_positions_flat(preview_obj.data, self._out_coords.ravel())
             if getattr(self, "_m5_adapter", None) is not None:
                 self._present_m5_normals(preview_obj.data)
+            self._preview_self_write_pending = True
         finally:
             self._applying_preview = False
         _tag_view3d_redraw()
