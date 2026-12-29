@@ -14,6 +14,7 @@ from numbers import Real
 # callbacks or alter the legacy default export path.
 _STANDARD_SCENE = dict(
     substeps=5, iterations=30, global_poisson=0.42, global_soft_damping=6.0,
+    closeup_volume_bulk_pa=0.0,
     preroll_frames=0, draft_mode=False, deep_preflight=False,
     use_strict_rest_clearance=False, minimum_rest_clearance_mm=2.5,
     broadphase_pair_capacity=524288, initial_overlap_exemption=False, soft_pinch_recovery=False,
@@ -32,7 +33,8 @@ _PRESETS = {
              auto_clearance_mm=2.5),
     ),
     "CLOSEUP_HIGH_PRECISION": (
-        dict(_STANDARD_SCENE, substeps=8, iterations=30, global_poisson=0.47,
+        dict(_STANDARD_SCENE, substeps=8, iterations=90, global_poisson=0.47,
+             closeup_volume_bulk_pa=250000.0,
              preroll_frames=0, deep_preflight=True, use_strict_rest_clearance=True,
              broadphase_pair_capacity=1048576),
         dict(_STANDARD_CLOTH, strip_inner_shell=True, sanitize_topology=True,
@@ -40,10 +42,10 @@ _PRESETS = {
     ),
 }
 BAKE_PRESETS = tuple(_PRESETS)
-_RECEIPT_VERSION = 1
+_RECEIPT_VERSION = 2
 _ITERATION_NOTE = (
     "15-20 optimizer iterations cannot satisfy the existing P0-2 DAT minimum "
-    "of 30; CLOSEUP_HIGH_PRECISION uses 30, without relaxing that gate."
+    "of 30; CLOSEUP_HIGH_PRECISION budgets 90, without relaxing that gate."
 )
 
 
@@ -181,6 +183,7 @@ def apply_bake_preset(context, settings, preset):
         notes.append("Broadphase capacity is a request subject to existing device/memory limits.")
     if preset == "CLOSEUP_HIGH_PRECISION":
         notes.append(_ITERATION_NOTE)
+        notes.append("Enables 250000 Pa conservative volume-preservation energy per soft cage for offline baking only. Measure the actual accepted bake: volume, contact, inversion, and convergence are not guaranteed by a preset.")
         notes.append("For authored tight bands, review actual material stretch, stitch stiffness, and shrink schedule; these are not overridden by the preset.")
     after = _snapshot(settings)
     changes = {key: {"before": val, "after": after["scene"][key]} for key, val in before["scene"].items() if not _equal(val, after["scene"][key])}
@@ -201,6 +204,7 @@ def _validate_receipt_snapshot(snap):
     scene_ranges = {
         "substeps": (1, 30), "iterations": (30, 200), "global_poisson": (.05, .49),
         "global_soft_damping": (0., 30.), "preroll_frames": (0, 30),
+        "closeup_volume_bulk_pa": (0., 1000000.),
         "minimum_rest_clearance_mm": (2.5, 25.), "broadphase_pair_capacity": (524288, 2097152),
     }
     cloth_ranges = {"merge_distance_m": (0., .001), "auto_clearance_mm": (0., 20.),
@@ -229,11 +233,21 @@ def _validate_receipt_snapshot(snap):
 def restore_bake_preset(context, settings, receipt):
     """Restore only an intact receipt for this scene and unchanged preset fields."""
     _check_idle(context, settings)
-    if (not isinstance(receipt, dict) or receipt.get("version") != _RECEIPT_VERSION
+    if (not isinstance(receipt, dict) or receipt.get("version") not in (1, _RECEIPT_VERSION)
             or receipt.get("ok") is not True or receipt.get("preset") not in _PRESETS
             or receipt.get("scene_name") != str(context.scene.name)):
         raise ValueError("Invalid bake preset restore receipt for this scene.")
     before, after = receipt.get("before"), receipt.get("after")
+    if receipt["version"] == 1:
+        # Version 1 receipts had no offline volume term. Only migrate the exact
+        # old schema, and require 0 in the current state for their stale check.
+        def migrate(snap):
+            old_keys = _STANDARD_SCENE.keys() - {"closeup_volume_bulk_pa"}
+            if (not isinstance(snap, dict) or snap.keys() != {"scene", "cloth"}
+                    or not isinstance(snap["scene"], dict) or snap["scene"].keys() != old_keys):
+                raise ValueError("Invalid version 1 bake preset receipt fields.")
+            return dict(snap, scene=dict(snap["scene"], closeup_volume_bulk_pa=0.0))
+        before, after = migrate(before), migrate(after)
     _validate_receipt_snapshot(before)
     _validate_receipt_snapshot(after)
     current = _snapshot(settings)

@@ -76,7 +76,12 @@ try:
         _, bundle = exporter.export_job_bundle(ctx, st, out/"sync")
         with np.load(bundle/"job.npz", allow_pickle=False) as pack:
             cfg = json.loads(bytes(pack["config_json"]))
-        assert cfg["solver"]["substeps"] == steps and cfg["solver"]["iterations"] == 30
+        expected_iters = 90 if name == "CLOSEUP_HIGH_PRECISION" else 30
+        assert cfg["solver"]["substeps"] == steps and cfg["solver"]["iterations"] == expected_iters
+        if name == "CLOSEUP_HIGH_PRECISION":
+            assert cfg["solver"]["closeup_volume_bulk_pa"] == 250000.0
+        else:
+            assert "closeup_volume_bulk_pa" not in cfg["solver"]
         assert cfg.get("preroll_frames", 0) == pre
         assert cfg["solver"].get("broadphase_pair_capacity",524288) == capacity
         assert api.restore_bake_preset(applied, context=ctx)["ok"]

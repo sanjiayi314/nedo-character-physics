@@ -101,6 +101,13 @@ def export_solver_controls(settings):
         raise ValueError("soft_pinch_recovery must be boolean.")
     if recovery:
         result["soft_pinch_recovery"] = True
+    bulk = getattr(settings, "closeup_volume_bulk_pa", 0.0)
+    if (isinstance(bulk, (bool, np.bool_)) or not isinstance(bulk, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(bulk)) or not 0.0 <= float(bulk) <= 1000000.0):
+        raise ValueError("closeup_volume_bulk_pa must be finite and in [0, 1000000] Pa.")
+    # Omitting the disabled field preserves legacy manifests and numerical paths.
+    if float(bulk) > 0.0:
+        result["closeup_volume_bulk_pa"] = float(bulk)
     if getattr(settings, "ground_enabled", False):
         height = float(settings.ground_z)
         mu = float(settings.ground_friction)

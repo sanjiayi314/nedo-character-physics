@@ -66,6 +66,7 @@ class OpenCLBridge:
     supports_animation_preroll=True
     supports_animation_overlap=True
     supports_soft_pinch_recovery=True
+    supports_closeup_volume_bulk=True
     supported_normalization_modes=frozenset(("per_cage","dual_domain","unified"))
     def __init__(self,root,*,adapter,cancel_check=None):
         self.adapter=adapter
@@ -101,12 +102,13 @@ class OpenCLBridge:
             CompliantPinEnergy, _GroundComplementarity, _GroundEnergy, _GroundStitchGradient,
         )
         from nedo_hybrid.soft_gravity import SoftGravityCompensationEnergy
+        from nedo_hybrid.cage_volume import CageVolumeEnergy
         rt=sv.runtime
         en=sv.energy
         tape=[]
         seen=set()
         kkt_tags=[]
-        ground=stitch=pins=gravity=None
+        ground=stitch=pins=gravity=volume=None
         while type(en) not in (rt.TetEnergy,rt.Energy):
             if id(en) in seen:
                 raise ValueError("Cyclic native force chain")
@@ -137,6 +139,11 @@ class OpenCLBridge:
             elif cls is CompliantPinEnergy and pins is None:
                 pins=en
                 tape.append("compliant")
+            elif cls is CageVolumeEnergy and volume is None:
+                if type(en.base) is not rt.TetEnergy:
+                    raise ValueError("Cage-volume energy must directly wrap the physical tetra energy")
+                volume=en
+                tape.append("cage_volume")
             elif cls is SoftGravityCompensationEnergy and gravity is None:
                 gravity=en
                 tape.append("soft_gravity")
@@ -144,6 +151,16 @@ class OpenCLBridge:
                 raise ValueError("Unsupported or repeated native force wrapper")
             en=en.base
         return en,tuple(reversed(tape)),ground,stitch,pins,gravity,tuple(kkt_tags)
+
+    @staticmethod
+    def _cage_volume_wrapper(sv,order):
+        if "cage_volume" not in order:return None
+        from nedo_hybrid.cage_volume import CageVolumeEnergy
+        en=sv.energy
+        # _wrappers already verified the complete force chain and its acyclic order.
+        while type(en) is not CageVolumeEnergy:
+            en=en.base
+        return en
 
     def _ground(self, sv, wrapper, kkt_tags, order):
         from nedo_hybrid.cloth_controls import _GroundDAT
@@ -229,13 +246,21 @@ class OpenCLBridge:
         cloth_mu=float(m.material.tri_ke)
         bulk=cloth_mu+float(m.material.tri_ka)
         slope=(bulk*(1e-10-1.)-cloth_mu)/(2e-10)
+        volume=self._cage_volume_wrapper(sv,order)
+        cage_volume=None
+        if volume is not None:
+            from native_volume import CageVolumeSpec
+            info=sv.domain_info
+            cage_volume=CageVolumeSpec.from_model(cpu(m.rest,F),tets,int(info.num_cloth_verts),
+               cpu(info.tet_cage_ids,"<i8"),cpu(volume.tets,"<i8"),cpu(volume.tet_cage_ids,"<i8"),
+               cpu(volume.rest_cage_volumes,"<f8"),cpu(volume.cage_ids,"<i8"),volume.bulk_pa)
         fc=ForceSpec(n,cpu(m.vertex_mass,F),faces,edges,cpu(m.dm_inverse,F,(-1,2,2)),cpu(m.face_area,F),
               cpu(m.bending_indices,I,(-1,4)),cpu(m.bending_weight,F),tets,tet_dm,tet_vol,
               stitch_rows,ratios,float(c.dt),float(c.gravity),cloth_mu,bulk,slope,mu,lam,ks,
               float(c.body_contact_radius),float(c.cloth_contact_radius),float(c.body_contact_stiffness),
               float(c.cloth_contact_stiffness),float(m.material.friction),
               float(m.material.friction if m.material.cloth_friction is None else m.material.cloth_friction),
-              float(c.friction_eps*c.dt),float(getattr(cfg,"edge_degenerate_eps",1e-5)),bool(en.has_cloth_elasticity),order,amendments,stitch_plan,attachment_stiffness)
+              float(c.friction_eps*c.dt),float(getattr(cfg,"edge_degenerate_eps",1e-5)),bool(en.has_cloth_elasticity),order,amendments,stitch_plan,attachment_stiffness,cage_volume)
         cap=min(-6.5,math.log(.5*cfg.dat_gamma*cfg.query_radius))
         opt=OptSpec.from_cpu_optimizer(sv.optimizer,m.pinned,cap)
         args=(broad,fc,opt,float(sv.dat.radius),float(sv.dat.gamma),body[0].shape[1] if body else 0,
@@ -296,6 +321,10 @@ class OpenCLBridge:
         if gravity is not None:
             key+=(signature(gravity.free_indices),signature(gravity.comp_force_y),
                   tuple(sorted(gravity.scale_by_cage.items())))
+        volume=self._cage_volume_wrapper(solver,order)
+        if volume is not None:
+            key+=(id(volume),float(volume.bulk_pa),signature(volume.tets),signature(volume.tet_cage_ids),
+                  signature(volume.rest_cage_volumes),tuple(int(i) for i in volume.cage_ids))
         dm=solver.model.dm_inverse
         if self.last is None or self.last["key"]!=key:
             self._retire()
@@ -306,6 +335,8 @@ class OpenCLBridge:
                 layout["force_stage_order"]=list(order)
             if spec.force.stitch_plan is not None:
                 layout["ordered_stitch"]=spec.force.stitch_plan.metrics()
+            if spec.force.cage_volume is not None:
+                layout["cage_volume"]=spec.force.cage_volume.metrics()
             self.last={"key":key,"epoch":Epoch(spec,adapter=self.adapter,
                        **({} if guard is None else {"overlap_guard":guard})),"dm_epoch":dm._version,
                        "dm_refreshes":0,"optimizer_layout":layout}

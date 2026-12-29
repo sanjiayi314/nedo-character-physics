@@ -39,7 +39,7 @@ normal_transport.py preview_normal_adapter.py preroll.py proxy_preprocess.py
 capsule_anatomy.py runtime_bootstrap.py runtime_hardware.py runtime_panel.py runtime_process.py
 """.split()
 _HYBRID = """
-__init__.py baseline.py broadphase_budget.py cloth_controls.py closeup_metrics.py coords.py cpu_reference.py dynamic_pins.py
+__init__.py baseline.py broadphase_budget.py cage_volume.py cloth_controls.py closeup_metrics.py coords.py cpu_reference.py dynamic_pins.py
 hybrid_model.py hybrid_solver.py initial_overlap.py lab_frame_state.py live_protocol.py manifest.py
 native_attachment_input.py native_checkpoint.py pc2.py pinch_recovery.py relative_damping.py runner.py
 safe_npz.py sanitizer.py skin_transfer.py soft_gravity.py sparse_transport.py stability.py tet_builder.py tissue_field.py
@@ -73,6 +73,8 @@ optimizer_port/terminal/legacy_vml_221.cl
 optimizer_port/terminal/legacy_vml_tables_221.py
 optimizer_port/terminal/optimizer_terminal_221.cl
 resident_host/arena.py
+resident_host/cage_volume_221.cl
+resident_host/native_volume.py
 resident_host/cloth_elastic.cl
 resident_host/features_221.cl
 resident_host/free_rms.cl

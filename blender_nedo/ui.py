@@ -1877,6 +1877,10 @@ class NEDO_PT_main(bpy.types.Panel):
                     adv2.prop(settings, key, text=tr(context, key))
             adv2.prop(settings, "global_friction", text=tr(context, "friction"))
             adv2.prop(settings, "global_poisson", text=tr(context, "poisson"))
+            bulk = adv2.column()
+            bulk.enabled = not settings.is_running
+            bulk.prop(settings, "closeup_volume_bulk_pa", text=tr(context, "closeup_volume_bulk_pa"))
+            bulk.label(text=tr(context, "closeup_volume_bulk_hint"), icon="INFO")
             adv2.prop(settings, "global_damping_rate", text=tr(context, "global_damping"))
             adv2.prop(settings, "body_contact_radius", text=tr(context, "body_rad"))
             adv2.prop(settings, "cloth_contact_radius", text=tr(context, "cloth_rad"))

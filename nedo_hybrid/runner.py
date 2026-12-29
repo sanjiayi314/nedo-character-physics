@@ -1513,6 +1513,14 @@ def _run_neural_solve(
     pre_roll_seconds = float(solver_cfg_dict.get("pre_roll_seconds", 0.6))
     global_friction = float(solver_cfg_dict.get("global_friction", 0.6))
     global_poisson = float(solver_cfg_dict.get("global_poisson", 0.42))
+    closeup_bulk_pa = 0.0
+    if "closeup_volume_bulk_pa" in solver_cfg_dict:
+        from .cage_volume import parse_closeup_volume_bulk_pa
+        closeup_bulk_pa = parse_closeup_volume_bulk_pa(solver_cfg_dict["closeup_volume_bulk_pa"])
+    if closeup_bulk_pa:
+        from .cage_volume import attach_closeup_volume
+        if draft:
+            raise ValueError("Close-up volume energy requires the full offline solver budget")
     damping_rate = max(0.0, float(solver_cfg_dict.get("damping_rate", 0.0)))
     soft_damping = max(0.0, float(solver_cfg_dict.get("soft_damping", 0.0)))
     body_contact_radius = float(solver_cfg_dict.get("body_contact_radius", 0.002))
@@ -1712,14 +1720,19 @@ def _run_neural_solve(
                 created.detector.enable_component_filter()
             if created.normalization_mode != norm_mode:
                 raise RuntimeError(f"CPU host silently changed normalization_mode={norm_mode!r}")
+            if closeup_bulk_pa:
+                attach_closeup_volume(created, closeup_bulk_pa)
             return created
         if component_filter:
             raise ValueError("Component broadphase filter currently requires CPU or AMD OpenCL backend")
         # Pin updates must pass through the predictor and DAT.
-        return HybridSolver(model, network, body_faces_t,
+        created = HybridSolver(model, network, body_faces_t,
                             config=default_hybrid_solver_config(iterations=iterations, allow_draft=draft,
-                                 **({"cuda_graph":False,"reuse_contacts":False} if overlap_opts or pinch_option else {})),
+                                 **({"cuda_graph":False,"reuse_contacts":False} if overlap_opts or pinch_option or closeup_bulk_pa else {})),
                             prescribe_pins=False, normalization_mode=norm_mode, domain_info=domain_info)
+        if closeup_bulk_pa:
+            attach_closeup_volume(created, closeup_bulk_pa)
+        return created
 
     solver = new_solver()
     slot_metadata = _cpu_normalization_slots(solver, norm_mode) if cpu_checkout is not None else {}
@@ -2230,6 +2243,8 @@ def _run_neural_solve(
         metrics["amd_broadphase"] = amd_broadphase_meta
     if pinch_option:
         metrics["pinch_recovery_receipt"] = pinch_policy.receipt()
+    if closeup_bulk_pa:
+        metrics["closeup_volume"] = solver._closeup_volume_energy.receipt()
     return out_frames, metrics
 
 
@@ -2326,6 +2341,12 @@ def run_job_dir(
         k = config.get("preroll_frames",0)
         has_overlap = bool(len(arrays.get("ignored_self_pairs",())))
         cfg_solver = config.get("solver") or {}
+        if "closeup_volume_bulk_pa" in cfg_solver:
+            from .cage_volume import parse_closeup_volume_bulk_pa
+            closeup_bulk_pa = parse_closeup_volume_bulk_pa(cfg_solver["closeup_volume_bulk_pa"])
+            if closeup_bulk_pa and (mock_solve or
+                    (resident_backend is not None and not getattr(resident_backend, "supports_closeup_volume_bulk", False))):
+                raise ValueError("Close-up volume energy requires a validated physical backend")
         pinch_enabled = cfg_solver.get("soft_pinch_recovery",False)
         if type(pinch_enabled) is not bool:
             raise ValueError("soft_pinch_recovery must be boolean")

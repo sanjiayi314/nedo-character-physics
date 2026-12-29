@@ -1057,7 +1057,7 @@ _API_FUNCTION_CATALOG: dict[str, dict[str, object]] = {
         "category": "solver",
         "purpose": "Strictly validate and atomically update scene-level solver, frame range, damping, friction, ground, clearance, contact, and advanced solver flags.",
         "key_args": [
-            "execution_mode", "frame_start", "frame_end", "global_soft_damping", "global_poisson",
+            "execution_mode", "frame_start", "frame_end", "global_soft_damping", "global_poisson", "closeup_volume_bulk_pa",
             "substeps", "iterations", "normalization_mode", "recess_mode", "soft_cache_influence",
             "draft_mode", "body_contact_radius", "cloth_contact_radius", "ground_enabled", "ground_z",
             "ground_friction", "stitch_stiffness", "pre_roll_seconds", "preroll_frames", "initial_overlap_exemption", "broadphase_pair_capacity", "broadphase_component_filter", "soft_pinch_recovery", "global_friction",
@@ -1262,6 +1262,7 @@ def describe_capabilities(*, context: bpy.types.Context | None = None) -> dict[s
             "global_damping_rate": [float(_SOLVER_DAMPING_MIN), float(_SOLVER_DAMPING_MAX)],
             "poisson": [float(_SOLVER_POISSON_MIN), float(_SOLVER_POISSON_MAX)],
             "global_poisson": [float(_SOLVER_POISSON_MIN), float(_SOLVER_POISSON_MAX)],
+            "closeup_volume_bulk_pa": [0.0, 1000000.0],
             "density": [100.0, 5000.0],
             "cloth_density": [float(_CLOTH_DENSITY_MIN), float(_CLOTH_DENSITY_MAX)],
             "stretch_scale": [float(_CLOTH_STRETCH_SCALE_MIN), float(_CLOTH_STRETCH_SCALE_MAX)],
@@ -4451,6 +4452,7 @@ def configure_solver(
     frame_end: int | None = None,
     global_soft_damping: float | None = None,
     global_poisson: float | None = None,
+    closeup_volume_bulk_pa: float | None = None,
     substeps: int | None = None,
     iterations: int | None = None,
     normalization_mode: str | None = None,
@@ -4520,6 +4522,7 @@ def configure_solver(
         for name, val, lo, hi in (
             ("global_soft_damping", global_soft_damping, _SOLVER_DAMPING_MIN, _SOLVER_DAMPING_MAX),
             ("global_poisson", global_poisson, _SOLVER_POISSON_MIN, _SOLVER_POISSON_MAX),
+            ("closeup_volume_bulk_pa", closeup_volume_bulk_pa, 0.0, 1000000.0),
             ("soft_cache_influence", soft_cache_influence, 0.0, 1.0),
             ("body_contact_radius", body_contact_radius, _CONTACT_RADIUS_MIN, _CONTACT_RADIUS_MAX),
             ("cloth_contact_radius", cloth_contact_radius, _CONTACT_RADIUS_MIN, _CONTACT_RADIUS_MAX),
@@ -4553,7 +4556,7 @@ def configure_solver(
                 validated[name] = _validated_bool(val, name)
         if getattr(settings, "is_running", False) and any(
                 k in validated and validated[k] != getattr(settings, k)
-                for k in ("broadphase_pair_capacity", "broadphase_component_filter", "soft_pinch_recovery")):
+                for k in ("broadphase_pair_capacity", "broadphase_component_filter", "soft_pinch_recovery", "closeup_volume_bulk_pa")):
             raise ValueError("Cannot change offline safety controls during a solve.")
         # Warm runtime configuration only updates local scene preferences. It must
         # never create/release a GPU or change the handle of an in-flight job.
@@ -4610,6 +4613,7 @@ def configure_solver(
                 "frame_end": int(settings.frame_end),
                 "global_soft_damping": round(float(settings.global_soft_damping), 4),
                 "global_poisson": round(float(settings.global_poisson), 4),
+                "closeup_volume_bulk_pa": float(getattr(settings, "closeup_volume_bulk_pa", 0.0)),
                 "substeps": int(settings.substeps),
                 "iterations": int(settings.iterations),
                 "normalization_mode": str(settings.normalization_mode),

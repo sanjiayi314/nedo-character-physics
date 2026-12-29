@@ -74,6 +74,7 @@ def _make_settings(**overrides):
         frame_end=120,
         global_soft_damping=6.0,
         global_poisson=0.42,
+        closeup_volume_bulk_pa=0.0,
         substeps=5,
         iterations=30,
         normalization_mode="DUAL_DOMAIN",
@@ -5023,7 +5024,7 @@ def test_ast_cloth_and_solver_property_parity(addon):
     }
     scene_all_props = _class_ann_props(props_tree, "NedoSceneSettings")
     scene_solver_props = scene_all_props - scene_non_solver_props
-    assert len(scene_solver_props) == 39
+    assert len(scene_solver_props) == 40
 
     solver_pos, solver_kw = _fn_all_args(api_tree, "configure_solver")
     solver_api_props = solver_kw - {"context"}
@@ -5395,3 +5396,32 @@ def test_closeup_metric_api_is_measurement_not_acceptance(addon):
     audited = api.measure_closeup(**args, include_volume_audit=True, context=_make_ctx())
     assert audited["volume_audit"]["peak_indent_volume_pct_rest"] == pytest.approx(100.)
     assert not api.measure_closeup(**(args | {"band_indices":[1]}), context=_make_ctx())["ok"]
+
+
+def test_offline_volume_control_is_validated_cold_and_locked(addon, monkeypatch):
+    api = addon.api
+    ctx = _make_ctx()
+    st = ctx.scene.nedo_settings
+    stop = MagicMock(return_value={"ok": True, "was_active": True})
+    monkeypatch.setattr(api, "ensure_live_preview_stopped", stop)
+    caps = api.describe_capabilities(context=ctx)
+    assert caps["bounds"]["closeup_volume_bulk_pa"] == [0., 1000000.]
+    assert "closeup_volume_bulk_pa" in caps["functions"]["configure_solver"]["key_args"]
+    invalid = (-1., 1000001., float("nan"), float("inf"), True, "250000")
+    for value in invalid:
+        with pytest.raises(ValueError, match="closeup_volume_bulk_pa"):
+            api.configure_solver(closeup_volume_bulk_pa=value, iterations=90, context=ctx)
+        assert st.closeup_volume_bulk_pa == 0. and st.iterations == 30
+    assert stop.call_count == 0
+    st.is_running = True
+    with pytest.raises(ValueError, match="offline safety"):
+        api.configure_solver(closeup_volume_bulk_pa=250000., context=ctx)
+    assert stop.call_count == 0 and st.closeup_volume_bulk_pa == 0.
+    st.is_running = False
+    report = api.configure_solver(closeup_volume_bulk_pa=250000., context=ctx)
+    assert report["closeup_volume_bulk_pa"] == st.closeup_volume_bulk_pa == 250000.
+    assert report["live_preview_stopped"] and stop.call_count == 1
+    report = api.configure_solver(closeup_volume_bulk_pa=250000., context=ctx)
+    assert stop.call_count == 1 and not report["live_preview_stopped"]
+    report = api.configure_solver(closeup_volume_bulk_pa=0., context=ctx)
+    assert report["closeup_volume_bulk_pa"] == 0. and stop.call_count == 2

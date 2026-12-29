@@ -75,7 +75,12 @@ def test_long_dance_real_fields_and_json_restore(env):
 
 def test_closeup_respects_existing_dat_floor(env):
     r = apply(env, "CLOSEUP_HIGH_PRECISION")
-    assert env.settings.substeps == 8 and env.settings.iterations == 30
+    assert env.settings.substeps == 8 and env.settings.iterations == 90
+    assert env.settings.iterations >= 30
+    assert env.settings.closeup_volume_bulk_pa == 250000.
+    assert restore(env, r)["restored"]  # reversible even after enabling the new field
+    assert env.settings.closeup_volume_bulk_pa == 0.
+    r = apply(env, "CLOSEUP_HIGH_PRECISION")
     assert env.settings.global_poisson == .47
     assert env.settings.preroll_frames == 0
     assert not env.settings.draft_mode
@@ -158,3 +163,43 @@ def test_invalid_seam_rejected(env):
     with pytest.raises(ValueError, match="disjoint"):
         apply(env, "LONG_DANCE")
     assert not env.calls
+
+
+@pytest.mark.parametrize("preset", ["STANDARD", "LONG_DANCE"])
+def test_old_presets_disable_offline_volume_and_restore_authored_value(env, preset):
+    env.settings.closeup_volume_bulk_pa = 250000.
+    before = env.p._snapshot(env.settings)
+    receipt = json.loads(json.dumps(apply(env, preset)))
+    assert receipt["version"] == 2
+    assert env.settings.closeup_volume_bulk_pa == 0.
+    assert receipt["changes"]["closeup_volume_bulk_pa"] == {"before": 250000., "after": 0.}
+    from importlib import import_module
+    export = import_module(env.p.__package__ + ".cloth_controls").export_solver_controls
+    assert "closeup_volume_bulk_pa" not in export(env.settings)
+    assert restore(env, receipt)["restored"]
+    assert env.p._snapshot(env.settings) == before
+    assert export(env.settings)["closeup_volume_bulk_pa"] == 250000.
+
+
+def test_version_one_receipt_migration_is_checked_not_a_stale_bulk_reset(env):
+    env.settings.substeps = 7
+    receipt = apply(env, "LONG_DANCE")
+    receipt["version"] = 1
+    for snapshot in (receipt["before"], receipt["after"]):
+        del snapshot["scene"]["closeup_volume_bulk_pa"]
+    env.settings.closeup_volume_bulk_pa = 200000.
+    with pytest.raises(ValueError, match="stale"):
+        restore(env, receipt)
+    assert env.settings.closeup_volume_bulk_pa == 200000.
+    env.settings.closeup_volume_bulk_pa = 0.
+    assert restore(env, receipt)["restored"]
+    assert env.settings.substeps == 7
+
+
+@pytest.mark.parametrize("invalid", [-1., 1000001., float("nan"), float("inf"), True, "250000"])
+def test_offline_bulk_export_rejects_invalid_authoring_state(env, invalid):
+    env.settings.closeup_volume_bulk_pa = invalid
+    from importlib import import_module
+    export = import_module(env.p.__package__ + ".cloth_controls").export_solver_controls
+    with pytest.raises(ValueError, match="closeup_volume_bulk_pa"):
+        export(env.settings)

@@ -494,6 +494,8 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "iterations": ("优化迭代次数", "Iterations"),
     "opt_mode": ("优化器模式", "Optimizer Mode"),
     "friction": ("全局摩擦力", "Global Friction"),
+    "closeup_volume_bulk_pa": ("离线体积保真系数 (Pa)", "Offline Volume Bulk (Pa)"),
+    "closeup_volume_bulk_hint": ("仅离线特写；0 禁用，需实际收敛与碰撞审计。", "Offline close-up only; 0 disables. Convergence/contact audit required."),
     "poisson": ("软体泊松比", "Soft Poisson"),
     "global_damping": ("全局速度阻尼", "Global Damping"),
     "shrink_ratio": ("收缩后长度比例", "Final length ratio"),

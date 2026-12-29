@@ -1734,6 +1734,16 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
         precision=3,
     )
 
+    closeup_volume_bulk_pa: FloatProperty(
+        name="Offline volume bulk penalty (Pa)",
+        description="Optional conservative per-cage volume energy for offline baking only (0 disables). High values require convergence and contact audit; not a live-preview force.",
+        default=0.0,
+        min=0.0,
+        max=1000000.0,
+        soft_max=250000.0,
+        precision=0,
+    )
+
     global_soft_damping: FloatProperty(
         name="Soft Damping",
         description=(

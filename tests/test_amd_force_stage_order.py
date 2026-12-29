@@ -105,3 +105,18 @@ def test_explicit_cpu_stage_composition(bridge, layout, tail):
 def test_unknown_gradient_override_fails_closed(bridge):
     with pytest.raises(ValueError, match="Unverified stitched"):
         bridge._wrappers(build("foreign"))
+
+
+def test_cage_volume_stage_must_wrap_tetra_energy(bridge):
+    from nedo_hybrid.cage_volume import CageVolumeEnergy
+    tet=Tet()
+    volume=object.__new__(CageVolumeEnergy)
+    volume.base=tet
+    gravity=SoftGravityCompensationEnergy(volume,[2],[3],{2:.8})
+    sv=NS(energy=gravity,runtime=NS(Energy=E,TetEnergy=Tet,StitchEnergy=Stitch))
+    core, stages, *_ = bridge._wrappers(sv)
+    assert core is tet and stages==("cage_volume","soft_gravity")
+    assert bridge._cage_volume_wrapper(sv,stages) is volume
+    volume.base=SoftGravityCompensationEnergy(tet,[2],[3],{2:.8})
+    with pytest.raises(ValueError,match="directly wrap"):
+        bridge._wrappers(sv)

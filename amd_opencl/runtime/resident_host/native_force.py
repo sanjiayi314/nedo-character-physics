@@ -77,6 +77,7 @@ class ForceSpec:
     amendments:object=None
     stitch_plan:object=None
     attachment_stiffness:float=0.0
+    cage_volume:object=None
 
     def validate(self):
         n=self.n
@@ -98,6 +99,11 @@ class ForceSpec:
             if (not np.all(s[:,1]==s[:,2]) or not np.all(self.ratios.view(U32)==0)
                 or len(np.unique(s[:,:2]))!=2*len(s)):
                 raise ValueError("This restricted preview requires 0-ratio disjoint point seams; CPU not silently selected")
+        if self.cage_volume is not None:
+            from native_volume import CageVolumeSpec
+            if type(self.cage_volume) is not CageVolumeSpec:
+                raise ValueError("Unverified cage-volume spec")
+            self.cage_volume.validate(n,self.tets)
         numbers=(self.dt,self.gravity,self.cloth_mu,self.cloth_bulk,self.cloth_slope,self.tet_mu,self.tet_lam,
           self.stitch_stiffness,self.body_radius,self.contact_radius,self.body_stiffness,self.contact_stiffness,self.friction,
           self.contact_friction,self.epsilon,self.edge_epsilon)
@@ -130,9 +136,11 @@ class NativeForce:
                            attachment_stiffness=s.attachment_stiffness,prefix=tag+"sparse_stitch/")
         has_stitch=bool(len(s.stitch) or self.stitch_stage)
         order=s.order or (("stitch",) if has_stitch else ())
-        valid={"stitch","ground_friction","ground_kkt","compliant","soft_gravity"}
+        valid={"stitch","ground_friction","ground_kkt","compliant","soft_gravity","cage_volume"}
         if (any(k not in valid for k in order) or order.count("stitch")!=has_stitch
                 or order.count("ground_friction")!=bool(ground)
+                or order.count("cage_volume")!=(s.cage_volume is not None)
+                or (s.cage_volume is not None and (not order or order[0]!="cage_volume"))
                 or (ground is None and "ground_kkt" in order)
                 or (self.amendments is None and ({"compliant","soft_gravity"} & set(order)))):
             raise ValueError("Unverified ordered OpenCL force-stage inventory")
@@ -159,6 +167,10 @@ class NativeForce:
             self.tm,self.inv,self.vol=[self.up(q,getattr(s,q)) for q in ("tets","tet_dm","tet_vol")]
             self.toff,self.tids=[self.up(k,q) for k,q in zip(("toff","tids"),graph_slots(s.tets,s.n))]
             self.ts=arena.reserve(tag+"tet_slots",12*4*len(s.tets))
+        self.volume=None
+        if s.cage_volume is not None:
+            from native_volume import NativeCageVolume
+            self.volume=NativeCageVolume(arena,scalar,s.cage_volume,s.tets,self.tm,s.n,self.sticky,tag=tag+"cage_volume/")
         if len(s.stitch) and self.stitch_stage is None:
             arena.compile(read_source("stitch_port/ordered_stitch.cl"),("stitch_grad_disjoint",))
             self.st=self.up("st",s.stitch);self.srat=self.up("srat",s.ratios)
@@ -222,7 +234,10 @@ class NativeForce:
             a.dispatch("tet_gather",n,self.toff,self.tids,self.ts,out,tmp)
             out,tmp=tmp,out
         for stage in self.order:
-            if stage=="stitch":
+            if stage=="cage_volume":
+                self.volume.dispatch(position,out,tmp)
+                out,tmp=tmp,out
+            elif stage=="stitch":
                 if self.stitch_stage is not None:
                     self.stitch_stage.dispatch(position,out)
                 else:
