@@ -1,3 +1,6 @@
 # The native OpenCL programs include byte-pinned upstream notices and source.
 # Do not alter reviewed kernel bytes when checking out on Windows or creating CI artifacts.
 amd_opencl/runtime/**/*.cl -text
+
+# Pin the exact identity bytes emitted by refresh_opencl_source_manifest.
+amd_opencl/runtime/source_manifest.json text eol=lf

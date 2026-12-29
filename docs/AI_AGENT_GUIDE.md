@@ -1,6 +1,6 @@
 # AI Agent & Headless Scripting Guide (`blender_nedo.api`)
 
-`nedo-character-physics` (`v0.8.3`) exposes a **42-function**, deterministic, JSON-first Python API (`blender_nedo.api`) with **100% Human <-> LLM feature parity**. External AI agents (Claude, Codex, Gemini, Blender MCP servers, or CI scripts) can call `nedo.api.describe_capabilities()` to discover every supported function, inspect rigged characters, classify multi-part garments & build simulation proxies/followers, configure anatomical tissue layering and zero-crease soft cages (auto or manual vertices), run Live Preview, apply 1-click Pre-Flight repairs, and submit solves without touching GUI panels.
+`nedo-character-physics` (`v0.9.0`) exposes a **49-function**, deterministic, JSON-first Python API (`blender_nedo.api`) with **100% Human <-> LLM feature parity**. External AI agents (Claude, Codex, Gemini, Blender MCP servers, or CI scripts) can call `nedo.api.describe_capabilities()` to discover every supported function, inspect rigged characters, classify multi-part garments & build simulation proxies/followers, configure anatomical tissue layering and zero-crease soft cages (auto or manual vertices), run Live Preview, apply 1-click Pre-Flight repairs, and submit solves without touching GUI panels.
 
 ---
 
@@ -99,7 +99,7 @@ Call `nedo.api.describe_capabilities()` first to inspect all 42 exported functio
 
 ```python
 caps = nedo.api.describe_capabilities()
-print(caps["version"], len(caps["functions"]))  # "0.8.3", 42
+print(caps["version"], len(caps["functions"]))  # "0.9.0", 49
 ```
 
 Key additions alongside the core setup workflow:

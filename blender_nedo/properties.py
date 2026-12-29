@@ -543,6 +543,10 @@ def _invalidate_amd_opencl(self, context) -> None:
     invalidate_opencl_probe()
 
 
+def _items_managed_runtime_profile(self, context):
+    return get_enum_items("managed_runtime_profile", context)
+
+
 class NedoAddonPreferences(bpy.types.AddonPreferences):
     bl_idname = __package__
 
@@ -683,8 +687,21 @@ class NedoAddonPreferences(bpy.types.AddonPreferences):
         default="",
     )
 
+    managed_runtime_profile: EnumProperty(
+        name="Managed runtime profile",
+        items=_items_managed_runtime_profile,
+        default=0,
+    )
+    managed_runtime_root: StringProperty(name="Managed runtime root", subtype="DIR_PATH", default="")
+    managed_runtime_overwrite: BoolProperty(
+        name="Replace existing Python preference after verification", default=False,
+    )
+    managed_runtime_lut_path: StringProperty(name="Reviewed AMD LUT path", subtype="DIR_PATH", default="")
+
     def draw(self, context: bpy.types.Context) -> None:
+        from .runtime_panel import draw_managed_runtime
         layout = self.layout
+        draw_managed_runtime(layout, context, self)
 
         box_local = layout.box()
         box_local.label(text=tr(context, "pref_local_box"), icon="DESKTOP")
@@ -730,6 +747,13 @@ class NedoAddonPreferences(bpy.types.AddonPreferences):
 
 class NedoClothItem(bpy.types.PropertyGroup):
     """Per-garment cloth settings (contact friction is configured globally)."""
+
+    strip_inner_shell: BoolProperty(name="Strip matching inner shell", default=False)
+    sanitize_topology: BoolProperty(name="Clean proxy topology", default=False)
+    merge_distance_m: FloatProperty(name="Proxy weld distance (m)", default=0.0001, min=0.0, max=0.001, precision=6)
+    auto_clearance_mm: FloatProperty(name="Proxy clearance (mm)", default=0.0, min=0.0, max=20.0)
+    target_tris: IntProperty(name="Proxy triangle budget", default=4500, min=4)
+
 
     obj: PointerProperty(
         name="Cloth Object",
@@ -1580,6 +1604,27 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
         max=30,
     )
 
+    preroll_frames: IntProperty(name="Dance pre-roll frames", default=0, min=0, max=30)
+    initial_overlap_exemption: BoolProperty(name="Audit initial cloth overlaps", default=False)
+    broadphase_pair_capacity: IntProperty(
+        name="Broadphase pair capacity request",
+        description="Offline broadphase cap request; subject to verified device and memory limits",
+        min=524288, max=2097152, default=524288,
+    )
+    broadphase_component_filter: BoolProperty(
+        name="Live component bounds filter",
+        description="Skip only provably disjoint live component bounds; never disable an interacting pair",
+        default=False,
+    )
+    soft_pinch_recovery: BoolProperty(
+        name="Bounded local cloth pinch recovery",
+        description="Opt in to bounded local recovery; invalid or globally unsafe states still fail",
+        default=False,
+    )
+    pinch_recovery_json: StringProperty(
+        name="Last verified pinch recovery receipt", default="", options={'HIDDEN'},
+    )
+
     pre_roll_seconds: FloatProperty(
         name="Pre-Roll (s)",
         description="Static gravity settle duration at frame 0 before animation begins",
@@ -1687,6 +1732,16 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
         min=0.05,
         max=0.49,
         precision=3,
+    )
+
+    closeup_volume_bulk_pa: FloatProperty(
+        name="Offline volume bulk penalty (Pa)",
+        description="Optional conservative per-cage volume energy for offline baking only (0 disables). High values require convergence and contact audit; not a live-preview force.",
+        default=0.0,
+        min=0.0,
+        max=1000000.0,
+        soft_max=250000.0,
+        precision=0,
     )
 
     global_soft_damping: FloatProperty(

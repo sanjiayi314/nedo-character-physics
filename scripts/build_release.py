@@ -5,7 +5,7 @@ Keep the ordinary CPU/CUDA/GPUDock workers and the opt-in native OpenCL entry po
 
     python -B scripts/build_release.py --output-dir dist
     python -B scripts/build_release.py --refresh-opencl-source-manifest
-    python -B scripts/build_release.py --verify-archive dist/blender_nedo-0.8.3.zip
+    python -B scripts/build_release.py --verify-archive dist/blender_nedo-0.9.0.zip
     python -B scripts/build_release.py --output-dir dist --blender /path/to/blender
 """
 
@@ -30,17 +30,18 @@ import zipfile
 # Exact, case-sensitive inventories; no globs, suffix-only allowances, untracked
 # assets, vendor runtime directories, dynamic Git inventory, or local config.
 _ADDON = """
-__init__.py amd_opencl_client.py amd_rebind.py api.py bake_exporter.py blender_manifest.toml
+__init__.py amd_opencl_client.py amd_rebind.py api.py bake_exporter.py bake_preset_ops.py bake_presets.py blender_manifest.toml
 cloth_controls.py deep_preflight.py exporter.py express_tools.py garment_transfer.py
 _amd_budget_sanitize.py amd_broadphase_preflight.py garment_roles.py cloth_proxy.py cloth_proxy_effects.py ring_centerline.py soft_tie_transport.py
 gpudock_client.py i18n.py importer.py live_preview.py operators.py properties.py
 proxy_collider.py proxy_motion.py safe_npz.py soft_cage_builder.py sparse_transport.py ui.py
-normal_transport.py preview_normal_adapter.py
+normal_transport.py preview_normal_adapter.py preroll.py proxy_preprocess.py
+capsule_anatomy.py runtime_bootstrap.py runtime_hardware.py runtime_panel.py runtime_process.py
 """.split()
 _HYBRID = """
-__init__.py baseline.py broadphase_budget.py cloth_controls.py coords.py cpu_reference.py dynamic_pins.py
-hybrid_model.py hybrid_solver.py lab_frame_state.py live_protocol.py manifest.py
-native_attachment_input.py native_checkpoint.py pc2.py relative_damping.py runner.py
+__init__.py baseline.py broadphase_budget.py cage_volume.py cloth_controls.py closeup_metrics.py coords.py cpu_reference.py dynamic_pins.py
+hybrid_model.py hybrid_solver.py initial_overlap.py lab_frame_state.py live_protocol.py manifest.py
+native_attachment_input.py native_checkpoint.py pc2.py pinch_recovery.py relative_damping.py runner.py
 safe_npz.py sanitizer.py skin_transfer.py soft_gravity.py sparse_transport.py stability.py tet_builder.py tissue_field.py
 live_assets/NOTICE live_assets/physics_grad.wgsl live_assets/planar_dat.wgsl
 live_assets/relative_damping.wgsl live_assets/tet_grad.wgsl live_assets/tiny_nedo_v2.wgsl
@@ -72,6 +73,8 @@ optimizer_port/terminal/legacy_vml_221.cl
 optimizer_port/terminal/legacy_vml_tables_221.py
 optimizer_port/terminal/optimizer_terminal_221.cl
 resident_host/arena.py
+resident_host/cage_volume_221.cl
+resident_host/native_volume.py
 resident_host/cloth_elastic.cl
 resident_host/features_221.cl
 resident_host/free_rms.cl

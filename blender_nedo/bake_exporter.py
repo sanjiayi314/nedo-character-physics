@@ -181,6 +181,29 @@ def export_baked_cache(
 
     start = int(settings.frame_start if frame_start is None else frame_start)
     end = int(settings.frame_end if frame_end is None else frame_end)
+    # Pre-roll derivatives have already discarded virtual samples. Even if the
+    # scene settings changed since the solve, only bake the actual playback range.
+    # Follow surface-deform targets as well as directly bound body/cloth meshes.
+    from .importer import read_pc2_header
+    cache_ranges = []
+    for obj in targets:
+        drivers = [obj] + [m.target for m in obj.modifiers if m.type == "SURFACE_DEFORM"
+                           and m.name.startswith("NeDO_ClothFollow_") and m.target]
+        for driver in drivers:
+            for m in driver.modifiers:
+                if (m.type == "MESH_CACHE" and m.name.startswith("NeDO_") and
+                        (m.show_viewport or m.show_render)):
+                    path = Path(bpy.path.abspath(m.filepath))
+                    if re.fullmatch(r"preroll_playback_[0-9a-f]{32}", path.parent.name):
+                        begin = int(m.frame_start)
+                        cache_ranges.append((begin, begin + read_pc2_header(path)["num_samples"] - 1))
+    if cache_ranges:
+        first = max(r[0] for r in cache_ranges)
+        last = min(r[1] for r in cache_ranges)
+        start = first if frame_start is None else start
+        end = last if frame_end is None else end
+        if start < first or end > last:
+            raise ValueError(f"Requested bake exceeds original pre-roll playback range {first}..{last}")
     if end < start:
         raise ValueError(f"Invalid export frame range: frame_end ({end}) < frame_start ({start}).")
 

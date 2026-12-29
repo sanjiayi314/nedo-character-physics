@@ -1,4 +1,4 @@
-# NeDO Character Physics (`nedo-character-physics` v0.8.3)
+# NeDO Character Physics (`nedo-character-physics` v0.9.0)
 
 **English** | [简体中文](README_CN.md)
 
@@ -15,7 +15,7 @@ A Blender add-on that makes the soft parts of a rigged character (bust, glutes) 
 - **Express Easy Mode (`[Easy | Pro]`)**: one-click scene auto-detect with cloth suitability triage (`Caution` / `Unsuitable` alerts), one-click Prepare (cages, proxy, clearance, cage-aware Auto-Pin & deep Pre-Flight), Soft-Body Only fallback, non-destructive Split Cloth Parts, built-in test motions, and 1-click Pre-Flight auto-fixes.
 - **Multi-Part Garment Proxy, Piping & Cord Followers (`v0.8.1`)**: automatic garment role classification (`SIM_CLOTH` / `FOLLOWER_TRIM` / `RIGID_ACCESSORY` / `FIXED_KINEMATIC`), non-destructive single-layer simulation proxy preserving exact Pin identities/weights, 1-call visual follower binding (high-res `SURFACE_DEFORM` bodice + poke-through guard, rigid-section centerline `RING_PC2` piping, smooth body-wrapping `SOFT_TIE_PC2` back cords), `< 0.3 s` AMD OpenCL broadphase budget preflight, and proxy-aware Alembic/USD export.
 - **Anatomical Layered Soft Tissue, Zero-Crease Cages & Live Viewport Preview (`v0.8.0` – `v0.8.1`)**: depth-calibrated four-field rest-pose tissue layering (`Uniform` / `Natural Soft` / `Anatomical Layered` / `Athletic Firm`) without front-to-back stiffness cliffs, full lower-rear overhang coverage + automatic undercut split-normal repair, shared offline/live strain-limited `SkinPatch` with Kabsch rotation sync, mirror-symmetric (`0.000 mm`) soft cages across auto & Edit-Mode brush/eraser selections, and interactive WebGPU (`tinyNeDO v2` on D3D12 / Vulkan / Metal) viewport preview.
-- **Full Human <-> AI Agent Parity (`42` public `blender_nedo.api` functions)**: every UI panel action is exposed as deterministic JSON-first Python calls (`describe_capabilities()`, `smart_detect_scene()`, `build_cloth_sim_proxy()`, `bind_cloth_followers()`, `restore_cloth_sources()`, `refine_soft_region()`, `configure_solver()`, `run_preflight()`, `fix_all_preflight_issues()`, Live Preview controls, and cage diagnostics) for LLMs, MCP servers, and headless pipelines.
+- **Full Human <-> AI Agent Parity (`49` public `blender_nedo.api` functions)**: every UI panel action is exposed as deterministic JSON-first Python calls (`describe_capabilities()`, `smart_detect_scene()`, `build_cloth_sim_proxy()`, `bind_cloth_followers()`, `restore_cloth_sources()`, `refine_soft_region()`, `configure_solver()`, `run_preflight()`, `fix_all_preflight_issues()`, Live Preview controls, and cage diagnostics) for LLMs, MCP servers, and headless pipelines.
 - **Plain controls**: a softness slider in `kPa`, a soft-tissue damping slider (zero jitter), left/right mirror, and a playback strength slider.
 - **Local GPU default + Cloud GPU ready**: defaults to local GPU solving (`LOCAL_SOLVE`, NVIDIA CUDA or experimental Windows AMD OpenCL preview), or switch to free/Pro Google Colab GPU (`GPUDOCK_DIRECT` / `FOLDER_SYNC`) straight from Blender.
 - Works with Rigify, UE, MMD, VRoid, Mixamo, KKBP and FBX rigs on Blender 4.2 LTS – 5.x.
@@ -37,29 +37,31 @@ All demos are real physics solves on Google Colab NVIDIA GPUs (A100 / L4 / T4), 
 
 Press **`N`** in the 3D Viewport and open the **`NeDO Physics`** tab. It opens in **Express Mode** (4 guided cards) with one-click **`[ Easy | Pro ]`** and **`[ English | 中文 ]`** toggles, **Purple** soft cages, **Cyan** proxy collider, anatomical tissue layering, **Refine** brush tools, and **▶ Live Preview** right inside the panel.
 
-![NeDO Character Physics v0.8.3 Express panel in Blender (English)](docs/images/ui_panel_en.png)
+![NeDO Character Physics v0.9.0 Express panel in Blender (English)](docs/images/ui_panel_en.png)
 
 ---
 
 ## Installation
 
+[Managed local Python setup (development branch)](docs/MANAGED_RUNTIME.md)
+
 No Git checkout is needed. Works on **Blender 4.2 LTS – 5.x** across Windows, macOS, and Linux.
 
-1. Download `blender_nedo-0.8.3.zip` from [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases).
-2. In Blender, open **`Edit > Preferences > Get Extensions`**, click the top-right dropdown menu, select **`Install from Disk...`**, and choose `blender_nedo-0.8.3.zip`.
+1. Download `blender_nedo-0.9.0.zip` from [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases).
+2. In Blender, open **`Edit > Preferences > Get Extensions`**, click the top-right dropdown menu, select **`Install from Disk...`**, and choose `blender_nedo-0.9.0.zip`.
 3. Alternatively, install from the command line:
 
    - **Linux**:
      ```bash
-     blender --command extension install-file -r user_default --enable blender_nedo-0.8.3.zip
+     blender --command extension install-file -r user_default --enable blender_nedo-0.9.0.zip
      ```
    - **macOS**:
      ```bash
-     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.8.3.zip
+     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.9.0.zip
      ```
    - **Windows (PowerShell)**:
      ```powershell
-     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.8.3.zip
+     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.9.0.zip
      ```
 
 ---
@@ -190,6 +192,14 @@ Everything below is for readers who want the measured numbers, the internals, or
 
 ---
 
+## Highlights in `v0.9.0`
+
+- **Messy-Garment Auto-Prep & Dance Pre-Roll (`preroll.py`, `proxy_preprocess.py`, `initial_overlap.py`)**: Automatic cosine Pre-Roll (`preroll_frames`, e.g. `15` frames for posed Frame-1 dances with automatic `+K` seam shifting and `63 -> 48` PC2/Alembic/USD trim), single-layer shell extraction + topology cleanup preserving exact Pins & untouched high-res garments, hidden-proxy outward auto-clearance push-out (`>= 2.5 mm`), and scoped static rest-overlap exemptions (`ignored_self_pairs`) that retire upon separation.
+- **Long-Dance Broadphase Scaling & Local Pinch Recovery (`broadphase_budget.py`, `amd_opencl/runtime/`)**: Dynamic VRAM-aware broadphase scaling breaking the legacy `524,288` pair cap (verified at `746k–771k` EE pairs with `0` cloth-body/cloth-cage penetrations on RX 6650 XT), component & proven-zero-force pre-broadphase filtering, native AMD OpenCL A1/A4 support, and opt-in `soft_pinch_recovery` preventing mid-dance aborts with structured receipts.
+- **1-Click Managed Runtime Bootstrapper & Anatomical Thigh Capsule Fix (`runtime_bootstrap.py`, `live_preview.py`)**: Pure-stdlib GPU detection + isolated `uv` runtime installer (`LIVE_PREVIEW`, `LOCAL_CPU`, `LOCAL_CUDA`, `LOCAL_AMD_OPENCL`) with pre-download IPC handshake protection, plus hip-to-knee anatomical thigh capsule alignment (`4.30 mm` clearance on real rigs).
+- **Offline Bake Presets & Conservative Closed-Cage Volume Conservation (`bake_presets.py`, `closeup_metrics.py`, `amd_opencl/runtime/`)**: Reversible **`STANDARD` / `LONG_DANCE` / `CLOSEUP_HIGH_PRECISION`** presets across UI and **49-function** `blender_nedo.api`; opt-in closed-cage volume conservation (`closeup_volume_bulk_pa = 250 kPa`) raises peak volume retention from `94.16%` to **`98.93%` / `99.27%`** and produces real same-frame dual-shoulder outward bulge (`+3.29 / +3.34 mm` cage, `+2.75 / +2.88 mm` visible skin) with `0.000000 mm` CPU <-> RX 6650 XT parity and `0.000000 mm` zero-regression on legacy jobs (`source_manifest.json` SHA `021270d4…`).
+- **Verified**: `1,453` pytest (`0` failed in isolated venv), RX 6650 XT OpenCL byte-exact parity + real 63-frame clothed dance bake (`178.6 s`), and official Blender 5.4 CLI archive verification (`128` allowlisted sources).
+
 ## Highlights in `v0.8.3`
 
 - **Faster Skinning & Broadphase Preflight (`nedo_hybrid/skin_transfer.py`, `broadphase_budget.py`, PR `#27`, `#28`)**: Pure-NumPy CSR active-frontier `SkinPatch.transfer` (`0.0 m` max abs diff across 1,000 parity checks) and 1D sort-and-sweep broadphase budget scanning (600 parity checks + strict invalid-index/underflow guards).
@@ -304,7 +314,7 @@ python scripts/build_release.py --output-dir dist
 python scripts/build_release.py --output-dir dist --blender /path/to/blender
 ```
 
-Then install `dist/blender_nedo-0.8.3.zip` via Preferences or `--command extension install-file`.
+Then install `dist/blender_nedo-0.9.0.zip` via Preferences or `--command extension install-file`.
 
 ---
 
@@ -313,7 +323,7 @@ Then install `dist/blender_nedo-0.8.3.zip` via Preferences or `--command extensi
 ```text
 nedo-character-physics/
 ├── blender_nedo/                  # Zero-dependency Blender 4.2–5.x extension (internal id: blender_nedo)
-│   ├── blender_manifest.toml      # Extension metadata (v0.8.3, blender_version_min = "4.2.0")
+│   ├── blender_manifest.toml      # Extension metadata (v0.9.0, blender_version_min = "4.2.0")
 │   ├── properties.py              # Scene/item properties (Easy/Pro, kPa, tissue layering, Live Preview state)
 │   ├── ui.py / i18n.py            # Express Easy Mode, Edit-Mode brush toolbar & 4-step Pro bilingual N-Panel
 │   ├── express_tools.py           # Auto-detect triage, purple helper overlay, Auto-Pin, split islands, motions, MP4

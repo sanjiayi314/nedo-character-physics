@@ -13,6 +13,17 @@ from ._amd_budget_sanitize import sanitize_garment, _seam_opening
 AMD_PAIR_CAPACITY = 524_288
 AMD_PAIR_TARGET = 419_430
 AMD_PAIR_WARNING = 471_859
+AMD_PAIR_CAPACITY_MAX = 2_097_152
+
+def requested_capacity(settings):
+    value=getattr(settings,"broadphase_pair_capacity",AMD_PAIR_CAPACITY)
+    if type(value) is not int or not AMD_PAIR_CAPACITY<=value<=AMD_PAIR_CAPACITY_MAX:
+        raise ValueError("broadphase_pair_capacity outside [524288,2097152]")
+    return value
+
+def _warning_target(capacity):
+    # Preserve the legacy constant (also used by older callers/tests).
+    return AMD_PAIR_TARGET if capacity==AMD_PAIR_CAPACITY else capacity*4//5
 
 def policy_margin(radius, pinned=None):
     q = 0.010 if pinned is None else float(pinned)
@@ -43,7 +54,7 @@ def _overlap(al,ah,bl,bh):
         mask &= ah[...,d] >= bl[...,d]
     return mask
 
-def _batches(x,f,e,kind,m,stop,skip_cloth=None):
+def _batches(x,f,e,kind,m,stop,skip_cloth=None,component=None):
     if (kind=="VT" and not len(f)) or (kind=="EE" and not len(e)):
         return
     if kind=="VT":
@@ -82,7 +93,16 @@ def _batches(x,f,e,kind,m,stop,skip_cloth=None):
             ids=(starts[tiles[j:j+16],None]+offsets).ravel()
             ids=ids[ids<len(co)]
             cc=co[ids]
-            mask=_overlap(lo[:,None],hi[:,None],cl[ids],ch[ids])
+            if component is None:
+                mask=_overlap(lo[:,None],hi[:,None],cl[ids],ch[ids])
+            else:
+                own,blo,bhi,stats=component
+                qg=own[e[rr,0] if kind=="EE" else rr]
+                tg=own[(e if kind=="EE" else f)[cc,0]]
+                mask=_overlap((blo[qg]-m)[:,None],(bhi[qg]+m)[:,None],blo[tg],bhi[tg])
+                stats[kind]+=int(mask.size-np.count_nonzero(mask))
+                if not mask.any():continue
+                mask &= _overlap(lo[:,None],hi[:,None],cl[ids],ch[ids])
             if kind=="EE":
                 mask &= rr[:,None]<cc
             if skip_cloth is not None:
@@ -92,7 +112,7 @@ def _batches(x,f,e,kind,m,stop,skip_cloth=None):
                 yield rr,a,cc[b]
 
 def count_solver_budget(positions,faces,edges,margin,*,vt_filter=None,ee_filter=None,
-                        owners=None,names=(),cage_start=None,early_exit_above=AMD_PAIR_CAPACITY,stop=None):
+                        owners=None,names=(),cage_start=None,early_exit_above=AMD_PAIR_CAPACITY,stop=None,capacity=None,component_filter=False):
     """Count an actual solver surface, optionally with final Policy A/short-tet keys.
 
     Without precomputed filters only sanitized cloth is valid. The runner's
@@ -100,11 +120,11 @@ def count_solver_budget(positions,faces,edges,margin,*,vt_filter=None,ee_filter=
     """
     return _count_surface(positions,faces,edges,margin,vt_filter=vt_filter,ee_filter=ee_filter,
                           owners=owners,names=names,cage_start=cage_start,
-                          early_exit_above=early_exit_above,stop=stop)
+                          early_exit_above=early_exit_above,stop=stop,capacity=capacity,component_filter=component_filter)
 
 def _count_surface(positions,faces,edges,margin,*,vt_filter=None,ee_filter=None,
                    owners=None,names=(),cage_start=None,early_exit_above=AMD_PAIR_CAPACITY,
-                   stop=None,edit_hops=None,known_cloth=None):
+                   stop=None,edit_hops=None,known_cloth=None,capacity=None,component_filter=False):
     start=time.monotonic()
     x=np.ascontiguousarray(positions,np.float32)
     f,e=np.asarray(faces,np.int64),np.asarray(edges,np.int64)
@@ -126,6 +146,19 @@ def _count_surface(positions,faces,edges,margin,*,vt_filter=None,ee_filter=None,
         raise ValueError("Invalid source ownership")
     if early_exit_above is not None and early_exit_above<0:
         raise ValueError("Invalid capacity")
+    if type(component_filter) is not bool:
+        raise ValueError("broadphase_component_filter must be boolean")
+    group_filter=None
+    component_stats={"VT":0,"EE":0}
+    # Scene-owner partitions are conservative even if they group several
+    # connected islands. A mixed-owner primitive may span both boxes: never
+    # cull it based solely on its first vertex's label.
+    mixed=any(len(t) and np.any(own[t]!=own[t[:,0],None]) for t in (f,e))
+    if component_filter and not mixed:
+        blo=np.full((no,3),np.inf,np.float32)
+        bhi=np.full((no,3),-np.inf,np.float32)
+        np.minimum.at(blo,own,x);np.maximum.at(bhi,own,x)
+        group_filter=(own,blo,bhi,component_stats)
     # CSR vertex adjacency (identity + one hop). For each 64 primitive rows,
     # the i-th bit at vertex v says precisely whether v is excluded by row i.
     # This avoids 3/4 binary searches per candidate and quadratic filter tables.
@@ -160,7 +193,7 @@ def _count_surface(positions,faces,edges,margin,*,vt_filter=None,ee_filter=None,
     for kind,prim,table in (("EE",e,ee_filter),("VT",f,vt_filter)):
         table=None if table is None else np.sort(np.asarray(table,np.int64).ravel())
         last_rows=None
-        for rows,local,ci in _batches(x,f,e,kind,np.float32(margin),stop,skip):
+        for rows,local,ci in _batches(x,f,e,kind,np.float32(margin),stop,skip,group_filter):
             ri=rows[local]
             if table is not None:
                 blocked=_contains(table,ri*len(prim)+ci)
@@ -205,7 +238,7 @@ def _count_surface(positions,faces,edges,margin,*,vt_filter=None,ee_filter=None,
             break
         done.add(kind)
     truncated=len(done)<2
-    limit=AMD_PAIR_CAPACITY if early_exit_above is None else early_exit_above
+    limit=(AMD_PAIR_CAPACITY if capacity is None else capacity) if early_exit_above is None else early_exit_above
     exceeded=truncated or max(counts.values())>limit
     k=kind if truncated else max(counts,key=counts.get)
     bounds={s:s not in done for s in counts}
@@ -217,11 +250,15 @@ def _count_surface(positions,faces,edges,margin,*,vt_filter=None,ee_filter=None,
     msg=f"{labels} (per-pool capacity {limit:,}, margin {margin*1000:.3f} mm); {k} observed: {detail}; {observed}"
     if exceeded:
         msg+=". Build/simplify a simulation proxy or reduce the relevant cage, then recheck."
-    return dict(state="EXCEEDED" if exceeded else "COMPLETE",vt=counts["VT"],ee=counts["EE"],
-                near_limit=not exceeded and max(counts.values())>=AMD_PAIR_TARGET,
+    result=dict(state="EXCEEDED" if exceeded else "COMPLETE",vt=counts["VT"],ee=counts["EE"],
+                near_limit=not exceeded and max(counts.values())>=_warning_target(AMD_PAIR_CAPACITY if capacity is None else capacity),
                 lower_bound=bounds,contributions={s:dict(c) for s,c in dom.items()},
                 object_counts={k:[[a,b,n] for (a,b),n in ss.items()] for k,ss in src.items()},
                 objects=top,target=target,message=msg,elapsed_s=time.monotonic()-start)
+    if component_filter:
+        result.update(component_filter_effective=group_filter is not None,
+                      component_rejected_raw_combinations=component_stats)
+    return result
 
 def _fingerprint(*values):
     """Input version only; not evidence of a prepared solver surface."""
@@ -458,7 +495,8 @@ def _certified_ee_lower(x,e,m,limit):
         if hits>limit+excluded:return hits-excluded
     return max(0,hits-excluded)
 
-def _editable_cage_estimate(x,f,e,own,names,cages,cloth,margin,stop):
+def _editable_cage_estimate(x,f,e,own,names,cages,cloth,margin,stop,capacity=None,component_filter=False):
+    capacity=AMD_PAIR_CAPACITY if capacity is None else capacity
     """Diagnostic only. Input cage surface != snapped/remeshed tetrahedral boundary."""
     xs,fs,es,os=[x],[f],[e],[own]
     all_names=list(names); ncloth=len(names); offset=len(x)
@@ -478,14 +516,14 @@ def _editable_cage_estimate(x,f,e,own,names,cages,cloth,margin,stop):
     for hops in (1,4,6):
         if stop is not None and stop.is_set(): raise RuntimeError("Superseded AMD geometry snapshot")
         # Even removing all cage pairs cannot bring this cloth below target.
-        if hops!=6 and max(cloth["vt"],cloth["ee"])>AMD_PAIR_TARGET: continue
+        if hops!=6 and max(cloth["vt"],cloth["ee"])>_warning_target(capacity): continue
         tried.append(hops)
-        limit=AMD_PAIR_CAPACITY if hops==6 else AMD_PAIR_TARGET
+        limit=capacity if hops==6 else _warning_target(capacity)
         report=_count_surface(x,f,e,margin,owners=own,names=all_names,cage_start=ncloth,
-                              early_exit_above=limit,stop=stop,edit_hops=hops,known_cloth=cloth)
+                              early_exit_above=limit,stop=stop,edit_hops=hops,known_cloth=cloth,capacity=capacity,component_filter=component_filter)
         if report["state"]=="COMPLETE" or hops==6: break
     over=report["state"]=="EXCEEDED"
-    near=over or max(report["vt"],report["ee"])>=AMD_PAIR_TARGET
+    near=over or max(report["vt"],report["ee"])>=_warning_target(capacity)
     for kind in ("VT","EE"):
         for domain in ("cloth_cloth","cloth_cage","inter_cage","same_cage"):
             report["contributions"][kind].setdefault(domain,0)
@@ -500,7 +538,7 @@ def _editable_cage_estimate(x,f,e,own,names,cages,cloth,margin,stop):
                   base_filter_rings=2,same_cage_hops=hops,policy_a_hops_tried=tried,
                   cages=[c[0] for c in cages],cloth_exact={"vt":cloth["vt"],"ee":cloth["ee"]})
     report["message"]=(f"Editable cloth/cage surface estimate ({label}): {labels}, "
-        f"capacity {AMD_PAIR_CAPACITY:,} per pool; margin {margin*1000:.3f} mm, same-cage hops {hops}. "
+        f"capacity {capacity:,} per pool; margin {margin*1000:.3f} mm, same-cage hops {hops}. "
         "Final tetrahedral boundaries, snapping and short-tet exclusions may change these counts; "
         "the solver makes the exact capacity check." +
         (" Consider increasing Cage Voxel Size or simplifying the cloth proxy." if near else ""))
@@ -513,7 +551,8 @@ def _editable_cage_estimate(x,f,e,own,names,cages,cloth,margin,stop):
 
     return report
 
-def _calculate(parts,cages,margin,stop):
+def _calculate(parts,cages,margin,stop,capacity=None,component_filter=False):
+    capacity=AMD_PAIR_CAPACITY if capacity is None else capacity
     t=time.monotonic()
     x,f,e,own,names=_cloth_surface(parts,stop)
     res=None
@@ -526,18 +565,18 @@ def _calculate(parts,cages,margin,stop):
                 raise RuntimeError("Superseded AMD geometry snapshot")
             if pop<12_000: continue
             ee=e if pop==len(e) else e[edge_owners==j]
-            lower=_certified_ee_lower(x,ee,np.float32(margin),AMD_PAIR_CAPACITY)
-            if lower>AMD_PAIR_CAPACITY:
-                n=AMD_PAIR_CAPACITY+1
+            lower=_certified_ee_lower(x,ee,np.float32(margin),capacity)
+            if lower>capacity:
+                n=capacity+1
                 name=names[j]
-                msg=(f"EE>={n:,} (per-pool capacity {AMD_PAIR_CAPACITY:,}, margin {margin*1000:.3f} mm); "
+                msg=(f"EE>={n:,} (per-pool capacity {capacity:,}, margin {margin*1000:.3f} mm); "
                      f"cloth_cloth>={n:,}: {name}. VT not counted. Build/simplify a cloth proxy and recheck.")
                 res=dict(state="EXCEEDED",vt=0,ee=n,near_limit=False,lower_bound={"VT":True,"EE":True},
                     contributions={"VT":{},"EE":{"cloth_cloth":n}},objects=[dict(objects=[name,name],count=n)],
                     target=name,message=msg,certified_ee_lower=int(lower))
                 break
     if res is None:
-        res=count_solver_budget(x,f,e,margin,owners=own,names=names,stop=stop)
+        res=count_solver_budget(x,f,e,margin,owners=own,names=names,stop=stop,early_exit_above=capacity,capacity=capacity,component_filter=component_filter)
     res["scope"]="cloth_surface"
     if cages:
         cage_names=[c if isinstance(c,str) else c[0] for c in cages]
@@ -551,16 +590,18 @@ def _calculate(parts,cages,margin,stop):
                        lower_bound={"VT":True,"EE":True},
                        unresolved_cages=cage_names,message="Missing editable cage surface input: "+", ".join(cage_names))
         else:
-            res=_editable_cage_estimate(x,f,e,own,names,cages,res,margin,stop)
+            res=_editable_cage_estimate(x,f,e,own,names,cages,res,margin,stop,capacity,component_filter)
     res["margin_m"]=float(margin)
     res["elapsed_s"]=time.monotonic()-t
     return res
 
-def _signature(parts,cages,m):
+def _signature(parts,cages,m,capacity=AMD_PAIR_CAPACITY,component_filter=False):
     h=hashlib.blake2b(digest_size=24)
     def token(blob):
         h.update(len(blob).to_bytes(8,"little")); h.update(blob)
     token(repr(m).encode())
+    if capacity!=AMD_PAIR_CAPACITY: token(repr(capacity).encode())
+    if component_filter: token(b"live_component_aabb")
     for cage in cages:
         if isinstance(cage,tuple) and len(cage)==4:
             name,version,cx,cf=cage
@@ -595,17 +636,17 @@ def invalidate_budget():
             _last[1].cancel()
             _last=None
 
-def assess_snapshot_budget(parts,cages,margin,*,wait_s=0.0,deadline=None):
+def assess_snapshot_budget(parts,cages,margin,*,wait_s=0.0,deadline=None,capacity=AMD_PAIR_CAPACITY,component_filter=False):
     """Arrays are owned snapshots, never borrowed RNA memory."""
     global _last
-    key=_signature(parts,cages,margin)
+    key=_signature(parts,cages,margin,capacity,component_filter)
     with _guard:
         if _last is None or _last[0]!=key:
             if _last is not None:
                 _last[2].set()
                 _last[1].cancel()
             flag=threading.Event()
-            fut=_POOL.submit(_calculate,parts,cages,margin,flag)
+            fut=_POOL.submit(_calculate,parts,cages,margin,flag,*(() if capacity==AMD_PAIR_CAPACITY and not component_filter else (capacity,component_filter)))
             _last=key,fut,flag,time.monotonic()
         else:
             fut=_last[1]
@@ -622,25 +663,28 @@ def assess_snapshot_budget(parts,cages,margin,*,wait_s=0.0,deadline=None):
     with _guard:
         if _last is None or _last[0]!=key:
             return _state("PENDING","Geometry changed during AMD broad-phase preflight; recheck.")
-    return dict(res,snapshot_version=key.hex())
+    out=dict(res,snapshot_version=key.hex())
+    if capacity!=AMD_PAIR_CAPACITY:
+        out.update(requested_capacity=capacity,physical_device_qualified=False)
+    return out
 
-def _reject_cloth_only(parts,margin,stop):
+def _reject_cloth_only(parts,margin,stop,capacity=AMD_PAIR_CAPACITY):
     """Can produce a negative certificate, never a clearance for omitted geometry."""
     t=time.monotonic()
     for part in parts:
         if stop.is_set(): raise RuntimeError("Superseded AMD cloth probe")
         x,_,e,_,_=_cloth_surface([part],stop)
         if len(e)<12_000: continue
-        lower=_certified_ee_lower(x,e,np.float32(margin),AMD_PAIR_CAPACITY)
-        if lower<=AMD_PAIR_CAPACITY: continue
-        name=part[0];n=AMD_PAIR_CAPACITY+1
+        lower=_certified_ee_lower(x,e,np.float32(margin),capacity)
+        if lower<=capacity: continue
+        name=part[0];n=capacity+1
         # The proof is symmetric in EE orientation, uses only this garment's
         # disconnected graph, and survives global Morton permutation/added cages.
         return dict(state="EXCEEDED",scope="cloth_only_lower_bound",vt=0,ee=n,near_limit=False,
             lower_bound={"VT":True,"EE":True},contributions={"VT":{},"EE":{"cloth_cloth":n}},
             objects=[dict(objects=[name,name],count=n)],target=name,certified_ee_lower=int(lower),
             margin_m=float(margin),elapsed_s=time.monotonic()-t,
-            message=f"Certified cloth-only lower bound: EE>={n:,}/{AMD_PAIR_CAPACITY:,} "
+            message=f"Certified cloth-only lower bound: EE>={n:,}/{capacity:,} "
                     f"for {name} (cloth_cloth, margin {margin*1000:.3f} mm). VT and cage pairs not counted. "
                     "Build or simplify the cloth proxy and recheck.")
     return None
@@ -661,7 +705,7 @@ def prime_cloth_rejection(context,settings):
             candidates.append(o.name)
     if not candidates: return None
     parts,_=_scene_snapshot(context,settings,probe_names=set(candidates))
-    margin=policy_margin(settings.cloth_contact_radius);key=_signature(parts,(),margin)
+    margin=policy_margin(settings.cloth_contact_radius);capacity=requested_capacity(settings);key=_signature(parts,(),margin,capacity)
     with _guard:
         if _probe_last is None or key!=_probe_last[0]:
             # The one worker may still be walking the previous cage estimate.
@@ -672,7 +716,7 @@ def prime_cloth_rejection(context,settings):
             if _probe_last is not None:
                 _probe_last[2].set();_probe_last[1].cancel()
             flag=threading.Event()
-            _probe_last=key,_POOL.submit(_reject_cloth_only,parts,margin,flag),flag,time.monotonic()
+            _probe_last=key,_POOL.submit(_reject_cloth_only,parts,margin,flag,*(() if capacity==AMD_PAIR_CAPACITY else (capacity,))),flag,time.monotonic()
         return _probe_last
 
 def confirmed_cloth_rejection(probe,*,deadline):
@@ -711,7 +755,7 @@ def assess_scene_budget(context,settings,*,deadline=None,cloth_probe=None):
                 return dict(hard,snapshot_version=key.hex(),call_s=time.monotonic()-start)
         parts,cages=_scene_snapshot(context,settings)
         margin=policy_margin(settings.cloth_contact_radius)
-        out=assess_snapshot_budget(parts,cages,margin,wait_s=.20,deadline=end)
+        out=assess_snapshot_budget(parts,cages,margin,wait_s=.20,deadline=end,capacity=requested_capacity(settings),component_filter=bool(getattr(settings,"broadphase_component_filter",False)))
         out["call_s"]=time.monotonic()-start
         return out
     except Exception as exc:
