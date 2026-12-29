@@ -401,6 +401,14 @@ def _on_body_object_update(self: "NedoSceneSettings", context: bpy.types.Context
         self.auto_cage_vgroup_r = ""
 
 
+def _on_follower_anti_poke_update(self: "NedoSceneSettings", context: bpy.types.Context) -> None:
+    """Reset local_smooth_iterations when anti-poke prerequisites are cleared or disabled."""
+    poke_group = str(getattr(self, "follower_anti_poke_group", "") or "").strip()
+    clearance_mm = float(getattr(self, "follower_clearance_mm", 0.0))
+    if not (poke_group and clearance_mm > 0.0) and self.local_smooth_iterations != 0:
+        self.local_smooth_iterations = 0
+
+
 def _on_language_update(self: "NedoSceneSettings", context: bpy.types.Context) -> None:
     wm = getattr(context, "window_manager", None)
     if wm is None:
@@ -1522,6 +1530,7 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
         name="Anti-Poke Vertex Group",
         description="Optional chest/neck protection vertex group on the source cloth mesh",
         default="",
+        update=_on_follower_anti_poke_update,
     )
     follower_clearance_mm: FloatProperty(
         name="Local Clearance (mm)",
@@ -1530,6 +1539,7 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
         min=0.0,
         max=5.0,
         precision=2,
+        update=_on_follower_anti_poke_update,
     )
     follower_allow_visual_self_intersection: BoolProperty(
         name="Allow Reviewed Visual Self-Intersections",

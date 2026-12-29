@@ -3261,6 +3261,14 @@ def serialize_scene_follower_config(settings) -> dict[str, object]:
             entry["vertex_group"] = vg
         anchors.setdefault(tie_obj.name, []).append(entry)
 
+    poke_group = str(getattr(settings, "follower_anti_poke_group", "") or "").strip()
+    clearance_mm = float(getattr(settings, "follower_clearance_mm", 1.5))
+    local_smooth_iterations = (
+        int(getattr(settings, "local_smooth_iterations", 0))
+        if (bool(poke_group) and clearance_mm > 0.0)
+        else 0
+    )
+
     return {
         "body_name": body_name,
         "followers": str(getattr(settings, "follower_ring_names", "") or "").strip(),
@@ -3268,9 +3276,9 @@ def serialize_scene_follower_config(settings) -> dict[str, object]:
         "skin_conform_names": ";".join(skin_names),
         "rigid_accessories_json": json.dumps(rigids, ensure_ascii=False) if rigids else "",
         "soft_tie_anchors_json": json.dumps(anchors, ensure_ascii=False) if anchors else "",
-        "poke_group": str(getattr(settings, "follower_anti_poke_group", "") or "").strip(),
-        "clearance_mm": float(getattr(settings, "follower_clearance_mm", 1.5)),
-        "local_smooth_iterations": int(getattr(settings, "local_smooth_iterations", 0)),
+        "poke_group": poke_group,
+        "clearance_mm": clearance_mm,
+        "local_smooth_iterations": local_smooth_iterations,
         "allow_visual_self_intersection": bool(getattr(settings, "follower_allow_visual_self_intersection", False)),
     }
 

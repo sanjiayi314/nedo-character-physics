@@ -389,6 +389,143 @@ def test_bind_cloth_followers_invalid_inputs_cancel_before_stopping_live_preview
     assert stop.call_count == 0
 
 
+def test_follower_anti_poke_update_callback_resets_and_preserves_local_smooth(addon):
+    props_path = BLENDER_NEDO / "properties.py"
+    tree = ast.parse(props_path.read_text(encoding="utf-8"))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "NedoSceneSettings")
+    update_callbacks = {}
+    for stmt in cls.body:
+        if (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.target.id in {"follower_anti_poke_group", "follower_clearance_mm"}
+            and isinstance(stmt.annotation, ast.Call)
+        ):
+            for kw in stmt.annotation.keywords:
+                if kw.arg == "update" and isinstance(kw.value, ast.Name):
+                    update_callbacks[stmt.target.id] = kw.value.id
+    assert update_callbacks == {
+        "follower_anti_poke_group": "_on_follower_anti_poke_update",
+        "follower_clearance_mm": "_on_follower_anti_poke_update",
+    }
+
+    cb = addon.properties._on_follower_anti_poke_update
+
+    # Clearing vertex group resets stale non-zero local_smooth_iterations to 0
+    st = _make_follower_settings(
+        follower_anti_poke_group="",
+        follower_clearance_mm=1.5,
+        local_smooth_iterations=12,
+    )
+    cb(st, _make_ctx(st))
+    assert st.local_smooth_iterations == 0
+
+    # Whitespace-only vertex group also resets local_smooth_iterations to 0
+    st_ws = _make_follower_settings(
+        follower_anti_poke_group="   ",
+        follower_clearance_mm=1.5,
+        local_smooth_iterations=8,
+    )
+    cb(st_ws, _make_ctx(st_ws))
+    assert st_ws.local_smooth_iterations == 0
+
+    # Zero or non-positive clearance resets local_smooth_iterations to 0
+    for clearance in (0.0, -0.5):
+        st_zero = _make_follower_settings(
+            follower_anti_poke_group="ChestProtect",
+            follower_clearance_mm=clearance,
+            local_smooth_iterations=15,
+        )
+        cb(st_zero, _make_ctx(st_zero))
+        assert st_zero.local_smooth_iterations == 0
+
+    # Changing to another valid vertex group or positive clearance preserves local_smooth_iterations
+    st_valid = _make_follower_settings(
+        follower_anti_poke_group="NeckProtect",
+        follower_clearance_mm=2.5,
+        local_smooth_iterations=12,
+    )
+    cb(st_valid, _make_ctx(st_valid))
+    assert st_valid.local_smooth_iterations == 12
+
+    # When local_smooth_iterations is already 0, avoid redundant property writes
+    class _WriteTrackingSettings:
+        def __init__(self):
+            self.follower_anti_poke_group = ""
+            self.follower_clearance_mm = 0.0
+            self._smooth = 0
+            self.writes = 0
+
+        @property
+        def local_smooth_iterations(self):
+            return self._smooth
+
+        @local_smooth_iterations.setter
+        def local_smooth_iterations(self, value):
+            self.writes += 1
+            self._smooth = value
+
+    tracked = _WriteTrackingSettings()
+    cb(tracked, None)
+    assert tracked.writes == 0
+    assert tracked.local_smooth_iterations == 0
+
+
+@pytest.mark.parametrize(
+    "anti_poke_group,clearance_mm",
+    [
+        ("", 1.5),
+        ("   ", 1.5),
+        ("ChestProtect", 0.0),
+        ("ChestProtect", -1.0),
+    ],
+)
+def test_serialize_and_bind_cloth_followers_zero_stale_local_smooth_when_disabled(
+    addon, monkeypatch, anti_poke_group, clearance_mm
+):
+    ops = addon.operators
+    et = addon.express_tools
+    cp = import_module(addon.__name__ + ".cloth_proxy")
+
+    body = _make_mesh("Body")
+    cloth = _make_mesh("Dress", vgroups=("ChestProtect",))
+    st = _make_follower_settings(
+        body_object=body,
+        cloth_items=[NS(obj=cloth)],
+        cloth_active_index=0,
+        follower_ring_names="Piping_A",
+        follower_anti_poke_group=anti_poke_group,
+        follower_clearance_mm=clearance_mm,
+        local_smooth_iterations=12,
+    )
+
+    serialized = et.serialize_scene_follower_config(st)
+    assert serialized["local_smooth_iterations"] == 0
+    assert serialized["poke_group"] == anti_poke_group.strip()
+    assert serialized["clearance_mm"] == pytest.approx(clearance_mm)
+
+    # End-to-end invoke + execute succeeds for legacy .blend files with stale non-zero smooth
+    ctx = _make_ctx(st)
+    ctx.window_manager = NS(invoke_props_dialog=Mock(return_value={"RUNNING_MODAL"}))
+    op = ops.NEDO_OT_bind_cloth_followers()
+    op.cloth_name = ""
+    op.trim_method = "RING_PC2"
+    op.report = Mock()
+    assert op.invoke(ctx, None) == {"RUNNING_MODAL"}
+    assert op.local_smooth_iterations == 0
+
+    stop = Mock(return_value={"ok": True, "was_active": False})
+    monkeypatch.setattr(ops, "ensure_live_preview_stopped", stop)
+    monkeypatch.setattr(cp, "_prevalidate_frame_follower_objects", lambda *a: None)
+    calls = []
+    monkeypatch.setattr(addon.api, "bind_cloth_followers", lambda *a, **kw: calls.append((a, kw)) or {"ok": True})
+
+    if clearance_mm >= 0.0:
+        assert op.execute(ctx) == {"FINISHED"}
+        assert stop.call_count == 1
+        assert calls[-1][1]["local_smooth_iterations"] == 0
+
+
 # ---------------------------------------------------------------------------
 # 6. Express & Pro UI Layout Contracts
 # ---------------------------------------------------------------------------
