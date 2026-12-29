@@ -16,6 +16,7 @@ import os
 import re
 import secrets
 import stat
+import struct
 import sys
 from array import array
 from dataclasses import dataclass
@@ -218,7 +219,10 @@ def scene_targets(scene, settings):
     _need(objects, "No submitted physical cache targets.")
     fps, fps_base = int(scene.render.fps), float(scene.render.fps_base)
     _need(fps > 0 and math.isfinite(fps_base) and fps_base > 0, "Invalid AMD scene clock.")
-    return {"scene": str(scene.name), "clock": [int(settings.frame_start), int(settings.frame_end),
+    from .preroll import count
+    k = count(getattr(settings, "preroll_frames", 0))
+    return {**({"preroll_frames": k} if k else {}),
+            "scene": str(scene.name), "clock": [int(settings.frame_start), int(settings.frame_end),
                                               int(scene.frame_start), int(scene.frame_end), fps, fps_base],
             "cloths": cloths, "softs": softs, "objects": {name: _mesh_snapshot(o, groups) for name, (o, groups) in objects.items()}}
 
@@ -226,8 +230,11 @@ def scene_targets(scene, settings):
 def _assert_config(cfg, snapshot, job_id):
     a, b, _, _, fps, base = snapshot["clock"]
     cs, ss, objs = snapshot["cloths"], snapshot["softs"], snapshot["objects"]
+    from .preroll import timeline
+    k = snapshot.get("preroll_frames", 0)
+    _need(timeline(cfg) == ((k, a, b) if k else None), "AMD pre-roll timeline changed since submission.")
     _need(cfg.get("job_id") == job_id and cfg.get("schema_version") == 1 and
-          (cfg.get("frame_start"), cfg.get("frame_end"), cfg.get("num_frames"), cfg.get("fps")) == (a, b, b-a+1, fps/base)
+          (cfg.get("frame_start"), cfg.get("frame_end"), cfg.get("num_frames"), cfg.get("fps")) == (a-k, b, b-a+1+k, fps/base)
           and len(cfg["cloths"]) == len(cs) and len(cfg["softs"]) == len(ss),
           "Original AMD export clock or target slots do not match the scene.")
     for i, (orig, c) in enumerate(zip(cs, cfg["cloths"], strict=True)):
@@ -370,6 +377,12 @@ def _result(job, outbox, pending, manifest_sha):
           identity.get("mode") == "amd_opencl_native" and metrics.get("job_id") == job.job_id and
           metrics.get("frame_start") == cfg["frame_start"] and metrics.get("num_frames") == cfg["num_frames"],
           "AMD output does not belong to the same physical input or time map.")
+    from .preroll import timeline
+    _need(timeline(metrics) == timeline(cfg), "AMD output pre-roll timeline differs from submitted input.")
+    if cfg["solver"].get("soft_pinch_recovery", False):
+        from .importer import validate_pinch_recovery
+        _need(validate_pinch_recovery(metrics.get("pinch_recovery_receipt"), metrics) is not None,
+              "AMD result lacks the requested pinch recovery receipt.")
     if job.normalization_mode is not None:
         _need(cfg["solver"].get("normalization_mode") == job.normalization_mode and all(
             x.get("normalization_mode_requested") == x.get("normalization_mode") == job.normalization_mode
@@ -435,7 +448,13 @@ def _cache_abi(path, points, nframes):
           (points, nframes, 0., 1.), "Original AMD PC2 indices or timeline changed: " + path.name)
 
 
-def _cache_bytes(cache, rows, files, nframes):
+def _playback_location(cache, cfg):
+    from .preroll import timeline
+    schedule = timeline(cfg)
+    return ((cache / "preroll_playback", schedule[1]) if schedule else (cache, cfg["frame_start"]))
+
+
+def _cache_bytes(cache, rows, files, nframes, schedule=None):
     _dir(cache)
     for row in rows:
         f = _file(cache, row["leaf"])
@@ -443,6 +462,22 @@ def _cache_bytes(cache, rows, files, nframes):
         _cache_abi(f, row["points"], nframes)
         _need(f.stat().st_size == entry["size"] and _sha(f) == entry["sha256"],
               "Original local AMD PC2 bytes changed: " + f.name)
+        if schedule:
+            k, start, end = schedule
+            derived = _file(_dir(cache / "preroll_playback"), row["leaf"])
+            _cache_abi(derived, row["points"], end-start+1)
+            # Recompute the digest of the exact canonical cropped derivative
+            # from the manifest-attested original without using untrusted paths.
+            header = struct.Struct("<12siiffi")
+            digest = hashlib.sha256()
+            with f.open("rb") as src:
+                magic, ver, points, first, rate, count = header.unpack(src.read(header.size))
+                digest.update(header.pack(magic, ver, points, first, rate, count-k))
+                src.seek(header.size+12*points*k)
+                for chunk in iter(lambda: src.read(1024*1024), b""):
+                    digest.update(chunk)
+            _need(hmac.compare_digest(digest.hexdigest(), _sha(derived)),
+                  "Original AMD pre-roll playback derivative changed: " + derived.name)
 
 
 def record_completion(context, settings, job, outbox, manifest_sha, pending, *, child_exit):
@@ -451,20 +486,22 @@ def record_completion(context, settings, job, outbox, manifest_sha, pending, *, 
           settings.active_job_id == job.job_id and scene_targets(context.scene, settings) == pending["scene"],
           "No unchanged submitted AMD scene/worker completion can be recorded.")
     cfg, files, metrics, _, seals = _result(job, outbox, pending, manifest_sha)
+    from .preroll import timeline
     cache = _dir(Path(pending["cache_root"]) / job.job_id)
+    playback, first = _playback_location(cache, cfg)
     rows = []
     for name, leaf, group, modname, soft, slot in _expected_targets(pending["scene"], metrics, files):
         ob = context.scene.objects.get(name)
         mod = ob.modifiers.get(modname)
-        _need(mod is not None and mod.type == "MESH_CACHE" and Path(mod.filepath) == _file(cache, leaf) and
+        _need(mod is not None and mod.type == "MESH_CACHE" and Path(mod.filepath) == _file(_dir(playback), leaf) and
               mod.cache_format == "PC2" and mod.vertex_group == group and
-              float(mod.frame_start) == cfg["frame_start"] and float(mod.frame_scale) == 1.,
+              float(mod.frame_start) == first and float(mod.frame_scale) == 1.,
               "The live importer did not bind the exact original AMD PC2.")
         index = next(k for k, m in enumerate(ob.modifiers) if m == mod)
         rows.append({"object": name, "leaf": leaf, "group": group, "modifier": modname,
                      "soft": soft, "slot": slot, "points": len(ob.data.vertices), "index": index,
                      "playback": _cache_playback(mod)})
-    _cache_bytes(cache, rows, files, cfg["num_frames"])
+    _cache_bytes(cache, rows, files, cfg["num_frames"], timeline(cfg))
     ticket = secrets.token_hex(32)
     payload = {"schema": SCHEMA, "ticket": ticket, "verified_live_exit": child_exit, "job_id": job.job_id,
                "challenge": job.nonce, "config_sha256": job.config_sha256, "code_manifest_sha256": job.code_manifest_sha256,
@@ -482,6 +519,7 @@ class VerifiedRebind:
     frame_start: int
     backend: str
     mode: str | None
+    pinch_recovery_receipt: dict | None = None
 
 
 def authenticate_rebind(context, settings):
@@ -505,6 +543,11 @@ def authenticate_rebind(context, settings):
     expected = _expected_targets(payload["submission"]["scene"], metrics, files)
     _need([(r["object"], r["leaf"], r["group"], r["modifier"], r["soft"], r["slot"]) for r in rows] == expected,
           "The recorded AMD attachment plan no longer matches the committed targets.")
-    _cache_bytes(cache, rows, files, cfg["num_frames"])
-    return VerifiedRebind(jid, cache, tuple(rows), int(cfg["frame_start"]), native.BACKEND, receipt.get("normalization_mode"))
+    from .preroll import timeline
+    _cache_bytes(cache, rows, files, cfg["num_frames"], timeline(cfg))
+    playback, first = _playback_location(cache, cfg)
+    from .importer import validate_pinch_recovery
+    recovery = validate_pinch_recovery(metrics.get("pinch_recovery_receipt"), metrics)
+    return VerifiedRebind(jid, _dir(playback), tuple(rows), int(first), native.BACKEND,
+                          receipt.get("normalization_mode"), recovery)
 

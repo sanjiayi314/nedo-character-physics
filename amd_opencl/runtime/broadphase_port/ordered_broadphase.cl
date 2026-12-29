@@ -269,3 +269,119 @@ __kernel void bp_scatter(__global const int *surface, int nvs, int nf, int ne,
     if (i < ne && !write_row(i, i, i + 1, ne, mask_ee, offset_ee, cap_ee, ee))
         atomic_or(fault, BAD_STATE);
 }
+
+/* Optional live component hierarchy. Component membership is immutable
+   topology, NOT a permanent collision exclusion. Every refreshed catalogue
+   recomputes bounds from this exact reference. Original ordering and the
+   actual row/triangle branch are unchanged after a conservative group reject. */
+__kernel void bp_component_bounds(
+    __global const float *x, int nverts, __global const int *offset,
+    __global const int *members, int nc, __global const int *gate,
+    __global float *boxes, volatile __global int *fault) {
+    if (!gate[0]) return;
+    int i = (int)get_global_id(0);
+    if (i >= nc) return;
+    int a = offset[i], b = offset[i+1];
+    if (a < 0 || a >= b || b > nverts) { atomic_or(fault, BAD_STATE); return; }
+    float lo[3], hi[3];
+    for (int axis = 0; axis < 3; ++axis) {
+        lo[axis]=FINITE_MAX; hi[axis]=-FINITE_MAX;
+        for (int k = a; k < b; ++k) {
+            int v = members[k];
+            if (v < 0 || v >= nverts) { atomic_or(fault, BAD_STATE); return; }
+            float p = x[3UL*(ulong)v+(ulong)axis];
+            if (!finite(p)) atomic_or(fault, BAD_STATE);
+            lo[axis]=bp_min(lo[axis],p); hi[axis]=bp_max(hi[axis],p);
+        }
+    }
+    write_bounds(boxes,i,lo,hi);
+}
+
+static int count_row_component(
+    int row, int first, int cols, const float *lo, const float *hi,
+    __global const float *boxes, __global const float *tiles,
+    __global const uint *exclude, __global uint *mask,
+    const float *group_lo, const float *group_hi,
+    int owner, __global const int *group_ids,
+    __global const int *tile_group, __global const float *group_boxes,
+    int *rejected) {
+    int nt=cols/WIDTH+(cols%WIDTH!=0), n=0;
+    *rejected=0;
+    for (int t=0;t<nt;++t) {
+        ulong k=(ulong)row*(ulong)nt+(ulong)t;
+        uint word=0U;
+        int from=WIDTH*t,to=cols-from<WIDTH?cols:from+WIDTH;
+        int start=first>from?first:from;
+        if (to>start) {
+            int g=tile_group[t];
+            if (g>=0 && g!=owner && !overlaps(group_lo,group_hi,group_boxes,g)) {
+                // A whole homogeneous tile is known disjoint by component.
+                *rejected += to-start;
+            } else if (overlaps(lo,hi,tiles,t)) {
+                uint blocked=exclude[k];
+                if (blocked!=0xffffffffU) {
+                    for (int col=start;col<to;++col) {
+                        uint bit=1U<<(uint)(col-from);
+                        if (!(blocked&bit)) {
+                            int c=group_ids[col];
+                            if (g<0 && c!=owner && !overlaps(group_lo,group_hi,group_boxes,c)) {
+                                ++(*rejected);
+                            } else if (overlaps(lo,hi,boxes,col)) {
+                                word |= bit; ++n;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        mask[k]=word;
+    }
+    return n;
+}
+
+__kernel void bp_count_rows_component(
+    __global const float *reference, int nverts, float margin,
+    __global const int *surface, int nvs, int nf, int ne,
+    __global const float *face_boxes, __global const float *edge_boxes,
+    __global const float *face_tiles, __global const float *edge_tiles,
+    __global const uint *excluded_vt, __global const uint *excluded_ee,
+    __global uint *mask_vt, __global uint *mask_ee,
+    __global int *row_vt, __global int *row_ee,
+    __global const int *gate, volatile __global int *fault,
+    __global const int *vertex_group, __global const int *face_group,
+    __global const int *edge_group, __global const int *face_tile_group,
+    __global const int *edge_tile_group, __global const float *group_boxes,
+    __global int *rejected_vt, __global int *rejected_ee) {
+    if (!gate[0]) return;
+    int i=(int)get_global_id(0);
+    float lo[3],hi[3],glo[3],ghi[3];
+    int reject;
+    if (!(finite(margin) && margin>0.0f)) { atomic_or(fault,BAD_STATE); return; }
+    if (i<nvs) {
+        int v=surface[i];
+        if (v<0 || v>=nverts) { row_vt[i]=-1; atomic_or(fault,BAD_STATE); }
+        else {
+            int g=vertex_group[v];
+            for(int axis=0;axis<3;++axis) {
+                float p=reference[3UL*(ulong)v+(ulong)axis];
+                lo[axis]=p-margin; hi[axis]=p+margin;
+                ulong j=6UL*(ulong)g+(ulong)axis;
+                glo[axis]=group_boxes[j]-margin; ghi[axis]=group_boxes[j+3UL]+margin;
+            }
+            row_vt[i]=count_row_component(i,0,nf,lo,hi,face_boxes,face_tiles,
+                excluded_vt,mask_vt,glo,ghi,g,face_group,face_tile_group,group_boxes,&reject);
+            rejected_vt[i]=reject;
+        }
+    }
+    if (i<ne) {
+        int g=edge_group[i];
+        for (int axis=0;axis<3;++axis) {
+            ulong j=6UL*(ulong)i+(ulong)axis,k=6UL*(ulong)g+(ulong)axis;
+            lo[axis]=edge_boxes[j]-margin; hi[axis]=edge_boxes[j+3UL]+margin;
+            glo[axis]=group_boxes[k]-margin; ghi[axis]=group_boxes[k+3UL]+margin;
+        }
+        row_ee[i]=count_row_component(i,i+1,ne,lo,hi,edge_boxes,edge_tiles,
+            excluded_ee,mask_ee,glo,ghi,g,edge_group,edge_tile_group,group_boxes,&reject);
+        rejected_ee[i]=reject;
+    }
+}

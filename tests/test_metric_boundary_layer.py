@@ -50,6 +50,25 @@ class _FakeVector:
         arr = np.asarray(self._arr, dtype=dtype)
         return arr.copy() if copy else arr
 
+    @property
+    def length(self) -> float:
+        return float(np.linalg.norm(self._arr))
+
+    def __add__(self, other):
+        if isinstance(other, _FakeVector):
+            return _FakeVector(self._arr + other._arr)
+        return NotImplemented
+
+    def __sub__(self, other):
+        if isinstance(other, _FakeVector):
+            return _FakeVector(self._arr - other._arr)
+        return NotImplemented
+
+    def __mul__(self, scalar):
+        if isinstance(scalar, (int, float)):
+            return _FakeVector(self._arr * float(scalar))
+        return NotImplemented
+
     def normalized(self) -> "_FakeVector":
         n = float(np.linalg.norm(self._arr))
         return _FakeVector(self._arr / n if n > 0.0 else self._arr)
@@ -302,7 +321,7 @@ def addon(monkeypatch):
     mathutils_mod.bvhtree = MagicMock(name="bvhtree")
     monkeypatch.setitem(sys.modules, "mathutils", mathutils_mod)
 
-    for mod_name in ("bpy.props", "bmesh", "mathutils.bvhtree", "gpu"):
+    for mod_name in ("bpy.props", "bmesh", "mathutils.bvhtree", "mathutils.kdtree", "gpu"):
         monkeypatch.setitem(sys.modules, mod_name, MagicMock(name=mod_name))
 
     try:
@@ -696,6 +715,51 @@ def test_live_preview_eval_mesh_and_capsules_parity_m_vs_cm(addon):
     eval_cm2, _ = lp._evaluate_capsules_bl(caps_cm, body_cm, None, dg, mids_cm, 1.0 / 24.0, scale_length=0.01)
     np.testing.assert_allclose(eval_cm2, eval_m2, atol=1e-5)
     assert eval_cm2[0, 7] == pytest.approx(0.05 * 24.0, abs=1e-4)
+
+    # Joint-tracked capsule (end_bone_name) must also evaluate identically in meters across 1.0 vs 0.01
+    joint_cap_m = lp._TrackedCapsule(
+        name="thigh_l",
+        bone_name="thigh_l",
+        p0_local=(0.0, 0.0, 0.0),
+        p1_local=(0.0, 0.0, -0.4),
+        p0_rest_bl=(0.1, 0.0, 0.9),
+        p1_rest_bl=(0.1, 0.0, 0.5),
+        radius=0.06,
+        end_bone_name="calf_l",
+        joint_start_fraction=0.1,
+        joint_end_fraction=0.9,
+    )
+    joint_cap_cm = lp._TrackedCapsule(
+        name="thigh_l",
+        bone_name="thigh_l",
+        p0_local=(0.0, 0.0, 0.0),
+        p1_local=(0.0, 0.0, -40.0),
+        p0_rest_bl=(0.1, 0.0, 0.9),
+        p1_rest_bl=(0.1, 0.0, 0.5),
+        radius=0.06,
+        end_bone_name="calf_l",
+        joint_start_fraction=0.1,
+        joint_end_fraction=0.9,
+    )
+
+    def _make_arm(scale_inv: float):
+        arm = SimpleNamespace(
+            matrix_world=_FakeMatrix(np.eye(4)),
+            pose=SimpleNamespace(
+                bones={
+                    "thigh_l": SimpleNamespace(head=_FakeVector((0.1 * scale_inv, 0.0, 0.9 * scale_inv)), matrix=_FakeMatrix(np.eye(4))),
+                    "calf_l": SimpleNamespace(head=_FakeVector((0.1 * scale_inv, 0.0, 0.5 * scale_inv)), matrix=_FakeMatrix(np.eye(4))),
+                }
+            ),
+            data=SimpleNamespace(bones={}),
+        )
+        arm.evaluated_get = lambda _dg: arm
+        return arm
+
+    ev_jm, mids_jm = lp._evaluate_capsules_bl([joint_cap_m], body_m, _make_arm(1.0), dg, None, 1.0 / 24.0, scale_length=1.0)
+    ev_jcm, mids_jcm = lp._evaluate_capsules_bl([joint_cap_cm], body_cm, _make_arm(100.0), dg, None, 1.0 / 24.0, scale_length=0.01)
+    np.testing.assert_allclose(ev_jcm, ev_jm, atol=1e-5)
+    np.testing.assert_allclose(mids_jcm, mids_jm, atol=1e-5)
 
 
 def test_live_preview_apply_display_inverse_scale_and_skin_patch(addon, monkeypatch):

@@ -86,6 +86,28 @@ def _has_seam_config(item) -> bool:
 def export_solver_controls(settings):
     """Keep unmodified 0.4.2 jobs byte-compatible at the configuration level."""
     result = {}
+    capacity = getattr(settings, "broadphase_pair_capacity", 524288)
+    if type(capacity) is not int or not 524288 <= capacity <= 2097152:
+        raise ValueError("broadphase_pair_capacity must be an integer from 524288 to 2097152.")
+    if capacity != 524288:
+        result["broadphase_pair_capacity"] = capacity
+    component_filter = getattr(settings, "broadphase_component_filter", False)
+    if type(component_filter) is not bool:
+        raise ValueError("broadphase_component_filter must be boolean.")
+    if component_filter:
+        result["broadphase_component_filter"] = True
+    recovery = getattr(settings, "soft_pinch_recovery", False)
+    if type(recovery) is not bool:
+        raise ValueError("soft_pinch_recovery must be boolean.")
+    if recovery:
+        result["soft_pinch_recovery"] = True
+    bulk = getattr(settings, "closeup_volume_bulk_pa", 0.0)
+    if (isinstance(bulk, (bool, np.bool_)) or not isinstance(bulk, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(bulk)) or not 0.0 <= float(bulk) <= 1000000.0):
+        raise ValueError("closeup_volume_bulk_pa must be finite and in [0, 1000000] Pa.")
+    # Omitting the disabled field preserves legacy manifests and numerical paths.
+    if float(bulk) > 0.0:
+        result["closeup_volume_bulk_pa"] = float(bulk)
     if getattr(settings, "ground_enabled", False):
         height = float(settings.ground_z)
         mu = float(settings.ground_friction)

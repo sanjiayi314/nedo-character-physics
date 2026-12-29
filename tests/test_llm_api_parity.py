@@ -74,6 +74,7 @@ def _make_settings(**overrides):
         frame_end=120,
         global_soft_damping=6.0,
         global_poisson=0.42,
+        closeup_volume_bulk_pa=0.0,
         substeps=5,
         iterations=30,
         normalization_mode="DUAL_DOMAIN",
@@ -88,6 +89,7 @@ def _make_settings(**overrides):
         ground_friction=0.6,
         stitch_stiffness=1000.0,
         pre_roll_seconds=0.6,
+        broadphase_pair_capacity=524288, broadphase_component_filter=False, soft_pinch_recovery=False, pinch_recovery_json="",
         global_friction=0.6,
         global_damping_rate=1.5,
         use_post_release_friction=False,
@@ -4906,7 +4908,7 @@ def test_ast_cloth_and_solver_property_parity(addon):
         kw = {a.arg for a in fn.args.kwonlyargs}
         return pos, kw
 
-    # 1. NedoClothItem: 15/15 physical properties exposed in configure_cloth
+    # 1. NedoClothItem: all physical and proxy-preparation properties exposed in configure_cloth
     cloth_non_physical = {
         "obj",
         "express_garment_type",
@@ -4914,7 +4916,7 @@ def test_ast_cloth_and_solver_property_parity(addon):
     }
     cloth_all_props = _class_ann_props(props_tree, "NedoClothItem")
     cloth_physical_props = cloth_all_props - cloth_non_physical
-    assert len(cloth_physical_props) == 15
+    assert len(cloth_physical_props) == 20
 
     cloth_pos, cloth_kw = _fn_all_args(api_tree, "configure_cloth")
     cloth_api_props = cloth_kw - {"context"}
@@ -4966,6 +4968,7 @@ def test_ast_cloth_and_solver_property_parity(addon):
         "last_preflight_issues_json",
         "last_cloth_triage_json",
         "last_report_json",
+        "pinch_recovery_json",  # read-only job receipt, not solver configuration
         # Scene object pointers & proxy / collider / auto-cage / selection setup
         "body_object",
         "proxy_collider",
@@ -5021,7 +5024,7 @@ def test_ast_cloth_and_solver_property_parity(addon):
     }
     scene_all_props = _class_ann_props(props_tree, "NedoSceneSettings")
     scene_solver_props = scene_all_props - scene_non_solver_props
-    assert len(scene_solver_props) == 34
+    assert len(scene_solver_props) == 40
 
     solver_pos, solver_kw = _fn_all_args(api_tree, "configure_solver")
     solver_api_props = solver_kw - {"context"}
@@ -5031,8 +5034,8 @@ def test_ast_cloth_and_solver_property_parity(addon):
         f"extra={sorted(solver_api_props - scene_solver_props)}"
     )
 
-    # 3. _API_FUNCTION_CATALOG key_args stay 100% aligned with signatures & __all__ stays 42 functions
-    assert len(addon.api.__all__) == 42
+    # 3. _API_FUNCTION_CATALOG key_args stay 100% aligned with signatures & __all__ stays 49 functions
+    assert len(addon.api.__all__) == 49
     caps = addon.api.describe_capabilities(context=_make_ctx())
     cloth_catalog_args = set(caps["functions"]["configure_cloth"]["key_args"])
     assert cloth_catalog_args == (cloth_pos | cloth_api_props)
@@ -5110,3 +5113,315 @@ def test_warm_runtime_configuration_is_local_atomic_and_discoverable(addon, monk
     assert st.reuse_remote_runtime == "runtimes/warm-id"
     st.is_running = False
     assert addon.api.configure_solver(context=ctx, reuse_remote_runtime="")["reuse_remote_runtime"] == ""
+
+
+def test_dance_preprocessing_api_and_pure_defaults(addon, monkeypatch):
+    api = addon.api
+    slot = SimpleNamespace(obj=SimpleNamespace(name="Dance"))
+    st = _make_settings(cloth_items=[slot], preroll_frames=0, initial_overlap_exemption=False)
+    ctx = _make_ctx(st)
+    proxy = importlib.import_module(addon.__name__ + ".cloth_proxy")
+    builds = []
+    monkeypatch.setattr(proxy, "build_cloth_sim_proxy", lambda *a, **kw: builds.append(kw) or {})
+    api.build_cloth_sim_proxy("Dance", context=ctx)
+    assert builds == [{"target_tris":4500}]
+    flags = dict(strip_inner_shell=True, sanitize_topology=True, merge_distance_m=0.0002,
+                 target_tris=128, auto_clearance_mm=2.5)
+    configured = api.configure_cloth("Dance", context=ctx, **flags)
+    assert all(configured[k] == v for k, v in flags.items())
+    for invalid in ({"auto_clearance_mm":float("nan")}, {"merge_distance_m":.002},
+                    {"sanitize_topology":1}, {"target_tris":3}):
+        with pytest.raises(ValueError):
+            api.configure_cloth("Dance", context=ctx, **invalid)
+        assert all(getattr(slot, k) == v for k, v in flags.items())
+    for invalid in ({"preroll_frames":True}, {"preroll_frames":31}, {"initial_overlap_exemption":1}):
+        with pytest.raises(ValueError):
+            api.configure_solver(context=ctx, **invalid)
+    assert st.preroll_frames == 0 and st.initial_overlap_exemption is False
+    api.configure_solver(preroll_frames=15, initial_overlap_exemption=True, context=ctx)
+    api.build_cloth_sim_proxy("Dance", context=ctx)
+    assert builds[-1] == {**flags, "initial_overlap_exemption":True}
+    api.build_cloth_sim_proxy("Dance", context=ctx, auto_clearance_mm=0, strip_inner_shell=False)
+    assert "auto_clearance_mm" not in builds[-1] and "strip_inner_shell" not in builds[-1]
+    seen = []
+    def audit(_ctx, settings, *, deep):
+        seen.append((settings.initial_overlap_exemption, deep))
+        return []
+    monkeypatch.setattr(api, "run_preflight_structured", audit)
+    api.run_preflight(context=ctx)
+    api.run_preflight(context=ctx, initial_overlap_exemption=False)
+    assert seen == [(True,True), (False,False)]
+    assert st.initial_overlap_exemption is True and st.deep_preflight is False
+
+
+def test_proxy_clearance_fix_refuses_ambiguous_targets_and_unrelated_codes(addon, monkeypatch):
+    st = _make_settings(cloth_items=[])
+    ctx = _make_ctx(st)
+    def unexpected(*a, **kw):
+        pytest.fail("invalid repair must not stop preview or touch geometry")
+    monkeypatch.setattr(addon.api, "ensure_live_preview_stopped", unexpected)
+    assert not addon.api.fix_preflight_issue("CLOTH_PROXY_AUTO_CLEARANCE", target="missing",
+                                             auto_clearance_mm=2.5, context=ctx)["ok"]
+    with pytest.raises(ValueError, match="explicit"):
+        addon.api.fix_preflight_issue("CLOTH_NON_MANIFOLD", target="Dress", auto_clearance_mm=2.5, context=ctx)
+
+
+def test_dance_clearance_fix_builds_hidden_proxy_then_forces_deep_audit(addon, monkeypatch):
+    api = addon.api
+    obj = SimpleNamespace(name="Dance", type="MESH")
+    st = _make_settings(cloth_items=[SimpleNamespace(obj=obj)])
+    ctx = _make_ctx(st, objects={"Dance": obj})
+    proxy = importlib.import_module(addon.__name__ + ".cloth_proxy")
+    monkeypatch.setattr(proxy, "guard_owned_cloth_mutation", lambda *a, **kw: None)
+    calls = []
+    monkeypatch.setattr(proxy, "build_cloth_sim_proxy", lambda *a, **kw: calls.append(kw) or
+                        {"clearance":{"pushed":2, "min_before_mm":0.6, "min_after_mm":2.6, "max_push_mm":2.0}})
+    audits = []
+    monkeypatch.setattr(addon.exporter, "run_preflight_structured",
+                        lambda _c, _s, *, deep: audits.append(deep) or [])
+    rep = api.fix_preflight_issue("CLOTH_CAGE_INTERSECT", target="Dance", auto_clearance_mm=2.5, context=ctx)
+    assert rep["preflight_ok"] and rep["deep_rechecked"] and rep["fix"]["clearance"]["pushed"] == 2
+    assert calls == [{"target_tris":4500, "auto_clearance_mm":2.5}] and audits == [True]
+    # A batch fix without explicit mm must still use the proxy for an opted-in
+    # garment. Never fall through to the legacy visual-mesh edit.
+    st.cloth_items[0].auto_clearance_mm = 3.1
+    again = api.fix_preflight_issue("CLOTH_CAGE_INTERSECT", target="Dance", context=ctx)
+    assert again["preflight_ok"] and calls[-1]["auto_clearance_mm"] == 3.1 and audits == [True,True]
+    blocked = api.fix_preflight_issue("CLOTH_CAGE_INTERSECT", context=ctx)
+    assert not blocked["ok"] and len(calls) == 2
+
+
+
+def test_long_dance_controls_and_receipt(addon):
+    st = _make_settings()
+    ctx = _make_ctx(st)
+    api = addon.api
+    from importlib import import_module
+    control = import_module(addon.__name__ + ".cloth_controls")
+    assert "broadphase_pair_capacity" not in control.export_solver_controls(st)
+    assert "broadphase_component_filter" not in control.export_solver_controls(st)
+    assert "soft_pinch_recovery" not in control.export_solver_controls(st)
+    for bad in ({"broadphase_pair_capacity":524287}, {"broadphase_pair_capacity":2097153},
+                {"broadphase_pair_capacity":True}, {"broadphase_component_filter":1}, {"soft_pinch_recovery":1}):
+        with pytest.raises(ValueError):
+            api.configure_solver(context=ctx, **bad)
+        assert st.broadphase_pair_capacity == 524288 and st.soft_pinch_recovery is False
+    report = api.configure_solver(context=ctx, broadphase_pair_capacity=1048576, broadphase_component_filter=True, soft_pinch_recovery=True)
+    assert report["broadphase_pair_capacity"] == 1048576 and report["soft_pinch_recovery"]
+    assert control.export_solver_controls(st)["broadphase_pair_capacity"] == 1048576
+    assert control.export_solver_controls(st)["broadphase_component_filter"] is True
+    assert control.export_solver_controls(st)["soft_pinch_recovery"] is True
+    row = {"frame":3, "substep":2, "reduced_pair_count":4, "max_residual_penetration_mm":.1,
+           "max_affected_residual_penetration_mm":.1,"max_other_cloth_residual_penetration_mm":0.,
+           "max_step_displacement_mm":.02}
+    rec = {"frames":[3], "entries":[row], "max_residual_penetration_mm":.1, "global_fuse":False, "policy":"unit"}
+    st.active_job_id = "a"*32
+    st.pinch_recovery_json = json.dumps({"job_id":st.active_job_id, "receipt":rec})
+    assert api.get_status(context=ctx)["pinch_recovery_receipt"] == rec
+    st.active_job_id = "b"*32
+    assert api.get_status(context=ctx)["pinch_recovery_receipt"] is None
+    importer = import_module(addon.__name__ + ".importer")
+    fused = {**rec, "global_fuse":True}
+    importer.reported_pinch_failure(st, {"job_id":"a"*32, "pinch_recovery_receipt":fused})
+    assert api.get_status(context=ctx)["pinch_recovery_receipt"] is None
+    importer.reported_pinch_failure(st, {"job_id":st.active_job_id, "pinch_recovery_receipt":fused})
+    assert api.get_status(context=ctx)["pinch_recovery_receipt"] == fused
+    with pytest.raises(ValueError, match="fused job"):
+        importer.validate_pinch_recovery(fused, {"frame_start":1,"num_frames":100})
+    invalid = {**row,"max_other_cloth_residual_penetration_mm":10.0}
+    with pytest.raises(ValueError, match="measurement"):
+        importer.validate_pinch_recovery({**rec,"entries":[invalid]})
+
+
+def test_native_amd_submission_guard_checks_poised_overlap_array_not_metadata(addon, tmp_path):
+    import numpy as np
+    job = tmp_path / "job.npz"
+    check = addon.express_tools.require_amd_overlap_compatible
+    from importlib import import_module
+    dp = import_module(addon.__name__ + ".deep_preflight")
+    v = np.array([[0,0,0],[2,0,0],[0,2,0],[.5,.5,-.125],[.5,.5,.5],[.5,1,.5]],np.float32)
+    f = np.arange(6,dtype="int32").reshape(2,3)
+    arrays = {"cloth_7_rest":v,"cloth_7_frames":v[None],"cloth_7_faces":f}
+    config = {"cloths":[{"index":7}]}
+    dp.write_initial_overlap_receipt(arrays, config)
+    def pack():
+        np.savez(job, config_json=np.frombuffer(json.dumps(config).encode(),dtype=np.uint8), **arrays)
+    pack()
+    check(tmp_path)
+    arrays["ignored_self_pairs"] = np.array([[7,1,0]],dtype="<i4")
+    pack()
+    with pytest.raises(ValueError, match="noncanonical"):
+        check(tmp_path)
+    arrays["ignored_self_pairs"] = np.array([[7,0,1]],dtype="<i4")
+    arrays["cloth_7_frames"] = v[None].copy()
+    arrays["cloth_7_frames"][0,3:,2] += 4
+    pack()
+    with pytest.raises(ValueError):
+        check(tmp_path)
+    arrays.pop("ignored_self_pairs")
+    pack()
+    with pytest.raises(ValueError, match="Missing"):
+        check(tmp_path)
+
+# Milestone C: the same installation commands are exposed via Blender and LLM API.
+def test_managed_runtime_api_authorization_and_shared_operations(addon, monkeypatch):
+    import inspect
+    panel = importlib.import_module(f"{addon.__name__}.runtime_panel")
+    expected = {
+        "detect_gpu_hardware": "nedo.detect_gpu_hardware",
+        "install_managed_runtime": "nedo.install_managed_runtime",
+        "cancel_managed_runtime_install": "nedo.cancel_managed_runtime_install",
+        "get_managed_runtime_status": "nedo.get_managed_runtime_status",
+    }
+    assert {c.bl_idname for c in panel._CLASSES} == set(expected.values())
+    caps = addon.api.describe_capabilities(context=_make_ctx())
+    assert set(caps["enums"]["managed_runtime_profile"]) == {
+        "LIVE_PREVIEW", "LOCAL_CUDA", "LOCAL_AMD_OPENCL", "LOCAL_CPU"
+    }
+    for name in expected:
+        assert name in addon.api.__all__
+        assert set(caps["functions"][name]["key_args"]) == set(inspect.signature(getattr(addon.api, name)).parameters)
+    probe = MagicMock(return_value={"hardware_class": "CPU"})
+    install = MagicMock(return_value={"state": "queued"})
+    cancel = MagicMock(return_value={"state": "cancelling"})
+    status = MagicMock(return_value={"state": "succeeded", "preferences": {"applied": True}})
+    monkeypatch.setattr(panel, "detect_gpu_hardware", probe)
+    monkeypatch.setattr(panel, "install", install)
+    monkeypatch.setattr(panel, "cancel", cancel)
+    monkeypatch.setattr(panel, "status", status)
+    assert addon.api.detect_gpu_hardware(base_dir="D:/isolated")["hardware_class"] == "CPU"
+    probe.assert_called_once_with(base_dir="D:/isolated")
+    for value in (None, False, "true", 1):
+        assert not addon.api.install_managed_runtime("LOCAL_CPU", authorized=value)["ok"]
+    install.assert_not_called()
+    assert addon.api.install_managed_runtime("LOCAL_CPU", install_root="D:/isolated", authorized=True)["state"] == "queued"
+    install.assert_called_once_with("LOCAL_CPU", install_root="D:/isolated", overwrite=False, authorized=True, lut_path=None)
+    assert addon.api.cancel_managed_runtime_install()["state"] == "cancelling"
+    ctx = _make_ctx()
+    assert addon.api.get_managed_runtime_status(context=ctx)["preferences"]["applied"]
+    status.assert_called_once_with(ctx)
+
+
+def test_managed_runtime_draw_never_installs_or_probes(addon, monkeypatch):
+    panel = importlib.import_module(f"{addon.__name__}.runtime_panel")
+    core = importlib.import_module(f"{addon.__name__}.runtime_bootstrap")
+    monkeypatch.setattr(core, "get_managed_runtime_status", lambda: {"state": "idle"})
+    install = MagicMock(side_effect=AssertionError("Unexpected download"))
+    detect = MagicMock(side_effect=AssertionError("Unexpected probe"))
+    monkeypatch.setattr(panel, "install", install)
+    monkeypatch.setattr(panel, "detect_gpu_hardware", detect)
+    preferences = SimpleNamespace(managed_runtime_profile="LOCAL_CPU")
+    panel.register()
+    try:
+        for language in ("EN", "ZH"):
+            layout = MagicMock()
+            panel.draw_managed_runtime(layout, _make_ctx(_make_settings(ui_language=language)), preferences)
+            assert layout.box.called
+    finally:
+        panel.unregister()
+    install.assert_not_called()
+    detect.assert_not_called()
+
+
+def test_managed_runtime_main_thread_poll_sets_preferences_only_on_success(addon, monkeypatch):
+    panel = importlib.import_module(f"{addon.__name__}.runtime_panel")
+    core = importlib.import_module(f"{addon.__name__}.runtime_bootstrap")
+    prefs = SimpleNamespace()
+    monkeypatch.setattr(panel, "_preferences", MagicMock(return_value=prefs))
+    apply = MagicMock(return_value={"ok": True, "applied": True, "install_id": "mock-id"})
+    monkeypatch.setattr(core, "apply_managed_runtime_result", apply)
+    for state in ("queued", "installing", "checking", "failed", "cancelled"):
+        monkeypatch.setattr(core, "get_managed_runtime_status", lambda: {"state": state})
+        assert panel.status()["state"] == state
+    apply.assert_not_called()
+    monkeypatch.setattr(core, "get_managed_runtime_status", lambda: {"state": "succeeded", "install_id": "mock-id"})
+    assert panel.status()["preferences"]["applied"]
+    assert panel.status()["preferences"]["applied"]  # retain first actual receipt
+    # Apply receives the authentic snapshot; no user-supplied state argument.
+    apply.assert_called_once_with(prefs, {"state": "succeeded", "install_id": "mock-id"})
+
+def test_managed_runtime_blender_offline_preference_never_schedules_install(addon, monkeypatch):
+    panel = importlib.import_module(f"{addon.__name__}.runtime_panel")
+    core = importlib.import_module(f"{addon.__name__}.runtime_bootstrap")
+    request = MagicMock()
+    monkeypatch.setattr(core, "install_managed_runtime", request)
+    monkeypatch.setattr(panel.bpy.app, "online_access", False)
+    receipt = addon.api.install_managed_runtime("LIVE_PREVIEW", authorized=True)
+    assert not receipt["ok"] and receipt["reason"] == "ONLINE_ACCESS_DISABLED"
+    assert receipt["offline_guidance"]
+    request.assert_not_called()
+
+
+def test_bake_preset_and_closeup_api_discovery_and_shared_operator(addon, monkeypatch):
+    import inspect
+    from importlib import import_module
+    api = addon.api
+    caps = api.describe_capabilities(context=_make_ctx())
+    assert caps["enums"]["bake_preset"] == ["STANDARD", "LONG_DANCE", "CLOSEUP_HIGH_PRECISION"]
+    for name in ("apply_bake_preset", "restore_bake_preset", "measure_closeup"):
+        assert set(caps["functions"][name]["key_args"]) == set(inspect.signature(getattr(api, name)).parameters)
+    core = import_module(addon.__name__ + ".bake_presets")
+    ctx = _make_ctx()
+    apply = MagicMock(return_value={"ok": True, "preset": "LONG_DANCE", "before": {}, "after": {}})
+    monkeypatch.setattr(core, "apply_bake_preset", apply)
+    receipt = api.apply_bake_preset("LONG_DANCE", context=ctx)
+    assert receipt["ok"] and json.loads(ctx.scene.nedo_settings.last_report_json) == receipt
+    apply.assert_called_once_with(ctx, ctx.scene.nedo_settings, "LONG_DANCE")
+    cls = addon.operators.NEDO_OT_apply_bake_preset
+    assert "UNDO" in cls.bl_options
+    operator = cls()
+    operator.preset_name = "LONG_DANCE"
+    operator.report = MagicMock()
+    assert operator.execute(ctx) == {"FINISHED"}
+    assert apply.call_count == 2
+    assert cls.poll(ctx)
+    ctx.scene.nedo_settings.is_running = True
+    assert not cls.poll(ctx)
+
+
+def test_closeup_metric_api_is_measurement_not_acceptance(addon):
+    api = addon.api
+    rest = [[1., 0., 0.], [1., 0., .01], [1., 0., .02], [0., 1., 0.], [0., 0., 0.]]
+    pos = [rest, rest]
+    args = dict(rest_positions_m=rest, positions_m=pos, tet_indices=[[0, 3, 4, 1]],
+                pin_indices=[4], pin_targets_m=[[0., 0., 0.]], load_frame_indices=[0],
+                release_frame_indices=[1], surface_indices=[0, 1, 2, 3],
+                axis_origin_m=[0.,0.,0.], axis_direction=[0.,0.,1.],
+                band_center_m=.01, band_width_m=.01, sample_source="static test")
+    r = api.measure_closeup(**args, context=_make_ctx())
+    assert r["ok"], r
+    assert r["sampled_only"] and not r["swept_verified"]
+    assert r["band_indentation"]["peak_mm"] == 0.
+    assert "accepted" not in r and "volume_audit" not in r
+    audited = api.measure_closeup(**args, include_volume_audit=True, context=_make_ctx())
+    assert audited["volume_audit"]["peak_indent_volume_pct_rest"] == pytest.approx(100.)
+    assert not api.measure_closeup(**(args | {"band_indices":[1]}), context=_make_ctx())["ok"]
+
+
+def test_offline_volume_control_is_validated_cold_and_locked(addon, monkeypatch):
+    api = addon.api
+    ctx = _make_ctx()
+    st = ctx.scene.nedo_settings
+    stop = MagicMock(return_value={"ok": True, "was_active": True})
+    monkeypatch.setattr(api, "ensure_live_preview_stopped", stop)
+    caps = api.describe_capabilities(context=ctx)
+    assert caps["bounds"]["closeup_volume_bulk_pa"] == [0., 1000000.]
+    assert "closeup_volume_bulk_pa" in caps["functions"]["configure_solver"]["key_args"]
+    invalid = (-1., 1000001., float("nan"), float("inf"), True, "250000")
+    for value in invalid:
+        with pytest.raises(ValueError, match="closeup_volume_bulk_pa"):
+            api.configure_solver(closeup_volume_bulk_pa=value, iterations=90, context=ctx)
+        assert st.closeup_volume_bulk_pa == 0. and st.iterations == 30
+    assert stop.call_count == 0
+    st.is_running = True
+    with pytest.raises(ValueError, match="offline safety"):
+        api.configure_solver(closeup_volume_bulk_pa=250000., context=ctx)
+    assert stop.call_count == 0 and st.closeup_volume_bulk_pa == 0.
+    st.is_running = False
+    report = api.configure_solver(closeup_volume_bulk_pa=250000., context=ctx)
+    assert report["closeup_volume_bulk_pa"] == st.closeup_volume_bulk_pa == 250000.
+    assert report["live_preview_stopped"] and stop.call_count == 1
+    report = api.configure_solver(closeup_volume_bulk_pa=250000., context=ctx)
+    assert stop.call_count == 1 and not report["live_preview_stopped"]
+    report = api.configure_solver(closeup_volume_bulk_pa=0., context=ctx)
+    assert report["closeup_volume_bulk_pa"] == 0. and stop.call_count == 2

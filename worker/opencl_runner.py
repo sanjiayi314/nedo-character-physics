@@ -336,9 +336,11 @@ def emit(obj):
     print(json.dumps(obj, ensure_ascii=True, separators=(",", ":")), flush=True)
 
 
-def publish_status(out, job, status, message):
+def publish_status(out, job, status, message, *, pinch_recovery_receipt=None):
     obj = {"job_id": job, "state": status, "stage": status, "progress": 0.0,
            "message": message, "updated_at": time.time()}
+    if type(pinch_recovery_receipt) is dict:
+        obj["pinch_recovery_receipt"] = pinch_recovery_receipt
     # Unique exclusive creation prevents following a pre-existing staging name.
     with tempfile.NamedTemporaryFile(dir=out, prefix=".native-status-", delete=False) as stream:
         stream.write(json.dumps(obj).encode("utf-8"))
@@ -632,7 +634,9 @@ def solution(args, cfg, first):
         return 0
     except Exception as e:
         if holds_lease():
-            publish_status(out, inbox.name, "failed", str(e)[:1200])
+            detail=getattr(e,"pinch_recovery_receipt",None)
+            publish_status(out, inbox.name, "failed", str(e)[:1200],
+                           **({"pinch_recovery_receipt":detail} if type(detail) is dict else {}))
         raise
     finally:
         # Leave partial outputs uncommitted for diagnosis. Never enumerate and
