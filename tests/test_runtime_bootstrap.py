@@ -69,14 +69,19 @@ def _wait(core, timeout=30):
     raise AssertionError("Managed runtime test did not finish")
 
 
-def _cp312():
-    if sys.version_info[:2] == (3, 12):
+def _cp312(*, exact_3125: bool = False):
+    if exact_3125:
+        if sys.version_info[:3] == (3, 12, 5):
+            return Path(sys.executable)
+    elif sys.version_info[:2] == (3, 12):
         return Path(sys.executable)
     # This is the already installed, read-only reference executable on the
     # designated Windows machine. It is never upgraded/installed/modified.
     candidate = Path(r"D:\miniforge\python.exe")
     if os.name == "nt" and candidate.is_file():
         return candidate
+    if exact_3125:
+        pytest.skip("No existing CPython 3.12.5 for the LOCAL_AMD_OPENCL real fresh-venv import fixture")
     pytest.skip("No existing CPython 3.12 for the real fresh-venv import fixture")
 
 
@@ -107,7 +112,7 @@ class _FakeUv:
     self-check script is executed unmodified by the real freshly created
     CPython venv (except the deliberate bad-probe regression test).
     """
-    def __init__(self, core, work, monkeypatch, *, hold=False, failure=None):
+    def __init__(self, core, work, monkeypatch, *, hold=False, failure=None, exact_3125=False):
         self.core = core
         self.actual = core.run_owned
         self.calls = []
@@ -117,7 +122,7 @@ class _FakeUv:
         self.uv = work / ("uv.exe" if os.name == "nt" else "uv")
         self.uv.write_bytes(b"offline mock fixture, never executed")
         self.uv.chmod(0o700)
-        self.host_python = _cp312()
+        self.host_python = _cp312(exact_3125=exact_3125)
         monkeypatch.setattr(core, "trusted_uv_path", lambda: str(self.uv))
         monkeypatch.setattr(core, "run_owned", self.run)
 
@@ -276,7 +281,7 @@ def test_isolated_actual_child_new_venv_profile_and_imports(core, work, monkeypa
     monkeypatch.setenv("UV_SYSTEM_PYTHON", "1")
     monkeypatch.setenv("UV_INDEX_URL", "https://not-authorized.example")
     monkeypatch.setenv("PYTHONPATH", str(work / "bad-project"))
-    uv = _FakeUv(core, work, monkeypatch)
+    uv = _FakeUv(core, work, monkeypatch, exact_3125=(profile == "LOCAL_AMD_OPENCL"))
     root = work / "my managed environments"
     initial = _start(core, root, profile)
     assert initial["state"] == "queued"
@@ -405,6 +410,33 @@ def test_lut_exact_hashes_and_bounded_read(core, work, monkeypatch):
 ])
 def test_version_contract(core, version, spec, expected):
     assert core._version_ok(version, spec) is expected
+
+
+def test_local_amd_opencl_parse_probe_requires_exact_cp3125(core, work):
+    gen = work / "amd-probe"
+    venv = gen / "venv"
+    venv.mkdir(parents=True)
+    pkgs = {"numpy": "1.26.4", "scipy": "1.14.1", "pyopencl": "2024.1"}
+    good = core._MARKER + json.dumps({
+        "ok": True,
+        "python_version": [3, 12, 5],
+        "prefix": str(venv),
+        "packages": pkgs,
+        "cuda_available": False,
+        "warp_cuda_available": False,
+    })
+    parsed = core._parse_probe(good, gen, "LOCAL_AMD_OPENCL")
+    assert parsed["python_version"] == [3, 12, 5]
+    bad = core._MARKER + json.dumps({
+        "ok": True,
+        "python_version": [3, 12, 16],
+        "prefix": str(venv),
+        "packages": pkgs,
+        "cuda_available": False,
+        "warp_cuda_available": False,
+    })
+    with pytest.raises(RuntimeError, match="failed self-check"):
+        core._parse_probe(bad, gen, "LOCAL_AMD_OPENCL")
 
 def test_success_receipt_modification_rejects_preference_apply(core, work, monkeypatch):
     _FakeUv(core, work, monkeypatch)
