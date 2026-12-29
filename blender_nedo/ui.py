@@ -950,13 +950,9 @@ def _draw_cloth_proxy_tools(parent, context, settings):
 
 
 def _extract_detected_follower_summary(settings) -> dict[str, int]:
-    raw = str(getattr(settings, "last_report_json", "") or "").strip()
-    if not raw:
-        return {"skin": 0, "rigid": 0, "trim": 0, "review": 0}
-    try:
-        report = json.loads(raw)
-    except Exception:
-        return {"skin": 0, "rigid": 0, "trim": 0, "review": 0}
+    from .express_tools import load_detected_followers_payload
+
+    report = load_detected_followers_payload(settings, strict=False)
     if not isinstance(report, dict):
         return {"skin": 0, "rigid": 0, "trim": 0, "review": 0}
     def count(key):

@@ -399,6 +399,8 @@ def _on_body_object_update(self: "NedoSceneSettings", context: bpy.types.Context
         self.auto_cage_vgroup_l = ""
     if self.auto_cage_vgroup_r and self.auto_cage_vgroup_r not in valid_vgs:
         self.auto_cage_vgroup_r = ""
+    if getattr(self, "last_detected_followers_json", ""):
+        self.last_detected_followers_json = ""
 
 
 def _on_language_update(self: "NedoSceneSettings", context: bpy.types.Context) -> None:
@@ -1269,6 +1271,13 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
     last_cloth_triage_json: StringProperty(
         name="Cloth Suitability Triage JSON",
         description="Latest garment suitability inspection summary for Express Mode badges",
+        default="",
+        options={"SKIP_SAVE"},
+    )
+
+    last_detected_followers_json: StringProperty(
+        name="Detected Followers JSON",
+        description="Latest detected follower candidates snapshot isolated from generic operator reports",
         default="",
         options={"SKIP_SAVE"},
     )

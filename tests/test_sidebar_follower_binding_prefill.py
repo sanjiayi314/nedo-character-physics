@@ -35,6 +35,7 @@ class _Collection(_SlotList):
 def _make_follower_settings(**overrides):
     defaults = dict(
         show_cloth_follower_options=False,
+        last_detected_followers_json="",
         use_strict_rest_clearance=False,
         minimum_rest_clearance_mm=2.5,
         follower_body_override=None,
@@ -518,6 +519,7 @@ def test_new_i18n_keys_and_enum_are_nonempty_and_bilingual(addon):
         "local_smooth_req_hint",
         "follower_allow_visual_self_intersection",
         "err_solver_running_follower_edit",
+        "err_no_follower_detection_snapshot",
     )
     for key in new_keys:
         assert key in i18n._STRINGS, f"Missing i18n key: {key}"
@@ -548,3 +550,197 @@ def test_prefill_dirty_overrides_cross_list_and_never_uses_global_objects(addon)
     assert not list(st.skin_conform_items) and not list(st.rigid_accessory_items)
     message = op.report.call_args.args[1]
     assert all(label in message for label in ("EXCLUDED_DIRTY", "ambiguous", "OtherScene"))
+
+
+# ---------------------------------------------------------------------------
+# 8. Isolated Follower Detection Snapshot & Report Provenance Validation
+# ---------------------------------------------------------------------------
+
+
+def test_last_detected_followers_json_property_has_skip_save():
+    tree = ast.parse((BLENDER_NEDO / "properties.py").read_text(encoding="utf-8"))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "NedoSceneSettings")
+    ann = next(
+        stmt
+        for stmt in cls.body
+        if isinstance(stmt, ast.AnnAssign)
+        and isinstance(stmt.target, ast.Name)
+        and stmt.target.id == "last_detected_followers_json"
+    )
+    assert isinstance(ann.annotation, ast.Call)
+    opt_kw = next(kw for kw in ann.annotation.keywords if kw.arg == "options")
+    assert isinstance(opt_kw.value, ast.Set)
+    assert {elt.value for elt in opt_kw.value.elts if isinstance(elt, ast.Constant)} == {"SKIP_SAVE"}
+
+
+def test_smart_detect_snapshot_survives_test_motion_and_proxy_report_overwrites(addon, monkeypatch):
+    ops = addon.operators
+    ui = import_module(addon.__name__ + ".ui")
+    monkeypatch.setattr(ui, "tr", lambda c, key: key)
+
+    body = _make_mesh("Hero_Body")
+    sock = _make_mesh("Hero_Stocking_L")
+    bell = _make_mesh("Hero_Bell")
+    trim = _make_mesh("Hero_Trim")
+    st = _make_follower_settings(body_object=body)
+    ctx = _make_ctx(st)
+    ctx.scene.objects = _SceneObjects(
+        Hero_Body=body,
+        Hero_Stocking_L=sock,
+        Hero_Bell=bell,
+        Hero_Trim=trim,
+    )
+
+    detect_payload = {
+        "op": "api.inspect_scene",
+        "ok": True,
+        "active_body": "Hero_Body",
+        "candidate_bodies": [{"name": "Hero_Body"}],
+        "detected_soft_regions": [],
+        "classified_garments": [],
+        "skin_conform_candidates": [{"name": "Hero_Stocking_L", "garment_role": "SKIN_CONFORM"}],
+        "rigid_accessory_candidates": [
+            {"name": "Hero_Bell", "garment_role": "RIGID_ACCESSORY", "binding_domain": "body"}
+        ],
+        "follower_candidates": [{"name": "Hero_Trim", "garment_role": "FOLLOWER_TRIM"}],
+        "attachment_review_candidates": [],
+        "follow_review_candidates": [],
+    }
+    monkeypatch.setattr(ops, "ensure_live_preview_stopped", Mock(return_value={"ok": True, "was_active": False}))
+    monkeypatch.setattr(addon.api, "inspect_scene", lambda context=None: dict(detect_payload))
+
+    detect_op = ops.NEDO_OT_smart_detect_scene()
+    detect_op.assign_clothes = False
+    detect_op.report = Mock()
+    assert detect_op.execute(ctx) == {"FINISHED"}
+
+    # Snapshot dual-written with op, body_object, and all 5 candidate keys; last_report_json preserved
+    snapshot = json.loads(st.last_detected_followers_json)
+    assert snapshot["op"] == "nedo.smart_detect_scene"
+    assert snapshot["body_object"] == "Hero_Body"
+    assert len(snapshot["skin_conform_candidates"]) == 1
+    assert len(snapshot["rigid_accessory_candidates"]) == 1
+    assert len(snapshot["follower_candidates"]) == 1
+    assert snapshot["attachment_review_candidates"] == []
+    assert snapshot["follow_review_candidates"] == []
+    report_json = json.loads(st.last_report_json)
+    assert report_json["ok"] is True
+    assert len(report_json["skin_conform_candidates"]) == 1
+
+    # Overwrite last_report_json with non-detection reports (apply_test_motion -> build_cloth_sim_proxy)
+    ops._store_report_json(st, {"op": "nedo.apply_test_motion", "ok": True, "motion": "WALK"})
+    ops._store_report_json(st, {"op": "api.build_cloth_sim_proxy", "ok": True, "proxy_name": "Dress_Proxy"})
+
+    # Express banner still renders accurately from isolated snapshot
+    summary = ui._extract_detected_follower_summary(st)
+    assert summary == {"skin": 1, "rigid": 1, "trim": 1, "review": 0}
+    layout = _FakeLayout()
+    ui._draw_express_follower_banner(layout, ctx, st)
+    assert ("op", "nedo.prefill_detected_followers", True) in layout.log
+
+    # One-click prefill imports all candidates instead of returning all-zero INFO
+    prefill_op = ops.NEDO_OT_prefill_detected_followers()
+    prefill_op.open_panel = True
+    prefill_op.report = Mock()
+    assert prefill_op.execute(ctx) == {"FINISHED"}
+    assert [it.obj.name for it in st.skin_conform_items] == ["Hero_Stocking_L"]
+    assert [(it.obj.name, it.parent) for it in st.rigid_accessory_items] == [("Hero_Bell", "BODY")]
+    assert st.follower_ring_names == "Hero_Trim"
+    level, msg = prefill_op.report.call_args.args
+    assert level == {"INFO"}
+    assert "skin=1, rigid=1, trims=1" in msg
+
+
+def test_prefill_rejects_empty_and_non_detection_reports_with_warning(addon):
+    ops = addon.operators
+    ui = import_module(addon.__name__ + ".ui")
+
+    for ui_lang, expected_token in (("EN", "Auto-Detect"), ("ZH", "智能检测")):
+        for raw_report in (
+            "",
+            json.dumps({"op": "nedo.apply_test_motion", "ok": True, "motion": "JUMP"}),
+            json.dumps({"op": "api.build_cloth_sim_proxy", "ok": True, "proxy_name": "Dress_Proxy"}),
+        ):
+            st = _make_follower_settings(
+                last_detected_followers_json="",
+                last_report_json=raw_report,
+                ui_language=ui_lang,
+            )
+            ctx = _make_ctx(st)
+            assert ui._extract_detected_follower_summary(st) == {"skin": 0, "rigid": 0, "trim": 0, "review": 0}
+            op = ops.NEDO_OT_prefill_detected_followers()
+            op.open_panel = True
+            op.report = Mock()
+            assert op.execute(ctx) == {"CANCELLED"}
+            level, msg = op.report.call_args.args
+            assert level == {"WARNING"}
+            assert expected_token in msg
+
+
+def test_body_object_switch_clears_follower_snapshot_and_hides_stale_banner(addon, monkeypatch):
+    props = addon.properties
+    ui = import_module(addon.__name__ + ".ui")
+    ops = addon.operators
+    monkeypatch.setattr(ui, "tr", lambda c, key: key)
+
+    body_a = _make_mesh("CharA_Body")
+    body_b = _make_mesh("CharB_Body")
+    st = _make_follower_settings(
+        body_object=body_a,
+        proxy_collider_vgroup="",
+        proxy_collider_scope="FULL_BODY",
+        recess_vgroup="",
+        auto_cage_vgroup_l="",
+        auto_cage_vgroup_r="",
+        last_detected_followers_json=json.dumps({
+            "op": "nedo.smart_detect_scene",
+            "body_object": "CharA_Body",
+            "skin_conform_candidates": [{"name": "CharA_Sock"}],
+            "rigid_accessory_candidates": [],
+            "follower_candidates": [],
+            "attachment_review_candidates": [],
+            "follow_review_candidates": [],
+        }),
+        last_report_json=json.dumps({
+            "op": "nedo.smart_detect_scene",
+            "ok": True,
+            "active_body": "CharA_Body",
+            "skin_conform_candidates": [{"name": "CharA_Sock"}],
+        }),
+    )
+    ctx = _make_ctx(st)
+
+    # Before switching: banner shows CharA's candidate
+    assert ui._extract_detected_follower_summary(st)["skin"] == 1
+
+    # Switch body_object to CharB_Body and fire _on_body_object_update
+    st.body_object = body_b
+    props._on_body_object_update(st, ctx)
+    assert st.last_detected_followers_json == ""
+
+    # Express banner no longer displays CharA's stale candidate
+    assert ui._extract_detected_follower_summary(st) == {"skin": 0, "rigid": 0, "trim": 0, "review": 0}
+    layout = _FakeLayout()
+    ui._draw_express_follower_banner(layout, ctx, st)
+    assert layout.log == []
+
+    # Prefill also refuses stale report from CharA
+    op = ops.NEDO_OT_prefill_detected_followers()
+    op.open_panel = True
+    op.report = Mock()
+    assert op.execute(ctx) == {"CANCELLED"}
+    assert op.report.call_args.args[0] == {"WARNING"}
+
+
+def test_store_detected_followers_snapshot_called_in_express_prepare():
+    source = (BLENDER_NEDO / "operators.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    for cls_name in ("NEDO_OT_smart_detect_scene", "NEDO_OT_express_prepare"):
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == cls_name)
+        calls = [
+            node.func.id
+            for node in ast.walk(cls)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        ]
+        assert "store_detected_followers_snapshot" in calls, f"{cls_name} missing store_detected_followers_snapshot"
+

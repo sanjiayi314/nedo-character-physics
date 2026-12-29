@@ -653,6 +653,10 @@ _STRINGS: dict[str, tuple[str, str]] = {
         "解算器正在运行，暂不可修改随动配置。",
         "Cannot edit follower configuration while the solver is running.",
     ),
+    "err_no_follower_detection_snapshot": (
+        "未找到有效的随动检测结果，请先运行「智能检测」识别角色与随动部件。",
+        "No valid follower detection report found. Run Auto-Detect Character first.",
+    ),
     "err_cloth_proxy_readonly": (
         "服装模拟代理处于激活状态（只读）。请先执行「撤销代理和跟随 / 还原服装源网格」(nedo.restore_cloth_sources) 再修改布料。",
         "Cloth simulation proxy is active (read-only). Run Restore Cloth Sources (nedo.restore_cloth_sources) before modifying cloth.",

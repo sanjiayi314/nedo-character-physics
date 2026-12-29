@@ -62,6 +62,7 @@ def addon(monkeypatch):
 def _make_settings(**overrides):
     defaults = dict(
         last_report_json="",
+        last_detected_followers_json="",
         last_preflight_ok=False,
         last_preflight_summary="",
         last_preflight_issues_json="",
@@ -4965,6 +4966,7 @@ def test_ast_cloth_and_solver_property_parity(addon):
         "last_preflight_summary",
         "last_preflight_issues_json",
         "last_cloth_triage_json",
+        "last_detected_followers_json",
         "last_report_json",
         # Scene object pointers & proxy / collider / auto-cage / selection setup
         "body_object",

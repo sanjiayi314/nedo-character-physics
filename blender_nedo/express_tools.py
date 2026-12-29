@@ -3335,28 +3335,111 @@ def _resolve_scene_mesh(context, name: str):
     return None
 
 
-def prefill_detected_followers_from_report(context, settings, *, open_panel: bool = True) -> tuple[str, str]:
-    """Prefill structured follower lists from settings.last_report_json; returns (report_level, message)."""
+DETECTED_FOLLOWER_CANDIDATE_KEYS: tuple[str, ...] = (
+    "skin_conform_candidates",
+    "rigid_accessory_candidates",
+    "follower_candidates",
+    "attachment_review_candidates",
+    "follow_review_candidates",
+)
+
+
+def store_detected_followers_snapshot(
+    settings,
+    payload: dict | None,
+    *,
+    source_op: str = "",
+    body_name: str = "",
+) -> None:
+    """Persist detected follower candidate lists into settings.last_detected_followers_json."""
+    if not hasattr(settings, "last_detected_followers_json"):
+        return
+    src = payload if isinstance(payload, dict) else {}
+    snapshot = {
+        "op": str(source_op or ""),
+        "body_object": str(body_name or ""),
+        **{
+            key: list(src.get(key) or [])
+            for key in DETECTED_FOLLOWER_CANDIDATE_KEYS
+        },
+    }
+    settings.last_detected_followers_json = json.dumps(
+        snapshot, ensure_ascii=False, separators=(",", ":")
+    )
+
+
+def _snapshot_matches_current_body(settings, data: dict) -> bool:
+    recorded_body = str(data.get("body_object") or data.get("active_body") or "").strip()
+    if not recorded_body:
+        return True
+    current_body_obj = getattr(settings, "body_object", None)
+    current_body = str(getattr(current_body_obj, "name", "") or "").strip()
+    return current_body == recorded_body
+
+
+def load_detected_followers_payload(
+    settings,
+    *,
+    context=None,
+    strict: bool = False,
+) -> dict | None:
+    """Load follower candidate lists, preferring last_detected_followers_json over legacy last_report_json."""
+    from .i18n import tr
+
+    raw_snapshot = str(getattr(settings, "last_detected_followers_json", "") or "").strip()
+    if raw_snapshot:
+        try:
+            data = json.loads(raw_snapshot)
+        except Exception as exc:
+            if strict:
+                raise ValueError(f"Could not parse detection report JSON: {exc}") from exc
+            return None
+        if not isinstance(data, dict):
+            if strict:
+                raise ValueError("Detection report is not a valid JSON object.")
+            return None
+        if not any(key in data for key in DETECTED_FOLLOWER_CANDIDATE_KEYS) or not _snapshot_matches_current_body(settings, data):
+            if strict:
+                raise ValueError(tr(context, "err_no_follower_detection_snapshot"))
+            return None
+        return data
+
     raw_report = str(getattr(settings, "last_report_json", "") or "").strip()
     if not raw_report:
-        raise ValueError("No detection report found. Run Auto-Detect Character first.")
+        if strict:
+            raise ValueError(tr(context, "err_no_follower_detection_snapshot"))
+        return None
     try:
-        report = json.loads(raw_report)
+        data = json.loads(raw_report)
     except Exception as exc:
-        raise ValueError(f"Could not parse detection report JSON: {exc}") from exc
-    if not isinstance(report, dict):
-        raise ValueError("Detection report is not a valid JSON object.")
+        if strict:
+            raise ValueError(f"Could not parse detection report JSON: {exc}") from exc
+        return None
+    if not isinstance(data, dict):
+        if strict:
+            raise ValueError("Detection report is not a valid JSON object.")
+        return None
+    if not any(key in data for key in DETECTED_FOLLOWER_CANDIDATE_KEYS) or not _snapshot_matches_current_body(settings, data):
+        if strict:
+            raise ValueError(tr(context, "err_no_follower_detection_snapshot"))
+        return None
+    return data
+
+
+def prefill_detected_followers_from_report(context, settings, *, open_panel: bool = True) -> tuple[str, str]:
+    """Prefill structured follower lists from detected follower snapshot (or legacy report); returns (report_level, message)."""
+    report = load_detected_followers_payload(settings, context=context, strict=True)
+    assert report is not None
 
     def rows(key):
-        value = report.get(key, [])
+        if key not in report:
+            return []
+        value = report[key]
         if not isinstance(value, list) or any(not isinstance(row, dict) for row in value):
             raise ValueError(f"Invalid detection report candidate list: {key}")
         return value
 
-    skin_cands, rigid_cands, trim_cands, review_cands, follow_review = map(rows, (
-        "skin_conform_candidates", "rigid_accessory_candidates", "follower_candidates",
-        "attachment_review_candidates", "follow_review_candidates",
-    ))
+    skin_cands, rigid_cands, trim_cands, review_cands, follow_review = map(rows, DETECTED_FOLLOWER_CANDIDATE_KEYS)
     def row_name(row):
         return str(row.get("name") or row.get("object_name") or "").strip()
 

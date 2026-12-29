@@ -2342,6 +2342,15 @@ class NEDO_OT_smart_detect_scene(bpy.types.Operator):
                 settings.last_cloth_triage_json=json.dumps(triage_list,ensure_ascii=False,separators=(",",":"))
             info = {**inspect_scene(context), **partition_garments(classified)}
 
+        from .express_tools import store_detected_followers_snapshot  # noqa: PLC0415
+
+        body_obj_name = settings.body_object.name if settings.body_object is not None else ""
+        store_detected_followers_snapshot(
+            settings,
+            info,
+            source_op=self.bl_idname,
+            body_name=body_obj_name,
+        )
         _store_report_json(
             settings,
             {"op": self.bl_idname, "ok": True, "cloth_triage": triage_list, **info},
@@ -5095,6 +5104,14 @@ class NEDO_OT_express_prepare(bpy.types.Operator):
             f"OK ({n_warn} warning(s))" if ok else f"FAILED ({n_err} error(s), {n_warn} warning(s))"
         )
         settings.status_text = f"Pre-flight: {settings.last_preflight_summary}"
+        from .express_tools import store_detected_followers_snapshot  # noqa: PLC0415
+
+        store_detected_followers_snapshot(
+            settings,
+            detected,
+            source_op=self.bl_idname,
+            body_name=body_obj.name,
+        )
         _store_report_json(
             settings,
             {
