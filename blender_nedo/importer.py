@@ -756,15 +756,79 @@ def rebind_verified_amd_caches(context, settings, proof) -> list[str]:
     return attached
 
 
+def normalize_visual_follower_refresh(raw) -> dict[str, object]:
+    """Normalize structured or legacy visual follower refresh results."""
+    if raw is None:
+        return {"ok": True, "items": [], "errors": [], "messages": []}
+    if isinstance(raw, dict):
+        if not raw:
+            return {"ok": True, "items": [], "errors": [], "messages": []}
+        items = list(raw.get("items") or ())
+        errors: list[dict[str, str]] = []
+        for row in raw.get("errors") or ():
+            if isinstance(row, dict):
+                errors.append({
+                    "proxy": str(row.get("proxy", "") or ""),
+                    "error": str(row.get("error", "") or ""),
+                })
+            elif row:
+                errors.append({"proxy": "", "error": str(row)})
+        if not errors and items:
+            for item in items:
+                if isinstance(item, dict) and (item.get("error") or item.get("status") == "error"):
+                    errors.append({
+                        "proxy": str(item.get("proxy", "") or ""),
+                        "error": str(item.get("error", "") or "visual refresh failed"),
+                    })
+        messages = [str(m) for m in (raw.get("messages") or ()) if m]
+        if not messages and items:
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                proxy_name = str(item.get("proxy", "") or "")
+                if item.get("error"):
+                    err_text = str(item["error"])
+                    messages.append(f"{proxy_name}: visual refresh failed: {err_text}" if proxy_name else err_text)
+                elif item.get("status"):
+                    status_text = str(item["status"])
+                    messages.append(f"{proxy_name}: {status_text}" if proxy_name else status_text)
+        if not messages and errors:
+            for err in errors:
+                proxy_name, err_text = err["proxy"], err["error"]
+                messages.append(f"{proxy_name}: visual refresh failed: {err_text}" if proxy_name else err_text)
+        ok = bool(raw.get("ok", not errors)) and not errors
+        if not ok and not errors:
+            errors.append({"proxy": "", "error": messages[0] if messages else "Visual follower refresh incomplete"})
+        return {"ok": ok, "items": items, "errors": errors, "messages": messages}
+    if isinstance(raw, (list, tuple)):
+        messages = [str(m) for m in raw if m]
+        errors = []
+        for msg in messages:
+            if ": visual refresh failed:" in msg:
+                proxy_name, err_text = msg.split(": visual refresh failed:", 1)
+                errors.append({"proxy": proxy_name.strip(), "error": err_text.strip()})
+            elif msg.startswith("Visual follower refresh incomplete:"):
+                errors.append({"proxy": "", "error": msg.split(":", 1)[1].strip()})
+        return {"ok": not errors, "items": [], "errors": errors, "messages": messages}
+    text = str(raw).strip()
+    return {"ok": True, "items": [], "errors": [], "messages": [text] if text else []}
+
+
 def refresh_visual_followers(context, settings):
     """Refresh only owned visual outputs, never mutate a verified solver binding."""
     if not any(_owned_sim_target(it.obj) for it in getattr(settings, "cloth_items", ())):
-        return []
+        return {"ok": True, "items": [], "errors": [], "messages": []}
     from .cloth_proxy import refresh_bound_followers
     try:
-        return list(refresh_bound_followers(context, settings))
+        return normalize_visual_follower_refresh(refresh_bound_followers(context, settings))
     except Exception as exc:
-        return [f"Visual follower refresh incomplete: {exc}"]
+        err = str(exc) or exc.__class__.__name__
+        return {
+            "ok": False,
+            "items": [{"proxy": "", "status": "error", "error": err}],
+            "errors": [{"proxy": "", "error": err}],
+            "messages": [f"Visual follower refresh incomplete: {err}"],
+        }
 
 
 def clear_nedo_caches(context: bpy.types.Context, settings) -> list[str]:

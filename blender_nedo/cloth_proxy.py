@@ -1608,17 +1608,24 @@ def bind_cloth_followers(context,settings,proxy_or_cloth_name,follower_names=(),
 
 def refresh_bound_followers(context,settings):
     """Post-import refresh only explicitly registered specs; errors do not invalidate a solve."""
-    reports=[]
+    items=[]
+    errors=[]
+    messages=[]
     for slot in settings.cloth_items:
         proxy=slot.obj
         if not proxy or not proxy.get(_OWNER) or not proxy.get(_SPEC):
             continue
         try:
             result=bind_cloth_followers(context,settings,proxy.name,**json.loads(proxy[_SPEC]))
-            reports.append(f'{proxy.name}: {result["status"]}')
+            status=str(result.get('status','ok') if isinstance(result,dict) else result)
+            items.append({'proxy':proxy.name,'status':status,'error':''})
+            messages.append(f'{proxy.name}: {status}')
         except Exception as exc:
-            reports.append(f'{proxy.name}: visual refresh failed: {exc}')
-    return reports
+            err=str(exc) or exc.__class__.__name__
+            items.append({'proxy':proxy.name,'status':'error','error':err})
+            errors.append({'proxy':proxy.name,'error':err})
+            messages.append(f'{proxy.name}: visual refresh failed: {err}')
+    return {'ok':not errors,'items':items,'errors':errors,'messages':messages}
 
 
 def precheck_owned_restore(context, settings):

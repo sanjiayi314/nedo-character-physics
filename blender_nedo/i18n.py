@@ -611,6 +611,22 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "btn_build_cloth_proxy": ("建立低模仿真代理", "Build simulation proxy"),
     "btn_bind_cloth_followers": ("绑定服装跟随件", "Bind garment followers"),
     "btn_restore_cloth_source": ("撤销代理和跟随", "Restore garment source"),
+    "status_visual_follower_warn": (
+        "警告：{count} 个视觉跟随刷新失败",
+        "Warning: {count} visual follower(s) failed to refresh",
+    ),
+    "visual_follower_warn_title": (
+        "求解缓存已导入，但 {count} 个视觉跟随刷新失败",
+        "Solve cache imported, but {count} visual follower(s) failed to refresh",
+    ),
+    "visual_follower_warn_hint": (
+        "已验证缓存不受影响。请修正失败的跟随对象后重新绑定，或撤销代理恢复源网格。",
+        "Verified solve caches remain intact. Fix the affected follower(s) and rebind, or restore garment sources.",
+    ),
+    "visual_follower_warn_more": (
+        "还有 {count} 项失败（详见状态报告）",
+        "+{count} more failure(s) (see report JSON)",
+    ),
     "cloth_follower_drawer": ("代理与随动高级参数", "Proxy & Follower Options"),
     "use_strict_rest_clearance": ("启用严格静息间隙校验", "Strict Rest Clearance Check"),
     "minimum_rest_clearance_mm": ("最小静息间隙 (mm)", "Min Rest Clearance (mm)"),
@@ -779,7 +795,13 @@ _ZH_STATUS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"^Done:\s*imported\s+(\d+)\s+cache\(s\)\s*\|\s*Warm GPU kept:\s*(.+)$"),
         r"完成：已导入 \1 个缓存 | 已保留暖机：\2",
     ),
+    (
+        re.compile(r"^Done:\s*(.+?)\s*\|\s*imported\s+(\d+)\s+cache\(s\)$"),
+        r"完成：\1 | 已导入 \2 个缓存",
+    ),
     (re.compile(r"^Done:\s*imported\s+(\d+)\s+cache\(s\)$"), r"完成：已导入 \1 个缓存"),
+    (re.compile(r"^Rebound\s+(\d+)\s+verified AMD cache\(s\)$"), r"已重绑 \1 个已验证 AMD 缓存"),
+    (re.compile(r"^Verified AMD caches are already bound\.$"), "已验证 AMD 缓存均已绑定。"),
     (re.compile(r"^Imported\s+(\d+)\s+cache\(s\)$"), r"已导入 \1 个缓存"),
     (re.compile(r"^Cleared\s+(\d+)\s+cache\(s\)$"), r"已清除 \1 个缓存"),
     (re.compile(r"^Exported\s+Alembic:\s*(.+)$"), r"已导出 Alembic：\1"),
@@ -837,12 +859,28 @@ _ZH_STATUS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
+_VISUAL_FOLLOWER_WARN_RE = re.compile(
+    r"^(.*?)\s*\|\s*Warning:\s*(\d+)\s+visual follower\(s\) failed to refresh$"
+)
+_VISUAL_FOLLOWER_WARN_ONLY_RE = re.compile(
+    r"^Warning:\s*(\d+)\s+visual follower\(s\) failed to refresh$"
+)
+
+
 def localize_runtime_text(context: bpy.types.Context | None, text: str) -> str:
     """Translate standard runtime status / preflight summaries into Chinese when ZH is active."""
     raw = str(text or "")
     if not raw or get_lang(context) != "ZH":
         return raw
     out = raw
+    m_vf = _VISUAL_FOLLOWER_WARN_RE.match(out)
+    if m_vf:
+        base_zh = localize_runtime_text(context, m_vf.group(1))
+        suffix_zh = tr(context, "status_visual_follower_warn").format(count=m_vf.group(2))
+        return f"{base_zh} | {suffix_zh}"
+    m_vf_only = _VISUAL_FOLLOWER_WARN_ONLY_RE.match(out)
+    if m_vf_only:
+        return tr(context, "status_visual_follower_warn").format(count=m_vf_only.group(1))
     for pat, repl in _ZH_STATUS_PATTERNS:
         new_out, count = pat.subn(repl, out)
         if count > 0:

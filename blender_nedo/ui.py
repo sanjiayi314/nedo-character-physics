@@ -906,6 +906,7 @@ def _draw_express_panel(
     _draw_wrapped_label(card3, f"{tr(context, 'status_lbl')}: {status_disp}", context=context)
     if settings.is_running or settings.progress > 0.0:
         card3.prop(settings, "progress", text=tr(context, "progress_lbl"), slider=True)
+    _draw_visual_follower_warnings(card3, context, settings)
 
     # Card 4: Preview & Export Video
     card4 = layout.box()
@@ -947,6 +948,94 @@ def _draw_cloth_proxy_tools(parent, context, settings):
     undo = parent.row(align=True)
     undo.enabled = not settings.is_running and owned_proxy_state(context.scene)
     undo.operator("nedo.restore_cloth_sources", text=tr(context, "btn_restore_cloth_source"))
+
+
+def _extract_visual_follower_errors(settings) -> list[dict[str, str]]:
+    """Extract structured visual follower refresh errors from settings.last_report_json."""
+    raw = str(getattr(settings, "last_report_json", "") or "").strip()
+    if not raw:
+        return []
+    try:
+        report = json.loads(raw)
+    except Exception:
+        return []
+    if not isinstance(report, dict):
+        return []
+    rows = report.get("visual_follower_errors")
+    errors: list[dict[str, str]] = []
+    if isinstance(rows, list):
+        for row in rows:
+            if isinstance(row, dict):
+                proxy = str(row.get("proxy", "") or "").strip()
+                err = str(row.get("error", "") or "").strip()
+                if proxy or err:
+                    errors.append({"proxy": proxy, "error": err})
+            elif row:
+                errors.append({"proxy": "", "error": str(row).strip()})
+    if not errors and report.get("visual_followers_ok") is False:
+        legacy = report.get("visual_followers")
+        if isinstance(legacy, list):
+            for msg in legacy:
+                text = str(msg or "").strip()
+                if text:
+                    errors.append({"proxy": "", "error": text})
+        if not errors:
+            errors.append({"proxy": "", "error": ""})
+    return errors
+
+
+def _draw_visual_follower_warnings(parent, context, settings) -> None:
+    """Render actionable visual follower refresh warning card when post-import refresh failed."""
+    errors = _extract_visual_follower_errors(settings)
+    if not errors:
+        return
+    from .cloth_proxy import owned_proxy_state
+
+    box = parent.box()
+    _draw_wrapped_label(
+        box,
+        tr(context, "visual_follower_warn_title").format(count=len(errors)),
+        width=34,
+        icon="ERROR",
+        context=context,
+    )
+    _draw_wrapped_label(
+        box,
+        tr(context, "visual_follower_warn_hint"),
+        width=34,
+        icon="INFO",
+        context=context,
+    )
+    for item in errors[:4]:
+        proxy = item.get("proxy", "")
+        err = item.get("error", "")
+        if proxy and err:
+            line = f"{proxy}: {err}"
+        else:
+            line = err or proxy
+        if line:
+            _draw_wrapped_label(box, line, width=34, icon="ERROR", context=context)
+    if len(errors) > 4:
+        box.label(
+            text=tr(context, "visual_follower_warn_more").format(count=len(errors) - 4),
+            icon="INFO",
+        )
+    btn_row = box.row(align=True)
+    btn_row.enabled = not getattr(settings, "is_running", False)
+    bind_row = btn_row.row(align=True)
+    bind_row.enabled = bool(len(getattr(settings, "cloth_items", ())))
+    bind_row.operator(
+        "nedo.bind_cloth_followers",
+        text=tr(context, "btn_bind_cloth_followers"),
+        icon="LINKED",
+    )
+    restore_row = btn_row.row(align=True)
+    restore_row.enabled = owned_proxy_state(context.scene)
+    restore_row.operator(
+        "nedo.restore_cloth_sources",
+        text=tr(context, "btn_restore_cloth_source"),
+        icon="LOOP_BACK",
+    )
 
 
 def _extract_detected_follower_summary(settings) -> dict[str, int]:
@@ -1919,6 +2008,7 @@ class NEDO_PT_main(bpy.types.Panel):
         _draw_wrapped_label(box4, f"{tr(context, 'status_lbl')}: {status_disp}", context=context)
         if settings.is_running or settings.progress > 0.0:
             box4.prop(settings, "progress", text=tr(context, "progress_lbl"), slider=True)
+        _draw_visual_follower_warnings(box4, context, settings)
 
 
 _CLASSES = (

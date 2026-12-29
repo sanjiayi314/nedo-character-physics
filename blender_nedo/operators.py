@@ -899,6 +899,33 @@ def _merge_report_json(settings, updates: dict[str, object]) -> None:
     _store_report_json(settings, {**base, **updates})
 
 
+def _run_post_import_visual_refresh(context, settings) -> dict[str, object]:
+    """Run downstream visual follower refresh, merge structured report, and append status warning."""
+    from . import importer as _importer
+    try:
+        raw = _importer.refresh_visual_followers(context, settings)
+        visual = _importer.normalize_visual_follower_refresh(raw)
+    except Exception as exc:
+        err = str(exc) or exc.__class__.__name__
+        visual = {
+            "ok": False,
+            "items": [{"proxy": "", "status": "error", "error": err}],
+            "errors": [{"proxy": "", "error": err}],
+            "messages": [f"Visual follower refresh incomplete: {err}"],
+        }
+    _merge_report_json(settings, {
+        "visual_followers": visual["messages"],
+        "visual_followers_ok": visual["ok"],
+        "visual_follower_errors": visual["errors"],
+    })
+    if not visual["ok"]:
+        err_count = max(1, len(visual["errors"]))
+        suffix = f"Warning: {err_count} visual follower(s) failed to refresh"
+        base = str(getattr(settings, "status_text", "") or "").strip()
+        settings.status_text = f"{base} | {suffix}" if base else suffix
+    return visual
+
+
 def _poll_watcher_timer() -> float | None:
     """Main-thread timer callback draining watcher queue and triggering PC2 import."""
     with _WATCHER.lock:
@@ -1000,14 +1027,7 @@ def _poll_watcher_timer() -> float | None:
                             "job_id": msg["job_id"], "outbox_dir": str(outbox_dir),
                             "cache_count": len(attached), **warm})
                 # This is strictly downstream of all solver import / completion checks.
-                from .importer import refresh_visual_followers
-                visual = refresh_visual_followers(bpy.context, settings)
-                if visual:
-                    try:
-                        rep = json.loads(settings.last_report_json or "{}")
-                        _store_report_json(settings, {**rep, "visual_followers": visual})
-                    except (TypeError, ValueError, AttributeError):
-                        pass
+                _run_post_import_visual_refresh(bpy.context, settings)
             except Exception as exc:
                 settings.status_text = f"Import failed: {exc}"
                 if opencl_job is not None:
@@ -4354,8 +4374,6 @@ class NEDO_OT_import_result(bpy.types.Operator):
                 return {"CANCELLED"}
             # Visual refresh is strictly downstream of the original verified rebind.
             # Never promote a display failure into a solver or evidence claim.
-            from .importer import refresh_visual_followers
-            visual = refresh_visual_followers(context, settings)
             settings.progress = 1.0
             settings.status_text = (f"Rebound {len(restored)} verified AMD cache(s)" if restored
                                     else "Verified AMD caches are already bound.")
@@ -4363,8 +4381,9 @@ class NEDO_OT_import_result(bpy.types.Operator):
                                           "backend": proof.backend, "manual_amd_rebind": True,
                                           "normalization_mode": proof.mode, "newly_bound_caches": len(restored),
                                           "verified_cache_count": len(proof.rows), "attached": list(restored),
-                                          "visual_followers": visual, "worker_started": False})
-            self.report({"INFO"}, settings.status_text)
+                                          "worker_started": False})
+            visual = _run_post_import_visual_refresh(context, settings)
+            self.report({"INFO" if visual["ok"] else "WARNING"}, settings.status_text)
             return {"FINISHED"}
         if explicit:
             outbox_dir = Path(bpy.path.abspath(explicit)).resolve()
@@ -4387,8 +4406,6 @@ class NEDO_OT_import_result(bpy.types.Operator):
         try:
             _require_ordinary_outbox(outbox_dir, context.scene, outbox_dir.name)
             attached = import_job_result(context, settings, outbox_dir)
-            from .importer import refresh_visual_followers
-            visual = refresh_visual_followers(context, settings)
         except Exception as exc:
             settings.status_text = f"Import failed: {exc}"
             _store_report_json(
@@ -4410,12 +4427,16 @@ class NEDO_OT_import_result(bpy.types.Operator):
             settings,
             {
                 "op": self.bl_idname,
-                "ok": True, "visual_followers": visual,
+                "ok": True,
                 "outbox_dir": str(outbox_dir),
                 "attached": list(attached),
             },
         )
-        self.report({"INFO"}, f"Imported {len(attached)} NeDO PC2 cache(s).")
+        visual = _run_post_import_visual_refresh(context, settings)
+        if visual["ok"]:
+            self.report({"INFO"}, f"Imported {len(attached)} NeDO PC2 cache(s).")
+        else:
+            self.report({"WARNING"}, settings.status_text)
         return {"FINISHED"}
 
 
