@@ -2336,6 +2336,8 @@ def probe_worker_env(
             [py_exe, "-B", script, "--check-env", "--backend", str(backend)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=float(timeout_s),
             env=build_isolated_worker_env(isolated=isolated_env),
         )
