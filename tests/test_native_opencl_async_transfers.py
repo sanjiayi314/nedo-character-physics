@@ -387,6 +387,64 @@ def _make_epoch_spec(mods, *, with_ground: bool = False, n: int = 12, body_count
     )
 
 
+
+
+def test_resident_arg_reuse_exact_bytes_and_failure_invalidation(monkeypatch):
+    drv, mods = _load_runtime(monkeypatch)
+    m = mods["arena"]
+    with m.Arena(max_bytes=4096, adapter=_adapter()) as a:
+        a.compile(b"__kernel void k(__global int* p,float v){}", ["k"])
+        b = a.reserve("x", 4)
+        c = a.reserve("y", 4)
+        with a.resident():
+            for buf, val in [(b, 0.0), (b, 0.0), (b, -0.0), (c, -0.0)]:
+                a.dispatch("k", 1, buf, m.Scalar(C.c_float, val))
+        frames = [row[-1] for row in drv.queue if row[0] == "kernel"]
+        assert [f[0] for f in frames] == [b.handle, b.handle, b.handle, c.handle]
+        assert [struct.pack("<f", f[1]) for f in frames] == [
+            struct.pack("<f", x) for x in (0., 0., -0., -0.)]
+        assert a.total["kernel_arg_bind"] == 4 and a.total["kernel_arg_reuse"] == 4
+        original = m.cl.set_arg
+        def failed(*args):
+            original(*args)  # even a faulty driver that updated storage is safe
+            return -50
+        with a.resident():
+            monkeypatch.setattr(m.cl, "set_arg", failed)
+            with pytest.raises(RuntimeError):
+                a.dispatch("k", 1, b, m.Scalar(C.c_float, -0.0))
+            monkeypatch.setattr(m.cl, "set_arg", original)
+            a.dispatch("k", 1, c, m.Scalar(C.c_float, -0.0))
+        assert drv.kernel_args[a.kernels["k"]][0] == c.handle
+
+
+def test_expanded_pair_capacity_checks_real_vram_and_each_allocation(monkeypatch):
+    drv, mods = _load_runtime(monkeypatch)
+    m = mods["arena"]
+    with m.Arena(max_bytes=65536, adapter=_adapter()) as a:
+        monkeypatch.setattr(m.cl, "attr", lambda dev,k,typ: {0x101f:131072,0x1010:32768}[k], raising=False)
+        with pytest.raises(RuntimeError, match="telemetry"):
+            a.qualify_expanded_capacity()
+        a.identity = dict(a.identity, extensions=["cl_amd_device_attribute_query"])
+        def get_info(dev,key,size,buf,out):
+            assert key == 0x4039
+            if not size:
+                out._obj.value = 16
+            else:
+                buf[0],buf[1] = 64, 32
+            return 0
+        monkeypatch.setattr(m.cl, "get_info", get_info, raising=False)
+        r = a.qualify_expanded_capacity()
+        assert r["budget_bytes"] == 16384 and r["single_budget_bytes"] == 8192
+        assert a.qualify_expanded_capacity() == r
+        with pytest.raises(ValueError):
+            a.reserve("oversized",8193)
+        a.reserve("one",8192)
+        a.reserve("two",8192)
+        with pytest.raises(ValueError):
+            a.reserve("three",1)
+        assert a.total["allocate"] == 2
+
+
 def test_arena_async_write_and_staging_buffer_reuse(monkeypatch):
     drv, mods = _load_runtime(monkeypatch)
     Arena = mods["arena"].Arena
@@ -520,6 +578,8 @@ def test_epoch_packed_io_one_blocking_sync_per_substep(monkeypatch, with_ground,
             assert res.last_gradient is None
             r0 = res
 
+        assert ep.a.total["body_input_writes_elided"] == 12
+        assert ep.a.total["body_input_bytes_elided"] == sum(v.nbytes for v in planes)*4
         hist_bufs = {"native/opt/hgrad", "native/opt/hupdate", "native/opt/logscale"}
         assert not (hist_bufs & {c["name"] for c in drv.write_calls})
         assert not (hist_bufs & {c["name"] for c in drv.read_calls})
@@ -542,6 +602,12 @@ def test_epoch_packed_io_one_blocking_sync_per_substep(monkeypatch, with_ground,
         assert np.all(np.isfinite(g)) and np.all(np.isfinite(u)) and np.all(np.isfinite(s))
         assert np.allclose(s, -8.0 + 5 * 2 * 0.01, atol=1e-5)
         assert ep.a.total["blocking_sync"] == 6
+
+        # A NumPy alias changes underlying bytes without changing object ID.
+        planes[0].view().flat[0] += np.float32(0.0001)
+        drv.write_calls.clear()
+        ep.force.begin_inputs(planes)
+        assert [call["name"] for call in drv.write_calls] == ["native/force/points"]
 
 
 @pytest.mark.parametrize("stage,exc_cls,match", [

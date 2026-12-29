@@ -12,8 +12,9 @@ import hashlib
 import math
 
 HERE=Path(__file__).resolve().parent
-CAP=524288
-EE_SHA="3f43f27436fe1fb09092cefdb73ec697cafd97867533ac0190f64c0756394933"
+LEGACY_CAP=524288
+CAP=2097152
+EE_SHA="641c428b7dcfd2f71ed4a972a27f78fd64a306dcdd0d9002e4a1da4eec58bd15"
 VT_SHA="beb3aafc21c77fa00933ac8a8a674673f102d52941893fad57c9feedb2036e0e"
 KERNELS=tuple(f"{k}_grad_{s}" for k in ("vt","ee") for s in ("clear","spheres","pair_terms","reduce_ordered"))
 
@@ -77,7 +78,17 @@ class Stage:
         total=0
         for cap,num in ((vt_capacity,face_count),(ee_capacity,edge_count)):
             if cap: total+=16*num+48*cap+4*((cap+31)//32)+4*((cap+1023)//1024)
-        require(total<=96<<20,"Contact scratch exceeds 96MiB limit")
+        # Keep the historic limit for default jobs. Expanded scratch is capped
+        # by both a 224MiB hard bound and the physically-qualified shared
+        # Arena budget. This runs before any contact allocation.
+        expanded = max(vt_capacity, ee_capacity) > LEGACY_CAP
+        if expanded:
+            arena.qualify_expanded_capacity()
+        limit = (224 if expanded else 96) << 20
+        require(total<=limit,"Contact scratch exceeds %dMiB limit"%(limit>>20))
+        if expanded:
+            require(total<=arena.limit-arena.used,
+                    "Expanded contact scratch exceeds shared physical Arena budget")
         self.vt=reserve("vt",vt_capacity,face_count)
         self.ee=reserve("ee",ee_capacity,edge_count)
         if compile_kernels and (self.vt or self.ee):

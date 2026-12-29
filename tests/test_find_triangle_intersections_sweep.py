@@ -379,3 +379,34 @@ def test_no_wide_triangle_or_yz_axis_regression():
     t_xy = _median_ms(lambda: dp.find_triangle_intersections(v_xy, f_xy))
     t_yz = _median_ms(lambda: dp.find_triangle_intersections(v_yz, f_yz))
     assert t_yz < max(t_xy * 1.5, t_xy + 10.0), (t_xy, t_yz)
+
+
+def test_max_candidates_budget_enforced():
+    # 10 coincident triangles -> C(10, 2) = 45 AABB-overlapping candidate pairs.
+    tri = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+    v = np.tile(tri, (10, 1))
+    f = np.arange(30, dtype=np.int64).reshape(10, 3)
+
+    res = dp.find_triangle_intersections(v, f, max_candidates=45)
+    assert len(res) == 45
+
+    with pytest.raises(ValueError, match="candidate budget exceeded"):
+        dp.find_triangle_intersections(v, f, max_candidates=44)
+
+
+def test_certify_separation_passthrough():
+    p = np.array(
+        [
+            [0.0036311184521764517, 0.0, 0.004776502959430218],
+            [0.010795872658491135, 0.008999999612569809, -0.000670174602419138],
+            [0.0036311184521764517, 0.008999999612569809, 0.004776502959430218],
+            [0.010795872658491135, 0.0, -0.000670174602419138],
+            [0.017960626631975174, 0.0, -0.006116852164268494],
+            [0.017960626631975174, 0.008999999612569809, -0.006116852164268494],
+        ],
+        dtype=np.float32,
+    ).astype(np.float64)
+    f = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int64)
+    assert dp.find_triangle_intersections(p, f, certify_separation=False).tolist() == [[0, 1]]
+    assert dp.find_triangle_intersections(p, f, certify_separation=True).shape == (0, 2)
+

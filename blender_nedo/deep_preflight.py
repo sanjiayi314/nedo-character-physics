@@ -878,7 +878,33 @@ def _coplanar_overlap(ta: np.ndarray, tb: np.ndarray, normal: np.ndarray, eps: f
     return ~separated.any(axis=1)
 
 
-def triangle_pairs_intersect(ta: np.ndarray, tb: np.ndarray, eps: float = 1.0e-9) -> np.ndarray:
+def _certified_disjoint_triangles(ta, tb, eps):
+    """Sufficient separation witness for nearly parallel planes.
+
+    Any unit axis with a strict positive gap separates the full convex
+    triangles. Unlike plane-cut intervals this proof has no division by
+    a tiny normal-normal angle. An unproven pair is NEVER discarded.
+    """
+    origin=ta[:,:1]
+    a,b=ta-origin,tb-origin
+    ea=np.roll(a,-1,axis=1)-a;eb=np.roll(b,-1,axis=1)-b
+    na=np.cross(ea[:,0],ea[:,1]);nb=np.cross(eb[:,0],eb[:,1])
+    bound=np.maximum(np.max(np.abs(a),axis=(1,2)),np.max(np.abs(b),axis=(1,2)))
+    margin=float(eps)+np.maximum(1.,bound)*32*np.finfo(np.float64).eps
+    result=np.zeros(len(a),bool)
+    def prove(axis):
+        length=np.linalg.norm(axis,axis=1)
+        unit=axis/np.maximum(length[:,None],1e-300)
+        pa=np.einsum('mi,mki->mk',unit,a);pb=np.einsum('mi,mki->mk',unit,b)
+        gap=np.maximum(pa.min(axis=1)-pb.max(axis=1),pb.min(axis=1)-pa.max(axis=1))
+        return (length>1e-20)&(gap>margin)
+    for j in range(3):
+        result |= prove(np.cross(na,ea[:,j])) | prove(np.cross(nb,eb[:,j]))
+        for k in range(3):result |= prove(np.cross(ea[:,j],eb[:,k]))
+    return result
+
+
+def triangle_pairs_intersect(ta: np.ndarray, tb: np.ndarray, eps: float = 1.0e-9, *, certify_separation=False) -> np.ndarray:
     """Exact vectorised triangle-triangle intersection test for ``(M, 3, 3)`` triangle pairs.
 
     Moller's plane/interval test for general position (interval overlap must exceed ``eps``, so
@@ -920,6 +946,9 @@ def triangle_pairs_intersect(ta: np.ndarray, tb: np.ndarray, eps: float = 1.0e-9
     if coplanar.any():
         c = np.flatnonzero(coplanar)
         out[c] = _coplanar_overlap(ta[c], tb[c], na_h[c], eps)
+    if certify_separation and out.any():
+        idx=np.flatnonzero(out)
+        out[idx] &= ~_certified_disjoint_triangles(ta[idx],tb[idx],eps)
     return out
 
 
@@ -1229,6 +1258,8 @@ def find_triangle_intersections(
     sewn_pairs: np.ndarray | None = None,
     chunk: int = 200_000,
     max_pairs: int = 0,
+    max_candidates: int = 0,
+    certify_separation: bool = False,
 ) -> np.ndarray:
     """Exact intersecting triangle pairs ``(K, 2)`` -> ``(face index in faces_a, face index in faces_b)``.
 
@@ -1269,6 +1300,7 @@ def find_triangle_intersections(
     hits: list[np.ndarray] = []
     cap = max(0, int(max_pairs))
     total_hits = 0
+    candidate_count = 0
     buf_a: list[np.ndarray] = []
     buf_b: list[np.ndarray] = []
     buf_n = 0
@@ -1285,7 +1317,9 @@ def find_triangle_intersections(
         for s in range(0, len(pa_all), chunk):
             pa_c = pa_all[s : s + chunk]
             pb_c = pb_all[s : s + chunk]
-            sel = triangle_pairs_intersect(ta[pa_c], tb[pb_c], eps)
+            sel = triangle_pairs_intersect(
+                ta[pa_c], tb[pb_c], eps, certify_separation=certify_separation
+            )
             if sel.any():
                 found = np.stack([pa_c[sel], pb_c[sel]], axis=1)
                 hits.append(found)
@@ -1295,6 +1329,10 @@ def find_triangle_intersections(
         return False
 
     for pa, pb in _sweep_aabb_pairs(lo_a, hi_a, lo_b, hi_b, eps, same=same):
+        if max_candidates:
+            candidate_count += len(pa)
+            if candidate_count > max_candidates:
+                raise ValueError("initial overlap candidate budget exceeded; isolate or repair this garment")
         ra, rb = rep_fa[pa], rep_fb[pb]
         a0, a1, a2 = ra[:, 0], ra[:, 1], ra[:, 2]
         b0, b1, b2 = rb[:, 0], rb[:, 1], rb[:, 2]
@@ -1324,6 +1362,90 @@ def find_triangle_intersections(
     return out[np.lexsort((out[:, 1], out[:, 0]))]
 
 
+# Only requested on opt-in paths. Blender extensions ship nedo_hybrid in
+# _bundled_runtime, while a source checkout can import its ordinary package.
+def _overlap_module():
+    try:
+        from ._bundled_runtime.nedo_hybrid import initial_overlap
+    except (ImportError, ValueError):
+        from nedo_hybrid import initial_overlap
+    return initial_overlap
+
+
+def _collect_overlap_rows(rests, firsts, faces, ids, *, limit=256, sewn_pairs=()):
+    """Same garment, same local triangles at rest AND at actual F0; no global blacklist."""
+    result = []
+    # Stage-1 seam coincidences are topology, not dynamic A4 exceptions.
+    # Propagate cross-garment stitch equivalences as well as local seams.
+    offsets=np.cumsum([0]+[len(v) for v in rests])
+    parents=np.arange(offsets[-1],dtype=np.int64)
+    def root(k):
+        while parents[k] != k:
+            parents[k]=parents[parents[k]]
+            k=parents[k]
+        return k
+    for i,j,links in sewn_pairs:
+        for a,b in _pair_table(links,len(rests[i]),len(rests[j])):
+            if np.array_equal(rests[i][a],rests[j][b]) and np.array_equal(firsts[i][a],firsts[j][b]):
+                parents[root(offsets[i]+a)] = root(offsets[j]+b)
+    for slot,(owner, rest, first, face) in enumerate(zip(ids, rests, firsts, faces)):
+        aliases={}
+        same=[]
+        if len(sewn_pairs):
+            for a in range(len(rest)):
+                b=aliases.setdefault(root(offsets[slot]+a),a)
+                if a!=b: same.append((a,b))
+        rest, first, face = _overlap_module().checked_source_shapes(rest, first, face)
+        hit = set()
+        for p in (rest,first):
+            pairs = find_triangle_intersections(p, face, sewn_pairs=same or None,
+                                                max_pairs=limit+1, max_candidates=2_000_000,certify_separation=True)
+            if len(pairs) > limit:
+                raise ValueError("initial overlap receipt exceeds the 256-pair hard limit")
+            subset = {tuple(sorted(map(int,q))) for q in pairs}
+            if p is rest:
+                hit = subset
+            elif hit != subset:
+                raise ValueError("authored rest/F0 initial overlap pair sets disagree")
+        if hit and not np.array_equal(rest,first):
+            ok=_overlap_module().authored_path_ok
+            if any(not ok(rest[face[[a,b]]],first[face[[a,b]]]) for a,b in hit):
+                raise ValueError("initial overlap worsened or changed ambiguously between rest and F0")
+        if hit:
+            _,degree=np.unique(np.asarray(sorted(hit)).ravel(),return_counts=True)
+            if int(degree.max()) > 8:
+                raise ValueError("initial overlap fan exceeds 8 other triangles at one face; repair the cloth")
+        result.extend((owner,a,b) for a,b in hit)
+        if len(result) > limit:
+            raise ValueError("initial overlap receipt exceeds the global 256-pair hard limit")
+    return tuple(sorted(result))
+
+
+def _bundle_overlap_rows(arrays, config):
+    ids = [c.get("index",k) for k,c in enumerate(config.get("cloths",()))]
+    if any(type(k) is not int or k < 0 for k in ids) or len(set(ids)) != len(ids):
+        raise ValueError("ambiguous cloth indices in overlap receipt")
+    rests=[arrays[f"cloth_{i}_rest"] for i in ids]
+    frames=[arrays[f"cloth_{i}_frames"] for i in ids]
+    faces=[arrays[f"cloth_{i}_faces"] for i in ids]
+    errors=[]
+    sewn=_bundle_rest_seams(config.get("cloths",[]),list(range(len(ids))),
+                            config.get("cross_stitches") or [],rests,faces,frames,
+                            (config.get("solver") or {}).get("stitch_stiffness",1000.),errors)
+    if errors:
+        raise ValueError("Invalid cloth controls for initial overlap receipt: "+"; ".join(errors))
+    return _collect_overlap_rows(rests,[fr[0] for fr in frames],faces,ids,sewn_pairs=sewn)
+
+
+def write_initial_overlap_receipt(arrays, config):
+    """Export an explicit, compact, bounded table in the validated NPZ, not JSON."""
+    result = _bundle_overlap_rows(arrays, config)
+    config["initial_overlap_exemption"] = True
+    config["initial_overlap_count"] = len(result)
+    arrays["ignored_self_pairs"] = np.asarray(result, dtype="<i4").reshape(-1,3)
+    return result
+
+
 def audit_rest_intersections(
     cloth_rests: Sequence[np.ndarray],
     cloth_faces: Sequence[np.ndarray],
@@ -1335,6 +1457,8 @@ def audit_rest_intersections(
     cloth_indices: Sequence[int] | None = None,
     eps: float = 1.0e-9,
     max_report: int = 8,
+    ignored_self_pairs=(),
+    certify_separation=False,
 ) -> dict:
     """Gate 5: rest-pose exact triangle intersections, as the solver's pre-DAT check would count them.
 
@@ -1378,7 +1502,32 @@ def audit_rest_intersections(
         if len(pr):
             sew.append(pr + np.array([offsets[a], offsets[b]], dtype=np.int64))
     sew_arr = np.concatenate(sew) if sew else None
-    cc = find_triangle_intersections(pos, cf, eps=eps, sewn_pairs=sew_arr)
+    cc = find_triangle_intersections(pos, cf, eps=eps, sewn_pairs=sew_arr,certify_separation=certify_separation)
+    if len(ignored_self_pairs):
+        # Use both registered owner and local triangle IDs. Never subtract a
+        # count: a new crossing must remain fatal even if an old one disappeared.
+        receipt = set(ignored_self_pairs)
+        ends = np.cumsum([len(f) for f in faces], dtype=np.int64)
+        starts = np.r_[0, ends[:-1]]
+        kept, infos = [], []
+        for a, b in cc:
+            i, j = np.searchsorted(ends, (a,b), side="right")
+            lo, hi = sorted((int(a-starts[i]), int(b-starts[j])))
+            key = (ids[i],lo,hi)
+            if i == j and key in receipt:
+                infos.append(key)
+            else:
+                kept.append((a,b))
+        cc = np.asarray(kept,dtype=np.int64).reshape(-1,2)
+        witnesses = []
+        for owner,a,b in sorted(infos):
+            face = faces[ids.index(owner)]
+            tris = [list(map(int, t)) for t in face[[a,b]]]
+            witnesses.append({"cloth":owner, "faces":[a,b],
+                "vertices":[sorted(t) for t in tris],
+                "edges":[sorted(sorted((t[k],t[(k+1)%3])) for k in range(3)) for t in tris]})
+        report["initial_overlap_info"] = {"severity":"INFO","ignored_self_pairs":sorted(infos),
+                         "primitive_witnesses":witnesses,"count":len(infos),"limit":256}
     report["cloth_cloth"] = int(len(cc))
     report["pairs"]["cloth_cloth"] = cc[:max_report].tolist()
     if len(cc):
@@ -1420,7 +1569,7 @@ def audit_rest_intersections(
             tv = np.asarray(tv, dtype=np.float64)
             tf = np.asarray(tf, dtype=np.int64).reshape(-1, 3)
             allv = np.concatenate([pos, tv])
-            pr = find_triangle_intersections(allv, cf, tf + len(pos), eps=eps)
+            pr = find_triangle_intersections(allv, cf, tf + len(pos), eps=eps,certify_separation=certify_separation)
             total += len(pr)
             if len(pr):
                 report["pairs"].setdefault(label, []).extend(pr[:max_report].tolist())
@@ -1484,10 +1633,12 @@ def _load_job(inbox_dir: Path) -> tuple[dict, dict[str, np.ndarray]]:
         max_compressed_bytes=DEFAULT_JOB_MAX_BYTES,
         max_uncompressed_bytes=DEFAULT_JOB_MAX_BYTES,
         max_members=DEFAULT_JOB_MAX_MEMBERS,
-        max_member_bytes={"config_json": DEFAULT_MAX_META_JSON_BYTES},
+        max_member_bytes={"config_json": DEFAULT_MAX_META_JSON_BYTES, "ignored_self_pairs": 7168},
     ) as z:
         if "config_json" not in z:
             raise ValueError("job.npz missing required 'config_json' array.")
+        if "ignored_self_pairs" in z:
+            z.check_headers({"ignored_self_pairs": (np.dtype("<i4"), 2), "config_json": (np.dtype(np.uint8),1)})
         cfg_arr = np.asarray(z["config_json"])
         if cfg_arr.dtype != np.uint8 or cfg_arr.ndim != 1:
             raise ValueError(
@@ -1601,6 +1752,15 @@ def audit_exported_job_bundle(
     if any(type(i) is not int or i < 0 for i in indices) or len(set(indices)) != len(indices):
         return {"passed": False, "errors": [*errors, "cloth index must be a distinct nonnegative integer"],
                 "warnings": warnings, "metrics": metrics}
+    approved = ()
+    if "initial_overlap_exemption" in cfg or "ignored_self_pairs" in arrays:
+        try:
+            approved = _overlap_module().rows(cfg, arrays)
+            if cfg.get("initial_overlap_exemption") and approved != _bundle_overlap_rows(arrays,cfg):
+                raise ValueError("initial overlap receipt disagrees with exact authored rest/F0")
+        except (KeyError, IndexError, ValueError, TypeError) as exc:
+            approved = ()
+            errors.append(f"Invalid initial overlap receipt: {exc}")
     if any(i != k for k, i in enumerate(indices)):
         originals = arrays
         arrays = {name: value for name, value in originals.items() if not name.startswith("cloth_")}
@@ -1770,7 +1930,8 @@ def audit_exported_job_bundle(
         proxy_ent = (body_frames[0], body_faces) if body_frames is not None and body_faces is not None else None
         inter = audit_rest_intersections(
             c_rests, c_faces, [(c["verts"], c["faces"]) for c in cages if c["faces"] is not None], proxy_ent,
-            sewn_pairs=sewn, cloth_indices=c_ids,
+            sewn_pairs=sewn, cloth_indices=[indices[k] for k in c_ids] if approved else c_ids,
+            ignored_self_pairs=approved,certify_separation=bool(approved),
             cloth_names=[cloths[k].get("name") or f"cloth_{k}" for k in c_ids])
         metrics["rest_intersections"] = inter
         errors.extend(inter["errors"])
@@ -2027,9 +2188,16 @@ def run_deep_preflight_scene(
                     sewn.append((i, i, pairs))
             except (TypeError, ValueError, IndexError) as exc:
                 errors.append(f"Rest intersection check ignored seam exclusions for {c.obj.name!r}: {exc}")
+        approved = ()
+        if getattr(settings, "initial_overlap_exemption", False):
+            try:
+                approved = _collect_overlap_rows(rests,rests,cloth_tris,[i for i,_ in cloth_slots],sewn_pairs=sewn)
+            except (TypeError, ValueError, IndexError) as exc:
+                errors.append(f"Invalid initial overlap candidate: {exc}")
         inter = audit_rest_intersections(
             rests, cloth_tris, [(cv, tr) for cv, _i, tr in cage_rest if tr is not None], (proxy_a[0], faces),
-            sewn_pairs=sewn, cloth_indices=[i for i, _ in cloth_slots], cloth_names=[c.obj.name for c in clothes])
+            sewn_pairs=sewn, ignored_self_pairs=approved, certify_separation=bool(approved),
+            cloth_indices=[i for i, _ in cloth_slots], cloth_names=[c.obj.name for c in clothes])
         if owned_cloth_proxies and inter.get("errors"):
             inter["proxy_readonly"] = True
             inter["recovery_op"] = RECOVERY_OP_RESTORE_CLOTH_SOURCES
@@ -2057,7 +2225,7 @@ def _paired_segment_distance(p0,p1,q0,q1):
     return np.minimum(best,np.where(good,interior,np.inf))
 
 
-def exact_mesh_clearance_gate(cloth_vertices,cloth_faces,target_vertices,target_faces,*,minimum_m,require_closed=False):
+def exact_mesh_clearance_gate(cloth_vertices,cloth_faces,target_vertices,target_faces,*,minimum_m,require_closed=False,certify_separation=False):
     """Conservative threshold proof in meters: all potentially near triangles.
 
     Includes both point-face directions, all nine edge-edge combinations and
@@ -2114,7 +2282,7 @@ def exact_mesh_clearance_gate(cloth_vertices,cloth_faces,target_vertices,target_
             if not len(ids):continue
             x=np.broadcast_to(ta[i],(len(ids),3,3));y=tb[ids]
             tested+=len(ids)
-            cross=triangle_pairs_intersect(x,y,eps=1.e-9)
+            cross=triangle_pairs_intersect(x,y,eps=1.e-9,certify_separation=certify_separation)
             if np.any(cross):
                 return {"passed":False,"minimum_m":length,"target_closed":closed,"sign_scope":sign_scope,"tested_pairs":tested,"distance_m":0.,"witness_faces":[i,int(ids[np.flatnonzero(cross)[0]])],"intersection":True}
             ds=[point_triangle_distance(x[:,j],y[:,0],y[:,1],y[:,2]) for j in range(3)]

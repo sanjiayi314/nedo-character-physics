@@ -59,6 +59,7 @@ from .exporter import (
     export_v070_soft_fields,
     nedo_to_bl,
 )
+from .capsule_anatomy import CAPSULE_SPECS, CapsuleAnatomy, fit_interior_segment
 from .gpudock_client import resolve_nedo_repo_dir
 from .properties import get_addon_preferences
 from .proxy_collider import disable_export_modifiers, ensure_object_mode, restore_modifiers
@@ -113,23 +114,6 @@ class _PreviewOwnershipViolationError(RuntimeError):
 def _require_main_thread(op_name: str) -> None:
     if threading.current_thread() is not threading.main_thread():
         raise RuntimeError(f"NeDO Live Preview '{op_name}' must be called on Blender's main thread.")
-
-# Anatomical bone keywords for automatic simplified body capsule colliders.
-_CAPSULE_BONE_SPECS: tuple[tuple[str, tuple[str, ...], float, float], ...] = (
-    # (logical_name, candidate_lower_substrings, min_radius_m, max_radius_m)
-    ("pelvis", ("pelvis", "hips", "hip", "cf_j_hips", "j_bip_c_hips", "下半身"), 0.070, 0.140),
-    ("spine_01", ("spine_01", "spine1", "spine.001", "cf_j_spine01", "j_bip_c_spine", "mixamorig:spine"), 0.065, 0.130),
-    ("spine_02", ("spine_02", "spine2", "spine.002", "cf_j_spine02", "j_bip_c_chest", "mixamorig:spine1", "上半身"), 0.068, 0.135),
-    ("spine_03", ("spine_03", "spine3", "spine.003", "cf_j_spine03", "j_bip_c_upperchest", "upperchest", "upper_chest", "chest", "mixamorig:spine2", "上半身2"), 0.070, 0.140),
-    ("upperarm_l", ("upperarm_l", "upper_arm.l", "leftarm", "j_bip_l_upperarm", "cf_j_armup_l", "左腕"), 0.030, 0.065),
-    ("upperarm_r", ("upperarm_r", "upper_arm.r", "rightarm", "j_bip_r_upperarm", "cf_j_armup_r", "右腕"), 0.030, 0.065),
-    ("lowerarm_l", ("lowerarm_l", "forearm.l", "leftforearm", "j_bip_l_lowerarm", "cf_j_armlow01_l", "左ひじ"), 0.025, 0.055),
-    ("lowerarm_r", ("lowerarm_r", "forearm.r", "rightforearm", "j_bip_r_lowerarm", "cf_j_armlow01_r", "右ひじ"), 0.025, 0.055),
-    ("thigh_l", ("thigh_l", "thigh.l", "leftupleg", "j_bip_l_upperleg", "cf_j_thigh00_l", "左足"), 0.045, 0.095),
-    ("thigh_r", ("thigh_r", "thigh.r", "rightupleg", "j_bip_r_upperleg", "cf_j_thigh00_r", "右足"), 0.045, 0.095),
-)
-_BONE_EXCLUDE_TOKENS = ("breast", "bust", "nipple", "twist", "ik", "ctrl", "pole", "helper", "mch", "target")
-
 
 # ---------------------------------------------------------------------------
 # Runtime root, live_protocol import, and worker Python discovery
@@ -799,6 +783,9 @@ class _TrackedCapsule:
     p0_rest_bl: tuple[float, float, float]
     p1_rest_bl: tuple[float, float, float]
     radius: float
+    end_bone_name: str = ""  # anatomical joint, when explicitly known
+    joint_start_fraction: float = 0.0
+    joint_end_fraction: float = 1.0
 
 
 def _find_body_armature(body_obj: bpy.types.Object | None) -> bpy.types.Object | None:
@@ -843,47 +830,75 @@ def _auto_fit_body_capsules(
             r = min(r, d_cage - min_clearance)
         return float(r)
 
+    # Thigh capsules previously used the same 30th-percentile radius as the
+    # upper torso, even where the leg narrows near the knee. Fit against
+    # actual evaluated BODY triangles (not visual hull/proxy vertices), and
+    # retain the original separate 4 mm cage clearance contract.
+    body_tree = None
+    cage_tree = None
+    from mathutils.bvhtree import BVHTree
+    from mathutils.kdtree import KDTree
+    if arm_obj is not None and arm_obj.data is not None:
+        body_eval = body_obj.evaluated_get(depsgraph) if depsgraph is not None else body_obj
+        mesh = body_eval.to_mesh()
+        try:
+            if mesh is not None and len(mesh.vertices) and len(mesh.polygons):
+                mesh.calc_loop_triangles()
+                world = [body_eval.matrix_world @ v.co for v in mesh.vertices]
+                faces = [tuple(t.vertices) for t in mesh.loop_triangles]
+                if faces:
+                    body_tree = BVHTree.FromPolygons(world, faces, all_triangles=True)
+        finally:
+            body_eval.to_mesh_clear()
+        if len(all_cage_verts_bl):
+            cage_tree = KDTree(len(all_cage_verts_bl))
+            for i, point in enumerate(all_cage_verts_bl):
+                cage_tree.insert(Vector(point), i)
+            cage_tree.balance()
+
     if arm_obj is not None and arm_obj.data is not None:
         arm_eval = arm_obj.evaluated_get(depsgraph) if depsgraph is not None else arm_obj
         pose_bones_col = getattr(getattr(arm_eval, "pose", None), "bones", None)
         use_pose = bool(pose_bones_col is not None and len(pose_bones_col) > 0)
-        bones = list(pose_bones_col) if use_pose else list(arm_obj.data.bones)
+        anatomy = CapsuleAnatomy(arm_obj.data.bones)
         arm_mw = arm_eval.matrix_world.copy()
-        used_bones: set[str] = set()
 
-        for logical_name, keywords, r_min, r_max in _CAPSULE_BONE_SPECS:
+        for logical_name, r_min, r_max in CAPSULE_SPECS:
             if len(capsules) >= max_capsules:
                 break
-            matched_bone = None
-            # Exact / priority match first
-            for kw in keywords:
-                for b in bones:
-                    if b.name in used_bones:
-                        continue
-                    low = b.name.lower()
-                    if any(ex in low for ex in _BONE_EXCLUDE_TOKENS):
-                        continue
-                    if low == kw or low.endswith(f":{kw}") or low.endswith(f".{kw}") or kw in low:
-                        matched_bone = b
-                        break
-                if matched_bone is not None:
-                    break
+            rest_bone = anatomy.bone(logical_name)
+            if rest_bone is None:
+                continue
+            end_bone, rest_delta = anatomy.axis(logical_name, rest_bone)
+            matched_bone = pose_bones_col.get(rest_bone.name) if use_pose else rest_bone
             if matched_bone is None:
                 continue
 
+            joint_name = ""
             if use_pose:
                 head_w = arm_mw @ matched_bone.head
-                tail_w = arm_mw @ matched_bone.tail
                 bone_world_mat = arm_mw @ matched_bone.matrix
+                end_pose = pose_bones_col.get(end_bone.name) if end_bone is not None else None
+                if end_pose is not None:
+                    tail_w = arm_mw @ end_pose.head
+                    joint_name = end_bone.name
+                else:
+                    try:
+                        local_delta = rest_bone.matrix_local.to_3x3().inverted() @ Vector(rest_delta)
+                    except ValueError:
+                        continue
+                    tail_w = head_w + bone_world_mat.to_3x3() @ local_delta
             else:
-                head_w = arm_mw @ matched_bone.head_local
-                tail_w = arm_mw @ matched_bone.tail_local
-                bone_world_mat = arm_mw @ matched_bone.matrix_local
+                head_w = arm_mw @ rest_bone.head_local
+                tail_w = arm_mw @ (rest_bone.head_local + Vector(rest_delta))
+                bone_world_mat = arm_mw @ rest_bone.matrix_local
+                if end_bone is not None:
+                    joint_name = end_bone.name
 
             a_w = np.array([head_w.x, head_w.y, head_w.z], dtype=np.float64)
             b_w = np.array([tail_w.x, tail_w.y, tail_w.z], dtype=np.float64)
             seg_len = float(np.linalg.norm(b_w - a_w))
-            if seg_len < 0.02:
+            if not np.isfinite(seg_len) or seg_len < 0.02:
                 continue
 
             # Inset capsule endpoints slightly so adjacent bone capsules don't bulge awkwardly
@@ -900,7 +915,37 @@ def _auto_fit_body_capsules(
                 if len(near) >= 12:
                     raw_r = float(np.percentile(near, 30)) * 0.90
 
-            rad = _safe_radius(p0_w, p1_w, raw_r, r_min, r_max)
+            if logical_name.startswith("thigh_"):
+                if body_tree is None:
+                    continue
+                # Bound clearance throughout the full center line, not just
+                # at its endpoints or from mean/percentile body vertices.
+                line_len = float(np.linalg.norm(p1_w - p0_w))
+                count = max(2, int(math.ceil(line_len / .0005)) + 1)
+                samples = np.linspace(p0_w, p1_w, count)
+                distances = []
+                for point in samples:
+                    q = Vector(point)
+                    nearest, normal, _idx, distance = body_tree.find_nearest(q)
+                    if nearest is None or normal is None or (q - nearest).dot(normal) > 1e-6:
+                        distances.append(-math.inf)
+                        continue
+                    if cage_tree is not None:
+                        _co, _i, cage_dist = cage_tree.find(q)
+                        distance = min(distance, cage_dist)
+                    distances.append(distance)
+                chosen = fit_interior_segment(
+                    distances, line_len / (count - 1),
+                    max(r_min, min(r_max, raw_r)),
+                    clearance=min_clearance, preferred_length=.70 * seg_len,
+                )
+                if chosen is None:
+                    continue
+                i0, i1, radius = chosen
+                p0_w, p1_w = samples[i0], samples[i1]
+                rad = min(radius, _safe_radius(p0_w, p1_w, radius, 0.0, r_max))
+            else:
+                rad = _safe_radius(p0_w, p1_w, raw_r, r_min, r_max)
             if rad < 0.015:
                 continue
 
@@ -920,9 +965,11 @@ def _auto_fit_body_capsules(
                     p0_rest_bl=(float(p0_w[0]), float(p0_w[1]), float(p0_w[2])),
                     p1_rest_bl=(float(p1_w[0]), float(p1_w[1]), float(p1_w[2])),
                     radius=rad,
+                    end_bone_name=joint_name,
+                    joint_start_fraction=float(np.dot(p0_w - a_w, dir_v) / seg_len),
+                    joint_end_fraction=float(np.dot(p1_w - a_w, dir_v) / seg_len),
                 )
             )
-            used_bones.add(matched_bone.name)
 
     # Boneless / fallback torso capsule behind soft cages
     if not capsules and len(collider_world_bl) > 0:
@@ -996,6 +1043,19 @@ def _evaluate_capsules_bl(
             mat = body_mw
         p0 = mat @ Vector(cap.p0_local)
         p1 = mat @ Vector(cap.p1_local)
+        # Follow the actual joint head under animated translation/stretch as
+        # well as rotation; the fixed bone-local offsets remain a fallback.
+        if cap.end_bone_name and arm_mw is not None and pose_bones is not None:
+            start_bone = pose_bones.get(cap.bone_name)
+            end_bone = pose_bones.get(cap.end_bone_name)
+            if start_bone is not None and end_bone is not None:
+                a = arm_mw @ start_bone.head
+                b = arm_mw @ end_bone.head
+                length = (b - a).length
+                if math.isfinite(length) and length >= 0.02:
+                    delta = b - a
+                    p0 = a + delta * cap.joint_start_fraction
+                    p1 = a + delta * cap.joint_end_fraction
         out[i, 0:3] = (float(p0.x), float(p0.y), float(p0.z))
         out[i, 3:6] = (float(p1.x), float(p1.y), float(p1.z))
         out[i, 6] = float(cap.radius)

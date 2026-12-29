@@ -77,6 +77,7 @@ class ForceSpec:
     amendments:object=None
     stitch_plan:object=None
     attachment_stiffness:float=0.0
+    cage_volume:object=None
 
     def validate(self):
         n=self.n
@@ -98,6 +99,11 @@ class ForceSpec:
             if (not np.all(s[:,1]==s[:,2]) or not np.all(self.ratios.view(U32)==0)
                 or len(np.unique(s[:,:2]))!=2*len(s)):
                 raise ValueError("This restricted preview requires 0-ratio disjoint point seams; CPU not silently selected")
+        if self.cage_volume is not None:
+            from native_volume import CageVolumeSpec
+            if type(self.cage_volume) is not CageVolumeSpec:
+                raise ValueError("Unverified cage-volume spec")
+            self.cage_volume.validate(n,self.tets)
         numbers=(self.dt,self.gravity,self.cloth_mu,self.cloth_bulk,self.cloth_slope,self.tet_mu,self.tet_lam,
           self.stitch_stiffness,self.body_radius,self.contact_radius,self.body_stiffness,self.contact_stiffness,self.friction,
           self.contact_friction,self.epsilon,self.edge_epsilon)
@@ -130,9 +136,11 @@ class NativeForce:
                            attachment_stiffness=s.attachment_stiffness,prefix=tag+"sparse_stitch/")
         has_stitch=bool(len(s.stitch) or self.stitch_stage)
         order=s.order or (("stitch",) if has_stitch else ())
-        valid={"stitch","ground_friction","ground_kkt","compliant","soft_gravity"}
+        valid={"stitch","ground_friction","ground_kkt","compliant","soft_gravity","cage_volume"}
         if (any(k not in valid for k in order) or order.count("stitch")!=has_stitch
                 or order.count("ground_friction")!=bool(ground)
+                or order.count("cage_volume")!=(s.cage_volume is not None)
+                or (s.cage_volume is not None and (not order or order[0]!="cage_volume"))
                 or (ground is None and "ground_kkt" in order)
                 or (self.amendments is None and ({"compliant","soft_gravity"} & set(order)))):
             raise ValueError("Unverified ordered OpenCL force-stage inventory")
@@ -140,6 +148,7 @@ class NativeForce:
         self.faces=self.up("faces",s.faces);self.edges=self.up("edges",s.edges)
         self.dm=self.up("dm",s.dm)
         self.body=[arena.reserve(tag+k,max(4,12*s.n*self.bc)) for k in ("points","displacements","normals")]
+        self._body_bytes=[None]*3
         arena.compile(read_source("vertex_grad_221.cl"),("vertex_gradient",))
         self.ix=OrderedContact(arena,scalar,n=s.n,face_count=len(s.faces),edge_count=len(s.edges),
                                vt_capacity=vc,ee_capacity=ec,prefix=tag+"contact",compile_kernels=True)
@@ -158,6 +167,10 @@ class NativeForce:
             self.tm,self.inv,self.vol=[self.up(q,getattr(s,q)) for q in ("tets","tet_dm","tet_vol")]
             self.toff,self.tids=[self.up(k,q) for k,q in zip(("toff","tids"),graph_slots(s.tets,s.n))]
             self.ts=arena.reserve(tag+"tet_slots",12*4*len(s.tets))
+        self.volume=None
+        if s.cage_volume is not None:
+            from native_volume import NativeCageVolume
+            self.volume=NativeCageVolume(arena,scalar,s.cage_volume,s.tets,self.tm,s.n,self.sticky,tag=tag+"cage_volume/")
         if len(s.stitch) and self.stitch_stage is None:
             arena.compile(read_source("stitch_port/ordered_stitch.cl"),("stitch_grad_disjoint",))
             self.st=self.up("st",s.stitch);self.srat=self.up("srat",s.ratios)
@@ -181,8 +194,20 @@ class NativeForce:
             a.write(self.dm,expected(changed_metric,(len(self.s.faces),2,2),F,"changed cloth rest",True).tobytes())
         if self.bc:
             if len(body)!=3:raise ValueError("Missing body planes")
-            for b,c in zip(self.body,body):
-                a.write(b,expected(c,(self.n,self.bc,3),F,"body input",True).tobytes())
+            # Only these three buffers are read-only by all kernels. Their
+            # ctypes staging is not an equality oracle: retain an independent
+            # immutable snapshot and compare bytes, not NumPy/Torch identity.
+            # Cap *extra* host memory: very large moving collider batches stream.
+            cache=(self.n*self.bc*36 <= (16<<20))
+            for index,(b,c) in enumerate(zip(self.body,body)):
+                raw=expected(c,(self.n,self.bc,3),F,"body input",True).tobytes()
+                if cache and self._body_bytes[index]==raw:
+                    a.total["body_input_writes_elided"]+=1
+                    a.total["body_input_bytes_elided"]+=len(raw)
+                    continue
+                self._body_bytes[index]=None
+                a.write(b,raw)
+                if cache:self._body_bytes[index]=raw
         elif len(body):raise ValueError("Declared no body planes for epoch")
     def begin(self,body,changed_metric=None,*,pin_boundary=None,attachment_targets=None):
         self.ar.write(self.sticky,bytes(4))
@@ -209,7 +234,10 @@ class NativeForce:
             a.dispatch("tet_gather",n,self.toff,self.tids,self.ts,out,tmp)
             out,tmp=tmp,out
         for stage in self.order:
-            if stage=="stitch":
+            if stage=="cage_volume":
+                self.volume.dispatch(position,out,tmp)
+                out,tmp=tmp,out
+            elif stage=="stitch":
                 if self.stitch_stage is not None:
                     self.stitch_stage.dispatch(position,out)
                 else:

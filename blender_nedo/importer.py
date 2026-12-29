@@ -6,6 +6,7 @@ from __future__ import annotations
 from pathlib import Path
 import hashlib
 import json
+import math
 import os
 import shutil
 import struct
@@ -490,6 +491,57 @@ def _resolve_exported_frame_start(
     return float(settings.frame_start)
 
 
+def _playback_schedule(outbox, job_id, metrics, locked):
+    """Check the accepted timeline against a same-job input when available."""
+    from .preroll import timeline
+
+    reported = timeline(metrics)
+    if locked:
+        # The live completion guard binds the verified metrics timeline to the
+        # sealed original job. Retain original bytes, derive only display samples.
+        return reported
+    original = None
+    original_present = False
+    if outbox.parent.name == "outbox":
+        source = outbox.parent.parent / "inbox" / validate_job_id(job_id) / "job.npz"
+        if source.is_file():
+            from .safe_npz import open_job_npz_raw, uint8_npy_payload
+            with open_job_npz_raw(source, DEFAULT_MAX_META_JSON_BYTES) as ar:
+                raw = ar.read_member_bytes("config_json", DEFAULT_MAX_META_JSON_BYTES)
+            cfg = json.loads(uint8_npy_payload(raw))
+            original = timeline(cfg)
+            if original and cfg.get("job_id") != job_id:
+                raise ValueError("Sibling pre-roll input job ID does not match the verified outbox.")
+            original_present = True
+    if reported and original_present and original != reported:
+        raise ValueError("Exported and accepted pre-roll timelines disagree.")
+    return original or reported
+
+
+def _prepare_playback(paths, headers, cache, schedule, *, locked=False):
+    """Leave verified outbox bytes and manifest untouched; publish only complete derived files."""
+    from .preroll import crop_pc2
+
+    staged = Path(tempfile.mkdtemp(prefix=".stage-trim-", dir=cache))
+    final = cache / ("preroll_playback" if locked else "preroll_playback_" + uuid.uuid4().hex)
+    if locked and os.path.lexists(final):
+        raise ValueError("A verified AMD pre-roll derivative destination already exists.")
+    try:
+        result = {}
+        for name in headers:
+            # Relative paths were verified by the import manifest. Jobs use flat
+            # PC2 outputs; do not let an unrelated file overwrite a derivative.
+            if Path(name).name != name:
+                raise ValueError("Pre-roll expects flat named PC2 outputs.")
+            crop_pc2(paths[name], staged / name, schedule)
+            result[name] = final / name
+        os.replace(staged, final)
+        return {**paths, **result}
+    finally:
+        if staged.exists():
+            shutil.rmtree(staged)
+
+
 def _owned_sim_target(obj):
     getter = getattr(obj, "get", None)
     value = getter("nedo_cloth_proxy_owner") if callable(getter) else None
@@ -527,6 +579,36 @@ def import_job_result(
         **({"locked_amd_destination": True} if locked_amd else {}),
     )
 
+    m_data = {}
+    combined_soft_keys: set[str] = set()
+    metrics_fp = copied_paths.get("metrics.json")
+    if locked_amd:
+        from .amd_rebind import _json as _amd_json, _small as _amd_small
+        m_data = _amd_json(_amd_small(metrics_fp))
+        frame_start = m_data["frame_start"]
+        if type(frame_start) is not int:
+            raise ValueError("No exact AMD frame start in the verified output.")
+        combined_soft_keys = set(m_data.get("combined_soft_targets", {}))
+    elif metrics_fp is not None and metrics_fp.is_file():
+        try:
+            decoded = json.loads(metrics_fp.read_text(encoding="utf-8"))
+            if isinstance(decoded, dict):
+                m_data = decoded
+            cst = m_data.get("combined_soft_targets")
+            if isinstance(cst, dict):
+                combined_soft_keys = {str(k) for k in cst.keys()}
+        except Exception:
+            pass
+
+    playback_schedule = _playback_schedule(outbox_dir, manifest["job_id"], m_data, locked_amd)
+    if playback_schedule:
+        copied_paths = _prepare_playback(copied_paths, pc2_headers, _local_job_cache, playback_schedule, locked=locked_amd)
+        if locked_amd:
+            frame_start = playback_schedule[1]
+
+    recovery = validate_pinch_recovery(m_data.get("pinch_recovery_receipt"), m_data)
+    if not locked_amd and getattr(settings, "soft_pinch_recovery", False) and recovery is None:
+        raise ValueError("Imported result does not contain the requested pinch recovery receipt.")
     # Pre-validate all target objects, vertex counts, and vertex groups BEFORE mutating scene
     cloth_plan: list[tuple[int, bpy.types.Object, str, Path]] = []
     for k, item in enumerate(settings.cloth_items):
@@ -544,24 +626,6 @@ def import_job_result(
                 f"PC2 has {actual_nv}, Blender mesh has {expected_nv}."
             )
         cloth_plan.append((k, c_obj, pc2_name, copied_paths[pc2_name]))
-
-    combined_soft_keys: set[str] = set()
-    metrics_fp = copied_paths.get("metrics.json")
-    if locked_amd:
-        from .amd_rebind import _json as _amd_json, _small as _amd_small
-        m_data = _amd_json(_amd_small(metrics_fp))
-        frame_start = m_data["frame_start"]
-        if type(frame_start) is not int:
-            raise ValueError("No exact AMD frame start in the verified output.")
-        combined_soft_keys = set(m_data.get("combined_soft_targets", {}))
-    elif metrics_fp is not None and metrics_fp.is_file():
-        try:
-            m_data = json.loads(metrics_fp.read_text(encoding="utf-8"))
-            cst = m_data.get("combined_soft_targets")
-            if isinstance(cst, dict):
-                combined_soft_keys = {str(k) for k in cst.keys()}
-        except Exception:
-            pass
 
     soft_plan: list[tuple[int, bpy.types.Object, str, str, Path]] = []
     for j, item in enumerate(settings.soft_items):
@@ -613,7 +677,8 @@ def import_job_result(
 
         if not locked_amd:
             job_id = str(manifest.get("job_id", "") or outbox_dir.name)
-            frame_start = _resolve_exported_frame_start(outbox_dir, copied_paths, job_id, settings)
+            frame_start = (playback_schedule[1] if playback_schedule else
+                           _resolve_exported_frame_start(outbox_dir, copied_paths, job_id, settings))
         attached: list[str] = []
 
         # Attach NeDO_Cloth_Cache on each cloth item
@@ -665,8 +730,82 @@ def import_job_result(
         raise
     for obj, mod, name, viewport, render in old:
         obj.modifiers.remove(mod)
+    if hasattr(settings, "pinch_recovery_json"):
+        settings.pinch_recovery_json = json.dumps({"job_id": manifest["job_id"], "receipt": recovery}, allow_nan=False) if recovery is not None else ""
     return attached
 
+
+def validate_pinch_recovery(receipt, metrics=None):
+    """Only retain a bounded structured worker result; no heuristic success claims."""
+    if receipt is None:
+        return None
+    if type(receipt) is not dict or set(receipt) != {
+            "frames", "entries", "max_residual_penetration_mm", "global_fuse", "policy"}:
+        raise ValueError("Invalid pinch recovery receipt fields.")
+    frames, entries = receipt["frames"], receipt["entries"]
+    if (type(frames) is not list or len(frames) > 4096 or
+            any(type(f) is not int or not -30 <= f <= 1_048_574 for f in frames) or
+            frames != sorted(set(frames)) or type(entries) is not list or len(entries) > 32768 or
+            type(receipt["global_fuse"]) is not bool or type(receipt["policy"]) is not str or
+            not 0 < len(receipt["policy"]) <= 128):
+        raise ValueError("Invalid pinch recovery receipt bounds.")
+    def number(v):
+        return type(v) in (int, float) and math.isfinite(v) and v >= 0
+    if not number(receipt["max_residual_penetration_mm"]):
+        raise ValueError("Invalid residual penetration in recovery receipt.")
+    rows = set()
+    max_depth = 0.
+    for entry in entries:
+        if type(entry) is not dict or set(entry) != {
+                "frame", "substep", "reduced_pair_count", "max_residual_penetration_mm", "max_step_displacement_mm",
+                "max_affected_residual_penetration_mm", "max_other_cloth_residual_penetration_mm"}:
+            raise ValueError("Invalid pinch recovery entry.")
+        f, sub, pairs = entry["frame"], entry["substep"], entry["reduced_pair_count"]
+        if (type(f) is not int or f not in frames or type(sub) is not int or not 0 <= sub <= 30 or
+                type(pairs) is not int or not 0 <= pairs <= 2097152 or
+                not number(entry["max_residual_penetration_mm"]) or not number(entry["max_step_displacement_mm"]) or
+                not number(entry["max_affected_residual_penetration_mm"]) or
+                not number(entry["max_other_cloth_residual_penetration_mm"]) or
+                entry["max_residual_penetration_mm"] != max(entry["max_affected_residual_penetration_mm"],
+                                                           entry["max_other_cloth_residual_penetration_mm"])):
+            raise ValueError("Invalid local recovery measurement.")
+        rows.add(f)
+        max_depth = max(max_depth, entry["max_residual_penetration_mm"])
+    if sorted(rows) != frames or max_depth != receipt["max_residual_penetration_mm"]:
+        raise ValueError("Inconsistent pinch recovery totals.")
+    if isinstance(metrics, dict) and type(metrics.get("frame_start")) is int and type(metrics.get("num_frames")) is int:
+        s = metrics["frame_start"]
+        if any(not s <= f < s + metrics["num_frames"] for f in frames):
+            raise ValueError("Recovery frame is outside the verified solver range.")
+    if metrics is not None and receipt["global_fuse"]:
+        raise ValueError("A fused job cannot publish successful caches.")
+    return receipt
+
+
+def reported_pinch_failure(settings, msg):
+    """Record an explicitly failed current-worker receipt; never authorize import."""
+    if str(msg.get("job_id", "")) != str(getattr(settings, "active_job_id", "")):
+        return
+    try:
+        receipt = validate_pinch_recovery(msg.get("pinch_recovery_receipt"))
+        if receipt and receipt["global_fuse"] and hasattr(settings, "pinch_recovery_json"):
+            settings.pinch_recovery_json = json.dumps({"job_id":msg["job_id"], "receipt":receipt}, allow_nan=False)
+    except (ValueError, TypeError, OverflowError):
+        pass
+
+
+def current_pinch_recovery(settings):
+    """Display/report only the current job's committed or expressly failed receipt."""
+    raw = str(getattr(settings, "pinch_recovery_json", "") or "")
+    if not raw or len(raw) > 4 << 20:
+        return None
+    try:
+        record = json.loads(raw)
+        if record.get("job_id") != str(getattr(settings, "active_job_id", "")):
+            return None
+        return validate_pinch_recovery(record.get("receipt"))
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
 
 
 def rebind_verified_amd_caches(context, settings, proof) -> list[str]:
@@ -753,6 +892,9 @@ def rebind_verified_amd_caches(context, settings, proof) -> list[str]:
                 ob.modifiers.remove(mod)
         context.view_layer.update()
         raise
+    if hasattr(settings, "pinch_recovery_json"):
+        recovery = getattr(proof, "pinch_recovery_receipt", None)
+        settings.pinch_recovery_json = json.dumps({"job_id": proof.job_id, "receipt": recovery}, allow_nan=False) if recovery is not None else ""
     return attached
 
 

@@ -8,6 +8,7 @@ from pathlib import Path
 import ctypes as C
 import hashlib
 import math
+import numpy as np
 
 H=Path(__file__).resolve().parent
 PINS={
@@ -36,7 +37,7 @@ def locked(name):
         raise ValueError("Review required for source "+name)
     return b.decode("utf-8-sig").replace("\r\n","\n")
 
-def make_dat_source():
+def make_dat_source(*, overlap=False):
     v=locked("vt_port/vt_dat_active.cl")
     e=locked("ee_port/ee_dat_active.cl")
     p=locked("dat_pipeline_port/project_boundary.cl")
@@ -90,10 +91,32 @@ def make_dat_source():
 """)
         if is_vt:v=s
         else:e=s
+    if overlap:
+        # Only in the explicit overlap mode. Full force catalogue is retained;
+        # DAT receives proposal-local certified primitive subsets.
+        decl = "int nvertices,int nprimitive,float gamma) {"
+        args = ("int nvertices,int nprimitive,float gamma,"
+                "__global const long *exclusions,int exclusion_count,volatile __global uint* skip_count) {")
+        for is_vt in (True,False):
+            src=v if is_vt else e
+            src=one(src,decl,args)
+            pair="pair" if is_vt else "ids"
+            anchor=("    const int v=pair.x,f=pair.y;" if is_vt else
+                    "    const int2 ea=edges[ids.x],eb=edges[ids.y];")
+            code=(
+                "    long key=(long)"+pair+".x*(long)nprimitive+(long)"+pair+".y;\n"
+                "    int lo=0,hi=exclusion_count;\n"
+                "    while(lo<hi){int mid=lo+(hi-lo)/2; "
+                "if(exclusions[mid]<key)lo=mid+1;else hi=mid;}\n"
+                "    if(lo<exclusion_count && exclusions[lo]==key){atomic_inc(skip_count+"+
+                ("0" if is_vt else "1")+");return;}\n")
+            src=one(src,anchor,code+anchor)
+            if is_vt:v=src
+            else:e=src
     return tuple(q.encode() for q in (v,e,p+"\n"+BOUNDARY))
 
 class NativeDAT:
-    def __init__(self,arena,scalar,n,nf,ne,vc,ec,*,radius,gamma,tag="dat/",ground=None):
+    def __init__(self,arena,scalar,n,nf,ne,vc,ec,*,radius,gamma,tag="dat/",ground=None,overlap=False):
         if (not all(isinstance(t,int) and t>0 for t in (n,nf,ne,vc,ec)) or not all(map(math.isfinite,(radius,gamma)))
             or radius<=0 or not 0<gamma<1):
             raise ValueError("Unsupported DAT domain")
@@ -103,7 +126,8 @@ class NativeDAT:
             raise ValueError("GroundDAT must share the DAT queue and vertex order")
         self.ground=ground
         self.radius=float(radius);self.gamma=float(gamma)
-        v,e,p=make_dat_source()
+        self.overlap=bool(overlap)
+        v,e,p=make_dat_source(overlap=True) if self.overlap else make_dat_source()
         arena.compile(v,("init_vt_projection","build_vt_face_bounds","resident_vt_clip"))
         arena.compile(e,("build_ee_bounds","resident_ee_clip"))
         arena.compile(p,("apply_dat_truncation","reset_dat_refresh","choose_initial_now"))
@@ -115,9 +139,35 @@ class NativeDAT:
         self.budget=arena.reserve(tag+"budget",4*n)
         self.fault=arena.reserve(tag+"fault",4)
         self.choice=arena.reserve(tag+"initial_choice",12*n)
+        if self.overlap:
+            # Per authorized pair at most 6 VT and 9 EE primitive witnesses.
+            self.overlap_cap=(256*6,256*9)
+            self.overlap_buffers=tuple(arena.reserve(tag+"overlap_"+k,8*c)
+                for k,c in zip(("vt","ee"),self.overlap_cap))
+            self.overlap_counts=(0,0)
+            self.overlap_skip_count=arena.reserve(tag+"overlap_actual_skipped",8)
+
+    def set_overlap_exclusions(self, vt, ee):
+        if not self.overlap:
+            raise ValueError("No proposal-local overlap stage")
+        counts=[]
+        for keys,cap,buf,limit in zip((vt,ee),self.overlap_cap,self.overlap_buffers,
+                                      (self.n*self.nf,self.ne*self.ne)):
+            keys=np.asarray(sorted(set(keys)),dtype="<i8")
+            if (len(keys)>cap or (len(keys) and (keys[0]<0 or keys[-1]>=limit))):
+                raise ValueError("Overlap certificate keys outside resident DAT ABI")
+            full=np.zeros(cap,dtype="<i8")
+            full[:len(keys)]=keys
+            self.a.write(buf,full.tobytes())
+            counts.append(len(keys))
+        self.overlap_counts=tuple(counts)
+    def exclusion_args(self,i):
+        return (self.overlap_buffers[i],self.qi(self.overlap_counts[i]),self.overlap_skip_count) if self.overlap else ()
+
     def qi(self,v):return self.S(C.c_int32,int(v))
     def qf(self,v):return self.S(C.c_float,float(v))
     def begin(self,*,clear_fault=True,clear_refresh=True):
+        if self.overlap:self.a.write(self.overlap_skip_count,bytes(8))
         if clear_refresh:self.a.write(self.refresh,bytes(8))
         if clear_fault:
             self.a.write(self.fault,bytes(4))
@@ -152,9 +202,9 @@ class NativeDAT:
         L("build_vt_face_bounds",self.nf,current,self.d,faces,self.fb)
         L("build_ee_bounds",self.ne,current,self.d,edges,self.eb)
         L("resident_vt_clip",self.vc,current,self.d,faces,vt_pairs,self.vb,self.fb,self.fraction,self.fault,
-          counts,broad_fault,self.qi(self.vc),self.qi(self.n),self.qi(self.nf),self.qf(self.gamma))
+          counts,broad_fault,self.qi(self.vc),self.qi(self.n),self.qi(self.nf),self.qf(self.gamma),*self.exclusion_args(0))
         L("resident_ee_clip",self.ec,current,self.d,edges,ee_pairs,self.eb,self.fraction,self.fault,
-          counts,broad_fault,self.qi(self.ec),self.qi(self.n),self.qi(self.ne),self.qf(self.gamma))
+          counts,broad_fault,self.qi(self.ec),self.qi(self.n),self.qi(self.ne),self.qf(self.gamma),*self.exclusion_args(1))
         L("apply_dat_truncation",self.n,reference,current,self.d,self.fraction,self.qf(self.radius),
           after,self.qf(self.radius*(1.-1e-6)),self.qi(track),self.refresh,self.budget)
         if g is not None:g.inspect_accepted(after)

@@ -131,8 +131,9 @@ def _draw_preflight_issues(
     if not items:
         return
 
-    # Sort errors before warnings and deduplicate identical (code, target) entries
-    ordered = sorted(items, key=lambda it: 0 if it.get("severity") == "error" else 1)
+    # Sort errors, actual warnings, then advisory information.
+    order = {"error":0, "warning":1, "info":2}
+    ordered = sorted(items, key=lambda it: order.get(it.get("severity"), 1))
     deduped: list[dict[str, object]] = []
     seen_keys: set[tuple[str, str, str]] = set()
     for it in ordered:
@@ -177,7 +178,11 @@ def _draw_preflight_issues(
         if short_title == code_key or not short_title:
             short_title = msg
         display_text = f"{short_title} ({target})" if target else short_title
-        if code.startswith("AMD_BROADPHASE_") or code == "CLOTH_SELF_INTERSECT":
+        if code == "CLOTH_INITIAL_OVERLAP":
+            details = issue.get("details")
+            count = details.get("count") if isinstance(details, dict) else None
+            display_text = f"{short_title}: {count}" if type(count) is int else msg
+        elif code.startswith("AMD_BROADPHASE_") or code == "CLOTH_SELF_INTERSECT":
             display_text = f"{short_title}: {msg}" if short_title != msg else msg
         issue_icon = "ERROR" if sev == "error" else "INFO"
 
@@ -186,9 +191,19 @@ def _draw_preflight_issues(
             _draw_wrapped_label(col_i, display_text, width=34, icon=issue_icon)
             fix_lbl = tr(context, label_key) if label_key else tr(context, "btn_fix")
             row_btn = col_i.row(align=True)
+            clearance = 0.0
+            if code == "CLOTH_CAGE_INTERSECT" and target:
+                matches = [slot for slot in getattr(settings, "cloth_items", ())
+                           if getattr(getattr(slot, "obj", None), "name", None) == target]
+                if len(matches) == 1:
+                    clearance = getattr(matches[0], "auto_clearance_mm", 0.0)
+            if clearance > 0:
+                fix_lbl = tr(context, "clearance_proxy_recheck")
             op = row_btn.operator("nedo.fix_preflight_issue", text=fix_lbl, icon="TOOL_SETTINGS")
-            op.code = code
+            op.code = "CLOTH_PROXY_AUTO_CLEARANCE" if clearance > 0 else code
             op.target = target
+            if clearance > 0:
+                op.auto_clearance_mm = clearance
         else:
             _draw_wrapped_label(box, display_text, width=34, icon=issue_icon)
             details = issue.get("details") if isinstance(issue.get("details"), dict) else {}
@@ -688,6 +703,8 @@ def _draw_express_panel(
     prefs,
 ) -> None:
     """Clean 4-card Express Mode panel designed for human beginners."""
+    from .runtime_panel import draw_managed_runtime
+    draw_managed_runtime(layout, context, prefs)
     # Card 1: Character & Test Motion
     card1 = layout.box()
     card1.label(text=tr(context, "exp_sec_1"), icon="OUTLINER_OB_ARMATURE")
@@ -868,6 +885,7 @@ def _draw_express_panel(
     else:
         card3.prop(settings, "sync_dir", text=tr(context, "sync_dir"))
 
+    _draw_bake_presets(card3, context, settings)
     card3.prop(settings, "draft_mode", text=tr(context, "draft_mode"))
     card3.operator("nedo.preflight_check", text=tr(context, "btn_preflight"), icon="CHECKMARK")
 
@@ -904,6 +922,7 @@ def _draw_express_panel(
 
     status_disp = localize_runtime_text(context, settings.status_text)
     _draw_wrapped_label(card3, f"{tr(context, 'status_lbl')}: {status_disp}", context=context)
+    _draw_pinch_receipt(card3, context, settings)
     if settings.is_running or settings.progress > 0.0:
         card3.prop(settings, "progress", text=tr(context, "progress_lbl"), slider=True)
 
@@ -936,8 +955,80 @@ def _draw_express_panel(
     clr.operator("nedo.clear_caches", text="", icon="TRASH")
 
 
+def _draw_bake_presets(parent, context, settings):
+    box = parent.box()
+    box.label(text=tr(context, "bake_preset_title"))
+    col = box.column(align=True)
+    col.enabled = not settings.is_running
+    for name in ("STANDARD", "LONG_DANCE", "CLOSEUP_HIGH_PRECISION"):
+        op = col.operator("nedo.apply_bake_preset", text=tr(context, "bake_preset_" + name))
+        op.preset_name = name
+    box.label(text=tr(context, "bake_preset_hint"), icon="INFO")
+    box.operator("nedo.measure_closeup", text=tr(context, "closeup_measure"), icon="FILE_FOLDER")
+    try:
+        receipt = json.loads(getattr(settings, "last_report_json", "") or "{}")
+    except (ValueError, TypeError):
+        receipt = {}
+    if isinstance(receipt, dict) and receipt.get("op") == "api.measure_closeup":
+        box.label(text=tr(context, "closeup_measure_done" if receipt.get("ok") else "closeup_measure_failed"),
+                  icon="INFO" if receipt.get("ok") else "ERROR")
+        if receipt.get("ok"):
+            for key in ("band_indentation", "lower_shoulder_bulge", "upper_shoulder_bulge"):
+                value = receipt.get(key, {}).get("peak_mm")
+                if isinstance(value, (float, int)):
+                    box.label(text=f"{tr(context, key)}: {value:.3f} mm")
+            rebound = receipt.get("release_rebound") or {}
+            if isinstance(rebound.get("percent"), (float, int)):
+                box.label(text=f"{tr(context, 'release_rebound')}: {rebound['percent']:.2f}%")
+            box.label(text=tr(context, "closeup_sampled_only"), icon="INFO")
+
+
+def _draw_long_dance_controls(parent, context, settings):
+    col = parent.column()
+    col.enabled = not settings.is_running and not getattr(settings, "live_preview_active", False)
+    col.prop(settings, "broadphase_pair_capacity", text=tr(context, "broadphase_pair_capacity"))
+    preset = col.operator("wm.context_set_int", text=tr(context, "dense_dance_preset"))
+    preset.data_path = "scene.nedo_settings.broadphase_pair_capacity"
+    preset.value = 1048576
+    col.prop(settings, "broadphase_component_filter", text=tr(context, "broadphase_component_filter"))
+    col.prop(settings, "soft_pinch_recovery", text=tr(context, "soft_pinch_recovery"))
+
+
+def _draw_pinch_receipt(parent, context, settings):
+    from .importer import current_pinch_recovery
+    receipt = current_pinch_recovery(settings)
+    if not receipt:
+        return
+    box = parent.box()
+    count = len(receipt["frames"])
+    depth = receipt["max_residual_penetration_mm"]
+    box.label(text=f"{tr(context, 'pinch_receipt')}: {count} / {depth:.4f}", icon="ERROR" if count else "INFO")
+    if receipt["global_fuse"]:
+        box.label(text=tr(context, "pinch_fuse"), icon="ERROR")
+
+
 def _draw_cloth_proxy_tools(parent, context, settings):
     from .cloth_proxy import owned_proxy_state
+    if hasattr(settings, "preroll_frames"):
+        dance = parent.box()
+        dance.enabled = not settings.is_running and not getattr(settings, "live_preview_active", False)
+        dance.label(text=tr(context, "dance_preprocessing"))
+        line = dance.row(align=True)
+        line.prop(settings, "preroll_frames", text=tr(context, "dance_preroll"))
+        preset = line.operator("wm.context_set_int", text=tr(context, "dance_15"))
+        preset.data_path = "scene.nedo_settings.preroll_frames"
+        preset.value = 15
+        dance.prop(settings, "initial_overlap_exemption", text=tr(context, "initial_overlap_exemption"))
+        if hasattr(settings, "broadphase_pair_capacity"):
+            _draw_long_dance_controls(dance, context, settings)
+        idx = getattr(settings, "cloth_active_index", -1)
+        if 0 <= idx < len(settings.cloth_items):
+            slot = settings.cloth_items[idx]
+            for key in ("strip_inner_shell", "sanitize_topology", "merge_distance_m", "target_tris", "auto_clearance_mm"):
+                dance.prop(slot, key, text=tr(context, key))
+            if slot.obj and slot.auto_clearance_mm > 0:
+                op = dance.operator("nedo.fix_preflight_issue", text=tr(context, "clearance_proxy_recheck"))
+                op.code, op.target, op.auto_clearance_mm = "CLOTH_PROXY_AUTO_CLEARANCE", slot.obj.name, slot.auto_clearance_mm
     row = parent.row(align=True)
     row.enabled = not settings.is_running
     build = row.row(align=True)
@@ -1748,6 +1839,7 @@ class NEDO_PT_main(bpy.types.Panel):
         else:
             box3.prop(settings, "sync_dir", text=tr(context, "sync_dir"))
 
+        _draw_bake_presets(box3, context, settings)
         box3.prop(settings, "draft_mode", text=tr(context, "draft_mode"))
         _draw_live_preview_controls(box3, context, settings)
 
@@ -1772,6 +1864,8 @@ class NEDO_PT_main(bpy.types.Panel):
             adv2.prop(settings, "substeps", text=tr(context, "substeps"))
             adv2.prop(settings, "pre_roll_seconds", text=tr(context, "preroll"))
             adv2.prop(settings, "iterations", text=tr(context, "iterations"))
+            if hasattr(settings, "broadphase_pair_capacity"):
+                _draw_long_dance_controls(adv2, context, settings)
             adv2.prop(settings, "normalization_mode", text=tr(context, "opt_mode"))
             for key in ("fixed_baseline", "cage_diagnostics", "pin_mode", "relative_damping",
                         "short_tet_contact_filter", "sparse_target_transfer", "ground_enabled"):
@@ -1783,6 +1877,10 @@ class NEDO_PT_main(bpy.types.Panel):
                     adv2.prop(settings, key, text=tr(context, key))
             adv2.prop(settings, "global_friction", text=tr(context, "friction"))
             adv2.prop(settings, "global_poisson", text=tr(context, "poisson"))
+            bulk = adv2.column()
+            bulk.enabled = not settings.is_running
+            bulk.prop(settings, "closeup_volume_bulk_pa", text=tr(context, "closeup_volume_bulk_pa"))
+            bulk.label(text=tr(context, "closeup_volume_bulk_hint"), icon="INFO")
             adv2.prop(settings, "global_damping_rate", text=tr(context, "global_damping"))
             adv2.prop(settings, "body_contact_radius", text=tr(context, "body_rad"))
             adv2.prop(settings, "cloth_contact_radius", text=tr(context, "cloth_rad"))
@@ -1917,6 +2015,7 @@ class NEDO_PT_main(bpy.types.Panel):
             box4.label(text=f"{tr(context, 'job_lbl')}: {settings.active_job_id[:16]}")
         status_disp = localize_runtime_text(context, settings.status_text)
         _draw_wrapped_label(box4, f"{tr(context, 'status_lbl')}: {status_disp}", context=context)
+        _draw_pinch_receipt(box4, context, settings)
         if settings.is_running or settings.progress > 0.0:
             box4.prop(settings, "progress", text=tr(context, "progress_lbl"), slider=True)
 

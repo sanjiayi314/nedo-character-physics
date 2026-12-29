@@ -632,7 +632,21 @@ def _plane_interval_on_line(
     return min(pts), max(pts)
 
 
-def _triangles_intersect_exact(
+def _triangles_intersect_exact(v0,v1,v2,u0,u1,u2,eps=1.e-9,*,certify_separation=False):
+    hit=_legacy_triangles_intersect_exact(v0,v1,v2,u0,u1,u2,eps)
+    if hit and certify_separation:
+        from .initial_overlap import _axes, _gaps
+        pair=np.asarray([[v0,v1,v2],[u0,u1,u2]],dtype=np.float64)
+        pair=pair-pair[0,0]
+        axes=np.asarray(_axes(pair))
+        # Any separating direction is a proof. Only remove positive but
+        # non-physical near-parallel interval witnesses; touch stays a hit.
+        if len(axes) and np.max(_gaps(pair,axes)) > eps+64*np.finfo(float).eps*np.max(np.abs(pair)):
+            return False
+    return hit
+
+
+def _legacy_triangles_intersect_exact(
     v0: np.ndarray,
     v1: np.ndarray,
     v2: np.ndarray,
@@ -702,6 +716,7 @@ def _count_cross_intersections(
     faces_a: np.ndarray,
     faces_b: np.ndarray,
     eps: float = 1e-9,
+    *, certify_separation=False,
 ) -> int:
     if len(faces_a) == 0 or len(faces_b) == 0:
         return 0
@@ -746,12 +761,12 @@ def _count_cross_intersections(
             if fa0 == fb[0] or fa0 == fb[1] or fa0 == fb[2] or fa1 == fb[0] or fa1 == fb[1] or fa1 == fb[2] or fa2 == fb[0] or fa2 == fb[1] or fa2 == fb[2]:
                 continue
             u0, u1, u2 = tris_b_s[j]
-            if _triangles_intersect_exact(v0, v1, v2, u0, u1, u2, eps=eps):
+            if _triangles_intersect_exact(v0,v1,v2,u0,u1,u2,eps=eps,certify_separation=certify_separation):
                 count += 1
     return count
 
 
-def _count_self_intersections(pos: np.ndarray, faces: np.ndarray, eps: float = 1e-9) -> int:
+def _count_self_intersections(pos: np.ndarray, faces: np.ndarray, eps: float = 1e-9, *, allowed=(),certify_separation=False) -> int:
     if len(faces) < 2:
         return 0
     tris = pos[faces]
@@ -787,6 +802,8 @@ def _count_self_intersections(pos: np.ndarray, faces: np.ndarray, eps: float = 1
         v0, v1, v2 = tris_s[i]
         for rel in cand:
             j = i + 1 + int(rel)
+            if allowed and tuple(sorted((int(order[i]),int(order[j])))) in allowed:
+                continue
             fb = faces_s[j]
             # Exclude topologically adjacent triangles sharing any vertex.
             if (
@@ -802,7 +819,7 @@ def _count_self_intersections(pos: np.ndarray, faces: np.ndarray, eps: float = 1
             ):
                 continue
             u0, u1, u2 = tris_s[j]
-            if _triangles_intersect_exact(v0, v1, v2, u0, u1, u2, eps=eps):
+            if _triangles_intersect_exact(v0,v1,v2,u0,u1,u2,eps=eps,certify_separation=certify_separation):
                 count += 1
     return count
 
@@ -813,6 +830,8 @@ def count_domain_intersections(
     tet_boundary_faces: np.ndarray | torch.Tensor,
     *,
     eps: float = 1e-9,
+    allowed_initial_face_pairs=(),
+    certify_separation=False,
 ) -> tuple[int, int]:
     """Count exact triangle-triangle intersections in pure NumPy.
 
@@ -832,8 +851,8 @@ def count_domain_intersections(
         else np.asarray(tet_boundary_faces)
     ).astype(np.int64, copy=False).reshape(-1, 3)
 
-    cloth_tet = _count_cross_intersections(pos_np, cf_np, tf_np, eps=eps)
-    cloth_cloth = _count_self_intersections(pos_np, cf_np, eps=eps)
+    cloth_tet = _count_cross_intersections(pos_np, cf_np, tf_np, eps=eps,certify_separation=certify_separation)
+    cloth_cloth = _count_self_intersections(pos_np, cf_np, eps=eps, allowed=allowed_initial_face_pairs,certify_separation=certify_separation)
     return cloth_tet, cloth_cloth
 
 
@@ -1152,7 +1171,28 @@ class HybridSolver:
         damping = getattr(self, "_relative_damping", None)
         if damping is not None:
             damping.apply(state, inertial, target)
+        pinch = getattr(self, "_pinch_policy", None)
+        if pinch is not None:
+            self._pinch_control = control
+            state.body_contact = pinch.begin(self,state.positions,control,state.body_contact,inertial,target)
         return inertial, target
+
+    def step(self,state,control,**kwargs):
+        try:
+            return super().step(state,control,**kwargs)
+        except Exception as error:
+            policy=getattr(self,"_pinch_policy",None)
+            if policy is not None and policy.enabled:
+                policy.note_failure(error,state,control)
+            raise
+
+    def finish(self, state, *, velocity=None):
+        pinch = getattr(self, "_pinch_policy", None)
+        if pinch is not None:
+            if velocity is None:
+                velocity = (state.candidate-state.positions)/self.model.config.dt
+            velocity = pinch.finish(self,state.candidate,velocity,self._pinch_control)
+        return super().finish(state, velocity=velocity)
 
     def _base_physical_energy(self):
         energy = self.energy

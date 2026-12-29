@@ -12,7 +12,7 @@
 #define EG_INDEX 4
 #define EG_FORCE 8
 #define EG_FAULT 14
-#define EG_LIMIT 524288
+#define EG_LIMIT 2097152
 
 static inline float3 eg_v3(float a,float b,float c)
 {

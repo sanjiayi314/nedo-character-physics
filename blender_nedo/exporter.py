@@ -712,7 +712,7 @@ class PreflightIssue:
     """Structured pre-flight diagnostic enabling localized display and one-click fixes."""
 
     code: str
-    severity: str  # "error" | "warning"
+    severity: str  # "error" | "warning" | "info"
     message: str
     target: str = ""
     fix_op: str = ""
@@ -775,6 +775,8 @@ def run_preflight_structured(
     deep: bool = False,
 ) -> list[PreflightIssue]:
     """Validate scene configuration and return structured ``PreflightIssue`` items."""
+    # A rest exemption is geometry-dependent; shallow checks cannot authorize it.
+    deep = deep or getattr(settings, "initial_overlap_exemption", False) is True
     # Include preliminary checks in the foreground budget; a timeout is never a pass.
     budget_started = time.monotonic()
     budget_deadline = budget_started + .23
@@ -1262,6 +1264,13 @@ def run_preflight_structured(
                     d_warnings = [m for m in d_warnings if m not in existing_warn_msgs]
                 if isinstance(_metrics, dict) and isinstance(_metrics.get("rest_intersections"), dict):
                     issues.metrics["pair_summary"] = _metrics["rest_intersections"].get("pair_summary", {})
+                    overlap = _metrics["rest_intersections"].get("initial_overlap_info") or {}
+                    if overlap.get("count", 0):
+                        issues.metrics["initial_overlap_info"] = overlap
+                        issues.append(PreflightIssue(
+                            "CLOTH_INITIAL_OVERLAP", "info",
+                            f"[deep] {overlap['count']} bounded initial cloth overlap pair(s); "
+                            "new intersections are not exempt.", details=overlap))
                 import re as _re
 
                 active_slots = [
@@ -1639,7 +1648,9 @@ def export_job_bundle(
     frame_end = int(settings.frame_end)
     if frame_end < frame_start:
         raise ValueError(f"Invalid frame range: {frame_start}..{frame_end}")
-    num_frames = frame_end - frame_start + 1
+    from .preroll import PoseRamp, count, mark_timeline
+    k_pre = count(getattr(settings, "preroll_frames", 0))
+    num_frames = frame_end - frame_start + 1 + k_pre
 
     proxy_obj = settings.proxy_collider
     if proxy_obj is None or proxy_obj.type != "MESH":
@@ -1679,11 +1690,14 @@ def export_job_bundle(
     orig_subframe = float(scene.frame_subframe)
     saved_modifiers = _disable_export_modifiers(objects_to_sanitize)
     sparse = None
+    ramp = PoseRamp(context) if k_pre else None
     try:
         fps = float(scene.render.fps) / float(scene.render.fps_base or 1.0)
 
         # Evaluate frame_start first to determine shapes and rest topology
         scene.frame_set(frame_start)
+        if ramp is not None:
+            ramp.open(objects_to_sanitize)
         depsgraph = context.evaluated_depsgraph_get()
 
         body_v0, _body_inv0, body_faces = _eval_object_world_nedo(
@@ -1743,7 +1757,7 @@ def export_job_bundle(
         soft_configs: list[dict[str, object]] = []
         if soft_items and getattr(settings, "sparse_target_transfer", False):
             from .sparse_transport import SparseExport
-            sparse = SparseExport(job_id, sync_root, frame_start, frame_end)
+            sparse = SparseExport(job_id, sync_root, frame_start - k_pre, frame_end)
         # Gather all regions before allocating per-target animation buffers.
         unique_target_buffers: list[tuple[int, bpy.types.Object, np.ndarray, np.ndarray]] = []
         target_slots: dict[int, list[int]] = {}
@@ -1841,7 +1855,13 @@ def export_job_bundle(
 
         # Evaluate remaining frames frame_start + 1 .. frame_end
         for t in range(1, num_frames):
-            scene.frame_set(frame_start + t)
+            if ramp is not None and t < k_pre:
+                ramp.set_sample(t, k_pre)
+            else:
+                if ramp is not None:
+                    ramp.close()
+                    ramp = None
+                scene.frame_set(frame_start + t - k_pre)
             depsgraph = context.evaluated_depsgraph_get()
 
             bv, _, _ = _eval_object_world_nedo(
@@ -1921,9 +1941,10 @@ def export_job_bundle(
             "cross_stitches": export_cross_stitches(settings, cloth_items, arrays, frame_start),
         }
 
+        mark_timeline(config, k_pre)
         if config["solver"]["pin_mode"] != "off" or config["solver"]["cage_diagnostics"]:
             from .proxy_motion import audit_proxy_motion
-            config["body"]["motion_audit"] = audit_proxy_motion(body_frames, body_faces, frame_start)
+            config["body"]["motion_audit"] = audit_proxy_motion(body_frames, body_faces, frame_start - k_pre)
         if sparse is not None:
             config["sparse_targets"] = sparse.finish(arrays, cloth_configs)
         payload = ["job.npz"]
@@ -1940,6 +1961,9 @@ def export_job_bundle(
             shutil.copyfile(src, dest)
             config["fixed_baseline_sha256"] = sha256_file(dest)
             payload.append(dest.name)
+        if getattr(settings, "initial_overlap_exemption", False) is True:
+            from .deep_preflight import write_initial_overlap_receipt
+            write_initial_overlap_receipt(arrays, config)
         save_job_npz(inbox_job_dir / "job.npz", arrays, config)
         write_manifest(inbox_job_dir, payload, job_id=job_id, version=1)
 
@@ -1952,6 +1976,8 @@ def export_job_bundle(
 
         return job_id, inbox_job_dir
     finally:
+        if ramp is not None:
+            ramp.close()
         _restore_modifiers(saved_modifiers)
         scene.frame_set(orig_frame, subframe=orig_subframe)
         if sparse is not None:
