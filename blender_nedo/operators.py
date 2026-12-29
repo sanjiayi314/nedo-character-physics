@@ -2046,8 +2046,13 @@ class NEDO_OT_build_cloth_sim_proxy(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
     cloth_name: StringProperty(name="Source garment")
     target_tris: IntProperty(name="Target triangles", default=4500, min=4)
-    use_strict_rest_clearance: BoolProperty(name="Strict rest clearance", default=False)
-    minimum_rest_clearance_mm: FloatProperty(name="Minimum rest clearance (mm)", default=2.5, min=2.5)
+    use_strict_rest_clearance: BoolProperty(name="Strict rest clearance", default=False, options={"SKIP_SAVE"})
+    minimum_rest_clearance_mm: FloatProperty(
+        name="Minimum rest clearance (mm)",
+        default=2.5,
+        min=2.5,
+        options={"SKIP_SAVE"},
+    )
 
     def invoke(self, context, event):
         st = context.scene.nedo_settings
@@ -2094,17 +2099,31 @@ class NEDO_OT_bind_cloth_followers(bpy.types.Operator):
     bl_label = "Bind garment followers"
     bl_options = {"REGISTER", "UNDO"}
     cloth_name: StringProperty(name="Source or simulation proxy")
-    body_name: StringProperty(name="Body mesh override", default="")
-    followers: StringProperty(name="Ring trims (one name per semicolon)")
-    soft_ties: StringProperty(name="Body-following ties (one name per semicolon)")
-    skin_conform_names: StringProperty(name="Skin-conform garments (one name per semicolon)", default="")
-    rigid_accessories_json: StringProperty(name="Rigid accessories (JSON)", default="")
-    soft_tie_anchors_json: StringProperty(name="Soft-tie anchors (JSON)", default="")
-    poke_group: StringProperty(name="Local chest/neck protection group")
-    clearance_mm: FloatProperty(name="Local clearance (mm)", default=1.5, min=0, max=5)
-    local_smooth_iterations: IntProperty(name="Local smooth iterations", default=0, min=0, max=1000)
+    body_name: StringProperty(name="Body mesh override", default="", options={"SKIP_SAVE"})
+    followers: StringProperty(name="Ring trims (one name per semicolon)", options={"SKIP_SAVE"})
+    soft_ties: StringProperty(name="Body-following ties (one name per semicolon)", options={"SKIP_SAVE"})
+    skin_conform_names: StringProperty(
+        name="Skin-conform garments (one name per semicolon)",
+        default="",
+        options={"SKIP_SAVE"},
+    )
+    rigid_accessories_json: StringProperty(name="Rigid accessories (JSON)", default="", options={"SKIP_SAVE"})
+    soft_tie_anchors_json: StringProperty(name="Soft-tie anchors (JSON)", default="", options={"SKIP_SAVE"})
+    poke_group: StringProperty(name="Local chest/neck protection group", options={"SKIP_SAVE"})
+    clearance_mm: FloatProperty(name="Local clearance (mm)", default=1.5, min=0, max=5, options={"SKIP_SAVE"})
+    local_smooth_iterations: IntProperty(
+        name="Local smooth iterations",
+        default=0,
+        min=0,
+        max=1000,
+        options={"SKIP_SAVE"},
+    )
     trim_method: StringProperty(name="Trim method", default="RING_PC2")
-    allow_visual_self_intersection: BoolProperty(name="Allow reviewed visual self-intersections", default=False)
+    allow_visual_self_intersection: BoolProperty(
+        name="Allow reviewed visual self-intersections",
+        default=False,
+        options={"SKIP_SAVE"},
+    )
 
     def invoke(self, context, event):
         from .express_tools import serialize_scene_follower_config

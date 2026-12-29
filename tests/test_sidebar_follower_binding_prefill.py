@@ -548,3 +548,300 @@ def test_prefill_dirty_overrides_cross_list_and_never_uses_global_objects(addon)
     assert not list(st.skin_conform_items) and not list(st.rigid_accessory_items)
     message = op.report.call_args.args[1]
     assert all(label in message for label in ("EXCLUDED_DIRTY", "ambiguous", "OtherScene"))
+
+
+# ---------------------------------------------------------------------------
+# 8. SKIP_SAVE Static Contract & Cross-Invocation Cache Regression Tests
+# ---------------------------------------------------------------------------
+
+
+_PROP_TYPE_DEFAULTS = {
+    "StringProperty": "",
+    "BoolProperty": False,
+    "IntProperty": 0,
+    "FloatProperty": 0.0,
+}
+
+
+def _ast_operator_prop_specs(path: Path, cls_name: str) -> dict[str, dict[str, object]]:
+    """Return {prop_name: {'default': ..., 'options': set[str]}} for bpy.props annotations on cls_name."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == cls_name)
+    specs: dict[str, dict[str, object]] = {}
+    for stmt in cls.body:
+        if not (isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)):
+            continue
+        if not isinstance(stmt.annotation, ast.Call):
+            continue
+        func = stmt.annotation.func
+        prop_type = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+        default = _PROP_TYPE_DEFAULTS.get(prop_type)
+        options: set[str] = set()
+        for kw in stmt.annotation.keywords:
+            if kw.arg == "default":
+                default = ast.literal_eval(kw.value)
+            elif kw.arg == "options":
+                raw_opts = ast.literal_eval(kw.value)
+                options = set(raw_opts)
+        specs[stmt.target.id] = {"default": default, "options": options}
+    return specs
+
+
+class _BlenderOpCacheHarness:
+    """Simulate Blender's cross-invocation operator property cache honoring SKIP_SAVE."""
+
+    def __init__(self, op_cls, prop_specs: dict[str, dict[str, object]]):
+        self.op_cls = op_cls
+        self.prop_specs = prop_specs
+        self._saved: dict[str, object] = {}
+
+    def instantiate(self, **explicit_kwargs):
+        op = self.op_cls()
+        set_props: set[str] = set()
+        for prop_name, spec in self.prop_specs.items():
+            if prop_name in explicit_kwargs:
+                setattr(op, prop_name, explicit_kwargs[prop_name])
+                set_props.add(prop_name)
+            elif prop_name in self._saved and "SKIP_SAVE" not in spec["options"]:
+                setattr(op, prop_name, self._saved[prop_name])
+                set_props.add(prop_name)
+            else:
+                setattr(op, prop_name, spec["default"])
+        op.properties = NS(is_property_set=lambda name: name in set_props)
+        op.report = Mock()
+        return op
+
+    def commit(self, op) -> None:
+        """Persist non-SKIP_SAVE properties after an invocation, as Blender does."""
+        for prop_name, spec in self.prop_specs.items():
+            if "SKIP_SAVE" in spec["options"]:
+                continue
+            val = getattr(op, prop_name)
+            if val != spec["default"] or op.properties.is_property_set(prop_name):
+                self._saved[prop_name] = val
+
+
+def test_scene_synced_operator_properties_declare_skip_save(addon):
+    ops_path = BLENDER_NEDO / "operators.py"
+
+    proxy_specs = _ast_operator_prop_specs(ops_path, "NEDO_OT_build_cloth_sim_proxy")
+    for prop_name in ("use_strict_rest_clearance", "minimum_rest_clearance_mm"):
+        assert prop_name in proxy_specs, f"Missing property {prop_name} on NEDO_OT_build_cloth_sim_proxy"
+        assert "SKIP_SAVE" in proxy_specs[prop_name]["options"], (
+            f"NEDO_OT_build_cloth_sim_proxy.{prop_name} must declare options={{'SKIP_SAVE'}}"
+        )
+
+    synced_follower_props = set(addon.express_tools.serialize_scene_follower_config(_make_follower_settings()).keys())
+    assert synced_follower_props == {
+        "body_name",
+        "followers",
+        "soft_ties",
+        "skin_conform_names",
+        "rigid_accessories_json",
+        "soft_tie_anchors_json",
+        "poke_group",
+        "clearance_mm",
+        "local_smooth_iterations",
+        "allow_visual_self_intersection",
+    }
+    bind_specs = _ast_operator_prop_specs(ops_path, "NEDO_OT_bind_cloth_followers")
+    for prop_name in sorted(synced_follower_props):
+        assert prop_name in bind_specs, f"Missing property {prop_name} on NEDO_OT_bind_cloth_followers"
+        assert "SKIP_SAVE" in bind_specs[prop_name]["options"], (
+            f"NEDO_OT_bind_cloth_followers.{prop_name} must declare options={{'SKIP_SAVE'}}"
+        )
+
+
+def test_build_cloth_sim_proxy_cross_invocation_syncs_latest_scene_and_preserves_explicit_args(addon, monkeypatch):
+    ops = addon.operators
+    ops_path = BLENDER_NEDO / "operators.py"
+    dress = _make_mesh("Dress")
+    dress_alt = _make_mesh("Dress_Alt")
+    st = _make_follower_settings(
+        cloth_items=[NS(obj=dress), NS(obj=dress_alt)],
+        cloth_active_index=0,
+        use_strict_rest_clearance=True,
+        minimum_rest_clearance_mm=3.2,
+    )
+    ctx = _make_ctx(st)
+
+    stop = Mock(return_value={"ok": True, "was_active": False})
+    monkeypatch.setattr(ops, "ensure_live_preview_stopped", stop)
+    calls = []
+    monkeypatch.setattr(addon.api, "build_cloth_sim_proxy", lambda name, **kw: calls.append((name, kw)) or {"ok": True})
+
+    harness = _BlenderOpCacheHarness(
+        ops.NEDO_OT_build_cloth_sim_proxy,
+        _ast_operator_prop_specs(ops_path, "NEDO_OT_build_cloth_sim_proxy"),
+    )
+
+    # 1st sidebar click (no args): syncs strict clearance = True, 3.2 mm
+    op1 = harness.instantiate()
+    assert op1.invoke(ctx, None) == {"FINISHED"}
+    harness.commit(op1)
+    assert calls[-1][0] == "Dress"
+    assert calls[-1][1]["minimum_rest_clearance_mm"] == pytest.approx(3.2)
+
+    # User changes sidebar strict clearance -> 2nd sidebar click must pick up 4.5 mm, not cached 3.2 mm
+    st.minimum_rest_clearance_mm = 4.5
+    op2 = harness.instantiate()
+    assert op2.invoke(ctx, None) == {"FINISHED"}
+    harness.commit(op2)
+    assert calls[-1][0] == "Dress"
+    assert calls[-1][1]["minimum_rest_clearance_mm"] == pytest.approx(4.5)
+
+    # User disables strict clearance -> quick-fix button passes explicit cloth_name="Dress_Alt"
+    st.use_strict_rest_clearance = False
+    st.minimum_rest_clearance_mm = 5.0
+    op3 = harness.instantiate(cloth_name="Dress_Alt")
+    assert op3.invoke(ctx, None) == {"FINISHED"}
+    harness.commit(op3)
+    assert calls[-1][0] == "Dress_Alt"
+    assert "minimum_rest_clearance_mm" not in calls[-1][1]
+
+    # Explicit script invoke overrides scene settings via _is_op_prop_set
+    op4 = harness.instantiate(
+        cloth_name="Dress",
+        use_strict_rest_clearance=True,
+        minimum_rest_clearance_mm=6.0,
+    )
+    assert op4.invoke(ctx, None) == {"FINISHED"}
+    harness.commit(op4)
+    assert calls[-1][0] == "Dress"
+    assert calls[-1][1]["minimum_rest_clearance_mm"] == pytest.approx(6.0)
+
+    # Explicit script execute preserves explicit args without scene overwrite
+    op5 = harness.instantiate(
+        cloth_name="Dress_Alt",
+        use_strict_rest_clearance=True,
+        minimum_rest_clearance_mm=7.5,
+    )
+    assert op5.execute(ctx) == {"FINISHED"}
+    assert calls[-1][0] == "Dress_Alt"
+    assert calls[-1][1]["minimum_rest_clearance_mm"] == pytest.approx(7.5)
+
+
+def test_bind_cloth_followers_cross_invocation_syncs_latest_scene_and_preserves_explicit_args(addon, monkeypatch):
+    ops = addon.operators
+    ops_path = BLENDER_NEDO / "operators.py"
+    cp = import_module(addon.__name__ + ".cloth_proxy")
+
+    body_a = _make_mesh("BodyA")
+    body_b = _make_mesh("BodyB")
+    cloth = _make_mesh("Dress", vgroups=("ChestA", "ChestB"))
+    sock_a = _make_mesh("Sock_A")
+    sock_b = _make_mesh("Sock_B")
+    bell_a = _make_mesh("Bell_A", vgroups=("PinA",))
+    bell_b = _make_mesh("Bell_B", vgroups=("PinB",))
+    tie_a = _make_mesh("Tie_A")
+    tie_b = _make_mesh("Tie_B")
+    eyelet_a = _make_mesh("Eyelet_A", vgroups=("HoleA",))
+    eyelet_b = _make_mesh("Eyelet_B", vgroups=("HoleB",))
+
+    st = _make_follower_settings(
+        cloth_items=[NS(obj=cloth)],
+        cloth_active_index=0,
+        follower_body_override=body_a,
+        follower_ring_names="Piping_A",
+        follower_soft_tie_names="",
+        follower_anti_poke_group="ChestA",
+        follower_clearance_mm=2.0,
+        local_smooth_iterations=12,
+        follower_allow_visual_self_intersection=True,
+    )
+    st.skin_conform_items.add().obj = sock_a
+    rg_a = st.rigid_accessory_items.add()
+    rg_a.obj = bell_a
+    rg_a.parent = "BODY"
+    rg_a.anchor_vertex_group = "PinA"
+    ta_a = st.soft_tie_anchor_items.add()
+    ta_a.tie_obj = tie_a
+    ta_a.anchor_obj = eyelet_a
+    ta_a.vertex_group = "HoleA"
+
+    ctx = _make_ctx(st)
+    ctx.window_manager = NS(invoke_props_dialog=Mock(return_value={"RUNNING_MODAL"}))
+
+    stop = Mock(return_value={"ok": True, "was_active": False})
+    monkeypatch.setattr(ops, "ensure_live_preview_stopped", stop)
+    monkeypatch.setattr(cp, "_prevalidate_frame_follower_objects", lambda *a: None)
+    calls = []
+    monkeypatch.setattr(addon.api, "bind_cloth_followers", lambda *a, **kw: calls.append((a, kw)) or {"ok": True})
+
+    harness = _BlenderOpCacheHarness(
+        ops.NEDO_OT_bind_cloth_followers,
+        _ast_operator_prop_specs(ops_path, "NEDO_OT_bind_cloth_followers"),
+    )
+
+    # 1st sidebar click (no args): syncs all 10 initial sidebar settings
+    op1 = harness.instantiate()
+    assert op1.invoke(ctx, None) == {"RUNNING_MODAL"}
+    assert op1.execute(ctx) == {"FINISHED"}
+    harness.commit(op1)
+    assert calls[-1][0] == ("Dress", ("Piping_A",))
+    assert calls[-1][1]["body_name"] == "BodyA"
+    assert calls[-1][1]["skin_conform_names"] == ("Sock_A",)
+    assert calls[-1][1]["soft_tie_names"] == ("Tie_A",)
+    assert calls[-1][1]["rigid_accessories"] == {"Bell_A": {"parent": "body", "anchor_vertex_group": "PinA"}}
+    assert calls[-1][1]["soft_tie_anchors"] == {"Tie_A": [{"object": "Eyelet_A", "vertex_group": "HoleA"}]}
+    assert calls[-1][1]["anti_poke_group"] == "ChestA"
+    assert calls[-1][1]["anti_poke_through_mm"] == pytest.approx(2.0)
+    assert calls[-1][1]["local_smooth_iterations"] == 12
+    assert calls[-1][1]["allow_visual_self_intersection"] is True
+
+    # User updates ALL 10 sidebar settings -> 2nd sidebar click must reflect every updated value
+    st.follower_body_override = body_b
+    st.follower_ring_names = "Piping_B"
+    st.follower_soft_tie_names = "Tie_Extra"
+    st.follower_anti_poke_group = "ChestB"
+    st.follower_clearance_mm = 3.5
+    st.local_smooth_iterations = 4
+    st.follower_allow_visual_self_intersection = False
+    st.skin_conform_items.clear()
+    st.skin_conform_items.add().obj = sock_b
+    st.rigid_accessory_items.clear()
+    rg_b = st.rigid_accessory_items.add()
+    rg_b.obj = bell_b
+    rg_b.parent = "CLOTH"
+    rg_b.anchor_vertex_group = "PinB"
+    st.soft_tie_anchor_items.clear()
+    ta_b = st.soft_tie_anchor_items.add()
+    ta_b.tie_obj = tie_b
+    ta_b.anchor_obj = eyelet_b
+    ta_b.vertex_group = "HoleB"
+
+    op2 = harness.instantiate()
+    assert op2.invoke(ctx, None) == {"RUNNING_MODAL"}
+    assert op2.execute(ctx) == {"FINISHED"}
+    harness.commit(op2)
+    assert calls[-1][0] == ("Dress", ("Piping_B",))
+    assert calls[-1][1]["body_name"] == "BodyB"
+    assert calls[-1][1]["skin_conform_names"] == ("Sock_B",)
+    assert calls[-1][1]["soft_tie_names"] == ("Tie_Extra", "Tie_B")
+    assert calls[-1][1]["rigid_accessories"] == {"Bell_B": {"parent": "cloth", "anchor_vertex_group": "PinB"}}
+    assert calls[-1][1]["soft_tie_anchors"] == {"Tie_B": [{"object": "Eyelet_B", "vertex_group": "HoleB"}]}
+    assert calls[-1][1]["anti_poke_group"] == "ChestB"
+    assert calls[-1][1]["anti_poke_through_mm"] == pytest.approx(3.5)
+    assert calls[-1][1]["local_smooth_iterations"] == 4
+    assert calls[-1][1]["allow_visual_self_intersection"] is False
+
+    # Explicit script invoke overrides specified synced properties while syncing the rest from scene
+    op3 = harness.instantiate(
+        body_name="ScriptBody",
+        followers="ScriptRing",
+        clearance_mm=4.2,
+        local_smooth_iterations=9,
+        allow_visual_self_intersection=True,
+    )
+    assert op3.invoke(ctx, None) == {"RUNNING_MODAL"}
+    assert op3.execute(ctx) == {"FINISHED"}
+    harness.commit(op3)
+    assert calls[-1][0] == ("Dress", ("ScriptRing",))
+    assert calls[-1][1]["body_name"] == "ScriptBody"
+    assert calls[-1][1]["anti_poke_through_mm"] == pytest.approx(4.2)
+    assert calls[-1][1]["local_smooth_iterations"] == 9
+    assert calls[-1][1]["allow_visual_self_intersection"] is True
+    # Unspecified synced properties still come from latest scene settings
+    assert calls[-1][1]["skin_conform_names"] == ("Sock_B",)
+    assert calls[-1][1]["anti_poke_group"] == "ChestB"
+
