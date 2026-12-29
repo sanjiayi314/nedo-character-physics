@@ -1026,6 +1026,200 @@ def _bundle_rest_seams(cloths, ids, cross, rests, faces, frames, default_stiffne
     return sewn
 
 
+_SWEEP_PAIR_BATCH_CAP = 524_288
+_SWEEP_BLOCK_SIZE = 256
+
+
+def _select_sweep_axes(lo: np.ndarray, hi: np.ndarray) -> tuple[int, int, int]:
+    """Order the 3 coordinate axes by descending dispersion for 1D sweep + 2D tile pruning.
+
+    Uses center variance so a single wide outlier triangle cannot hijack the primary sweep axis,
+    falling back to bounding-box span when all centers coincide.
+    """
+    var = np.var(lo + hi, axis=0)
+    if not np.all(np.isfinite(var)):
+        return (0, 1, 2)
+    if float(var.max()) > 0.0:
+        scores = var
+    else:
+        scores = hi.max(axis=0) - lo.min(axis=0)
+        if not np.all(np.isfinite(scores)):
+            return (0, 1, 2)
+    order = np.argsort(-scores, kind="stable")
+    return (int(order[0]), int(order[1]), int(order[2]))
+
+
+def _sweep_aabb_tile_core(
+    qlo: np.ndarray,
+    qhi: np.ndarray,
+    slo: np.ndarray,
+    shi: np.ndarray,
+    row_ids: np.ndarray,
+    col_ids: np.ndarray,
+    axis: int,
+    d1: int,
+    d2: int,
+    *,
+    same_sorted: bool,
+    nonneg_eps: bool,
+    block_size: int,
+    pair_batch_cap: int,
+):
+    """Yield ``(pa, pb)`` candidate index batches from a bounded 2D tiled 1D sort-sweep."""
+    nt = slo.shape[1]
+    if len(qlo) == 0 or nt == 0:
+        return
+    if same_sorted and nonneg_eps:
+        left = np.arange(len(qlo), dtype=np.int64) + 1
+    else:
+        prefix_hi = np.maximum.accumulate(shi[axis])
+        left = np.searchsorted(prefix_hi, qlo[:, axis], side="left")
+        if same_sorted:
+            left = np.maximum(left, np.arange(len(qlo), dtype=np.int64) + 1)
+    right = np.searchsorted(slo[axis], qhi[:, axis], side="right")
+    rows = np.flatnonzero(left < right)
+    if len(rows) == 0:
+        return
+    if not same_sorted:
+        rows = rows[np.argsort(left[rows], kind="stable")]
+    left_l = left[rows].tolist()
+    right_l = right[rows].tolist()
+    start = 0
+    n_rows = len(rows)
+    while start < n_rows:
+        lo = left_l[start]
+        hi = right_l[start]
+        width_limit = max(64, (hi - lo) * 5 // 4)
+        stop = start + 1
+        limit = min(n_rows, start + block_size)
+        while stop < limit:
+            r_s = right_l[stop]
+            new_hi = r_s if r_s > hi else hi
+            width = new_hi - lo
+            if width > width_limit or (stop + 1 - start) * width > pair_batch_cap:
+                break
+            hi = new_hi
+            stop += 1
+        batch = rows[start:stop]
+        col_step = max(1, pair_batch_cap // len(batch))
+        qlo_b1 = qlo[batch, d1, None]
+        qhi_b1 = qhi[batch, d1, None]
+        for col in range(lo, hi, col_step):
+            end_col = min(col + col_step, hi)
+            sl = slice(col, end_col)
+            keep = (qlo_b1 <= shi[d1, sl]) & (qhi_b1 >= slo[d1, sl])
+            flat = np.flatnonzero(keep)
+            if len(flat) == 0:
+                continue
+            ii, jj = np.divmod(flat, end_col - col)
+            qi = batch[ii]
+            kk = col + jj
+            if same_sorted:
+                fwd = qi < kk
+                if not fwd.any():
+                    continue
+                qi = qi[fwd]
+                kk = kk[fwd]
+            hit = (qlo[qi, d2] <= shi[d2, kk]) & (qhi[qi, d2] >= slo[d2, kk])
+            hit &= (qlo[qi, axis] <= shi[axis, kk]) & (qhi[qi, axis] >= slo[axis, kk])
+            if hit.any():
+                yield row_ids[qi[hit]], col_ids[kk[hit]]
+        start = stop
+
+
+def _sweep_aabb_pairs(
+    lo_a: np.ndarray,
+    hi_a: np.ndarray,
+    lo_b: np.ndarray,
+    hi_b: np.ndarray,
+    eps: float,
+    *,
+    same: bool,
+    block_size: int = _SWEEP_BLOCK_SIZE,
+    pair_batch_cap: int = _SWEEP_PAIR_BATCH_CAP,
+):
+    """Stream exact 3-axis AABB overlap pairs ``(pa, pb)`` using a vectorized NumPy sort-sweep."""
+    axis, d1, d2 = _select_sweep_axes(lo_b, hi_b)
+    nonneg_eps = eps >= 0.0
+    if same:
+        order = np.argsort(lo_b[:, axis], kind="stable")
+        slo = lo_b[order].T.copy()
+        shi = hi_b[order].T.copy()
+        qlo = slo.T - eps
+        qhi = shi.T + eps
+        yield from _sweep_aabb_tile_core(
+            qlo,
+            qhi,
+            slo,
+            shi,
+            order,
+            order,
+            axis,
+            d1,
+            d2,
+            same_sorted=True,
+            nonneg_eps=nonneg_eps,
+            block_size=block_size,
+            pair_batch_cap=pair_batch_cap,
+        )
+        return
+
+    row_ids = np.arange(len(lo_a), dtype=np.int64)
+    qlo = lo_a - eps
+    qhi = hi_a + eps
+    nb = len(lo_b)
+    # Partition rare wide outlier triangles in B so they cannot inflate prefix_hi across normal B.
+    if nb >= 32:
+        widths = hi_b[:, axis] - lo_b[:, axis]
+        span = float(hi_b[:, axis].max() - lo_b[:, axis].min())
+        if span > 0.0 and np.isfinite(span):
+            w_ref = float(np.quantile(widths, 0.90))
+            is_wide = widths > max(8.0 * w_ref, 0.05 * span)
+            n_wide = int(is_wide.sum())
+            if 0 < n_wide < nb:
+                for subset in (np.flatnonzero(~is_wide), np.flatnonzero(is_wide)):
+                    sub_lo = lo_b[subset]
+                    sub_hi = hi_b[subset]
+                    sub_order = np.argsort(sub_lo[:, axis], kind="stable")
+                    slo = sub_lo[sub_order].T.copy()
+                    shi = sub_hi[sub_order].T.copy()
+                    yield from _sweep_aabb_tile_core(
+                        qlo,
+                        qhi,
+                        slo,
+                        shi,
+                        row_ids,
+                        subset[sub_order],
+                        axis,
+                        d1,
+                        d2,
+                        same_sorted=False,
+                        nonneg_eps=nonneg_eps,
+                        block_size=block_size,
+                        pair_batch_cap=pair_batch_cap,
+                    )
+                return
+
+    order = np.argsort(lo_b[:, axis], kind="stable")
+    slo = lo_b[order].T.copy()
+    shi = hi_b[order].T.copy()
+    yield from _sweep_aabb_tile_core(
+        qlo,
+        qhi,
+        slo,
+        shi,
+        row_ids,
+        order,
+        axis,
+        d1,
+        d2,
+        same_sorted=False,
+        nonneg_eps=nonneg_eps,
+        block_size=block_size,
+        pair_batch_cap=pair_batch_cap,
+    )
+
+
 def find_triangle_intersections(
     verts: np.ndarray,
     faces_a: np.ndarray,
@@ -1041,7 +1235,8 @@ def find_triangle_intersections(
     With ``faces_b=None`` the mesh is tested against itself (each unordered pair once). Pairs of
     triangles that share a vertex are excluded, as are pairs linked by a ``sewn_pairs`` ``(S, 2)``
     vertex pair (two coincident vertices stitched together are treated as one vertex), exactly like
-    the solver's pre-DAT check. Candidate pairs come from a sweep over x-sorted bounding boxes.
+    the solver's pre-DAT check. Candidate pairs come from a vectorized tiled sort-sweep over the
+    highest-dispersion axis.
     """
     v = np.asarray(verts, dtype=np.float64)
     fa = np.asarray(faces_a, dtype=np.int64).reshape(-1, 3)
@@ -1069,51 +1264,56 @@ def find_triangle_intersections(
             rep[i] = root(i)
     ta, tb = v[fa], v[fb]
     lo_a, hi_a, lo_b, hi_b = ta.min(axis=1), ta.max(axis=1), tb.min(axis=1), tb.max(axis=1)
-    order = np.argsort(lo_b[:, 0], kind="stable")
-    lo_bs, hi_bs, lo_bx = lo_b[order], hi_b[order], lo_b[order][:, 0]
-    max_w = float((hi_b[:, 0] - lo_b[:, 0]).max())
-    if same:  # sorted A == sorted B; only look "forward" in the sorted order
-        order_a = order
-    else:
-        order_a = np.argsort(lo_a[:, 0], kind="stable")
-    pa_list: list[np.ndarray] = []
-    pb_list: list[np.ndarray] = []
-    for pos_a, ia in enumerate(order_a):
-        start = int(np.searchsorted(lo_bx, lo_a[ia, 0] - max_w - eps, side="left"))
-        end = int(np.searchsorted(lo_bx, hi_a[ia, 0] + eps, side="right"))
-        if same:
-            start = max(start, pos_a + 1)
-        if start >= end:
-            continue
-        sl = slice(start, end)
-        ok = (
-            (hi_bs[sl, 0] >= lo_a[ia, 0] - eps)
-            & (lo_bs[sl, 1] <= hi_a[ia, 1] + eps)
-            & (hi_bs[sl, 1] >= lo_a[ia, 1] - eps)
-            & (lo_bs[sl, 2] <= hi_a[ia, 2] + eps)
-            & (hi_bs[sl, 2] >= lo_a[ia, 2] - eps)
-        )
-        hit = np.flatnonzero(ok)
-        if len(hit):
-            pa_list.append(np.full(len(hit), ia, dtype=np.int64))
-            pb_list.append(order[start + hit])
-    if not pa_list:
-        return np.zeros((0, 2), dtype=np.int64)
-    pa, pb = np.concatenate(pa_list), np.concatenate(pb_list)
-    ra, rb = rep[fa[pa]], rep[fb[pb]]
-    share = (ra[:, :, None] == rb[:, None, :]).any(axis=(1, 2))
-    pa, pb = pa[~share], pb[~share]
+    rep_fa = rep[fa]
+    rep_fb = rep_fa if same else rep[fb]
     hits: list[np.ndarray] = []
     cap = max(0, int(max_pairs))
     total_hits = 0
-    for s in range(0, len(pa), chunk):
-        sel = triangle_pairs_intersect(ta[pa[s : s + chunk]], tb[pb[s : s + chunk]], eps)
-        if sel.any():
-            found = np.stack([pa[s : s + chunk][sel], pb[s : s + chunk][sel]], axis=1)
-            hits.append(found)
-            total_hits += len(found)
-            if cap > 0 and total_hits >= cap:
+    buf_a: list[np.ndarray] = []
+    buf_b: list[np.ndarray] = []
+    buf_n = 0
+
+    def _flush() -> bool:
+        nonlocal buf_n, total_hits
+        if buf_n == 0:
+            return False
+        pa_all = buf_a[0] if len(buf_a) == 1 else np.concatenate(buf_a)
+        pb_all = buf_b[0] if len(buf_b) == 1 else np.concatenate(buf_b)
+        buf_a.clear()
+        buf_b.clear()
+        buf_n = 0
+        for s in range(0, len(pa_all), chunk):
+            pa_c = pa_all[s : s + chunk]
+            pb_c = pb_all[s : s + chunk]
+            sel = triangle_pairs_intersect(ta[pa_c], tb[pb_c], eps)
+            if sel.any():
+                found = np.stack([pa_c[sel], pb_c[sel]], axis=1)
+                hits.append(found)
+                total_hits += len(found)
+                if cap > 0 and total_hits >= cap:
+                    return True
+        return False
+
+    for pa, pb in _sweep_aabb_pairs(lo_a, hi_a, lo_b, hi_b, eps, same=same):
+        ra, rb = rep_fa[pa], rep_fb[pb]
+        a0, a1, a2 = ra[:, 0], ra[:, 1], ra[:, 2]
+        b0, b1, b2 = rb[:, 0], rb[:, 1], rb[:, 2]
+        share = (
+            (a0 == b0) | (a0 == b1) | (a0 == b2)
+            | (a1 == b0) | (a1 == b1) | (a1 == b2)
+            | (a2 == b0) | (a2 == b1) | (a2 == b2)
+        )
+        pa, pb = pa[~share], pb[~share]
+        if len(pa) == 0:
+            continue
+        buf_a.append(pa)
+        buf_b.append(pb)
+        buf_n += len(pa)
+        if cap > 0 or buf_n >= chunk:
+            if _flush():
                 break
+    if not (cap > 0 and total_hits >= cap):
+        _flush()
     if not hits:
         return np.zeros((0, 2), dtype=np.int64)
     out = np.concatenate(hits)
