@@ -550,6 +550,7 @@ def probe_local_env(
 
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
     if repo_dir:
         prev_pp = env.get("PYTHONPATH", "")
@@ -561,6 +562,8 @@ def probe_local_env(
             [py_exe, "-c", _LOCAL_PROBE_CODE],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             env=env,
             creationflags=_subprocess_creationflags(),
@@ -956,12 +959,18 @@ def _run_bridge_json_command(
         }
 
     bridge_py = Path(repo_dir) / "worker" / "gpudock_bridge.py"
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
     try:
         proc = subprocess.run(
             [gpudock_py, str(bridge_py), flag],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
+            env=env,
             creationflags=_subprocess_creationflags(),
         )
     except subprocess.TimeoutExpired:

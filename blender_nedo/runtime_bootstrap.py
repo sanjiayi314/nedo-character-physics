@@ -405,6 +405,9 @@ def _probe_code(profile: str) -> str:
     )
 
 
+_AMD_OPENCL_PYTHON_VERSION: tuple[int, int, int] = (3, 12, 5)
+
+
 def _parse_probe(raw: str, gen: Path, profile: str) -> dict:
     rows = [line[len(_MARKER):] for line in raw.splitlines() if line.startswith(_MARKER)]
     if len(rows) != 1 or len(rows[0]) > 8192:
@@ -417,7 +420,7 @@ def _parse_probe(raw: str, gen: Path, profile: str) -> dict:
             result["ok"] is not True
             or not isinstance(ver, list) or len(ver) != 3
             or any(type(v) is not int for v in ver) or ver[:2] != [3, 12]
-            or (profile == "LOCAL_AMD_OPENCL" and ver != [3, 12, 5])
+            or (profile == "LOCAL_AMD_OPENCL" and ver != list(_AMD_OPENCL_PYTHON_VERSION))
             or Path(result["prefix"]).resolve() != (gen / "venv").resolve()
             or type(pkgs) is not dict
             or set(pkgs) != {x.partition(">")[0].partition("=")[0] for x in _PACKAGES[profile]}

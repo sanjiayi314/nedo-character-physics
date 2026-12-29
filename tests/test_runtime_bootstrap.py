@@ -120,6 +120,10 @@ class _FakeUv:
         self.host_python = _cp312()
         monkeypatch.setattr(core, "trusted_uv_path", lambda: str(self.uv))
         monkeypatch.setattr(core, "run_owned", self.run)
+        if self.host_python == Path(sys.executable) and sys.version_info[:2] == (3, 12):
+            # Offline mock creates a venv from the host CI 3.12.x interpreter instead of
+            # downloading 3.12.5; exact 3.12.5 enforcement is verified in a dedicated test.
+            monkeypatch.setattr(core, "_AMD_OPENCL_PYTHON_VERSION", sys.version_info[:3])
 
     def run(self, command, **kwargs):
         self.calls.append((list(command), dict(kwargs["env"])))
@@ -167,7 +171,9 @@ class _FakeUv:
                 **kwargs,
             )
         if command[2] == "venv":
-            assert command[3] == "--python" and "--managed-python" in command
+            profile = cwd.parent.name
+            expected_selector = "3.12.5" if profile == "LOCAL_AMD_OPENCL" else "3.12"
+            assert command[3:5] == ["--python", expected_selector] and "--managed-python" in command
             assert Path(command[-1]) == cwd / "venv"
             return self.actual(
                 [str(self.host_python), "-I", "-B", "-m", "venv",
@@ -462,3 +468,30 @@ def test_live_preview_handshake_contract_checks_actual_memory_not_text(core, wor
     core._verify_live_preview_ipc(python, emulate)
     core._verify_live_preview_ipc(python, emulate)
     assert len(seen) == 2 and seen[0] != seen[1]
+
+
+def test_amd_opencl_parse_probe_enforces_exact_patch_version(core, work):
+    gen = work / "amd-gen"
+    (gen / "venv").mkdir(parents=True)
+    pkgs = {spec.partition(">")[0].partition("=")[0]: spec.split("=")[-1] for spec in core._PACKAGES["LOCAL_AMD_OPENCL"]}
+    ok_payload = core._MARKER + json.dumps({
+        "ok": True,
+        "python_version": [3, 12, 5],
+        "prefix": str((gen / "venv").resolve()),
+        "packages": pkgs,
+        "cuda_available": False,
+        "warp_cuda_available": False,
+    })
+    parsed = core._parse_probe(ok_payload, gen, "LOCAL_AMD_OPENCL")
+    assert parsed["python_version"] == [3, 12, 5]
+
+    bad_payload = core._MARKER + json.dumps({
+        "ok": True,
+        "python_version": [3, 12, 9],
+        "prefix": str((gen / "venv").resolve()),
+        "packages": pkgs,
+        "cuda_available": False,
+        "warp_cuda_available": False,
+    })
+    with pytest.raises(RuntimeError, match="failed self-check"):
+        core._parse_probe(bad_payload, gen, "LOCAL_AMD_OPENCL")
