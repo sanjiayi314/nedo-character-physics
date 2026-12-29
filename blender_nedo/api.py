@@ -903,7 +903,7 @@ def measure_closeup(*, rest_positions_m, positions_m, tet_indices, pin_indices,
                     surface_indices=None, axis_origin_m=None, axis_direction=None,
                     band_center_m=None, band_width_m=None, shoulder_width_m=None,
                     cloth_positions_m=None, cloth_triangles=None,
-                    sample_source="user supplied", context=None) -> dict[str, object]:
+                    sample_source="user supplied", include_volume_audit=False, context=None) -> dict[str, object]:
     """Measure supplied source samples (meters), not a simulation or release verdict.
 
     Specify either fixed material cohorts or an axis, surface, and axial band.
@@ -933,7 +933,7 @@ def measure_closeup(*, rest_positions_m, positions_m, tet_indices, pin_indices,
             tet_indices=tet_indices, pin_indices=pin_indices, pin_targets_m=pin_targets_m,
             **cohorts, load_frame_indices=load_frame_indices, release_frame_indices=release_frame_indices,
             cloth_positions_m=cloth_positions_m, cloth_triangles=cloth_triangles,
-            sample_source=sample_source)
+            sample_source=sample_source, include_volume_audit=include_volume_audit)
         # Evaluation completed; no physical acceptance is implied.
         result = {"ok": True, **result}
     except Exception as exc:
@@ -967,7 +967,7 @@ _API_FUNCTION_CATALOG: dict[str, dict[str, object]] = {
     "measure_closeup": {
         "category": "diagnostics",
         "purpose": "Measure supplied sampled trajectories in meters, with explicit band, shoulder, pin and load/release samples; read-only and not a solver.",
-        "key_args": ["rest_positions_m", "positions_m", "tet_indices", "pin_indices", "pin_targets_m", "load_frame_indices", "release_frame_indices", "band_indices", "lower_shoulder_indices", "upper_shoulder_indices", "radial_unit_vectors", "surface_indices", "axis_origin_m", "axis_direction", "band_center_m", "band_width_m", "shoulder_width_m", "cloth_positions_m", "cloth_triangles", "sample_source", "context"],
+        "key_args": ["rest_positions_m", "positions_m", "tet_indices", "pin_indices", "pin_targets_m", "load_frame_indices", "release_frame_indices", "band_indices", "lower_shoulder_indices", "upper_shoulder_indices", "radial_unit_vectors", "surface_indices", "axis_origin_m", "axis_direction", "band_center_m", "band_width_m", "shoulder_width_m", "cloth_positions_m", "cloth_triangles", "sample_source", "include_volume_audit", "context"],
     },
     "detect_gpu_hardware": {
         "category": "environment",

@@ -49,7 +49,7 @@ def main():
     data=evaluate_closeup_metrics(rest_positions_m=tr.vertices,positions_m=allx[:,nc:],tet_indices=tr.tets,pin_indices=pin,
          pin_targets_m=pin_targets,load_frame_indices=hold,release_frame_indices=release,
          cloth_positions_m=allx[:,:nc],cloth_triangles=cloth[0].sanitize.faces,
-         sample_source=ident["mode"]+" accepted frame states",**cohorts)
+         sample_source=ident["mode"]+" accepted frame states",include_volume_audit=True,**cohorts)
     meta={"job_sha256":ident["input_sha256"],"mesh_sha256":digest,"quality":tr.quality_stats,
        "frames":cfg["num_frames"],"cloth_vertices":nc,"tet_vertices":nt,"tet_count":len(tr.tets),
        "cohort_ids":{k:v.tolist() for k,v in cohorts.items() if k.endswith("indices")},"pin_indices":pin.tolist(),

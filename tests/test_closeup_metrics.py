@@ -145,3 +145,39 @@ def test_nonmanifold_tet_face_ownership_fails():
     c=np.array([[.1,.1,0],[.2,.1,0],[.1,.2,0]])*.01
     with pytest.raises(ValueError,match="nonmanifold"):
         triangle_tet_penetration(r,[[0,1,2,3],[0,2,1,4],[0,1,2,5]],c,[[0,1,2]])
+
+def test_volume_audit_uses_signed_volume_weights_and_actual_peak_indent_frame():
+    s = sample()
+    rest = s["rest_positions_m"]
+    second = 2. * rest[:4] + .1  # eight times the first tet's rest volume
+    s["rest_positions_m"] = np.concatenate([rest, second])
+    s["radial_unit_vectors"] = np.tile([1., 0., 0.], (len(s["rest_positions_m"]), 1))
+    p = np.concatenate([s["positions_m"], np.broadcast_to(second, (5,4,3)).copy()], axis=1)
+    p[1,3,2] *= .5
+    p[2,10,2] -= .015  # greatest whole-object volume loss is NOT the peak-indent frame
+    s.update(positions_m=p, tet_indices=[[0,1,2,3], [7,8,9,10]])
+    assert "volume_audit" not in evaluate_closeup_metrics(**s)
+    result = evaluate_closeup_metrics(**s, include_volume_audit=True)
+    a = result["volume_audit"]
+    assert a["complete"] and a["peak_frame"] == result["joint_peak"]["frame"] == 1
+    assert a["rest_signed_volume_m3"] == pytest.approx(9.e-6 / 6.)
+    assert a["peak_indent_volume_pct_rest"] == pytest.approx(100.*8.5/9.)
+    assert a["per_frame"][2]["volume_pct_rest"] < a["peak_indent_volume_pct_rest"]
+    assert a["final_release_volume_pct_rest"] == pytest.approx(100.)
+    json.dumps(result, allow_nan=False)
+
+
+@pytest.mark.parametrize("z", [0., -.01, float("nan")])
+def test_volume_audit_invalid_tet_cannot_certify_volume_at_peak(z):
+    s = sample()
+    s["positions_m"][1,3,2] = z
+    result = evaluate_closeup_metrics(**s, include_volume_audit=True)
+    a = result["volume_audit"]
+    assert not a["complete"] and a["peak_indent_volume_pct_rest"] is None
+    assert not a["per_frame"][1]["valid"]
+    json.dumps(result, allow_nan=False)
+
+
+def test_volume_audit_requires_explicit_bool():
+    with pytest.raises(ValueError, match="boolean"):
+        evaluate_closeup_metrics(**sample(), include_volume_audit="false")

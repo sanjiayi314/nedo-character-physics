@@ -5391,5 +5391,7 @@ def test_closeup_metric_api_is_measurement_not_acceptance(addon):
     assert r["ok"], r
     assert r["sampled_only"] and not r["swept_verified"]
     assert r["band_indentation"]["peak_mm"] == 0.
-    assert "accepted" not in r
+    assert "accepted" not in r and "volume_audit" not in r
+    audited = api.measure_closeup(**args, include_volume_audit=True, context=_make_ctx())
+    assert audited["volume_audit"]["peak_indent_volume_pct_rest"] == pytest.approx(100.)
     assert not api.measure_closeup(**(args | {"band_indices":[1]}), context=_make_ctx())["ok"]

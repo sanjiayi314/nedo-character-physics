@@ -280,8 +280,11 @@ def evaluate_closeup_metrics(*, rest_positions_m, positions_m, tet_indices,
                              lower_shoulder_indices, upper_shoulder_indices,
                              radial_unit_vectors, load_frame_indices,
                              release_frame_indices, cloth_positions_m=None,
-                             cloth_triangles=None, sample_source="unspecified"):
+                             cloth_triangles=None, sample_source="unspecified",
+                             include_volume_audit=False):
     """Return JSON-safe SI→mm metrics on explicitly identified frame samples."""
+    if type(include_volume_audit) is not bool:
+        raise ValueError("include_volume_audit must be boolean")
     if not isinstance(sample_source, str) or not sample_source.strip():
         raise ValueError("sample_source must be a nonempty string")
     rest = _points(rest_positions_m, (None, 3), "rest_positions")
@@ -340,9 +343,25 @@ def evaluate_closeup_metrics(*, rest_positions_m, positions_m, tet_indices,
     nan_pos = int((~np.isfinite(pos)).sum())
     nan_pin = int((~np.isfinite(pt)).sum())
     inversion = []
+    volume_rows = []
+    if include_volume_audit:
+        # Each determinant is six times the signed physical volume in m^3.
+        # Ratio of sums is the rest-volume-weighted mean J, not mean(J).
+        rest_total = float(np.sum(rd, dtype=np.float64) / 6.)
+        if not np.isfinite(rest_total) or rest_total <= 0:
+            raise ValueError("invalid total rest volume")
     for frame in pos:
         d = _det(frame[t])
         valid = np.isfinite(d)
+        if include_volume_audit:
+            # Never let a flipped/collapsed tet cancel a good one and make a
+            # high retention ratio look like a valid incompressibility result.
+            total = float(np.sum(d, dtype=np.float64) / 6.) if valid.all() and (d > 0.).all() else None
+            pct = None if total is None else 100. * (total / rest_total)
+            ok = pct is not None and np.isfinite(pct)
+            volume_rows.append({"frame": len(volume_rows), "valid": bool(ok),
+                                "signed_volume_m3": total if ok else None,
+                                "volume_pct_rest": pct if ok else None})
         inversion.append({"inverted": int((d[valid]<0).sum()),
                           "degenerate": int((d[valid]==0).sum()),
                           "nonfinite": int((~valid).sum()),
@@ -382,7 +401,16 @@ def evaluate_closeup_metrics(*, rest_positions_m, positions_m, tet_indices,
     exact_nan = int(np.isnan(pos).sum()+np.isnan(pt).sum())
     if cloth_positions_m is not None:
         exact_nan += int(np.isnan(cp).sum())
-    return {"sample_source": sample_source, "sampled_only": True, "swept_verified": False,
+    audit = {}
+    if include_volume_audit:
+        audit["volume_audit"] = {
+            "rest_signed_volume_m3": rest_total, "complete": all(row["valid"] for row in volume_rows),
+            "peak_frame": peak, "peak_indent_volume_pct_rest":
+                None if peak is None else volume_rows[peak]["volume_pct_rest"],
+            "final_release_frame": final, "final_release_volume_pct_rest": volume_rows[final]["volume_pct_rest"],
+            "per_frame": volume_rows,
+        }
+    return {**audit, "sample_source": sample_source, "sampled_only": True, "swept_verified": False,
             "peak_indent_mm": band["peak_mm"],
             "upper_bulge_mm": None if joint_peak is None else joint_peak["upper_bulge_mm"],
             "lower_bulge_mm": None if joint_peak is None else joint_peak["lower_bulge_mm"],
