@@ -114,6 +114,7 @@ class _FakeUv:
         self.started = threading.Event()
         self.hold = hold
         self.failure = failure
+        self.requested_python = None
         self.uv = work / ("uv.exe" if os.name == "nt" else "uv")
         self.uv.write_bytes(b"offline mock fixture, never executed")
         self.uv.chmod(0o700)
@@ -151,7 +152,30 @@ class _FakeUv:
             if self.failure == "probe":
                 script = "print('not the expected receipt')"
                 return self.actual([str(self.host_python), "-I", "-B", "-c", script], **kwargs)
-            return self.actual(command, **kwargs)
+            output = self.actual(command, **kwargs)
+            if self.requested_python == "3.12.5" and self.core._MARKER in output:
+                # Offline _FakeUv creates the venv from the host CPython 3.12.x
+                # rather than downloading CPython 3.12.5; normalize only the
+                # host patch version in the real child's receipt so production's
+                # exact 3.12.5 enforcement in _parse_probe remains untouched.
+                lines = []
+                for line in output.splitlines(keepends=True):
+                    if line.startswith(self.core._MARKER):
+                        payload = json.loads(line[len(self.core._MARKER):])
+                        ver = payload.get("python_version")
+                        if (
+                            isinstance(ver, list)
+                            and len(ver) == 3
+                            and all(type(v) is int for v in ver)
+                            and ver[:2] == [3, 12]
+                            and ver != [3, 12, 5]
+                        ):
+                            payload["python_version"] = [3, 12, 5]
+                            suffix = "\n" if line.endswith("\n") else ""
+                            line = self.core._MARKER + json.dumps(payload) + suffix
+                    lines.append(line)
+                output = "".join(lines)
+            return output
         self.started.set()
         assert command[1] == "--no-config"
         if self.hold:
@@ -167,7 +191,9 @@ class _FakeUv:
                 **kwargs,
             )
         if command[2] == "venv":
-            assert command[3] == "--python" and "--managed-python" in command
+            expected_selector = "3.12.5" if cwd.parent.name == "LOCAL_AMD_OPENCL" else "3.12"
+            assert command[3:5] == ["--python", expected_selector] and "--managed-python" in command
+            self.requested_python = command[4]
             assert Path(command[-1]) == cwd / "venv"
             return self.actual(
                 [str(self.host_python), "-I", "-B", "-m", "venv",
@@ -405,6 +431,25 @@ def test_lut_exact_hashes_and_bounded_read(core, work, monkeypatch):
 ])
 def test_version_contract(core, version, spec, expected):
     assert core._version_ok(version, spec) is expected
+
+
+def test_parse_probe_requires_exact_3125_for_amd_opencl(core, work):
+    gen = work / "amd-gen"
+    (gen / "venv").mkdir(parents=True)
+    receipt = {
+        "ok": True,
+        "python_version": [3, 12, 16],
+        "prefix": str((gen / "venv").resolve()),
+        "packages": {"numpy": "1.26.4", "scipy": "1.14.1", "pyopencl": "2024.2"},
+        "cuda_available": False,
+        "warp_cuda_available": False,
+    }
+    raw = core._MARKER + json.dumps(receipt) + "\n"
+    with pytest.raises(RuntimeError, match="failed self-check"):
+        core._parse_probe(raw, gen, "LOCAL_AMD_OPENCL")
+    receipt["python_version"] = [3, 12, 5]
+    parsed = core._parse_probe(core._MARKER + json.dumps(receipt) + "\n", gen, "LOCAL_AMD_OPENCL")
+    assert parsed["python_version"] == [3, 12, 5]
 
 def test_success_receipt_modification_rejects_preference_apply(core, work, monkeypatch):
     _FakeUv(core, work, monkeypatch)
