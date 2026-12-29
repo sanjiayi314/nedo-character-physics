@@ -27,7 +27,7 @@ from mathutils import Euler, Matrix, Quaternion, Vector
 from mathutils.bvhtree import BVHTree
 import numpy as np
 
-from .exporter import TOPOLOGY_CHANGING_MODIFIER_TYPES, amd_requires_per_cage
+from .exporter import TOPOLOGY_CHANGING_MODIFIER_TYPES, amd_requires_per_cage, scene_scale_length
 from .i18n import tr
 from .proxy_collider import (
     create_watertight_proxy,
@@ -2376,9 +2376,11 @@ def normalize_character_scale(
     _require_mesh(body_obj, "body_obj")
     ensure_object_mode(context, [body_obj])
 
+    scale = scene_scale_length(context.scene)
+
     def height() -> float:
         zs = _world_points(context, body_obj)[:, 2]
-        return float(zs.max() - zs.min()) if len(zs) else 0.0
+        return float(zs.max() - zs.min()) * scale if len(zs) else 0.0
 
     old_h = height()
     if old_h <= 1.0e-9:

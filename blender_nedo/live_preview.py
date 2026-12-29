@@ -58,6 +58,7 @@ from .exporter import (
     bl_to_nedo,
     export_v070_soft_fields,
     nedo_to_bl,
+    scene_scale_length,
 )
 from .gpudock_client import resolve_nedo_repo_dir
 from .properties import get_addon_preferences
@@ -731,8 +732,13 @@ def _eval_mesh_world_bl(
     obj: bpy.types.Object,
     depsgraph: bpy.types.Depsgraph,
     buf_flat: np.ndarray,
+    *,
+    scale_length: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Evaluate ``obj`` via ``depsgraph`` and return ``(local_bl[N,3], world_bl[N,3])`` float32."""
+    """Evaluate ``obj`` via ``depsgraph`` and return ``(local_bl[N,3], world_bl_m[N,3])`` float32."""
+    scale = float(scale_length)
+    if not math.isfinite(scale) or scale <= 0.0:
+        raise ValueError(f"Invalid scene unit scale: {scale_length!r}.")
     ev = obj.evaluated_get(depsgraph)
     n = buf_flat.size // 3
     if len(ev.data.vertices) == n:
@@ -749,9 +755,12 @@ def _eval_mesh_world_bl(
             ev.to_mesh_clear()
     local_bl = buf_flat.reshape((n, 3))
     mw = np.array(ev.matrix_world, dtype=np.float64)
-    if np.allclose(mw, np.eye(4), atol=1e-6):
+    if scale == 1.0 and np.allclose(mw, np.eye(4), atol=1e-6):
         return local_bl, local_bl
-    world_bl = (local_bl.astype(np.float64) @ mw[:3, :3].T + mw[:3, 3]).astype(np.float32)
+    world_bl_f64 = local_bl.astype(np.float64) @ mw[:3, :3].T + mw[:3, 3]
+    if scale != 1.0:
+        world_bl_f64 = world_bl_f64 * scale
+    world_bl = world_bl_f64.astype(np.float32)
     return local_bl, world_bl
 
 
@@ -831,8 +840,13 @@ def _auto_fit_body_capsules(
     *,
     depsgraph: bpy.types.Depsgraph | None = None,
     max_capsules: int = 10,
+    scale_length: float = 1.0,
 ) -> list[_TrackedCapsule]:
     """Auto-fit 1..10 anatomical capsules at ``rest_frame`` evaluated pose with guaranteed rest clearance."""
+    scale = float(scale_length)
+    if not math.isfinite(scale) or scale <= 0.0:
+        raise ValueError(f"Invalid scene unit scale: {scale_length!r}.")
+    inv_scale = 1.0 / scale
     capsules: list[_TrackedCapsule] = []
     min_clearance = 0.004  # 4 mm rest clearance so cages never start embedded inside a capsule
 
@@ -880,8 +894,8 @@ def _auto_fit_body_capsules(
                 tail_w = arm_mw @ matched_bone.tail_local
                 bone_world_mat = arm_mw @ matched_bone.matrix_local
 
-            a_w = np.array([head_w.x, head_w.y, head_w.z], dtype=np.float64)
-            b_w = np.array([tail_w.x, tail_w.y, tail_w.z], dtype=np.float64)
+            a_w = np.array([head_w.x, head_w.y, head_w.z], dtype=np.float64) * scale
+            b_w = np.array([tail_w.x, tail_w.y, tail_w.z], dtype=np.float64) * scale
             seg_len = float(np.linalg.norm(b_w - a_w))
             if seg_len < 0.02:
                 continue
@@ -909,8 +923,8 @@ def _auto_fit_body_capsules(
                 bone_world_inv = bone_world_mat.inverted()
             except ValueError:
                 continue
-            p0_loc = bone_world_inv @ Vector((float(p0_w[0]), float(p0_w[1]), float(p0_w[2])))
-            p1_loc = bone_world_inv @ Vector((float(p1_w[0]), float(p1_w[1]), float(p1_w[2])))
+            p0_loc = bone_world_inv @ Vector((float(p0_w[0] * inv_scale), float(p0_w[1] * inv_scale), float(p0_w[2] * inv_scale)))
+            p1_loc = bone_world_inv @ Vector((float(p1_w[0] * inv_scale), float(p1_w[1] * inv_scale), float(p1_w[2] * inv_scale)))
             capsules.append(
                 _TrackedCapsule(
                     name=logical_name,
@@ -940,8 +954,8 @@ def _auto_fit_body_capsules(
         if rad >= 0.015:
             body_eval = body_obj.evaluated_get(depsgraph) if depsgraph is not None else body_obj
             body_mw_inv = body_eval.matrix_world.inverted()
-            p0_loc = body_mw_inv @ Vector((float(p0_w[0]), float(p0_w[1]), float(p0_w[2])))
-            p1_loc = body_mw_inv @ Vector((float(p1_w[0]), float(p1_w[1]), float(p1_w[2])))
+            p0_loc = body_mw_inv @ Vector((float(p0_w[0] * inv_scale), float(p0_w[1] * inv_scale), float(p0_w[2] * inv_scale)))
+            p1_loc = body_mw_inv @ Vector((float(p1_w[0] * inv_scale), float(p1_w[1] * inv_scale), float(p1_w[2] * inv_scale)))
             capsules.append(
                 _TrackedCapsule(
                     name="torso_fallback",
@@ -966,8 +980,12 @@ def _evaluate_capsules_bl(
     dt_eff: float,
     *,
     zero_velocity: bool = False,
+    scale_length: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Evaluate animated capsules ``(K, 10) float32`` in Blender Z-up meters + midpoints ``(K, 3)``."""
+    scale = float(scale_length)
+    if not math.isfinite(scale) or scale <= 0.0:
+        raise ValueError(f"Invalid scene unit scale: {scale_length!r}.")
     k = len(tracked)
     if k == 0:
         return np.empty((0, 10), dtype=np.float32), np.empty((0, 3), dtype=np.float64)
@@ -996,11 +1014,13 @@ def _evaluate_capsules_bl(
             mat = body_mw
         p0 = mat @ Vector(cap.p0_local)
         p1 = mat @ Vector(cap.p1_local)
-        out[i, 0:3] = (float(p0.x), float(p0.y), float(p0.z))
-        out[i, 3:6] = (float(p1.x), float(p1.y), float(p1.z))
+        p0_x, p0_y, p0_z = float(p0.x) * scale, float(p0.y) * scale, float(p0.z) * scale
+        p1_x, p1_y, p1_z = float(p1.x) * scale, float(p1.y) * scale, float(p1.z) * scale
+        out[i, 0:3] = (p0_x, p0_y, p0_z)
+        out[i, 3:6] = (p1_x, p1_y, p1_z)
         out[i, 6] = float(cap.radius)
         mid = np.array(
-            [0.5 * (p0.x + p1.x), 0.5 * (p0.y + p1.y), 0.5 * (p0.z + p1.z)],
+            [0.5 * (p0_x + p1_x), 0.5 * (p0_y + p1_y), 0.5 * (p0_z + p1_z)],
             dtype=np.float64,
         )
         mids[i] = mid
@@ -1349,6 +1369,7 @@ class _SceneLiveBindings:
     collider_topo_fp: tuple[int, int, int, int]
     collider_conn_hash: str
     skin_patches: tuple = ()
+    scale_length: float = 1.0
 
 
 def _collect_valid_soft_items(settings) -> tuple[bpy.types.Object, list[tuple[int, Any]]]:
@@ -1405,6 +1426,8 @@ def _resolve_verified_proxy_collider(
     body_obj: bpy.types.Object,
     arm_obj: bpy.types.Object | None,
     soft_entries: list[tuple[int, Any]] | None = None,
+    *,
+    scale_length: float = 1.0,
 ) -> tuple[bpy.types.Object, bool]:
     """Resolve collider object with positive source-body provenance verification for ALL proxies."""
     proxy_obj = getattr(settings, "proxy_collider", None)
@@ -1508,7 +1531,7 @@ def _resolve_verified_proxy_collider(
                 f"Proxy collider '{proxy_obj.name}' does not spatially overlap Body Mesh '{body_obj.name}'."
             )
         if soft_entries:
-            margin = 0.15
+            margin = 0.15 / max(float(scale_length), 1e-12)
             for _idx, item in soft_entries:
                 c_lo, c_hi = _world_aabb(item.cage_obj)
                 if np.any((p_hi + margin) < c_lo) or np.any((p_lo - margin) > c_hi):
@@ -1623,10 +1646,13 @@ def _prepare_scene_live_model(
 ) -> _SceneLiveBindings:
     """Extract rest cages/body/proxy in Blender, hit warm cache or tet-build in worker Python."""
     scene = context.scene
+    scale_length = scene_scale_length(scene)
     view_layer = context.view_layer
     body_obj, soft_entries = _collect_valid_soft_items(settings)
     arm_obj = _find_body_armature(body_obj)
-    collider_obj, has_proxy = _resolve_verified_proxy_collider(settings, body_obj, arm_obj, soft_entries)
+    collider_obj, has_proxy = _resolve_verified_proxy_collider(
+        settings, body_obj, arm_obj, soft_entries, scale_length=scale_length
+    )
 
     objs_to_sanitize: list[bpy.types.Object] = []
     seen_ptrs: set[int] = set()
@@ -1677,13 +1703,13 @@ def _prepare_scene_live_model(
         depsgraph = context.evaluated_depsgraph_get()
 
         collider_v0_nedo, _c_inv, collider_faces = _eval_object_world_nedo(
-            collider_obj, depsgraph, require_orig_vert_count=False, extract_tris=True
+            collider_obj, depsgraph, require_orig_vert_count=False, extract_tris=True, scale_length=scale_length
         )
         assert collider_faces is not None
         undercuts = {i for i, item in soft_entries if item.cage_obj.get("nedo_undercut")}
         skin_patches = []
         target_v0_nedo, _t_inv, _t_faces = _eval_object_world_nedo(
-            body_obj, depsgraph, require_orig_vert_count=True, extract_tris=bool(undercuts)
+            body_obj, depsgraph, require_orig_vert_count=True, extract_tris=bool(undercuts), scale_length=scale_length
         )
         body_bind_local_bl = _read_mesh_local_coords(body_obj.data) if undercuts else None
         up_axis_list = _derive_spine_up_axis_nedo(body_obj, depsgraph=depsgraph)
@@ -1707,7 +1733,7 @@ def _prepare_scene_live_model(
         for ci, (s_idx, item) in enumerate(soft_entries):
             cage_obj = item.cage_obj
             cage_v0_nedo, _inv, cage_faces = _eval_object_world_nedo(
-                cage_obj, depsgraph, require_orig_vert_count=True, extract_tris=True
+                cage_obj, depsgraph, require_orig_vert_count=True, extract_tris=True, scale_length=scale_length
             )
             assert cage_faces is not None
             pin_mask = _extract_vgroup_weights(cage_obj, str(item.pin_vgroup or "")) > 0.0
@@ -1788,6 +1814,7 @@ def _prepare_scene_live_model(
             all_cage_verts_bl,
             depsgraph=depsgraph,
             max_capsules=10,
+            scale_length=scale_length,
         )
         body_topo_fp = _mesh_topology_fingerprint(body_obj.data)
         body_conn_hash = _mesh_connectivity_hash(body_obj.data)
@@ -2020,6 +2047,7 @@ def _prepare_scene_live_model(
         collider_topo_fp=collider_topo_fp,
         collider_conn_hash=collider_conn_hash,
         skin_patches=tuple(skin_patches),
+        scale_length=scale_length,
     )
 
 
@@ -2630,6 +2658,7 @@ class LivePreviewSession:
         # Scene & object bindings (validated via exact RNA pointers & topology/connectivity fingerprints)
         self.scene_name: str = ""
         self._scene_ptr: int = 0
+        self._scene_scale_length: float = 1.0
         self._view_layer_name: str = ""
         self._configured_body_ptr: int = 0
         self._configured_proxy_ptr: int = 0
@@ -3223,6 +3252,7 @@ class LivePreviewSession:
 
     def _release_runtime_buffers(self) -> None:
         self.model = None
+        self._scene_scale_length = 1.0
         self._tracked_capsules = []
         self._prev_capsule_mids = None
         self._prev_capsules_nedo = None
@@ -3416,6 +3446,7 @@ class LivePreviewSession:
             self._tracked_capsules = list(bindings.tracked_capsules)
             self._prev_capsule_mids = None
             self.model = bindings.model
+            self._scene_scale_length = float(getattr(bindings, "scale_length", 1.0))
             self.cache_hit = bindings.cache_hit
             self.n_body_verts = len(body_obj.data.vertices)
             self.n_collider_verts = len(collider_obj.data.vertices)
@@ -3677,7 +3708,9 @@ class LivePreviewSession:
             self.frame_dirty = True
 
             dg = ctx.evaluated_depsgraph_get()
-            local_anim_bl, _ = _eval_mesh_world_bl(body_obj, dg, self._body_buf_flat)
+            local_anim_bl, _ = _eval_mesh_world_bl(
+                body_obj, dg, self._body_buf_flat, scale_length=self._scene_scale_length
+            )
             self._apply_preview_display(body_obj, preview_obj, dg, local_anim_bl)
             self._sync_scene_ui_props(status=f"Reset ({self.backend_used.upper()})")
             _tag_view3d_redraw()
@@ -3714,7 +3747,9 @@ class LivePreviewSession:
         if collider_obj == body_obj and pre_evaluated_body_world_bl is not None:
             collider_world_nedo = bl_to_nedo(pre_evaluated_body_world_bl)
         else:
-            _loc, col_world_bl = _eval_mesh_world_bl(collider_obj, dg, self._collider_buf_flat)
+            _loc, col_world_bl = _eval_mesh_world_bl(
+                collider_obj, dg, self._collider_buf_flat, scale_length=self._scene_scale_length
+            )
             collider_world_nedo = bl_to_nedo(col_world_bl)
 
         modes_changed = global_pin_mode != self._last_global_pin_mode
@@ -3966,7 +4001,8 @@ class LivePreviewSession:
 
         if self._last_cage_delta_bl is not None and len(self._packed_skin_body_ids) > 0:
             delta_world = self._last_cage_delta_bl
-            m3 = np.array(body_mw.to_3x3(), dtype=np.float64)
+            scale = float(getattr(self, "_scene_scale_length", 1.0))
+            m3 = np.array(body_mw.to_3x3(), dtype=np.float64) * scale
             inv_m3_f64: np.ndarray | None = None
             if np.allclose(m3, np.eye(3), atol=1e-6):
                 delta_local = delta_world
@@ -4138,7 +4174,9 @@ class LivePreviewSession:
 
                 if should_push:
                     dg = context.evaluated_depsgraph_get()
-                    local_anim_bl, world_anim_bl = _eval_mesh_world_bl(body_obj, dg, self._body_buf_flat)
+                    local_anim_bl, world_anim_bl = _eval_mesh_world_bl(
+                        body_obj, dg, self._body_buf_flat, scale_length=self._scene_scale_length
+                    )
                     sampled_body_mw = body_obj.evaluated_get(dg).matrix_world.copy()
                     self._sample_frame = cur_frame
                     self._sample_local_bl = local_anim_bl.copy()
@@ -4185,6 +4223,7 @@ class LivePreviewSession:
                         self._prev_capsule_mids,
                         eff_cap_dt,
                         zero_velocity=zero_vel,
+                        scale_length=self._scene_scale_length,
                     )
                     caps_nedo = None
                     if len(caps_bl) > 0:
@@ -4381,7 +4420,9 @@ class LivePreviewSession:
                             else:
                                 if dg is None:
                                     dg = context.evaluated_depsgraph_get()
-                                local_anim_bl, _ = _eval_mesh_world_bl(body_obj, dg, self._body_buf_flat)
+                                local_anim_bl, _ = _eval_mesh_world_bl(
+                                    body_obj, dg, self._body_buf_flat, scale_length=self._scene_scale_length
+                                )
                                 sampled_body_mw = body_obj.evaluated_get(dg).matrix_world.copy()
                                 self._sample_frame = cur_frame
                                 self._sample_local_bl = local_anim_bl.copy()

@@ -1619,13 +1619,20 @@ def run_deep_preflight_scene(
     """
     import bpy  # noqa: F401  (Blender only)
 
-    from .exporter import _eval_object_world_nedo, _extract_vgroup_weights, pin_release_frame_to_job
+    from .exporter import (
+        _eval_object_world_nedo,
+        _extract_vgroup_weights,
+        pin_release_frame_to_job,
+        scene_scale_length,
+    )
     from .proxy_collider import disable_export_modifiers, restore_modifiers
 
     errors: list[str] = []
     warnings: list[str] = []
     metrics: dict[str, Any] = {}
     scene = context.scene
+    scale = scene_scale_length(scene)
+    eval_scale_kw = {"scale_length": scale} if scale != 1.0 else {}
     f0, f1 = int(settings.frame_start), int(settings.frame_end)
     frames = f0 + _sample_indices(f1 - f0 + 1, max_samples)
     proxy, body = settings.proxy_collider, settings.body_object
@@ -1644,20 +1651,27 @@ def run_deep_preflight_scene(
         for fr in frames:
             scene.frame_set(int(fr))
             dg = context.evaluated_depsgraph_get()
-            pv, _inv, tri = _eval_object_world_nedo(proxy, dg, extract_tris=(faces is None))
+            pv, _inv, tri = _eval_object_world_nedo(
+                proxy, dg, extract_tris=(faces is None), **eval_scale_kw
+            )
             faces = tri if faces is None else faces
             proxy_f.append(pv)
             if body is not None:
-                body_f.append(_eval_object_world_nedo(body, dg)[0])
+                body_f.append(_eval_object_world_nedo(body, dg, **eval_scale_kw)[0])
             for i, c in enumerate(clothes):
                 cv, _ci, ctri = _eval_object_world_nedo(
-                    c.obj, dg, require_orig_vert_count=True, extract_tris=(cloth_tris[i] is None))
+                    c.obj, dg, require_orig_vert_count=True, extract_tris=(cloth_tris[i] is None),
+                    **eval_scale_kw,
+                )
                 cloth_f[i].append(cv)
                 if cloth_tris[i] is None:
                     cloth_tris[i] = ctri
         scene.frame_set(f0)
         dg = context.evaluated_depsgraph_get()
-        cage_rest = [_eval_object_world_nedo(s.cage_obj, dg, extract_tris=True) for s in softs]
+        cage_rest = [
+            _eval_object_world_nedo(s.cage_obj, dg, extract_tris=True, **eval_scale_kw)
+            for s in softs
+        ]
     finally:
         restore_modifiers(saved)
         scene.frame_set(orig_frame, subframe=orig_subframe)

@@ -645,14 +645,30 @@ def _extract_vgroup_weights(obj: bpy.types.Object, vgroup_name: str) -> np.ndarr
     return weights
 
 
+def scene_scale_length(scene) -> float:
+    """Return validated positive finite ``scene.unit_settings.scale_length`` (meters per Blender unit)."""
+    raw = getattr(getattr(scene, "unit_settings", None), "scale_length", 1.0)
+    try:
+        scale = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid scene unit scale: {raw!r}.") from exc
+    if not math.isfinite(scale) or scale <= 0.0:
+        raise ValueError(f"Invalid scene unit scale: {scale!r}.")
+    return scale
+
+
 def _eval_object_world_nedo(
     obj: bpy.types.Object,
     depsgraph: bpy.types.Depsgraph,
     *,
     require_orig_vert_count: bool = False,
     extract_tris: bool = False,
+    scale_length: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-    """Evaluate object at current frame -> (world_nedo[N,3], inv_world_bl[4,4], tris[F,3]|None)."""
+    """Evaluate object at current frame -> (world_nedo_m[N,3], inv_world_bl[4,4], tris[F,3]|None)."""
+    scale = float(scale_length)
+    if not math.isfinite(scale) or scale <= 0.0:
+        raise ValueError(f"Invalid scene unit scale: {scale_length!r}.")
     eval_obj = obj.evaluated_get(depsgraph)
     eval_mesh = eval_obj.to_mesh()
     try:
@@ -669,11 +685,17 @@ def _eval_object_world_nedo(
         local_bl = local_flat.reshape((nv, 3))
 
         mat_world = np.array(eval_obj.matrix_world, dtype=np.float64)
-        world_bl = (local_bl.astype(np.float64) @ mat_world[:3, :3].T + mat_world[:3, 3]).astype(
-            np.float32
-        )
+        world_bl_f64 = local_bl.astype(np.float64) @ mat_world[:3, :3].T + mat_world[:3, 3]
+        if scale != 1.0:
+            world_bl_f64 = world_bl_f64 * scale
+        world_bl = world_bl_f64.astype(np.float32)
         world_nedo = bl_to_nedo(world_bl)
-        inv_world = np.array(eval_obj.matrix_world.inverted(), dtype=np.float32)
+        if scale == 1.0:
+            inv_world = np.array(eval_obj.matrix_world.inverted(), dtype=np.float32)
+        else:
+            inv_world_f64 = np.array(eval_obj.matrix_world.inverted(), dtype=np.float64)
+            inv_world_f64[:3, :3] /= scale
+            inv_world = inv_world_f64.astype(np.float32)
 
         tris: np.ndarray | None = None
         if extract_tris:
@@ -780,6 +802,7 @@ def run_preflight_structured(
     budget_deadline = budget_started + .23
     issues = PreflightIssues()
     scene = context.scene
+    scale = scene_scale_length(scene)
 
     def _err(
         code: str,
@@ -980,7 +1003,7 @@ def run_preflight_structured(
                     local_bl = local_flat.reshape((nv, 3)).astype(np.float64)
                     mat_w = np.array(eval_obj.matrix_world, dtype=np.float64)
                     world_z = local_bl @ mat_w[2, :3] + mat_w[2, 3]
-                    z_height = float(np.max(world_z) - np.min(world_z))
+                    z_height = float(np.max(world_z) - np.min(world_z)) * scale
                     if z_height < _HEIGHT_ERR_MIN_M or z_height > _HEIGHT_ERR_MAX_M:
                         hint = ""
                         if z_height > 5.0 or z_height < _HEIGHT_ERR_MIN_M:
@@ -1393,6 +1416,7 @@ def _check_gravity_sag(context, soft_items, frame_start: int, warnings: list[str
     if not items:
         return
     scene = context.scene
+    scale = scene_scale_length(scene)
     orig_frame = int(scene.frame_current)
     orig_subframe = float(scene.frame_subframe)
     saved = _disable_export_modifiers([item.cage_obj for item in items])
@@ -1402,7 +1426,7 @@ def _check_gravity_sag(context, soft_items, frame_start: int, warnings: list[str
         for item in items:
             cage = item.cage_obj
             try:
-                rest, _inverse, _faces = _eval_object_world_nedo(cage, depsgraph)
+                rest, _inverse, _faces = _eval_object_world_nedo(cage, depsgraph, scale_length=scale)
                 if not len(rest):
                     continue
                 depth = float(np.min(np.ptp(rest.astype(np.float64), axis=0)))
@@ -1635,6 +1659,7 @@ def export_job_bundle(
     from .cloth_proxy import assert_owned_solver_receipts
     assert_owned_solver_receipts(context, settings)  # also protects direct API export
     scene = context.scene
+    scale = scene_scale_length(scene)
     frame_start = int(settings.frame_start)
     frame_end = int(settings.frame_end)
     if frame_end < frame_start:
@@ -1687,7 +1712,7 @@ def export_job_bundle(
         depsgraph = context.evaluated_depsgraph_get()
 
         body_v0, _body_inv0, body_faces = _eval_object_world_nedo(
-            proxy_obj, depsgraph, require_orig_vert_count=False, extract_tris=True
+            proxy_obj, depsgraph, require_orig_vert_count=False, extract_tris=True, scale_length=scale
         )
         assert body_faces is not None
         nb = body_v0.shape[0]
@@ -1703,7 +1728,7 @@ def export_job_bundle(
         for k, item in enumerate(cloth_items):
             c_obj = item.obj
             c_v0, c_inv0, c_faces = _eval_object_world_nedo(
-                c_obj, depsgraph, require_orig_vert_count=True, extract_tris=True
+                c_obj, depsgraph, require_orig_vert_count=True, extract_tris=True, scale_length=scale
             )
             assert c_faces is not None
             nc = c_v0.shape[0]
@@ -1754,7 +1779,7 @@ def export_job_bundle(
             tgt_obj = item.target_body_obj
 
             cage_v0, _cage_inv0, cage_faces = _eval_object_world_nedo(
-                cage_obj, depsgraph, require_orig_vert_count=True, extract_tris=True
+                cage_obj, depsgraph, require_orig_vert_count=True, extract_tris=True, scale_length=scale
             )
             assert cage_faces is not None
             ns = cage_v0.shape[0]
@@ -1805,7 +1830,7 @@ def export_job_bundle(
             tgt_obj = soft_items[ref_j].target_body_obj
             undercuts = [j for j in slots if soft_items[j].cage_obj.get("nedo_undercut")]
             tgt_v0, tgt_inv0, triangles = _eval_object_world_nedo(
-                tgt_obj, depsgraph, require_orig_vert_count=True, extract_tris=bool(undercuts)
+                tgt_obj, depsgraph, require_orig_vert_count=True, extract_tris=bool(undercuts), scale_length=scale
             )
             # Carry just the adjacent fixed samples. Sparse transfers have no
             # other representation of these boundary conditions.
@@ -1845,7 +1870,7 @@ def export_job_bundle(
             depsgraph = context.evaluated_depsgraph_get()
 
             bv, _, _ = _eval_object_world_nedo(
-                proxy_obj, depsgraph, require_orig_vert_count=False, extract_tris=False
+                proxy_obj, depsgraph, require_orig_vert_count=False, extract_tris=False, scale_length=scale
             )
             if bv.shape[0] != nb:
                 raise RuntimeError(
@@ -1856,7 +1881,7 @@ def export_job_bundle(
 
             for k, item in enumerate(cloth_items):
                 cv, cinv, _ = _eval_object_world_nedo(
-                    item.obj, depsgraph, require_orig_vert_count=True, extract_tris=False
+                    item.obj, depsgraph, require_orig_vert_count=True, extract_tris=False, scale_length=scale
                 )
                 c_frames, c_invs = cloth_frame_buffers[k]
                 c_frames[t] = cv
@@ -1865,7 +1890,7 @@ def export_job_bundle(
             # Evaluate each unique target body once per frame!
             for _ref_j, tgt_obj, tgt_frames, tgt_invs in unique_target_buffers:
                 tv, tinv, _ = _eval_object_world_nedo(
-                    tgt_obj, depsgraph, require_orig_vert_count=True, extract_tris=False
+                    tgt_obj, depsgraph, require_orig_vert_count=True, extract_tris=False, scale_length=scale
                 )
                 tgt_frames[t] = sparse.append(_ref_j, tv, tinv) if sparse is not None else tv
                 tgt_invs[t] = tinv

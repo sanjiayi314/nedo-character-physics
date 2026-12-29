@@ -239,10 +239,19 @@ def _fingerprint(*values):
     return h.digest()
 
 def _scene_snapshot(context,settings,*,probe_names=None):
-    from .exporter import _eval_object_world_nedo
+    from . import exporter as _exporter
     from .cloth_controls import _weights
     from .proxy_collider import disable_export_modifiers, restore_modifiers
+    _eval_object_world_nedo = _exporter._eval_object_world_nedo
     scene = context.scene
+    _scale_fn = getattr(_exporter, "scene_scale_length", None)
+    if _scale_fn is not None:
+        scale = _scale_fn(scene)
+    else:
+        scale = float(getattr(getattr(scene, "unit_settings", None), "scale_length", 1.0))
+        if not math.isfinite(scale) or scale <= 0.0:
+            raise ValueError(f"Invalid scene unit scale: {scale!r}.")
+    eval_scale_kw = {"scale_length": scale} if scale != 1.0 else {}
     clothes,softs=list(settings.cloth_items),list(settings.soft_items)
     proxy=settings.proxy_collider
     objs=[proxy,settings.body_object,*(i.obj for i in clothes),*(s.cage_obj for s in softs),
@@ -266,7 +275,7 @@ def _scene_snapshot(context,settings,*,probe_names=None):
         for it in clothes:
             obj=it.obj
             if probe_names is not None and (obj is None or obj.name not in probe_names): continue
-            x,_,f=_eval_object_world_nedo(obj,dg,require_orig_vert_count=True,extract_tris=True)
+            x,_,f=_eval_object_world_nedo(obj,dg,require_orig_vert_count=True,extract_tris=True,**eval_scale_kw)
             a,b=getattr(it,"seam_group_a",""),getattr(it,"seam_group_b","")
             spec=()
             if a or b or _seam_opening(getattr(it,"seam_open_frame",-1))>=0:
@@ -275,16 +284,16 @@ def _scene_snapshot(context,settings,*,probe_names=None):
         if softs and probe_names is None:
             # Body/target influence remeshing and F0 attachment snapping. Their
             # version invalidates even a partial result, never certifies it.
-            bx,_,bf=_eval_object_world_nedo(proxy,dg,extract_tris=True)
+            bx,_,bf=_eval_object_world_nedo(proxy,dg,extract_tris=True,**eval_scale_kw)
             body_key=_fingerprint(str(proxy.name),bx,bf)
             targets={}
             for it in softs:
                 cage,target=it.cage_obj,it.target_body_obj
-                cx,_,cf=_eval_object_world_nedo(cage,dg,require_orig_vert_count=True,extract_tris=True)
+                cx,_,cf=_eval_object_world_nedo(cage,dg,require_orig_vert_count=True,extract_tris=True,**eval_scale_kw)
                 pin=_weights(cage,it.pin_vgroup)
                 ptr=target.as_pointer()
                 if ptr not in targets:
-                    tx,_,tf=_eval_object_world_nedo(target,dg,require_orig_vert_count=True,extract_tris=True)
+                    tx,_,tf=_eval_object_world_nedo(target,dg,require_orig_vert_count=True,extract_tris=True,**eval_scale_kw)
                     targets[ptr]=_fingerprint(str(target.name),tx,tf)
                 weights=_weights(target,it.target_vgroup)
                 version=_fingerprint(str(cage.name),cx,cf,str(it.pin_vgroup),pin,
