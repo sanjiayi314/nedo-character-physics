@@ -73,6 +73,12 @@ class _FakeVector:
         n = float(np.linalg.norm(self._arr))
         return _FakeVector(self._arr / n if n > 0.0 else self._arr)
 
+    def dot(self, other: "_FakeVector") -> float:
+        return float(np.dot(self._arr, other._arr))
+
+    def __getitem__(self, idx: int) -> float:
+        return float(self._arr[idx])
+
 
 class _FakeMatrix:
     def __init__(self, mat):
@@ -138,6 +144,9 @@ class _FakeLoopTris:
     def __len__(self) -> int:
         return len(self._tris)
 
+    def __iter__(self):
+        return (SimpleNamespace(vertices=row) for row in self._tris)
+
     def foreach_get(self, attr: str, buf: np.ndarray) -> None:
         assert attr == "vertices"
         buf[:] = self._tris.ravel()
@@ -154,7 +163,7 @@ class _FakeMesh:
         self.animation_data = None
         self.edges = []
         self.loops = []
-        self.polygons = []
+        self.polygons = [SimpleNamespace() for _ in range(len(self.loop_triangles))]
         self._props: dict[str, object] = {}
 
     def calc_loop_triangles(self) -> None:
@@ -332,6 +341,10 @@ def addon(monkeypatch):
             "amd_broadphase_preflight",
             "live_preview",
             "sparse_transport",
+            "capsule_anatomy",
+            "proxy_preprocess",
+            "preroll",
+            "bake_exporter",
         ):
             importlib.import_module(f"{pkg.__name__}.{sub}")
         yield pkg
@@ -810,3 +823,270 @@ def test_live_preview_apply_display_inverse_scale_and_skin_patch(addon, monkeypa
     disp_cm = _run_apply(0.01)
     assert float(np.max(np.abs(disp_m))) > 1e-4
     np.testing.assert_allclose(disp_cm, disp_m, atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# 8. v0.9.0 modules: capsule_anatomy, proxy_preprocess, preroll, bake_exporter
+# ---------------------------------------------------------------------------
+
+
+def test_capsule_anatomy_thigh_fitting_parity_m_vs_cm(addon, monkeypatch):
+    """CapsuleAnatomy + fit_interior_segment + _auto_fit_body_capsules match 1:1 in m vs cm."""
+    lp = addon.live_preview
+
+    # Cylinder-like thigh box around x=0.10 m, y=0.0 m, z in [0.45, 0.90] m with 0.08 m half-width
+    body_m_v, body_tris = _make_box_mesh((0.02, -0.08, 0.40), (0.18, 0.08, 0.95))
+    body_cm_v = body_m_v * 100.0
+    body_m = _FakeObject("BodyM", body_m_v, body_tris)
+    body_cm = _FakeObject("BodyCM", body_cm_v, body_tris)
+
+    class _BoxBVH:
+        def __init__(self, verts):
+            arr = np.asarray([[float(v[0]), float(v[1]), float(v[2])] for v in verts], dtype=np.float64)
+            self.lo = arr.min(axis=0)
+            self.hi = arr.max(axis=0)
+
+        def find_nearest(self, q):
+            p = np.array([float(q.x), float(q.y), float(q.z)], dtype=np.float64)
+            if np.all(p >= self.lo) and np.all(p <= self.hi):
+                d_lo = p - self.lo
+                d_hi = self.hi - p
+                dists = np.concatenate([d_lo, d_hi])
+                idx = int(np.argmin(dists))
+                axis = idx % 3
+                nearest = p.copy()
+                normal = np.zeros(3, dtype=np.float64)
+                if idx < 3:
+                    nearest[axis] = self.lo[axis]
+                    normal[axis] = -1.0
+                else:
+                    nearest[axis] = self.hi[axis]
+                    normal[axis] = 1.0
+                return _FakeVector(nearest), _FakeVector(normal), 0, float(dists[idx])
+            clamped = np.clip(p, self.lo, self.hi)
+            diff = p - clamped
+            dist = float(np.linalg.norm(diff))
+            normal = diff / max(dist, 1e-12)
+            return _FakeVector(clamped), _FakeVector(normal), 0, dist
+
+    monkeypatch.setattr(sys.modules["mathutils.bvhtree"].BVHTree, "FromPolygons", lambda w, _f, **_kw: _BoxBVH(w))
+
+    def _make_rig(scale_inv: float):
+        hips = SimpleNamespace(
+            name="pelvis",
+            head_local=_FakeVector((0.0, 0.0, 0.90 * scale_inv)),
+            tail_local=_FakeVector((0.0, 0.0, 1.00 * scale_inv)),
+            matrix_local=_FakeMatrix(np.eye(4)),
+            parent=None,
+            use_deform=True,
+        )
+        head = SimpleNamespace(
+            name="head",
+            head_local=_FakeVector((0.0, 0.0, 1.60 * scale_inv)),
+            tail_local=_FakeVector((0.0, 0.0, 1.70 * scale_inv)),
+            matrix_local=_FakeMatrix(np.eye(4)),
+            parent=hips,
+            use_deform=True,
+        )
+        thigh = SimpleNamespace(
+            name="thigh_l",
+            head_local=_FakeVector((0.10 * scale_inv, 0.0, 0.90 * scale_inv)),
+            tail_local=_FakeVector((0.10 * scale_inv, 0.0, 0.98 * scale_inv)),  # reversed display tail
+            matrix_local=_FakeMatrix(np.eye(4)),
+            parent=hips,
+            use_deform=True,
+        )
+        calf = SimpleNamespace(
+            name="calf_l",
+            head_local=_FakeVector((0.10 * scale_inv, 0.0, 0.45 * scale_inv)),
+            tail_local=_FakeVector((0.10 * scale_inv, 0.0, 0.05 * scale_inv)),
+            matrix_local=_FakeMatrix(np.eye(4)),
+            parent=thigh,
+            use_deform=True,
+        )
+        pose_bones = {
+            "thigh_l": SimpleNamespace(name="thigh_l", head=thigh.head_local, matrix=_FakeMatrix(np.eye(4))),
+            "calf_l": SimpleNamespace(name="calf_l", head=calf.head_local, matrix=_FakeMatrix(np.eye(4))),
+        }
+        arm = SimpleNamespace(
+            matrix_world=_FakeMatrix(np.eye(4)),
+            pose=SimpleNamespace(bones=pose_bones),
+            data=SimpleNamespace(bones=[hips, head, thigh, calf]),
+        )
+        arm.evaluated_get = lambda _dg: arm
+        return arm
+
+    dg = object()
+    caps_m = lp._auto_fit_body_capsules(
+        body_m, _make_rig(1.0), body_m_v.astype(np.float64), np.zeros((0, 3), dtype=np.float64), depsgraph=dg, scale_length=1.0
+    )
+    caps_cm = lp._auto_fit_body_capsules(
+        body_cm, _make_rig(100.0), body_m_v.astype(np.float64), np.zeros((0, 3), dtype=np.float64), depsgraph=dg, scale_length=0.01
+    )
+    thigh_m = [c for c in caps_m if c.name == "thigh_l"]
+    thigh_cm = [c for c in caps_cm if c.name == "thigh_l"]
+    assert len(thigh_m) == 1 and len(thigh_cm) == 1
+    assert thigh_cm[0].end_bone_name == thigh_m[0].end_bone_name == "calf_l"
+    assert thigh_cm[0].radius == pytest.approx(thigh_m[0].radius, abs=1e-5)
+    np.testing.assert_allclose(thigh_cm[0].p0_rest_bl, thigh_m[0].p0_rest_bl, atol=1e-5)
+    np.testing.assert_allclose(thigh_cm[0].p1_rest_bl, thigh_m[0].p1_rest_bl, atol=1e-5)
+    assert thigh_cm[0].joint_start_fraction == pytest.approx(thigh_m[0].joint_start_fraction, abs=1e-5)
+    assert thigh_cm[0].joint_end_fraction == pytest.approx(thigh_m[0].joint_end_fraction, abs=1e-5)
+
+
+def test_proxy_preprocess_check_authored_pairs_metric_parity(addon):
+    """Metric-scaled coordinates give identical authored-overlap acceptance in 1.0 vs 0.01 scenes."""
+    pp = addon.proxy_preprocess
+    # Two intersecting triangles in meters
+    raw_m = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [0.04, 0.0, 0.0],
+            [0.02, 0.04, 0.0],
+            [0.02, 0.02, -0.02],
+            [0.02, 0.02, 0.02],
+            [0.06, 0.02, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    tris = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32)
+    src = np.arange(6, dtype=np.int32)
+    fids = np.arange(2, dtype=np.int32)
+
+    # Identical physical geometry in a cm scene (raw_cm = raw_m * 100.0) scaled by unit=0.01
+    raw_cm = raw_m * 100.0
+    unit = 0.01
+    # Tiny float32-scale perturbation of 5e-9 m (5e-7 cm): passes in meters, would fail if unscaled cm!
+    proposed_m = raw_m.copy()
+    proposed_m[0, 0] += 5e-9
+    proposed_cm = raw_cm.copy()
+    proposed_cm[0, 0] += 5e-9 / unit
+
+    assert pp.check_authored_pairs(raw_m, tris, proposed_m, tris, src, fids, True) == 1
+    assert pp.check_authored_pairs(raw_cm * unit, tris, proposed_cm * unit, tris, src, fids, True) == 1
+    # Confirm unscaled cm coordinates would have falsely failed the 1e-8 m provenance tolerance
+    with pytest.raises(ValueError, match="provenance"):
+        pp.check_authored_pairs(raw_cm, tris, proposed_cm, tris, src, fids, True)
+
+
+def test_preroll_pose_ramp_bind_tolerance_scales_with_scene_units(addon, monkeypatch):
+    """PoseRamp.open scales translation bind-pose tolerance by scene_scale_length."""
+    pr = addon.preroll
+    bpy_mod = sys.modules["bpy"]
+    bpy_mod.data.objects.new = lambda name, _data: SimpleNamespace(name=name)
+    bpy_mod.data.objects.remove = lambda _obj, do_unlink=True: None
+
+    def _run_open(scale: float, pos_err_bl: float):
+        rest_mat = np.eye(4, dtype=np.float64)
+        rest_mat[2, 3] = 1.65 / scale if scale > 0.0 else 1.65
+        eval_mat = rest_mat.copy()
+        eval_mat[2, 3] += pos_err_bl
+
+        class _Constraints(list):
+            def new(self, ctype):
+                c = SimpleNamespace(type=ctype)
+                self.append(c)
+                return c
+
+        pose_bone = SimpleNamespace(
+            name="head",
+            constraints=_Constraints(),
+            matrix=eval_mat,
+            bone=SimpleNamespace(matrix_local=rest_mat),
+        )
+        rig = SimpleNamespace(
+            name="Armature",
+            type="ARMATURE",
+            parent=None,
+            modifiers=[],
+            data=SimpleNamespace(pose_position="POSE"),
+            pose=SimpleNamespace(bones=[pose_bone]),
+        )
+        rig.as_pointer = lambda: id(rig)
+        rig.evaluated_get = lambda _dg: rig
+
+        scene = _make_scene(scale_length=scale)
+        scene.collection = SimpleNamespace(objects=SimpleNamespace(link=lambda _o: None))
+        ctx = SimpleNamespace(
+            scene=scene,
+            view_layer=SimpleNamespace(update=lambda: None),
+            evaluated_depsgraph_get=lambda: object(),
+        )
+        ramp = pr.PoseRamp(ctx)
+        ramp.open([rig])
+        ramp.close()
+
+    # 1e-6 m physical float32 rounding (1e-4 cm in cm scene) must succeed
+    _run_open(1.0, 1e-6)
+    _run_open(0.01, 1e-4)
+
+    # 5e-5 m physical drift (5e-3 cm in cm scene) must fail in both metric and cm scenes
+    with pytest.raises(ValueError, match="Cannot establish true pre-roll bind pose"):
+        _run_open(1.0, 5e-5)
+    with pytest.raises(ValueError, match="Cannot establish true pre-roll bind pose"):
+        _run_open(0.01, 5e-3)
+
+    # Invalid scale_length must fail fast
+    with pytest.raises(ValueError, match="Invalid scene unit scale"):
+        _run_open(0.0, 0.0)
+
+
+def test_bake_exporter_validates_and_records_scene_scale_length(addon, tmp_path, monkeypatch):
+    """export_baked_cache rejects invalid scale_length before touching scene state and records scale_length."""
+    bx = addon.bake_exporter
+    lp = addon.live_preview
+    monkeypatch.setattr(lp, "ensure_live_preview_stopped", lambda *_a, **_kw: {"ok": True, "was_active": False})
+    monkeypatch.setattr(bx, "ensure_object_mode", lambda *_a, **_kw: None)
+
+    out_abc = tmp_path / "character.abc"
+    settings = SimpleNamespace(
+        body_object=None,
+        proxy_collider=None,
+        soft_items=[],
+        cloth_items=[],
+        frame_start=1,
+        frame_end=5,
+    )
+
+    # Invalid scale_length fails fast before collecting objects or touching scene state
+    for bad in (0.0, -0.01, float("nan"), float("inf")):
+        bad_ctx = _make_context(_make_scene(scale_length=bad))
+        with pytest.raises(ValueError, match="Invalid scene unit scale"):
+            bx.export_baked_cache(bad_ctx, settings, out_abc, export_format="ALEMBIC")
+
+    # Valid non-metric scale_length (0.01) exports cleanly and records scale_length in receipt
+    body = _FakeObject("Body", np.zeros((3, 3), dtype=np.float32), np.array([[0, 1, 2]], dtype=np.int32))
+    body.modifiers = [SimpleNamespace(type="MESH_CACHE", name="NeDO_Body_Cache", show_viewport=True, show_render=True, filepath="")]
+    body.hide_viewport = False
+    body.hide_select = False
+    body.hide_get = lambda: False
+    body.hide_set = lambda _v: None
+    body.select_get = lambda: False
+    body.select_set = lambda _v: None
+    settings.body_object = body
+
+    class _SceneObjects(list):
+        def __contains__(self, item):
+            if isinstance(item, str):
+                return any(o.name == item for o in self)
+            return super().__contains__(item)
+
+    scene = _make_scene(scale_length=0.01)
+    scene.objects = _SceneObjects([body])
+    scene.frame_start = 1
+    scene.frame_end = 5
+    ctx = _make_context(scene)
+    ctx.view_layer = SimpleNamespace(
+        objects=SimpleNamespace(active=body),
+        update=lambda: None,
+    )
+
+    def _fake_alembic_export(**kw):
+        Path(kw["filepath"]).write_bytes(b"ALEMBIC_DATA")
+        return {"FINISHED"}
+
+    sys.modules["bpy"].ops.wm.alembic_export = _fake_alembic_export
+    res = bx.export_baked_cache(ctx, settings, out_abc, export_format="ALEMBIC")
+    assert res["ok"] is True
+    assert res["scale_length"] == pytest.approx(0.01)
+

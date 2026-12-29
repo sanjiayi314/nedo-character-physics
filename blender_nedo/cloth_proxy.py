@@ -871,8 +871,8 @@ def build_cloth_sim_proxy(context,settings,cloth_name,*,target_tris=4500,minimum
             ids=np.empty(len(proxy.data.vertices),dtype=np.int32)
             proxy.data.attributes['nedo_source_vid'].data.foreach_get('value',ids)
             _,t=_arrays(high.data);_,lt=_arrays(proxy.data)
-            unit=float(context.scene.unit_settings.scale_length)
-            if not np.isfinite(unit) or unit<=0:raise ValueError("Invalid scene scale.")
+            from .exporter import scene_scale_length
+            unit=scene_scale_length(context.scene)
             actual,actual_t=_actual_proxy_f0(context,settings,proxy)
             if not np.array_equal(actual_t,lt) or (not auto_clearance_mm and np.max(np.linalg.norm(actual-h[ids],axis=1))*unit>1.e-6):
                 raise ValueError("Actual solver proxy F0 geometry no longer matches its retained source identities.")
@@ -916,9 +916,10 @@ def build_cloth_sim_proxy(context,settings,cloth_name,*,target_tris=4500,minimum
     accept,h,obstacles,contacts=_f0_contacts(context,settings,ob,**({"strict_clearance":True} if (strict_mm is not None or auto_clearance_mm) else {}))
     # All tolerances and area-derived target lengths use meters, including
     # non-uniform object transforms. Keep / write the original local endpoints.
-    unit=float(context.scene.unit_settings.scale_length)
-    if not np.isfinite(unit) or unit<=0:raise ValueError('Invalid scene length scale.')
-    metric=x.astype(np.float64)@np.asarray(ob.matrix_world,dtype=np.float64)[:3,:3].T*unit
+    from .exporter import scene_scale_length
+    unit=scene_scale_length(context.scene)
+    mw3=np.asarray(ob.matrix_world,dtype=np.float64)[:3,:3]
+    metric=x.astype(np.float64)@mw3.T*unit
     materials=np.asarray([tr.material_index for tr in ob.data.loop_triangles],dtype=np.int32)
     if len(np.unique(materials))>1:
         side={}
@@ -967,21 +968,21 @@ def build_cloth_sim_proxy(context,settings,cloth_name,*,target_tris=4500,minimum
     # Independently check the full output, including unchanged and coplanar faces;
     # never promote a broad-phase BVH test alone to a proof of collision clearance.
     for name,verts,faces in ([] if auto_clearance_mm else obstacles):
-        world=h[src]
-        pairs=find_triangle_intersections(np.concatenate((world,verts)),tris,faces+len(world),max_pairs=1)
+        world=h[src]*unit
+        pairs=find_triangle_intersections(np.concatenate((world,verts*unit)),tris,faces+len(world),max_pairs=1)
         if len(pairs):
             raise ValueError(f'Proposed proxy still intersects {name!r} at F0 (cloth face {int(pairs[0,0])}); '
                              'no mesh or slot was changed. Check the original fit or choose a different budget.')
         contacts['exact_final_pairs'][name]=0
     if opt:
         from .proxy_preprocess import check_authored_pairs
-        contacts['exact_base_self_pairs']=check_authored_pairs(x,t,x[src],tris,src,fids,initial_overlap_exemption)
-        contacts['exact_f0_self_pairs']=check_authored_pairs(h,t,h[src],tris,src,fids,initial_overlap_exemption)
+        contacts['exact_base_self_pairs']=check_authored_pairs(metric,t,metric[src],tris,src,fids,initial_overlap_exemption)
+        contacts['exact_f0_self_pairs']=check_authored_pairs(h*unit,t,h[src]*unit,tris,src,fids,initial_overlap_exemption)
     else:
-        if len(find_triangle_intersections(x[src],tris,max_pairs=1)):
+        if len(find_triangle_intersections(metric[src],tris,max_pairs=1)):
             raise ValueError('Proxy would self-intersect at rest; try a higher triangle budget.')
         contacts['exact_base_self_pairs']=0
-        if len(find_triangle_intersections(h[src],tris,max_pairs=1)):
+        if len(find_triangle_intersections(h[src]*unit,tris,max_pairs=1)):
             raise ValueError('Proxy would self-intersect in the evaluated F0 pose; no mesh was installed.')
         contacts['exact_f0_self_pairs']=0
     if strict_mm is not None and not auto_clearance_mm:
@@ -1044,8 +1045,9 @@ def build_cloth_sim_proxy(context,settings,cloth_name,*,target_tris=4500,minimum
             actual,y,receipt=_project_at_f0(context,settings,proxy,y,pt,h[src],locked,obstacles,contacts,unit,float(auto_clearance_mm))
             contacts['auto_clearance']=receipt
             proof=check_pin_identity(x,w,read_src,y,pw)
-            contacts['exact_base_self_pairs']=check_authored_pairs(x,t,y,pt,src,fids,initial_overlap_exemption)
-            contacts['exact_f0_self_pairs']=check_authored_pairs(h,t,actual,pt,src,fids,initial_overlap_exemption)
+            y_metric=y.astype(np.float64)@mw3.T*unit
+            contacts['exact_base_self_pairs']=check_authored_pairs(metric,t,y_metric,pt,src,fids,initial_overlap_exemption)
+            contacts['exact_f0_self_pairs']=check_authored_pairs(h*unit,t,actual*unit,pt,src,fids,initial_overlap_exemption)
             if strict_mm is not None:
                 contacts['strict_rest_clearance']=_strict_rest_clearance(h,t,actual,pt,obstacles,contacts,unit,strict_mm)
         elif strict_mm is not None:
@@ -1196,14 +1198,16 @@ def _native_offset_oracle(context,settings,proxy,high):
         with context.temp_override(object=reference,active_object=reference,selected_objects=[reference],selected_editable_objects=[reference]):
             if 'FINISHED' not in bpy.ops.object.surfacedeform_bind(modifier=m.name) or not m.is_bound:
                 raise ValueError('Independent native reference bind failed.')
-        mm=1000.*float(context.scene.unit_settings.scale_length)
+        from .exporter import scene_scale_length
+        unit=scene_scale_length(context.scene)
+        mm=1000.*unit
         def evaluated():
             context.view_layer.update()
             return _world_points(reference,context.evaluated_depsgraph_get())
         rest=evaluated()
         if np.max(np.linalg.norm(rest-_world_points(high),axis=1))*mm>.01:
             raise ValueError('Independent native binding changed the original visual rest mesh.')
-        x,_=_arrays(mesh);world=np.array([1.,-1.,1.])*.004/(np.sqrt(3)*context.scene.unit_settings.scale_length)
+        x,_=_arrays(mesh);world=np.array([1.,-1.,1.])*.004/(np.sqrt(3)*unit)
         local=np.linalg.solve(np.asarray(target.matrix_world)[:3,:3],world)
         def set_positions(y):
             mesh.vertices.foreach_set('co',np.ascontiguousarray(y,dtype=np.float32).ravel());mesh.update();target.update_tag()
@@ -1249,7 +1253,8 @@ def _driver_anchors(context,settings,proxy,high):
             if len(h)!=len(high.data.vertices) or len(p)!=len(ids):
                 raise ValueError('Anchor proof: unexpected evaluated mesh topology.')
             if corrected:
-                ref=_world_points(reference,dg);mm=1000.*float(scene.unit_settings.scale_length)
+                from .exporter import scene_scale_length
+                ref=_world_points(reference,dg);mm=1000.*scene_scale_length(scene)
                 if first is None:first=ref.copy();first_proxy=p.copy()
                 proxy_motion=max(proxy_motion,float(np.linalg.norm(p-first_proxy,axis=1).max()*mm))
                 ref_motion=max(ref_motion,float(np.linalg.norm(ref-first,axis=1).max()*mm))
@@ -1257,7 +1262,9 @@ def _driver_anchors(context,settings,proxy,high):
                 native=float(np.linalg.norm(h-ref,axis=1).max()*mm)
                 if not np.isfinite([native,direct]).all():raise ValueError("Nonfinite native visual witness.")
                 zero_peak=max(zero_peak,direct);native_peak=max(native_peak,native);err=max(native,direct)
-            else:err=float(np.linalg.norm(h[ids]-p,axis=1).max())*1000.*float(scene.unit_settings.scale_length)
+            else:
+                from .exporter import scene_scale_length
+                err=float(np.linalg.norm(h[ids]-p,axis=1).max())*1000.*scene_scale_length(scene)
             if not np.isfinite(err): raise ValueError('Nonfinite visual anchor error.')
             if err>peak: peak,worst=err,frame
     finally:
@@ -1302,10 +1309,12 @@ def _bind_high(context,settings,proxy,high,hist,omit=()):
         scene.frame_set(int(getattr(settings,'frame_start',scene.frame_start)))
         context.view_layer.update()
         dg=context.evaluated_depsgraph_get()
+        from .exporter import scene_scale_length
+        unit=scene_scale_length(scene)
         for obj in (high,proxy):
             raw,rest=_world_points(obj),_world_points(obj,dg)
             if raw.shape!=rest.shape or not np.isfinite(rest).all() or float(
-                    np.linalg.norm(raw-rest,axis=1).max())*scene.unit_settings.scale_length*1000>.01:
+                    np.linalg.norm(raw-rest,axis=1).max())*unit*1000>.01:
                 raise ValueError(f'{obj.name}: could not prove a pure rest mesh for Surface Deform binding.')
         with context.temp_override(object=high,active_object=high,selected_objects=[high],selected_editable_objects=[high]):
             res=bpy.ops.object.surfacedeform_bind(modifier=m.name)

@@ -165,6 +165,10 @@ def export_baked_cache(
     fmt = str(export_format or "ALEMBIC").upper().strip()
     out_path = _normalize_export_path(filepath, fmt)
 
+    from .exporter import scene_scale_length  # noqa: PLC0415
+
+    scale_length = scene_scale_length(context.scene)
+
     from .live_preview import ensure_live_preview_stopped  # noqa: PLC0415
 
     lp_guard = ensure_live_preview_stopped(context, reason="export_baked_cache")
@@ -327,4 +331,5 @@ def export_baked_cache(
         "size_bytes": int(out_path.stat().st_size),
         "frame_range": [start, end],
         "objects": [obj.name for obj in targets],
+        "scale_length": scale_length,
     }

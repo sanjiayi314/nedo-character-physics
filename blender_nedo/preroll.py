@@ -108,11 +108,22 @@ class PoseRamp:
                 constraint.influence = 1.0
         self.context.view_layer.update()
         # IK/locked/linked rigs must not silently start from a false bind pose.
+        if __package__:
+            from .exporter import scene_scale_length
+            scale = scene_scale_length(self.context.scene)
+        else:
+            raw_scale = getattr(getattr(self.context.scene, "unit_settings", None), "scale_length", 1.0)
+            scale = float(raw_scale)
+            if not math.isfinite(scale) or scale <= 0.0:
+                raise ValueError(f"Invalid scene unit scale: {raw_scale!r}.")
         dg = self.context.evaluated_depsgraph_get()
         for rig in rigs:
             for bone in rig.evaluated_get(dg).pose.bones:
                 rest = bone.bone.matrix_local
-                if max(abs(bone.matrix[i][j] - rest[i][j]) for i in range(4) for j in range(4)) > 2e-5:
+                rot_err = max(abs(bone.matrix[i][j] - rest[i][j]) for i in range(4) for j in range(3))
+                pos_err = max(abs(bone.matrix[i][3] - rest[i][3]) * scale for i in range(3))
+                row_err = abs(bone.matrix[3][3] - rest[3][3])
+                if max(rot_err, pos_err, row_err) > 2e-5:
                     raise ValueError(f"Cannot establish true pre-roll bind pose: {rig.name}/{bone.name}")
 
     def set_sample(self, t, k):
