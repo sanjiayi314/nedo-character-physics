@@ -267,6 +267,7 @@ def write_bridge_status(
     error_code: str | None = None,
     invalid_reuse_runtime: str | None = None,
     reconnect_count: int = 0,
+    pinch_recovery_receipt: dict[str, Any] | None = None,
 ) -> Path:
     """Write `<outbox_dir>/status.json` using the shared folder_watcher/Blender schema."""
     payload: dict[str, Any] = {
@@ -286,6 +287,8 @@ def write_bridge_status(
     if invalid_reuse_runtime is not None:
         payload["invalid_reuse_runtime"] = str(invalid_reuse_runtime)
         payload["reuse_runtime_usable"] = False
+    if type(pinch_recovery_receipt) is dict:
+        payload["pinch_recovery_receipt"] = pinch_recovery_receipt
     target = outbox_dir / "status.json"
     _atomic_write_json(target, payload)
     return target
@@ -1514,7 +1517,16 @@ def run_solve_bridge(
             write_bridge_status(outbox_dir, job_id, "cancelled", progress=0.0, message=str(exc))
             return 0
         except Exception as exc:
-            write_bridge_status(outbox_dir, job_id, "failed", progress=0.0, message=str(exc), error=str(exc))
+            receipt = getattr(exc, "pinch_recovery_receipt", None)
+            write_bridge_status(
+                outbox_dir,
+                job_id,
+                "failed",
+                progress=0.0,
+                message=str(exc),
+                error=str(exc),
+                pinch_recovery_receipt=receipt if type(receipt) is dict else None,
+            )
             return 1
         finally:
             tmp_dir_obj.cleanup()
@@ -1535,6 +1547,7 @@ def run_solve_bridge(
     final_message = ""
     final_error: str | None = None
     final_error_code: str | None = None
+    final_pinch_recovery_receipt: dict[str, Any] | None = None
     invalid_reuse_runtime: str | None = None
     should_commit_done = False
     remote_solving = False
@@ -2006,6 +2019,7 @@ PY
             "failed": None,
             "cancelled": None,
             "last_status": None,
+            "pinch_recovery_receipt": None,
         }
         last_live: dict[str, Any] = {
             "state": "solving",
@@ -2044,6 +2058,7 @@ PY
             return conn, kernel_id
 
         def _on_solve_line(line: str) -> None:
+            nonlocal final_pinch_recovery_receipt
             if line.startswith("__NEDO_REMOTE_FAILED__:"):
                 detail = line[len("__NEDO_REMOTE_FAILED__:") :].strip()
                 remote_outcome["failed"] = detail or remote_outcome["failed"] or "Remote solver failed"
@@ -2078,6 +2093,10 @@ PY
             if r_state == "failed":
                 err_detail = str(payload.get("error") or payload.get("message") or "Remote solver failed")
                 remote_outcome["failed"] = err_detail
+                receipt = payload.get("pinch_recovery_receipt")
+                if type(receipt) is dict:
+                    remote_outcome["pinch_recovery_receipt"] = receipt
+                    final_pinch_recovery_receipt = receipt
                 return
             if r_state == "cancelled":
                 cancel_detail = str(payload.get("message") or "Remote solver cancelled")
@@ -2203,6 +2222,10 @@ PY
         if isinstance(exc, _InvalidReuseRuntimeError):
             final_error_code = "REUSE_RUNTIME_UNAVAILABLE"
             invalid_reuse_runtime = exc.runtime_name
+        if final_pinch_recovery_receipt is None:
+            exc_receipt = getattr(exc, "pinch_recovery_receipt", None)
+            if type(exc_receipt) is dict:
+                final_pinch_recovery_receipt = exc_receipt
         pre_msg = f"{err_str} (releasing Colab GPU...)" if runtime_name is not None else err_str
         write_bridge_status(
             outbox_dir,
@@ -2214,6 +2237,7 @@ PY
             error_code=final_error_code,
             invalid_reuse_runtime=invalid_reuse_runtime,
             reconnect_count=reconnect_count,
+            pinch_recovery_receipt=final_pinch_recovery_receipt,
         )
         final_state = "failed"
         final_progress = 0.0
@@ -2343,6 +2367,9 @@ PY
                     error_code=final_error_code,
                     invalid_reuse_runtime=invalid_reuse_runtime,
                     reconnect_count=reconnect_count,
+                    pinch_recovery_receipt=(
+                        final_pinch_recovery_receipt if final_state == "failed" else None
+                    ),
                 )
                 if should_commit_done:
                     try:
