@@ -751,12 +751,21 @@ def _project_at_f0(context,settings,proxy,rest,faces,h0,locked,obstacles,contact
     return actual,local,receipt
 
 
-def _strict_rest_clearance(h,t,low,lt,obstacles,contacts,unit,minimum_mm):
-    from .deep_preflight import exact_mesh_clearance_gate
+def _strict_rest_clearance(h,t,low,lt,obstacles,contacts,unit,minimum_mm,*,check_source_base=True):
+    if __package__:
+        from .deep_preflight import exact_mesh_clearance_gate
+    else:
+        import importlib.util as _ilu,sys as _sys
+        _dp=_sys.modules.get('_nedo_deep_preflight_standalone')
+        if _dp is None:
+            _dp_spec=_ilu.spec_from_file_location('_nedo_deep_preflight_standalone',Path(__file__).resolve().with_name('deep_preflight.py'))
+            _dp=_ilu.module_from_spec(_dp_spec);_sys.modules['_nedo_deep_preflight_standalone']=_dp;_dp_spec.loader.exec_module(_dp)
+        exact_mesh_clearance_gate=_dp.exact_mesh_clearance_gate
+    surfaces=(("source_base",h,t),("sim_proxy",low,lt)) if check_source_base else (("sim_proxy",low,lt),)
     reports={}
     for name,v,f in obstacles:
         target={"vertices":len(v),"triangles":len(f),"geometry_sha256":_digest(v),"topology_sha256":_digest(f)}
-        for label,points,faces in (("source_base",h,t),("sim_proxy",low,lt)):
+        for label,points,faces in surfaces:
             rec=exact_mesh_clearance_gate(points*unit,faces,v*unit,f,minimum_m=minimum_mm*.001,
                                           require_closed=name in contacts["soft_cage_targets"])
             target[label]=rec
@@ -764,7 +773,10 @@ def _strict_rest_clearance(h,t,low,lt,obstacles,contacts,unit,minimum_mm):
                 raise ValueError(f"Actual {label} F0 clearance to {name!r} failed (>={minimum_mm:g} mm required): {rec}. No proxy installed.")
         reports[name]=target
     if not reports:raise ValueError("No actual strict-clearance targets.")
-    return {"minimum_mm":minimum_mm,"scope":"actual evaluated F0 source base and SIM proxy vs registered body/rigid/all soft cages; no motion or visual-shell release",
+    scope=("actual evaluated F0 source base and SIM proxy vs registered body/rigid/all soft cages; no motion or visual-shell release"
+           if check_source_base else
+           "actual evaluated F0 auto-cleared SIM proxy vs registered body/rigid/all soft cages (source base left unmodified); no motion or visual-shell release")
+    return {"minimum_mm":minimum_mm,"scope":scope,
             "soft_cage_count":len(contacts["soft_cage_targets"]),"targets":reports}
 
 
@@ -880,7 +892,7 @@ def build_cloth_sim_proxy(context,settings,cloth_name,*,target_tris=4500,minimum
                 checked['auto_clearance']=dict(meta['f0_collision_check']['auto_clearance'])
                 checked['auto_clearance']['exact_targets']=_audit_proxy_gap(actual,actual_t,obs,checked,unit,auto_clearance_mm)
             if strict_mm is not None:
-                checked['strict_rest_clearance']=_strict_rest_clearance(h,t,actual,actual_t,obs,checked,unit,strict_mm)
+                checked['strict_rest_clearance']=_strict_rest_clearance(h,t,actual,actual_t,obs,checked,unit,strict_mm,check_source_base=not auto_clearance_mm)
         return dict(_proof(meta),already_built=True,f0_collision_check=checked,
                     mesh_quality=quality,warnings=[quality['warning']] if not quality['passed'] else [])
     job_id=str(getattr(settings,'active_job_id','') or '')
@@ -1047,7 +1059,7 @@ def build_cloth_sim_proxy(context,settings,cloth_name,*,target_tris=4500,minimum
             contacts['exact_base_self_pairs']=check_authored_pairs(x,t,y,pt,src,fids,initial_overlap_exemption)
             contacts['exact_f0_self_pairs']=check_authored_pairs(h,t,actual,pt,src,fids,initial_overlap_exemption)
             if strict_mm is not None:
-                contacts['strict_rest_clearance']=_strict_rest_clearance(h,t,actual,pt,obstacles,contacts,unit,strict_mm)
+                contacts['strict_rest_clearance']=_strict_rest_clearance(h,t,actual,pt,obstacles,contacts,unit,strict_mm,check_source_base=False)
         elif strict_mm is not None:
             actual,actual_t=_actual_proxy_f0(context,settings,proxy)
             err=float(np.linalg.norm(actual-h[src],axis=1).max()*unit)

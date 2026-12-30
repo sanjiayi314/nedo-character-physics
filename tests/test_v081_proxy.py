@@ -134,3 +134,40 @@ def test_original_pin_star_sliver_remains_visible_in_overall_verdict():
     q=proxy._proxy_quality(x,t,ids,tri,fids,w)
     assert not q['passed'] and q['inherited_locked']['over_15_source_face_ids']==[0]
     assert q['inherited_locked']['over_20']==1 and q['new']['faces']==0
+
+
+def test_strict_rest_clearance_check_source_base_toggle():
+    obs_v=np.array([[-0.1,-0.1,0.0],[0.2,-0.1,0.0],[-0.1,0.2,0.0]],dtype=np.float64)
+    obs_f=np.array([[0,1,2]],dtype=np.int32)
+    tight_h=np.array([[0.0,0.0,0.0005],[0.02,0.0,0.0005],[0.0,0.02,0.0005]],dtype=np.float64)
+    cleared_low=np.array([[0.0,0.0,0.003],[0.02,0.0,0.003],[0.0,0.02,0.003]],dtype=np.float64)
+    tri=np.array([[0,1,2]],dtype=np.int32)
+    obstacles=[("Body",obs_v,obs_f)]
+    contacts={"soft_cage_targets":[]}
+
+    # Default check_source_base=True certifies both surfaces when both meet minimum_mm.
+    both=proxy._strict_rest_clearance(cleared_low,tri,cleared_low,tri,obstacles,contacts,1.0,2.5)
+    assert "source base and SIM proxy" in both["scope"]
+    assert both["targets"]["Body"]["source_base"]["passed"] and both["targets"]["Body"]["sim_proxy"]["passed"]
+
+    # Default check_source_base=True rejects tight source_base even when sim_proxy clears 2.5 mm.
+    with pytest.raises(ValueError,match=r"Actual source_base F0 clearance to 'Body' failed \(>=2\.5 mm required\)"):
+        proxy._strict_rest_clearance(tight_h,tri,cleared_low,tri,obstacles,contacts,1.0,2.5)
+
+    # check_source_base=False allows tight source_base while certifying sim_proxy.
+    rep=proxy._strict_rest_clearance(tight_h,tri,cleared_low,tri,obstacles,contacts,1.0,2.5,check_source_base=False)
+    assert rep["minimum_mm"]==2.5
+    assert "auto-cleared SIM proxy" in rep["scope"] and "source base left unmodified" in rep["scope"]
+    assert "source_base" not in rep["targets"]["Body"]
+    assert rep["targets"]["Body"]["sim_proxy"]["passed"] is True
+
+    # check_source_base=False skips degenerate source_base geometry while certifying sim_proxy.
+    degen_h=np.array([[0.0,0.0,0.0005],[0.0,0.0,0.0005],[0.0,0.02,0.0005]],dtype=np.float64)
+    rep_degen=proxy._strict_rest_clearance(degen_h,tri,cleared_low,tri,obstacles,contacts,1.0,2.5,check_source_base=False)
+    assert "source_base" not in rep_degen["targets"]["Body"]
+    assert rep_degen["targets"]["Body"]["sim_proxy"]["passed"] is True
+
+    # check_source_base=False still rejects sim_proxy below minimum_mm.
+    with pytest.raises(ValueError,match=r"Actual sim_proxy F0 clearance to 'Body' failed \(>=4 mm required\)"):
+        proxy._strict_rest_clearance(tight_h,tri,cleared_low,tri,obstacles,contacts,1.0,4.0,check_source_base=False)
+

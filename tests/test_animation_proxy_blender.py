@@ -63,6 +63,40 @@ def test_actual_proxy():
     except ValueError as exc:assert 'protected vertex' in str(exc),str(exc)
     else:raise AssertionError("Unrepairable pinned collision was accepted.")
     assert badslot.obj==bad and set(ctx.scene.objects.keys())==names and original==tuple(q.tobytes() for q in cp._arrays(bad.data))
+    # Combining auto_clearance_mm=2.5 with minimum_rest_clearance_mm=2.5 (LONG_DANCE /
+    # CLOSEUP_HIGH_PRECISION presets) must certify the auto-cleared SIM proxy without
+    # rejecting the unmodified tight source_base, on both initial build and idempotent reuse.
+    strict_ob=mesh('StrictAutoCloth',x,f+inner)
+    strict_ob.vertex_groups.new(name='Root').add(list(range(len(x))),1.,'REPLACE')
+    strict_ob.modifiers.new('Rig','ARMATURE').object=rig
+    strict_ob.vertex_groups.new(name='Pin').add([n],.75,'REPLACE')
+    strict_slot=s.cloth_items.add();strict_slot.obj=strict_ob;strict_slot.pin_vgroup='Pin'
+    strict_src=tuple(q.tobytes() for q in cp._arrays(strict_ob.data))
+    strict_args=dict(strip_inner_shell=True,sanitize_topology=True,auto_clearance_mm=2.5,minimum_rest_clearance_mm=2.5)
+    r_strict=cp.build_cloth_sim_proxy(ctx,s,strict_ob.name,**strict_args)
+    assert not r_strict['already_built'] and strict_slot.obj!=strict_ob and strict_slot.obj.hide_render
+    sc_rep=r_strict['f0_collision_check']['strict_rest_clearance']
+    assert sc_rep['minimum_mm']==2.5 and len(sc_rep['targets'])==2
+    assert all('source_base' not in t and t['sim_proxy']['passed'] for t in sc_rep['targets'].values())
+    assert strict_src==tuple(q.tobytes() for q in cp._arrays(strict_ob.data))
+    r_strict2=cp.build_cloth_sim_proxy(ctx,s,strict_ob.name,**strict_args)
+    assert r_strict2['already_built']
+    sc_rep2=r_strict2['f0_collision_check']['strict_rest_clearance']
+    assert sc_rep2['minimum_mm']==2.5 and len(sc_rep2['targets'])==2
+    assert all('source_base' not in t and t['sim_proxy']['passed'] for t in sc_rep2['targets'].values())
+    # Raising minimum_rest_clearance_mm=4.0 above auto_clearance_mm=2.5 must still reject
+    # the under-cleared sim_proxy and cleanly roll back the temporary proxy and mesh.
+    fail_ob=mesh('StrictFailCloth',x,f+inner)
+    fail_ob.vertex_groups.new(name='Root').add(list(range(len(x))),1.,'REPLACE')
+    fail_ob.modifiers.new('Rig','ARMATURE').object=rig
+    fail_ob.vertex_groups.new(name='Pin').add([n],.75,'REPLACE')
+    fail_slot=s.cloth_items.add();fail_slot.obj=fail_ob;fail_slot.pin_vgroup='Pin'
+    names_before=set(ctx.scene.objects.keys());meshes_before=len(bpy.data.meshes)
+    fail_src=tuple(q.tobytes() for q in cp._arrays(fail_ob.data))
+    try:cp.build_cloth_sim_proxy(ctx,s,fail_ob.name,strip_inner_shell=True,sanitize_topology=True,auto_clearance_mm=2.5,minimum_rest_clearance_mm=4.0)
+    except ValueError as exc:assert 'sim_proxy' in str(exc) and '>=4 mm required' in str(exc),str(exc)
+    else:raise AssertionError("Under-cleared sim_proxy was accepted despite minimum_rest_clearance_mm=4.0.")
+    assert fail_slot.obj==fail_ob and set(ctx.scene.objects.keys())==names_before and len(bpy.data.meshes)==meshes_before and fail_src==tuple(q.tobytes() for q in cp._arrays(fail_ob.data))
     print("PROXY A2+A3",r,flush=True)
 
 if __name__=='__main__':test_actual_proxy()
