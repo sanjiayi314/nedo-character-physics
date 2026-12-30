@@ -1743,7 +1743,13 @@ def audit_exported_job_bundle(
 # ---------------------------------------------------------------------------
 
 
-def _cross_stitch_pairs_scene(settings, cloth_items, cloth_rest_nedo: list[np.ndarray], frame_start: int) -> list:
+def _cross_stitch_pairs_scene(
+    settings,
+    cloth_items,
+    cloth_rest_nedo: list[np.ndarray],
+    frame_start: int,
+    preroll_frames: int = 0,
+) -> list:
     """Sewn vertex pairs ``[(cloth_a, cloth_b, pairs)]`` of the scene's cross stitches (best effort)."""
     if not (getattr(settings, "cross_stitch_items", None) or []):
         return []
@@ -1752,7 +1758,10 @@ def _cross_stitch_pairs_scene(settings, cloth_items, cloth_rest_nedo: list[np.nd
     arrays = {f"cloth_{i}_rest": r for i, r in enumerate(cloth_rest_nedo)}
     out = []
     for st in export_cross_stitches(settings, cloth_items, arrays, frame_start):
-        if _frame_closed(st.get("break_frame"), seam=False):
+        bf = st.get("break_frame")
+        if bf is not None:
+            bf += preroll_frames
+        if _frame_closed(bf, seam=False):
             out.append((int(st["cloth_a"]), int(st["cloth_b"]), np.asarray(st["pairs"], dtype=np.int64)))
     return out
 
@@ -1779,6 +1788,7 @@ def run_deep_preflight_scene(
     import bpy  # noqa: F401  (Blender only)
 
     from .exporter import _eval_object_world_nedo, _extract_vgroup_weights, pin_release_frame_to_job
+    from .preroll import PoseRamp, count
     from .proxy_collider import disable_export_modifiers, restore_modifiers
 
     errors: list[str] = []
@@ -1786,7 +1796,9 @@ def run_deep_preflight_scene(
     metrics: dict[str, Any] = {}
     scene = context.scene
     f0, f1 = int(settings.frame_start), int(settings.frame_end)
-    frames = f0 + _sample_indices(f1 - f0 + 1, max_samples)
+    k_pre = count(getattr(settings, "preroll_frames", 0))
+    num_frames = (f1 - f0 + 1) + k_pre
+    sample_t = _sample_indices(num_frames, max_samples)
     proxy, body = settings.proxy_collider, settings.body_object
     softs = list(settings.soft_items)
     cloth_slots = [(i, c) for i, c in enumerate(settings.cloth_items) if c.obj is not None]
@@ -1795,13 +1807,36 @@ def run_deep_preflight_scene(
                         *[s.target_body_obj for s in softs]] if o is not None]
     saved = disable_export_modifiers(objs)
     orig_frame, orig_subframe = scene.frame_current, float(scene.frame_subframe)
+    ramp = PoseRamp(context) if k_pre else None
     try:
         proxy_f, body_f = [], []
         cloth_f: list[list[np.ndarray]] = [[] for _ in clothes]
         cloth_tris: list[np.ndarray | None] = [None for _ in clothes]
+        cage_rest = []
         faces = None
-        for fr in frames:
-            scene.frame_set(int(fr))
+        for t in sample_t:
+            t_idx = int(t)
+            if t_idx == 0:
+                scene.frame_set(f0)
+                if ramp is not None:
+                    try:
+                        ramp.open(objs)
+                    except ValueError as exc:
+                        errors.append(str(exc))
+                        return errors, warnings, {
+                            "gravity_sag": {"skipped": True},
+                            "proxy_divergence": {"skipped": True},
+                            "pinned_base_stretch": {"skipped": True},
+                            "cloth_pin_cage_clearance": {"skipped": True},
+                            "rest_intersections": {"skipped": True},
+                        }
+            elif ramp is not None and t_idx < k_pre:
+                ramp.set_sample(t_idx, k_pre)
+            else:
+                if ramp is not None:
+                    ramp.close()
+                    ramp = None
+                scene.frame_set(f0 + t_idx - k_pre)
             dg = context.evaluated_depsgraph_get()
             pv, _inv, tri = _eval_object_world_nedo(proxy, dg, extract_tris=(faces is None))
             faces = tri if faces is None else faces
@@ -1814,10 +1849,11 @@ def run_deep_preflight_scene(
                 cloth_f[i].append(cv)
                 if cloth_tris[i] is None:
                     cloth_tris[i] = ctri
-        scene.frame_set(f0)
-        dg = context.evaluated_depsgraph_get()
-        cage_rest = [_eval_object_world_nedo(s.cage_obj, dg, extract_tris=True) for s in softs]
+            if t_idx == 0:
+                cage_rest = [_eval_object_world_nedo(s.cage_obj, dg, extract_tris=True) for s in softs]
     finally:
+        if ramp is not None:
+            ramp.close()
         restore_modifiers(saved)
         scene.frame_set(orig_frame, subframe=orig_subframe)
 
@@ -1939,10 +1975,13 @@ def run_deep_preflight_scene(
                 masks[i] = np.zeros_like(masks[i], dtype=bool)
                 compliant_exempted.append({"cloth": cloth_slots[i][0], "name": c.obj.name,
                                            "pin_stiffness": float(c.pin_stiffness)})
-        rels = [pin_release_frame_to_job(getattr(c, "pin_release_frame", -1), f0) for c in clothes]
+        rels = [
+            (r + k_pre if r is not None else None)
+            for r in (pin_release_frame_to_job(getattr(c, "pin_release_frame", -1), f0) for c in clothes)
+        ]
         stab = audit_cloth_pin_cage_clearance(
             [np.stack(cf) for cf in cloth_f], masks, rels, proxy_a,
-            [(cv, tr) for cv, _i, tr in cage_rest], frame_indices=frames - f0)
+            [(cv, tr) for cv, _i, tr in cage_rest], frame_indices=sample_t)
         stab["compliant_pin_exempted"] = compliant_exempted
         if owned_cloth_proxies and stab.get("errors"):
             stab["proxy_readonly"] = True
@@ -1967,7 +2006,7 @@ def run_deep_preflight_scene(
         try:
             if getattr(settings, "cross_stitch_items", ()) and len(cloth_slots) != len(settings.cloth_items):
                 raise ValueError("empty cloth slots make cross-stitch target indices ambiguous")
-            sewn = _cross_stitch_pairs_scene(settings, clothes, rests, f0)
+            sewn = _cross_stitch_pairs_scene(settings, clothes, rests, f0, k_pre)
         except Exception as exc:  # stitches are validated elsewhere; never let them hide the geometry check
             sewn = []
             errors.append(f"Rest intersection check ignored cross-stitch exclusions: {exc}")
@@ -1982,7 +2021,8 @@ def run_deep_preflight_scene(
                 pairs = np.asarray(_pair_seam(rests[i], *sides), dtype=np.int64)
                 if not _boundary_seam(np.asarray(cloth_tris[i]), pairs):
                     raise ValueError("invalid split seam boundary")
-                if opening < 0 or opening > f0:
+                seam_open_job = (max(0, opening - f0) + k_pre) if opening >= 0 else None
+                if _frame_closed(seam_open_job, seam=True):
                     sewn.append((i, i, pairs))
             except (TypeError, ValueError, IndexError) as exc:
                 errors.append(f"Rest intersection check ignored seam exclusions for {c.obj.name!r}: {exc}")

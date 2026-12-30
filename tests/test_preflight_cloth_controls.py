@@ -658,3 +658,348 @@ def test_duplicate_pin_target_refused_before_live_preview_stop(addon, monkeypatc
                         lambda *a, **kw: pytest.fail("ambiguous target stopped live preview"))
     res = addon.api.fix_preflight_issue("CLOTH_PIN_STAB", target="Garment", context=ctx)
     assert not res["ok"] and "exactly one" in res["error"]
+
+
+def test_scene_preroll_pose_ramp_lifecycle_and_bind_pose_clearance(addon, monkeypatch):
+    gp = importlib.import_module(addon.__name__ + ".deep_preflight")
+    pr = importlib.import_module(addon.__name__ + ".preroll")
+
+    proxy_v, proxy_f = _closed_box(np.array([0.0, 0.0, 0.0]), 0.25)
+    cage_v, cage_f = _closed_box(np.array([0.0, 0.0, 1.0]), 0.10)
+    cloth_f = np.array([[0, 1, 2]], dtype=np.int64)
+    # Bind pose: cloth cleanly outside proxy (+0.5 m); mid-motion frame_start: cloth cuts through proxy
+    cloth_bind = np.array([[0.50, -0.05, 0.0], [0.60, 0.05, 0.0], [0.55, 0.0, 0.10]], dtype=np.float32)
+    cloth_mid = np.array([[-0.10, -0.05, 0.0], [0.35, 0.05, 0.0], [0.10, 0.0, 0.10]], dtype=np.float32)
+
+    proxy_obj = _make_mesh_obj("Proxy", len(proxy_v))
+    proxy_obj.get = lambda _k, default=None: default
+    cage_obj = _make_mesh_obj("Cage0", len(cage_v))
+    dress_obj = _make_mesh_obj("DanceDress", len(cloth_bind))
+
+    def _run(preroll_frames: int):
+        events: list[tuple] = []
+        ramp_state = {"open": False, "weight": 0.0, "created": 0}
+
+        class _SpyRamp:
+            def __init__(self, context):
+                ramp_state["created"] += 1
+                self.context = context
+
+            def open(self, objs):
+                events.append(("ramp_open", self.context.scene.frame_current, len(objs)))
+                ramp_state["open"] = True
+                ramp_state["weight"] = 1.0
+
+            def set_sample(self, t, k):
+                events.append(("ramp_set_sample", t, k, self.context.scene.frame_current))
+                ramp_state["weight"] = 0.5 * (1.0 + np.cos(np.pi * t / k))
+
+            def close(self):
+                events.append(("ramp_close", self.context.scene.frame_current))
+                ramp_state["open"] = False
+                ramp_state["weight"] = 0.0
+
+        cloth_slot = SimpleNamespace(
+            obj=dress_obj,
+            pin_vgroup="",
+            pin_release_frame=-1,
+            pin_stiffness=0.0,
+            seam_group_a="",
+            seam_group_b="",
+            seam_open_frame=-1,
+        )
+        soft_slot = SimpleNamespace(
+            cage_obj=cage_obj,
+            target_body_obj=None,
+            target_vgroup="",
+            pin_vgroup="",
+            young_modulus=6000.0,
+            density=1000.0,
+            gravity_scale=0.0,
+            pin_attachment_mode="rigid_kabsch",
+        )
+        st = _make_settings(
+            frame_start=33,
+            frame_end=42,
+            preroll_frames=preroll_frames,
+            proxy_collider=proxy_obj,
+            body_object=None,
+            pin_mode="rigid_kabsch",
+        )
+        st.cloth_items.append(cloth_slot)
+        st.soft_items.append(soft_slot)
+        ctx = _make_ctx(st)
+        ctx.scene.frame_current = 7
+        ctx.scene.frame_subframe = 0.0
+
+        def _frame_set(fr, subframe=0.0):
+            events.append(("frame_set", int(fr)))
+            ctx.scene.frame_current = int(fr)
+            ctx.scene.frame_subframe = float(subframe)
+
+        ctx.scene.frame_set = _frame_set
+        ctx.evaluated_depsgraph_get = lambda: None
+
+        def _fake_eval(obj, _dg, require_orig_vert_count=False, extract_tris=False):
+            if obj is proxy_obj:
+                return proxy_v, None, (proxy_f if extract_tris else None)
+            if obj is cage_obj:
+                events.append(("eval_cage", ramp_state["open"], ramp_state["weight"]))
+                return cage_v, None, (cage_f if extract_tris else None)
+            if obj is dress_obj:
+                w = ramp_state["weight"]
+                verts = (w * cloth_bind + (1.0 - w) * cloth_mid).astype(np.float32)
+                return verts, None, (cloth_f if extract_tris else None)
+            raise AssertionError(f"Unexpected object {obj}")
+
+        monkeypatch.setattr(pr, "PoseRamp", _SpyRamp)
+        monkeypatch.setattr(addon.exporter, "_eval_object_world_nedo", _fake_eval)
+        monkeypatch.setattr(addon.proxy_collider, "disable_export_modifiers", lambda objs: ["saved"])
+        monkeypatch.setattr(addon.proxy_collider, "restore_modifiers", lambda saved: events.append(("restore", saved)))
+        res = gp.run_deep_preflight_scene(ctx, st, max_samples=6, include_gravity_warnings=False)
+        return res, events, ramp_state, ctx.scene.frame_current
+
+    # preroll_frames == 0: no PoseRamp created, mid-motion frame_start intersects proxy -> Gate 5 fails
+    (errs0, _, metrics0), events0, state0, cur0 = _run(0)
+    assert state0["created"] == 0
+    assert errs0 and not metrics0["rest_intersections"]["ok"]
+    assert metrics0["rest_intersections"]["cloth_proxy"] > 0
+    assert cur0 == 7
+    assert sum(1 for e in events0 if e[0] == "eval_cage") == 1
+
+    # preroll_frames == 15: PoseRamp opens at f0=33 in bind pose, evaluates cage_rest once at bind pose,
+    # ramps through pre-roll samples, closes before f0+t-k_pre, and Gate 5 passes with 0 intersections.
+    (errs15, _, metrics15), events15, state15, cur15 = _run(15)
+    assert not errs15, errs15
+    assert metrics15["rest_intersections"]["ok"] and metrics15["rest_intersections"]["cloth_proxy"] == 0
+    assert state15["created"] == 1 and not state15["open"]
+    assert cur15 == 7
+    assert events15[0] == ("frame_set", 33)
+    assert events15[1][0] == "ramp_open" and events15[1][1] == 33
+    assert ("eval_cage", True, 1.0) in events15
+    assert sum(1 for e in events15 if e[0] == "eval_cage") == 1
+    set_sample_events = [e for e in events15 if e[0] == "ramp_set_sample"]
+    assert set_sample_events and all(0 < e[1] < 15 and e[2] == 15 for e in set_sample_events)
+    close_idx = next(i for i, e in enumerate(events15) if e[0] == "ramp_close")
+    post_close_frames = [e[1] for e in events15[close_idx + 1:] if e[0] == "frame_set"]
+    assert post_close_frames[:-1] == [37, 42]  # sample_t=[0, 5, 10, 14, 19, 24] -> f0+t-15=[37, 42]
+    assert post_close_frames[-1] == 7
+
+
+def test_scene_preroll_shifts_pin_release_seam_and_cross_stitch_frames(addon, monkeypatch):
+    gp = importlib.import_module(addon.__name__ + ".deep_preflight")
+    pr = importlib.import_module(addon.__name__ + ".preroll")
+
+    verts, faces, _ = _curved_seam_mesh(coincident=True)
+    va, vb = verts[:3].copy(), verts[3:].copy()
+    va[:, 0] += 0.30
+    vb[:, 0] += 0.30
+    tri = np.array([[0, 1, 2]], dtype=np.int64)
+    cloth_rest = verts.copy()
+    cloth_rest[:, 0] += 0.30
+    cloth_stab = cloth_rest.copy()
+    cloth_stab[0] = np.array([0.0, 0.0, 0.0], dtype=np.float32)
+
+    proxy_v, proxy_f = _closed_box(np.array([0.0, 0.0, -2.0]), 0.25)
+    cage_v, cage_f = _closed_box(np.array([0.0, 0.0, 0.0]), 0.10)
+    proxy_obj = _make_mesh_obj("Proxy", len(proxy_v))
+    proxy_obj.get = lambda _k, default=None: default
+    cage_obj = _make_mesh_obj("Cage0", len(cage_v))
+
+    class _NoopRamp:
+        def __init__(self, _ctx):
+            self.step = 0
+
+        def open(self, _objs):
+            self.step = 0
+
+        def set_sample(self, t, _k):
+            self.step = int(t)
+
+        def close(self):
+            self.step = -1
+
+    # 1. Gate 4 pin_release_frame + k_pre offset:
+    #    f0=33, f1=36, k_pre=15 -> num_frames=19, sample_t=0..18 (with max_samples=20).
+    #    Pin stabs at job frame t=10 (during pre-roll) when pin_release_frame=33 (job frame 15).
+    #    With +k_pre shift, t=10 < 15 MUST report a stab; if pin only stabs at f=35 (t=17) with
+    #    pin_release_frame=35 (job frame 17), Gate 4 MUST pass.
+    def _run_gate4(*, preroll_frames: int, pin_release_frame: int, stab_job_t: int):
+        dress = _make_mesh_obj("Dress", len(cloth_rest), vgroups={"Pin": {0: 1.0}})
+        st = _make_settings(
+            frame_start=33,
+            frame_end=36,
+            preroll_frames=preroll_frames,
+            proxy_collider=proxy_obj,
+            body_object=None,
+            pin_mode="rigid_kabsch",
+        )
+        st.cloth_items.append(SimpleNamespace(
+            obj=dress, pin_vgroup="Pin", pin_release_frame=pin_release_frame,
+            pin_stiffness=0.0, seam_group_a="", seam_group_b="", seam_open_frame=-1,
+        ))
+        st.soft_items.append(SimpleNamespace(
+            cage_obj=cage_obj, target_body_obj=None, target_vgroup="", pin_vgroup="",
+            young_modulus=6000.0, density=1000.0, gravity_scale=0.0, pin_attachment_mode="rigid_kabsch",
+        ))
+        ctx = _make_ctx(st)
+        ctx.scene.frame_current = 33
+        ctx.scene.frame_subframe = 0.0
+        ctx.scene.frame_set = lambda fr, subframe=0.0: setattr(ctx.scene, "frame_current", int(fr))
+        ctx.evaluated_depsgraph_get = lambda: None
+        cur_ramp = {"inst": None}
+
+        class _TrackRamp(_NoopRamp):
+            def __init__(self, c):
+                super().__init__(c)
+                cur_ramp["inst"] = self
+
+        def _eval(obj, _dg, require_orig_vert_count=False, extract_tris=False):
+            if obj is proxy_obj:
+                return proxy_v, None, (proxy_f if extract_tris else None)
+            if obj is cage_obj:
+                return cage_v, None, (cage_f if extract_tris else None)
+            if obj is dress:
+                inst = cur_ramp["inst"]
+                if inst is not None and inst.step >= 0:
+                    job_t = inst.step
+                else:
+                    job_t = (ctx.scene.frame_current - 33) + preroll_frames
+                arr = cloth_stab if job_t == stab_job_t else cloth_rest
+                return arr, None, (faces if extract_tris else None)
+            raise AssertionError(obj)
+
+        monkeypatch.setattr(pr, "PoseRamp", _TrackRamp)
+        monkeypatch.setattr(addon.exporter, "_eval_object_world_nedo", _eval)
+        monkeypatch.setattr(addon.proxy_collider, "disable_export_modifiers", lambda objs: [])
+        monkeypatch.setattr(addon.proxy_collider, "restore_modifiers", lambda saved: None)
+        return gp.run_deep_preflight_scene(ctx, st, max_samples=20, include_gravity_warnings=False)
+
+    errs_pre_stab, _, m_pre_stab = _run_gate4(preroll_frames=15, pin_release_frame=33, stab_job_t=10)
+    assert m_pre_stab["cloth_pin_cage_clearance"]["n_stabs"] == 1
+    assert any("pins stab into soft cage" in e for e in errs_pre_stab)
+
+    errs_post_rel, _, m_post_rel = _run_gate4(preroll_frames=15, pin_release_frame=35, stab_job_t=17)
+    assert m_post_rel["cloth_pin_cage_clearance"]["n_stabs"] == 0
+    assert not any("pins stab into soft cage" in e for e in errs_post_rel)
+
+    # 2. Gate 5 seam_open_frame == f0 and cross_stitch break_frame == f0:
+    #    With preroll_frames=0 they are open at job frame 0 (fail); with preroll_frames=15 they
+    #    are shifted to job frame 15 > 0 so they remain closed at bind-pose frame 0 (pass).
+    def _run_gate5_events(*, preroll_frames: int, cross: bool):
+        st = _make_settings(
+            frame_start=33,
+            frame_end=34,
+            preroll_frames=preroll_frames,
+            proxy_collider=proxy_obj,
+            body_object=None,
+            pin_mode="rigid_kabsch",
+        )
+        if not cross:
+            dress = _make_mesh_obj("Qipao", len(cloth_rest), vgroups={"SeamA": {0: 1.0}, "SeamB": {3: 1.0}})
+            st.cloth_items.append(SimpleNamespace(
+                obj=dress, pin_vgroup="", pin_release_frame=-1, pin_stiffness=0.0,
+                seam_group_a="SeamA", seam_group_b="SeamB", seam_open_frame=33,
+            ))
+            eval_map = {dress.name: (cloth_rest, faces)}
+        else:
+            top = _make_mesh_obj("Top", len(va), vgroups={"JoinA": {0: 1.0}})
+            skirt = _make_mesh_obj("Skirt", len(vb), vgroups={"JoinB": {0: 1.0}})
+            st.cloth_items.extend([
+                SimpleNamespace(obj=top, pin_vgroup="", pin_release_frame=-1, pin_stiffness=0.0,
+                                seam_group_a="", seam_group_b="", seam_open_frame=-1),
+                SimpleNamespace(obj=skirt, pin_vgroup="", pin_release_frame=-1, pin_stiffness=0.0,
+                                seam_group_a="", seam_group_b="", seam_open_frame=-1),
+            ])
+            st.cross_stitch_items.append(SimpleNamespace(
+                cloth_a_index=0, cloth_b_index=1, vgroup_a="JoinA", vgroup_b="JoinB",
+                break_frame=33, stiffness=2000.0,
+            ))
+            eval_map = {top.name: (va, tri), skirt.name: (vb, tri)}
+        ctx = _make_ctx(st)
+        ctx.scene.frame_current = 33
+        ctx.scene.frame_subframe = 0.0
+        ctx.scene.frame_set = lambda fr, subframe=0.0: setattr(ctx.scene, "frame_current", int(fr))
+        ctx.evaluated_depsgraph_get = lambda: None
+
+        def _eval(obj, _dg, require_orig_vert_count=False, extract_tris=False):
+            if obj is proxy_obj:
+                return proxy_v, None, (proxy_f if extract_tris else None)
+            arr, f_arr = eval_map[obj.name]
+            return arr, None, (f_arr if extract_tris else None)
+
+        monkeypatch.setattr(pr, "PoseRamp", _NoopRamp)
+        monkeypatch.setattr(addon.exporter, "_eval_object_world_nedo", _eval)
+        monkeypatch.setattr(addon.proxy_collider, "disable_export_modifiers", lambda objs: [])
+        monkeypatch.setattr(addon.proxy_collider, "restore_modifiers", lambda saved: None)
+        return gp.run_deep_preflight_scene(ctx, st, max_samples=4, include_gravity_warnings=False)
+
+    e_s0, _, m_s0 = _run_gate5_events(preroll_frames=0, cross=False)
+    assert e_s0 and m_s0["rest_intersections"]["cloth_cloth"] == 1
+    e_s15, _, m_s15 = _run_gate5_events(preroll_frames=15, cross=False)
+    assert not e_s15 and m_s15["rest_intersections"]["cloth_cloth"] == 0
+
+    e_c0, _, m_c0 = _run_gate5_events(preroll_frames=0, cross=True)
+    assert e_c0 and m_c0["rest_intersections"]["cloth_cloth"] == 1
+    e_c15, _, m_c15 = _run_gate5_events(preroll_frames=15, cross=True)
+    assert not e_c15 and m_c15["rest_intersections"]["cloth_cloth"] == 0
+
+
+def test_scene_preroll_pose_ramp_open_error_fails_closed_and_cleans_up(addon, monkeypatch):
+    gp = importlib.import_module(addon.__name__ + ".deep_preflight")
+    pr = importlib.import_module(addon.__name__ + ".preroll")
+
+    proxy_v, proxy_f = _closed_box(np.array([0.0, 0.0, 0.0]), 0.25)
+    proxy_obj = _make_mesh_obj("Proxy", len(proxy_v))
+    proxy_obj.get = lambda _k, default=None: default
+
+    cleanup_order: list[str] = []
+
+    class _FailingRamp:
+        def __init__(self, _ctx):
+            pass
+
+        def open(self, _objs):
+            raise ValueError("Cannot establish true pre-roll bind pose: Rig/LockedBone")
+
+        def close(self):
+            cleanup_order.append("ramp_close")
+
+    st = _make_settings(
+        frame_start=33,
+        frame_end=42,
+        preroll_frames=15,
+        proxy_collider=proxy_obj,
+        body_object=None,
+        pin_mode="rigid_kabsch",
+    )
+    ctx = _make_ctx(st)
+    ctx.scene.frame_current = 9
+    ctx.scene.frame_subframe = 0.25
+
+    def _frame_set(fr, subframe=0.0):
+        if int(fr) == 9:
+            cleanup_order.append("frame_restore")
+        ctx.scene.frame_current = int(fr)
+        ctx.scene.frame_subframe = float(subframe)
+
+    ctx.scene.frame_set = _frame_set
+    ctx.evaluated_depsgraph_get = lambda: None
+
+    monkeypatch.setattr(pr, "PoseRamp", _FailingRamp)
+    monkeypatch.setattr(addon.proxy_collider, "disable_export_modifiers", lambda objs: ["saved"])
+    monkeypatch.setattr(addon.proxy_collider, "restore_modifiers", lambda saved: cleanup_order.append("restore_mods"))
+
+    errs, warns, metrics = gp.run_deep_preflight_scene(ctx, st, max_samples=6, include_gravity_warnings=False)
+    assert errs == ["Cannot establish true pre-roll bind pose: Rig/LockedBone"]
+    assert warns == []
+    assert set(metrics) == {
+        "gravity_sag",
+        "proxy_divergence",
+        "pinned_base_stretch",
+        "cloth_pin_cage_clearance",
+        "rest_intersections",
+    }
+    assert all(v == {"skipped": True} for v in metrics.values())
+    assert cleanup_order == ["ramp_close", "restore_mods", "frame_restore"]
+    assert ctx.scene.frame_current == 9 and ctx.scene.frame_subframe == 0.25
