@@ -85,6 +85,7 @@ def write_status(
     total_frames: int = 0,
     error: str | None = None,
     checkpoint_bypass_reasons: tuple[str, ...] | list[str] | None = None,
+    pinch_recovery_receipt: object = None,
 ) -> Path:
     """Write `<outbox_job_dir>/status.json` matching the shared Blender/runner contract."""
     if state not in VALID_STATES:
@@ -104,6 +105,8 @@ def write_status(
     if checkpoint_bypass_reasons:
         payload["checkpoint_bypassed"] = True
         payload["checkpoint_bypass_reasons"] = list(checkpoint_bypass_reasons)
+    if state == "failed" and type(pinch_recovery_receipt) is dict:
+        payload["pinch_recovery_receipt"] = pinch_recovery_receipt
     status_path = outbox_job_dir / "status.json"
     _atomic_write_json(status_path, payload)
     return status_path
@@ -574,6 +577,7 @@ class FolderWatcher:
                 message=err_msg,
                 error=err_msg,
                 checkpoint_bypass_reasons=bypass_reasons or None,
+                pinch_recovery_receipt=getattr(exc, "pinch_recovery_receipt", None),
             )
             _log(job_id, "failed", err_msg, seconds=f"{elapsed:.2f}")
             traceback.print_exc(file=sys.stderr)
