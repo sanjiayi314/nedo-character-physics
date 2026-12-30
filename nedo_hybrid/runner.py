@@ -2359,7 +2359,11 @@ def run_job_dir(
         # Retirement/recovery ledgers must survive checkpoint restart; this
         # opt-in path deliberately rejects checkpointing until serialized.
         if (has_overlap or pinch_enabled) and (checkpoint_dir is not None or pause_after is not None or native_checkpoint is not None) or (k and native_checkpoint is not None):
-            raise ValueError("Checkpoint/resume unsupported with animation preroll, active overlap or pinch recovery")
+            raise ValueError(
+                "Checkpoint/resume unsupported with animation preroll, active overlap or pinch recovery; "
+                "omit --checkpoint-dir (pass checkpoint_dir=None) when initial_overlap_exemption or "
+                "soft_pinch_recovery is enabled"
+            )
         attachment_input = parse_native_attachment(config, arrays, allow=experimental_native_stitch_attachments)
         cfg_job_id = config.get("job_id")
         if cfg_job_id is not None and str(cfg_job_id) != job_id:

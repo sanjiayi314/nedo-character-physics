@@ -118,6 +118,7 @@ def write_local_status(
     frame: int = 0,
     total_frames: int = 0,
     error: str | None = None,
+    checkpoint_bypass_reasons: tuple[str, ...] | list[str] | None = None,
 ) -> Path:
     """Atomically write `<outbox_dir>/status.json` with local stage & device diagnostics."""
     norm_state = state if state in ("running", "done", "failed", "cancelled") else "running"
@@ -136,6 +137,9 @@ def write_local_status(
         payload["device_name"] = str(device_name)
     if error is not None:
         payload["error"] = str(error)
+    if checkpoint_bypass_reasons:
+        payload["checkpoint_bypassed"] = True
+        payload["checkpoint_bypass_reasons"] = list(checkpoint_bypass_reasons)
     target = outbox_dir / "status.json"
     _atomic_write_json(target, payload)
     return target
@@ -454,7 +458,32 @@ def run_local_job(
         # 2. Import nedo_hybrid.runner from repo or _bundled_runtime
         from nedo_hybrid import runner as nedo_runner
 
+        effective_checkpoint_dir: Path | None = None
+        bypass_reasons: tuple[str, ...] = ()
+        bypass_notice: str | None = None
+        if checkpoint_dir is not None:
+            from nedo_hybrid.manifest import validate_safe_job_id, verify_manifest
+            from worker.folder_watcher import resolve_checkpoint_dir_for_job
+
+            manifest = verify_manifest(inbox)
+            job_id = validate_safe_job_id(str(manifest["job_id"]))
+            effective_checkpoint_dir, bypass_reasons, bypass_notice = resolve_checkpoint_dir_for_job(
+                inbox,
+                Path(checkpoint_dir).resolve(),
+                job_id=job_id,
+                per_job_dir=False,
+            )
+            if bypass_reasons and bypass_notice:
+                print(
+                    f"[local_runner] WARNING: job={job_id} reasons={','.join(bypass_reasons)} {bypass_notice}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
         device_tag = f"{resolved_device}:{device_name}" if resolved_device == "cuda" else "cpu"
+        queued_msg = f"[{device_tag}] {device_notice}"
+        if bypass_reasons and bypass_notice:
+            queued_msg = f"{queued_msg} ({bypass_notice})"
         write_local_status(
             outbox,
             job_id,
@@ -463,7 +492,8 @@ def run_local_job(
             device=resolved_device,
             device_name=device_name,
             progress=0.03,
-            message=f"[{device_tag}] {device_notice}",
+            message=queued_msg,
+            checkpoint_bypass_reasons=bypass_reasons or None,
         )
 
         # Wrap runner._write_status so every stage progress update preserves
@@ -493,6 +523,8 @@ def run_local_job(
             clean_msg = str(message or stage_name)
             if not clean_msg.startswith(f"[{device_tag}]"):
                 clean_msg = f"[{device_tag}] {clean_msg}"
+            if pub_state == "done" and bypass_reasons and bypass_notice and bypass_notice not in clean_msg:
+                clean_msg = f"{clean_msg} ({bypass_notice})"
             write_local_status(
                 target_outbox,
                 st_job_id,
@@ -505,6 +537,7 @@ def run_local_job(
                 frame=frame,
                 total_frames=total_frames,
                 error=error,
+                checkpoint_bypass_reasons=bypass_reasons or None,
             )
 
         nedo_runner._write_status = _wrapped_write_status  # type: ignore[assignment]
@@ -515,7 +548,7 @@ def run_local_job(
                 weights_path=found_weights,
                 mock_solve=mock_solve,
                 experimental_cpu_checkout=experimental_cpu_checkout,
-                checkpoint_dir=checkpoint_dir,
+                checkpoint_dir=effective_checkpoint_dir,
                 cancel_flag_path=cancel_flag,
             )
         finally:

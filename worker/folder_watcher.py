@@ -84,6 +84,7 @@ def write_status(
     frame: int = 0,
     total_frames: int = 0,
     error: str | None = None,
+    checkpoint_bypass_reasons: tuple[str, ...] | list[str] | None = None,
 ) -> Path:
     """Write `<outbox_job_dir>/status.json` matching the shared Blender/runner contract."""
     if state not in VALID_STATES:
@@ -100,9 +101,150 @@ def write_status(
     }
     if error is not None:
         payload["error"] = str(error)
+    if checkpoint_bypass_reasons:
+        payload["checkpoint_bypassed"] = True
+        payload["checkpoint_bypass_reasons"] = list(checkpoint_bypass_reasons)
     status_path = outbox_job_dir / "status.json"
     _atomic_write_json(status_path, payload)
     return status_path
+
+
+def _merge_bypass_into_status(
+    outbox_job_dir: Path,
+    reasons: tuple[str, ...],
+    notice: str,
+) -> None:
+    """Preserve checkpoint bypass notice and metadata in `<outbox_job_dir>/status.json`."""
+    if not reasons:
+        return
+    status = read_status(outbox_job_dir)
+    if status is None:
+        return
+    msg = str(status.get("message", "") or "")
+    if notice and notice not in msg:
+        status["message"] = f"{msg} ({notice})" if msg else notice
+    status["checkpoint_bypassed"] = True
+    status["checkpoint_bypass_reasons"] = list(reasons)
+    _atomic_write_json(outbox_job_dir / "status.json", status)
+
+
+def inspect_checkpoint_incompatibility(job_dir: Path) -> tuple[str, ...]:
+    """Read-only `allow_pickle=False` check for solver options incompatible with legacy checkpoints.
+
+    Must be called AFTER `verify_manifest(job_dir)`. Returns a tuple of reason tags
+    (`initial_overlap_exemption`, `soft_pinch_recovery`), or `()` for standard jobs.
+    """
+    npz_path = Path(job_dir) / "job.npz"
+    if not npz_path.is_file():
+        return ()
+
+    import numpy as np
+    from nedo_hybrid.manifest import CONFIG_JSON_KEY
+    from nedo_hybrid.safe_npz import (
+        DEFAULT_JOB_MAX_BYTES,
+        DEFAULT_JOB_MAX_MEMBERS,
+        DEFAULT_MAX_META_JSON_BYTES,
+        open_safe_npz,
+    )
+
+    with open_safe_npz(
+        npz_path,
+        max_compressed_bytes=DEFAULT_JOB_MAX_BYTES,
+        max_uncompressed_bytes=DEFAULT_JOB_MAX_BYTES,
+        max_members=DEFAULT_JOB_MAX_MEMBERS,
+        max_member_bytes={
+            CONFIG_JSON_KEY: min(DEFAULT_JOB_MAX_BYTES, DEFAULT_MAX_META_JSON_BYTES),
+            "ignored_self_pairs": min(DEFAULT_JOB_MAX_BYTES, 7168),
+        },
+    ) as data:
+        if CONFIG_JSON_KEY not in data.files:
+            return ()
+        data.check_headers({
+            CONFIG_JSON_KEY: (np.dtype(np.uint8), 1),
+            "ignored_self_pairs": (np.dtype("<i4"), 2),
+        })
+        cfg_arr = np.asarray(data[CONFIG_JSON_KEY])
+        if cfg_arr.dtype != np.uint8 or cfg_arr.ndim != 1:
+            raise ValueError(
+                f"{CONFIG_JSON_KEY!r} must be a 1-D uint8 array, "
+                f"got dtype={cfg_arr.dtype}, shape={cfg_arr.shape}"
+            )
+        try:
+            config = json.loads(cfg_arr.tobytes().decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Corrupt UTF-8 JSON in {CONFIG_JSON_KEY!r}: {exc}") from exc
+
+        reasons: list[str] = []
+        if "ignored_self_pairs" in data.files:
+            pairs = data["ignored_self_pairs"]
+            if len(pairs) > 0:
+                reasons.append("initial_overlap_exemption")
+        solver_cfg = config.get("solver") if isinstance(config, dict) else None
+        if isinstance(solver_cfg, dict) and solver_cfg.get("soft_pinch_recovery") is True:
+            reasons.append("soft_pinch_recovery")
+        return tuple(reasons)
+
+
+def _find_existing_checkpoint_files(
+    checkpoint_dir: Path,
+    job_id: str,
+    *,
+    per_job_dir: bool = False,
+) -> list[Path]:
+    """Return existing legacy checkpoint files in `checkpoint_dir` for `job_id`."""
+    if not checkpoint_dir.is_dir():
+        return []
+    found: dict[str, Path] = {}
+    for fname in (f"{job_id}_state.pt", f"{job_id}_frames.npy", f"{job_id}_mesh_cache.npz"):
+        candidate = checkpoint_dir / fname
+        if candidate.is_file():
+            found[candidate.name] = candidate
+    if per_job_dir:
+        try:
+            for entry in checkpoint_dir.iterdir():
+                if entry.is_file() and entry.name.endswith(("_state.pt", "_frames.npy", "_mesh_cache.npz")):
+                    found[entry.name] = entry
+        except OSError:
+            pass
+    return [found[name] for name in sorted(found)]
+
+
+def resolve_checkpoint_dir_for_job(
+    job_dir: Path,
+    checkpoint_dir: Path | None,
+    *,
+    job_id: str,
+    per_job_dir: bool = False,
+) -> tuple[Path | None, tuple[str, ...], str | None]:
+    """Resolve effective `checkpoint_dir` for a manifest-verified job.
+
+    Returns `(effective_checkpoint_dir, bypass_reasons, bypass_notice)`.
+    Raises `ValueError` if incompatible solver options are enabled and historical
+    checkpoint files already exist in `checkpoint_dir`.
+    """
+    if checkpoint_dir is None:
+        return None, (), None
+
+    ckpt_path = Path(checkpoint_dir)
+    reasons = inspect_checkpoint_incompatibility(job_dir)
+    if not reasons:
+        return ckpt_path, (), None
+
+    existing = _find_existing_checkpoint_files(ckpt_path, job_id, per_job_dir=per_job_dir)
+    reason_text = ", ".join(reasons)
+    if existing:
+        names = ", ".join(p.name for p in existing)
+        raise ValueError(
+            f"Existing checkpoint file(s) ({names}) found in {ckpt_path} for job {job_id!r}, "
+            f"but legacy checkpoint/resume is incompatible with {reason_text}. "
+            f"Remove --checkpoint-dir or use a fresh checkpoint/output directory to solve from scratch."
+        )
+
+    notice = (
+        f"Checkpoint/resume disabled for this job (incompatible mode: {reason_text}); "
+        "running with checkpoint_dir=None"
+    )
+    return None, reasons, notice
 
 
 def read_status(outbox_job_dir: Path) -> dict[str, Any] | None:
@@ -349,12 +491,50 @@ class FolderWatcher:
 
         self._retries.pop(job_id, None)
 
-        # 3. Mark queued and delegate to nedo_hybrid.runner.run_job_dir.
-        write_status(outbox_job_dir, job_id, "queued", progress=0.0, message="Manifest verified; launching solver")
+        # 3. Resolve checkpoint compatibility before launching solver.
+        raw_ckpt_dir = None if self.checkpoint_dir is None else (self.checkpoint_dir / job_id)
+        try:
+            job_ckpt_dir, bypass_reasons, bypass_notice = resolve_checkpoint_dir_for_job(
+                inbox_job_dir,
+                raw_ckpt_dir,
+                job_id=job_id,
+                per_job_dir=True,
+            )
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+            write_status(
+                outbox_job_dir,
+                job_id,
+                "failed",
+                progress=0.0,
+                message=err_msg,
+                error=err_msg,
+            )
+            _log(job_id, "failed", err_msg)
+            return "failed"
+
+        queued_msg = "Manifest verified; launching solver"
+        if bypass_reasons and bypass_notice:
+            queued_msg = f"{queued_msg} ({bypass_notice})"
+            _log(
+                job_id,
+                "warning",
+                bypass_notice,
+                reasons=",".join(bypass_reasons),
+                checkpoint_dir="None",
+            )
+
+        write_status(
+            outbox_job_dir,
+            job_id,
+            "queued",
+            progress=0.0,
+            message=queued_msg,
+            checkpoint_bypass_reasons=bypass_reasons or None,
+        )
         mode = "mock" if self.mock_solve else "gpu"
         _log(job_id, "queued", "manifest verified, starting solve", mode=mode)
 
-        job_ckpt_dir = None if self.checkpoint_dir is None else (self.checkpoint_dir / job_id)
         t0 = time.monotonic()
         try:
             result = run_job_dir(
@@ -370,6 +550,8 @@ class FolderWatcher:
         except Exception as exc:
             elapsed = time.monotonic() - t0
             if (outbox_job_dir / "done.flag").is_file():
+                if bypass_reasons and bypass_notice:
+                    _merge_bypass_into_status(outbox_job_dir, bypass_reasons, bypass_notice)
                 _log(job_id, "done", f"completed before post-run error ({type(exc).__name__})", seconds=f"{elapsed:.2f}")
                 return "done"
             if cancel_flag.is_file():
@@ -379,6 +561,7 @@ class FolderWatcher:
                     "cancelled",
                     progress=0.0,
                     message="Job cancelled during execution",
+                    checkpoint_bypass_reasons=bypass_reasons or None,
                 )
                 _log(job_id, "cancelled", "cancelled during solve", seconds=f"{elapsed:.2f}")
                 return "cancelled"
@@ -390,6 +573,7 @@ class FolderWatcher:
                 progress=0.0,
                 message=err_msg,
                 error=err_msg,
+                checkpoint_bypass_reasons=bypass_reasons or None,
             )
             _log(job_id, "failed", err_msg, seconds=f"{elapsed:.2f}")
             traceback.print_exc(file=sys.stderr)
@@ -407,23 +591,52 @@ class FolderWatcher:
         # must NEVER be overwritten by a late-arriving cancel.flag.
         if (outbox_job_dir / "done.flag").is_file() or final_state == "done":
             if status is None or status.get("state") != "done":
-                write_status(outbox_job_dir, job_id, "done", progress=1.0, message="Completed")
+                done_msg = f"Completed ({bypass_notice})" if (bypass_reasons and bypass_notice) else "Completed"
+                write_status(
+                    outbox_job_dir,
+                    job_id,
+                    "done",
+                    progress=1.0,
+                    message=done_msg,
+                    checkpoint_bypass_reasons=bypass_reasons or None,
+                )
+            elif bypass_reasons and bypass_notice:
+                _merge_bypass_into_status(outbox_job_dir, bypass_reasons, bypass_notice)
             _log(job_id, "done", "completed", seconds=f"{elapsed:.2f}")
             return "done"
 
         if cancel_flag.is_file() or final_state == "cancelled":
             if status is None or status.get("state") != "cancelled":
-                write_status(outbox_job_dir, job_id, "cancelled", progress=0.0, message="Job cancelled")
+                write_status(
+                    outbox_job_dir,
+                    job_id,
+                    "cancelled",
+                    progress=0.0,
+                    message="Job cancelled",
+                    checkpoint_bypass_reasons=bypass_reasons or None,
+                )
+            elif bypass_reasons and bypass_notice:
+                _merge_bypass_into_status(outbox_job_dir, bypass_reasons, bypass_notice)
             _log(job_id, "cancelled", "job cancelled", seconds=f"{elapsed:.2f}")
             return "cancelled"
 
         if final_state == "failed":
+            if bypass_reasons and bypass_notice:
+                _merge_bypass_into_status(outbox_job_dir, bypass_reasons, bypass_notice)
             _log(job_id, "failed", (status or {}).get("message", "runner reported failure"), seconds=f"{elapsed:.2f}")
             return "failed"
 
         # Unexpected non-terminal return from runner without done.flag
         err_msg = "Runner returned without writing done.flag"
-        write_status(outbox_job_dir, job_id, "failed", progress=0.0, message=err_msg, error=err_msg)
+        write_status(
+            outbox_job_dir,
+            job_id,
+            "failed",
+            progress=0.0,
+            message=err_msg,
+            error=err_msg,
+            checkpoint_bypass_reasons=bypass_reasons or None,
+        )
         _log(job_id, "failed", err_msg, seconds=f"{elapsed:.2f}")
         return "failed"
 
