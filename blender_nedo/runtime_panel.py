@@ -12,6 +12,7 @@ import bpy
 from .i18n import tr
 
 _ACTIVE = frozenset({"queued", "installing", "checking", "cancelling"})
+_UNSAVED_PATH_KEYS = frozenset({"managed_unsaved_root_path", "managed_unsaved_lut_path"})
 _hardware = {}
 _detecting = False
 _timer_active = False
@@ -25,17 +26,8 @@ def _main_thread():
         raise RuntimeError("Managed runtime Blender operations require the main thread")
 
 
-def _redraw():
-    wm = getattr(bpy.context, "window_manager", None)
-    for window in getattr(wm, "windows", ()):
-        for area in getattr(getattr(window, "screen", None), "areas", ()):
-            if area.type in {"PREFERENCES", "VIEW_3D"}:
-                area.tag_redraw()
-
-
-def _preferences(context=None):
-    from .properties import get_addon_preferences
-    return get_addon_preferences(context)
+class _UnsavedPreferencePath(ValueError):
+    pass
 
 
 class _ResolvedPreferencePath(NamedTuple):
@@ -43,26 +35,33 @@ class _ResolvedPreferencePath(NamedTuple):
     unsaved_relative: bool = False
 
 
-def _blend_filepath() -> str:
+def _is_blend_saved() -> bool:
     data = getattr(bpy, "data", None)
+    if data is None:
+        return False
+    is_saved = getattr(data, "is_saved", None)
+    if isinstance(is_saved, bool):
+        return is_saved
     filepath = getattr(data, "filepath", "")
-    return filepath.strip() if isinstance(filepath, str) else ""
+    return isinstance(filepath, str) and bool(filepath.strip())
 
 
 def _resolve_preference_path(
     raw_value: str | os.PathLike | None,
     *,
     expand: bool = True,
+    unsaved_key: str | None = None,
 ) -> _ResolvedPreferencePath:
     """Resolve a Blender DIR_PATH preference on the main thread.
 
     Empty values resolve to ``(None, False)``. Blender ``//`` relative paths
-    require a saved ``.blend`` file: when unsaved, return ``(None, True)`` so
-    callers show an actionable warning/error instead of sending an unanchored
-    ``//`` path to background workers; when saved and ``expand=True``, expand
-    via ``bpy.path.abspath()`` on the main thread and normalize with
-    ``os.path.normpath()``. Non-``//`` values are returned trimmed as-is so
-    backend validation rules remain intact.
+    require a saved ``.blend`` file: when unsaved, raise
+    ``_UnsavedPreferencePath(unsaved_key)`` if ``unsaved_key`` is given, or
+    return ``(None, True)`` so callers show an actionable warning/error instead
+    of sending an unanchored ``//`` path to background workers; when saved and
+    ``expand=True``, expand via ``bpy.path.abspath()`` on the main thread and
+    normalize with ``os.path.normpath()``. Non-``//`` values are returned
+    trimmed as-is so backend validation rules remain intact.
     """
     _main_thread()
     if raw_value is None:
@@ -74,15 +73,40 @@ def _resolve_preference_path(
     if not raw:
         return _ResolvedPreferencePath(None, False)
     if raw.startswith("//"):
-        if not _blend_filepath():
+        if not _is_blend_saved():
+            if unsaved_key is not None:
+                raise _UnsavedPreferencePath(unsaved_key)
             return _ResolvedPreferencePath(None, True)
         if not expand:
             return _ResolvedPreferencePath(None, False)
         expanded = str(bpy.path.abspath(raw) or "").strip()
         if not expanded:
+            if unsaved_key is not None:
+                raise _UnsavedPreferencePath(unsaved_key)
             return _ResolvedPreferencePath(None, True)
         return _ResolvedPreferencePath(os.path.normpath(expanded), False)
     return _ResolvedPreferencePath(raw, False)
+
+
+def _reject_preference_path(operator, context, key):
+    global _last_rejection
+    message = tr(context, key)
+    _last_rejection = {"ok": False, "state": "rejected", "reason": key, "message": message}
+    operator.report({"ERROR"}, message)
+    return {"CANCELLED"}
+
+
+def _redraw():
+    wm = getattr(bpy.context, "window_manager", None)
+    for window in getattr(wm, "windows", ()):
+        for area in getattr(getattr(window, "screen", None), "areas", ()):
+            if area.type in {"PREFERENCES", "VIEW_3D"}:
+                area.tag_redraw()
+
+
+def _preferences(context=None):
+    from .properties import get_addon_preferences
+    return get_addon_preferences(context)
 
 
 def _poll(context=None):
@@ -190,14 +214,15 @@ class NEDO_OT_detect_gpu_hardware(bpy.types.Operator):
     bl_description = "Inspect hardware and local runtime availability; no downloads"
 
     def execute(self, context):
-        global _detecting
+        global _detecting, _last_rejection
         if _detecting:
             return {"CANCELLED"}
         prefs = _preferences(context)
         resolved_root = _resolve_preference_path(getattr(prefs, "managed_runtime_root", ""))
         if resolved_root.unsaved_relative:
-            self.report({"ERROR"}, tr(context, "managed_unsaved_root_path"))
-            return {"CANCELLED"}
+            return _reject_preference_path(self, context, "managed_unsaved_root_path")
+        if _last_rejection and _last_rejection.get("reason") == "managed_unsaved_root_path":
+            _last_rejection = None
         _detecting = True
         threading.Thread(target=_detect_async, args=(resolved_root.path,), daemon=True).start()
         _start_polling()
@@ -220,14 +245,12 @@ class NEDO_OT_install_managed_runtime(bpy.types.Operator):
         profile = prefs.managed_runtime_profile
         resolved_root = _resolve_preference_path(getattr(prefs, "managed_runtime_root", ""))
         if resolved_root.unsaved_relative:
-            self.report({"ERROR"}, tr(context, "managed_unsaved_root_path"))
-            return {"CANCELLED"}
+            return _reject_preference_path(self, context, "managed_unsaved_root_path")
         lut_path = None
         if profile == "LOCAL_AMD_OPENCL":
             resolved_lut = _resolve_preference_path(getattr(prefs, "managed_runtime_lut_path", ""))
             if resolved_lut.unsaved_relative:
-                self.report({"ERROR"}, tr(context, "managed_unsaved_lut_path"))
-                return {"CANCELLED"}
+                return _reject_preference_path(self, context, "managed_unsaved_lut_path")
             lut_path = resolved_lut.path
         try:
             result = install(
@@ -346,7 +369,12 @@ def draw_managed_runtime(layout, context, prefs):
         _lines(box, tr(context, "managed_offline_hint"))
     if _last_rejection:
         reason = _last_rejection.get("reason")
-        message = tr(context, "managed_online_disabled") if reason == "ONLINE_ACCESS_DISABLED" else _last_rejection.get("message", "")
+        if reason == "ONLINE_ACCESS_DISABLED":
+            message = tr(context, "managed_online_disabled")
+        elif reason in _UNSAVED_PATH_KEYS:
+            message = tr(context, reason)
+        else:
+            message = _last_rejection.get("message", "")
         _lines(box, message)
         if reason == "ONLINE_ACCESS_DISABLED":
             _lines(box, tr(context, "managed_offline_hint"))

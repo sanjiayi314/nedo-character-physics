@@ -267,6 +267,7 @@ def write_bridge_status(
     error_code: str | None = None,
     invalid_reuse_runtime: str | None = None,
     reconnect_count: int = 0,
+    pinch_recovery_receipt: object = None,
 ) -> Path:
     """Write `<outbox_dir>/status.json` using the shared folder_watcher/Blender schema."""
     payload: dict[str, Any] = {
@@ -281,6 +282,8 @@ def write_bridge_status(
     }
     if error is not None:
         payload["error"] = str(error)
+    if state == "failed" and type(pinch_recovery_receipt) is dict:
+        payload["pinch_recovery_receipt"] = pinch_recovery_receipt
     if error_code is not None:
         payload["error_code"] = str(error_code)
     if invalid_reuse_runtime is not None:
@@ -1514,7 +1517,10 @@ def run_solve_bridge(
             write_bridge_status(outbox_dir, job_id, "cancelled", progress=0.0, message=str(exc))
             return 0
         except Exception as exc:
-            write_bridge_status(outbox_dir, job_id, "failed", progress=0.0, message=str(exc), error=str(exc))
+            write_bridge_status(
+                outbox_dir, job_id, "failed", progress=0.0, message=str(exc), error=str(exc),
+                pinch_recovery_receipt=getattr(exc, "pinch_recovery_receipt", None),
+            )
             return 1
         finally:
             tmp_dir_obj.cleanup()
@@ -1534,6 +1540,7 @@ def run_solve_bridge(
     final_progress = 0.0
     final_message = ""
     final_error: str | None = None
+    final_pinch_recovery_receipt: dict[str, Any] | None = None
     final_error_code: str | None = None
     invalid_reuse_runtime: str | None = None
     should_commit_done = False
@@ -2044,6 +2051,7 @@ PY
             return conn, kernel_id
 
         def _on_solve_line(line: str) -> None:
+            nonlocal final_pinch_recovery_receipt
             if line.startswith("__NEDO_REMOTE_FAILED__:"):
                 detail = line[len("__NEDO_REMOTE_FAILED__:") :].strip()
                 remote_outcome["failed"] = detail or remote_outcome["failed"] or "Remote solver failed"
@@ -2078,6 +2086,8 @@ PY
             if r_state == "failed":
                 err_detail = str(payload.get("error") or payload.get("message") or "Remote solver failed")
                 remote_outcome["failed"] = err_detail
+                receipt = payload.get("pinch_recovery_receipt")
+                final_pinch_recovery_receipt = receipt if type(receipt) is dict else None
                 return
             if r_state == "cancelled":
                 cancel_detail = str(payload.get("message") or "Remote solver cancelled")
@@ -2214,6 +2224,7 @@ PY
             error_code=final_error_code,
             invalid_reuse_runtime=invalid_reuse_runtime,
             reconnect_count=reconnect_count,
+            pinch_recovery_receipt=final_pinch_recovery_receipt,
         )
         final_state = "failed"
         final_progress = 0.0
@@ -2343,6 +2354,7 @@ PY
                     error_code=final_error_code,
                     invalid_reuse_runtime=invalid_reuse_runtime,
                     reconnect_count=reconnect_count,
+                    pinch_recovery_receipt=final_pinch_recovery_receipt,
                 )
                 if should_commit_done:
                     try:
