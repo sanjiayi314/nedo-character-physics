@@ -2,8 +2,10 @@
 """Blender-facing managed runtime operations. Import and draw never launch a process."""
 from __future__ import annotations
 
+import os
 import threading
 import textwrap
+from typing import NamedTuple
 
 import bpy
 
@@ -34,6 +36,53 @@ def _redraw():
 def _preferences(context=None):
     from .properties import get_addon_preferences
     return get_addon_preferences(context)
+
+
+class _ResolvedPreferencePath(NamedTuple):
+    path: str | None
+    unsaved_relative: bool = False
+
+
+def _blend_filepath() -> str:
+    data = getattr(bpy, "data", None)
+    filepath = getattr(data, "filepath", "")
+    return filepath.strip() if isinstance(filepath, str) else ""
+
+
+def _resolve_preference_path(
+    raw_value: str | os.PathLike | None,
+    *,
+    expand: bool = True,
+) -> _ResolvedPreferencePath:
+    """Resolve a Blender DIR_PATH preference on the main thread.
+
+    Empty values resolve to ``(None, False)``. Blender ``//`` relative paths
+    require a saved ``.blend`` file: when unsaved, return ``(None, True)`` so
+    callers show an actionable warning/error instead of sending an unanchored
+    ``//`` path to background workers; when saved and ``expand=True``, expand
+    via ``bpy.path.abspath()`` on the main thread and normalize with
+    ``os.path.normpath()``. Non-``//`` values are returned trimmed as-is so
+    backend validation rules remain intact.
+    """
+    _main_thread()
+    if raw_value is None:
+        return _ResolvedPreferencePath(None, False)
+    if isinstance(raw_value, (str, os.PathLike)):
+        raw = str(os.fspath(raw_value)).strip()
+    else:
+        raw = ""
+    if not raw:
+        return _ResolvedPreferencePath(None, False)
+    if raw.startswith("//"):
+        if not _blend_filepath():
+            return _ResolvedPreferencePath(None, True)
+        if not expand:
+            return _ResolvedPreferencePath(None, False)
+        expanded = str(bpy.path.abspath(raw) or "").strip()
+        if not expanded:
+            return _ResolvedPreferencePath(None, True)
+        return _ResolvedPreferencePath(os.path.normpath(expanded), False)
+    return _ResolvedPreferencePath(raw, False)
 
 
 def _poll(context=None):
@@ -145,9 +194,12 @@ class NEDO_OT_detect_gpu_hardware(bpy.types.Operator):
         if _detecting:
             return {"CANCELLED"}
         prefs = _preferences(context)
-        base = str(getattr(prefs, "managed_runtime_root", "") or "").strip() or None
+        resolved_root = _resolve_preference_path(getattr(prefs, "managed_runtime_root", ""))
+        if resolved_root.unsaved_relative:
+            self.report({"ERROR"}, tr(context, "managed_unsaved_root_path"))
+            return {"CANCELLED"}
         _detecting = True
-        threading.Thread(target=_detect_async, args=(base,), daemon=True).start()
+        threading.Thread(target=_detect_async, args=(resolved_root.path,), daemon=True).start()
         _start_polling()
         return {"FINISHED"}
 
@@ -165,13 +217,25 @@ class NEDO_OT_install_managed_runtime(bpy.types.Operator):
         if prefs is None:
             self.report({"ERROR"}, tr(context, "managed_no_preferences"))
             return {"CANCELLED"}
+        profile = prefs.managed_runtime_profile
+        resolved_root = _resolve_preference_path(getattr(prefs, "managed_runtime_root", ""))
+        if resolved_root.unsaved_relative:
+            self.report({"ERROR"}, tr(context, "managed_unsaved_root_path"))
+            return {"CANCELLED"}
+        lut_path = None
+        if profile == "LOCAL_AMD_OPENCL":
+            resolved_lut = _resolve_preference_path(getattr(prefs, "managed_runtime_lut_path", ""))
+            if resolved_lut.unsaved_relative:
+                self.report({"ERROR"}, tr(context, "managed_unsaved_lut_path"))
+                return {"CANCELLED"}
+            lut_path = resolved_lut.path
         try:
             result = install(
-                prefs.managed_runtime_profile,
-                install_root=prefs.managed_runtime_root.strip() or None,
+                profile,
+                install_root=resolved_root.path,
                 overwrite=prefs.managed_runtime_overwrite,
                 authorized=True,
-                lut_path=prefs.managed_runtime_lut_path.strip() or None,
+                lut_path=lut_path,
             )
         except Exception:
             self.report({"ERROR"}, tr(context, "managed_request_failed"))
@@ -202,11 +266,14 @@ class NEDO_OT_get_managed_runtime_status(bpy.types.Operator):
         return {"FINISHED"}
 
 
-def _lines(layout, value, *, width=46, limit=8):
+def _lines(layout, value, *, width=46, limit=8, icon="NONE"):
     # Keep the sidebar compact; the complete sanitized diagnostic is in the API.
     lines = textwrap.wrap(str(value or ""), width=width)
-    for line in lines[:limit]:
-        layout.label(text=line)
+    for idx, line in enumerate(lines[:limit]):
+        if idx == 0 and icon != "NONE":
+            layout.label(text=line, icon=icon)
+        else:
+            layout.label(text=line)
 
 
 def draw_managed_runtime(layout, context, prefs):
@@ -244,9 +311,13 @@ def draw_managed_runtime(layout, context, prefs):
     options.enabled = not active
     options.prop(prefs, "managed_runtime_profile", text=tr(context, "managed_profile"))
     options.prop(prefs, "managed_runtime_root", text=tr(context, "managed_root"))
+    if _resolve_preference_path(getattr(prefs, "managed_runtime_root", ""), expand=False).unsaved_relative:
+        _lines(options, tr(context, "managed_unsaved_root_path"), icon="ERROR")
     options.prop(prefs, "managed_runtime_overwrite", text=tr(context, "managed_overwrite"))
     if prefs.managed_runtime_profile == "LOCAL_AMD_OPENCL":
         options.prop(prefs, "managed_runtime_lut_path", text=tr(context, "managed_lut"))
+        if _resolve_preference_path(getattr(prefs, "managed_runtime_lut_path", ""), expand=False).unsaved_relative:
+            _lines(options, tr(context, "managed_unsaved_lut_path"), icon="ERROR")
     _lines(box, tr(context, "managed_confirm_hint"))
     if prefs.managed_runtime_profile != "LIVE_PREVIEW":
         _lines(box, tr(context, "managed_solver_hint"))

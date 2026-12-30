@@ -337,6 +337,8 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "managed_offline_hint": ('断网时请用可信离线 uv/Python 与轮子，详见状态回执。', 'For offline setup, use trusted local uv/Python and wheels; see the status receipt.'),
     "managed_no_preferences": ('无法读取插件偏好设置。', 'Addon preferences unavailable.'),
     "managed_request_failed": ('托管环境安装未启动，请查看状态。', 'Managed runtime installation not started; see status.'),
+    "managed_unsaved_root_path": ('自定义安装目录使用了 // 相对路径，但当前 .blend 尚未保存。请先保存 .blend 文件或改填本地绝对路径。', 'Custom install root uses a // relative path in an unsaved .blend file. Save the .blend file first or enter a local absolute path.'),
+    "managed_unsaved_lut_path": ('LUT 目录使用了 // 相对路径，但当前 .blend 尚未保存。请先保存 .blend 文件或改填本地绝对路径。', 'LUT directory uses a // relative path in an unsaved .blend file. Save the .blend file first or enter a local absolute path.'),
     "managed_state_idle": ('尚未安装', 'Idle'),
     "managed_state_queued": ('等待开始', 'Queued'),
     "managed_state_installing": ('正在安装', 'Installing'),
