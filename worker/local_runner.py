@@ -118,6 +118,7 @@ def write_local_status(
     frame: int = 0,
     total_frames: int = 0,
     error: str | None = None,
+    pinch_recovery_receipt: object = None,
 ) -> Path:
     """Atomically write `<outbox_dir>/status.json` with local stage & device diagnostics."""
     norm_state = state if state in ("running", "done", "failed", "cancelled") else "running"
@@ -136,6 +137,8 @@ def write_local_status(
         payload["device_name"] = str(device_name)
     if error is not None:
         payload["error"] = str(error)
+    if norm_state == "failed" and type(pinch_recovery_receipt) is dict:
+        payload["pinch_recovery_receipt"] = pinch_recovery_receipt
     target = outbox_dir / "status.json"
     _atomic_write_json(target, payload)
     return target
@@ -505,6 +508,7 @@ def run_local_job(
                 frame=frame,
                 total_frames=total_frames,
                 error=error,
+                pinch_recovery_receipt=_extra.get("pinch_recovery_receipt"),
             )
 
         nedo_runner._write_status = _wrapped_write_status  # type: ignore[assignment]
@@ -588,6 +592,7 @@ def run_local_job(
             progress=0.0,
             message=err_msg,
             error=err_msg,
+            pinch_recovery_receipt=getattr(exc, "pinch_recovery_receipt", None),
         )
         return 1
     finally:

@@ -2,6 +2,7 @@
 """Blender-facing managed runtime operations. Import and draw never launch a process."""
 from __future__ import annotations
 
+import os
 import threading
 import textwrap
 
@@ -10,6 +11,7 @@ import bpy
 from .i18n import tr
 
 _ACTIVE = frozenset({"queued", "installing", "checking", "cancelling"})
+_UNSAVED_PATH_KEYS = frozenset({"managed_unsaved_root_path", "managed_unsaved_lut_path"})
 _hardware = {}
 _detecting = False
 _timer_active = False
@@ -21,6 +23,31 @@ _preference_receipt = None
 def _main_thread():
     if threading.current_thread() is not threading.main_thread():
         raise RuntimeError("Managed runtime Blender operations require the main thread")
+
+
+class _UnsavedPreferencePath(ValueError):
+    pass
+
+
+def _resolve_preference_path(value, *, unsaved_key):
+    """Resolve Blender-relative preferences before any worker receives them."""
+    _main_thread()
+    path = str(value or "").strip()
+    if not path:
+        return None
+    if path.startswith("//"):
+        if not bpy.data.is_saved:
+            raise _UnsavedPreferencePath(unsaved_key)
+        return os.path.normpath(bpy.path.abspath(path))
+    return path
+
+
+def _reject_preference_path(operator, context, key):
+    global _last_rejection
+    message = tr(context, key)
+    _last_rejection = {"ok": False, "state": "rejected", "reason": key, "message": message}
+    operator.report({"ERROR"}, message)
+    return {"CANCELLED"}
 
 
 def _redraw():
@@ -141,11 +168,17 @@ class NEDO_OT_detect_gpu_hardware(bpy.types.Operator):
     bl_description = "Inspect hardware and local runtime availability; no downloads"
 
     def execute(self, context):
-        global _detecting
+        global _detecting, _last_rejection
         if _detecting:
             return {"CANCELLED"}
         prefs = _preferences(context)
-        base = str(getattr(prefs, "managed_runtime_root", "") or "").strip() or None
+        try:
+            base = _resolve_preference_path(getattr(prefs, "managed_runtime_root", ""),
+                                            unsaved_key="managed_unsaved_root_path")
+        except _UnsavedPreferencePath as exc:
+            return _reject_preference_path(self, context, str(exc))
+        if _last_rejection and _last_rejection.get("reason") == "managed_unsaved_root_path":
+            _last_rejection = None
         _detecting = True
         threading.Thread(target=_detect_async, args=(base,), daemon=True).start()
         _start_polling()
@@ -166,13 +199,20 @@ class NEDO_OT_install_managed_runtime(bpy.types.Operator):
             self.report({"ERROR"}, tr(context, "managed_no_preferences"))
             return {"CANCELLED"}
         try:
+            root = _resolve_preference_path(prefs.managed_runtime_root,
+                                            unsaved_key="managed_unsaved_root_path")
+            lut = (_resolve_preference_path(prefs.managed_runtime_lut_path,
+                                            unsaved_key="managed_unsaved_lut_path")
+                   if prefs.managed_runtime_profile == "LOCAL_AMD_OPENCL" else None)
             result = install(
                 prefs.managed_runtime_profile,
-                install_root=prefs.managed_runtime_root.strip() or None,
+                install_root=root,
                 overwrite=prefs.managed_runtime_overwrite,
                 authorized=True,
-                lut_path=prefs.managed_runtime_lut_path.strip() or None,
+                lut_path=lut,
             )
+        except _UnsavedPreferencePath as exc:
+            return _reject_preference_path(self, context, str(exc))
         except Exception:
             self.report({"ERROR"}, tr(context, "managed_request_failed"))
             return {"CANCELLED"}
@@ -275,7 +315,12 @@ def draw_managed_runtime(layout, context, prefs):
         _lines(box, tr(context, "managed_offline_hint"))
     if _last_rejection:
         reason = _last_rejection.get("reason")
-        message = tr(context, "managed_online_disabled") if reason == "ONLINE_ACCESS_DISABLED" else _last_rejection.get("message", "")
+        if reason == "ONLINE_ACCESS_DISABLED":
+            message = tr(context, "managed_online_disabled")
+        elif reason in _UNSAVED_PATH_KEYS:
+            message = tr(context, reason)
+        else:
+            message = _last_rejection.get("message", "")
         _lines(box, message)
         if reason == "ONLINE_ACCESS_DISABLED":
             _lines(box, tr(context, "managed_offline_hint"))

@@ -329,6 +329,8 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "managed_root": ('自定义安装目录（可留空）', 'Custom install root (optional)'),
     "managed_overwrite": ('验证成功后替换已有 Python 路径', 'Replace existing Python path after verification'),
     "managed_lut": ('已审查的 LUT 目录（可选）', 'Reviewed LUT directory (optional)'),
+    "managed_unsaved_root_path": ("\u8bf7\u5148\u4fdd\u5b58 .blend \u6587\u4ef6\uff0c\u6216\u4f7f\u7528\u7edd\u5bf9\u5b89\u88c5\u8def\u5f84\u3002", "Save the .blend file first, or use an absolute install root."),
+    "managed_unsaved_lut_path": ("\u8bf7\u5148\u4fdd\u5b58 .blend \u6587\u4ef6\uff0c\u6216\u4f7f\u7528\u7edd\u5bf9 LUT \u8def\u5f84\u3002", "Save the .blend file first, or use an absolute LUT path."),
     "managed_confirm_hint": ('安装须明确确认，可能联网下载；不会污染 Blender 自带 Python。', 'Installation needs explicit consent and may download packages; Blender Python is unchanged.'),
     "managed_solver_hint": ('CPU/CUDA/OpenCL 仍需按后端指引核验 NeDO、权重/运行时，不会自动切换后端。', 'CPU/CUDA/OpenCL require backend readiness checks; the active backend is never changed automatically.'),
     "managed_cancel": ('取消安装', 'Cancel installation'),

@@ -1297,9 +1297,44 @@ class HybridSolver:
         history = self.initial_history(pos[None])
         return StateCls(positions=pos, velocity=vel, history=history)
 
+    def ensure_history(self, positions: torch.Tensor, history, components: int | None = None):
+        """Preserve HybridSolver's multi-domain (dual_domain / per_cage) log_scale layout."""
+        if not (self.is_dual_domain or self.is_per_cage):
+            return super().ensure_history(positions, history, components=components)
+        # The upstream graph can have a single component while our optimizer
+        # has multiple independent scale slots; its ABI is fixed by domain_order.
+        expected = len(self.domain_order)
+        if components is not None and components != expected:
+            raise ValueError(
+                f"{self.normalization_mode} requires {expected} history components, got {components}"
+            )
+        if history is None:
+            return self.initial_history(positions[None])
+        shape = history.log_scale.shape
+        if len(shape) != 3 or shape[0] != 1 or shape[2] != 3:
+            raise ValueError(
+                f"{self.normalization_mode} history.log_scale must have shape (1, {expected}, 3) "
+                f"or (1, 1, 3), got {tuple(shape)}"
+            )
+        if history.log_scale.shape[1] == expected:
+            return history
+        if history.log_scale.shape[1] == 1 and expected > 1:
+            _, HistoryCls = _get_state_and_history_cls()
+            return HistoryCls(
+                history.last_gradient,
+                history.last_update,
+                history.log_scale.expand(-1, expected, -1).contiguous(),
+            )
+        raise ValueError(
+            f"{self.normalization_mode} history.log_scale has {history.log_scale.shape[1]} components, "
+            f"expected {expected}"
+        )
+
     @torch.no_grad()
     def prepare(self, state, control):
-        if state.history is None:
+        if self.is_dual_domain or self.is_per_cage:
+            state.history = self.ensure_history(state.positions, state.history)
+        elif state.history is None:
             state.history = self.initial_history(state.positions[None])
         elif state.history.log_scale.shape != (1, len(self.domain_order), 3):
             raise ValueError(
