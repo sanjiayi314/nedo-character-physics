@@ -118,7 +118,7 @@ def write_local_status(
     frame: int = 0,
     total_frames: int = 0,
     error: str | None = None,
-    pinch_recovery_receipt: dict[str, Any] | None = None,
+    pinch_recovery_receipt: object = None,
 ) -> Path:
     """Atomically write `<outbox_dir>/status.json` with local stage & device diagnostics."""
     norm_state = state if state in ("running", "done", "failed", "cancelled") else "running"
@@ -137,7 +137,7 @@ def write_local_status(
         payload["device_name"] = str(device_name)
     if error is not None:
         payload["error"] = str(error)
-    if type(pinch_recovery_receipt) is dict:
+    if norm_state == "failed" and type(pinch_recovery_receipt) is dict:
         payload["pinch_recovery_receipt"] = pinch_recovery_receipt
     target = outbox_dir / "status.json"
     _atomic_write_json(target, payload)
@@ -484,7 +484,6 @@ def run_local_job(
             total_frames: int = 0,
             error: str | None = None,
             stage: str | None = None,
-            pinch_recovery_receipt: dict[str, Any] | None = None,
             **_extra: object,
         ) -> None:
             if _ABORT_EVENT.is_set():
@@ -509,7 +508,7 @@ def run_local_job(
                 frame=frame,
                 total_frames=total_frames,
                 error=error,
-                pinch_recovery_receipt=pinch_recovery_receipt,
+                pinch_recovery_receipt=_extra.get("pinch_recovery_receipt"),
             )
 
         nedo_runner._write_status = _wrapped_write_status  # type: ignore[assignment]
@@ -583,7 +582,6 @@ def run_local_job(
             return 0
         traceback.print_exc(file=sys.stderr)
         err_msg = f"{type(exc).__name__}: {exc}"
-        receipt = getattr(exc, "pinch_recovery_receipt", None)
         write_local_status(
             outbox,
             job_id,
@@ -594,7 +592,7 @@ def run_local_job(
             progress=0.0,
             message=err_msg,
             error=err_msg,
-            pinch_recovery_receipt=receipt if type(receipt) is dict else None,
+            pinch_recovery_receipt=getattr(exc, "pinch_recovery_receipt", None),
         )
         return 1
     finally:
