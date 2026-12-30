@@ -157,7 +157,7 @@ def test_strict_rest_clearance_check_source_base_toggle():
     # check_source_base=False allows tight source_base while certifying sim_proxy.
     rep=proxy._strict_rest_clearance(tight_h,tri,cleared_low,tri,obstacles,contacts,1.0,2.5,check_source_base=False)
     assert rep["minimum_mm"]==2.5
-    assert "auto-cleared SIM proxy" in rep["scope"] and "source base left unmodified" in rep["scope"]
+    assert "SIM proxy (source base left unmodified)" in rep["scope"]
     assert "source_base" not in rep["targets"]["Body"]
     assert rep["targets"]["Body"]["sim_proxy"]["passed"] is True
 

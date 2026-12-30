@@ -761,11 +761,11 @@ def _strict_rest_clearance(h,t,low,lt,obstacles,contacts,unit,minimum_mm,*,check
             _dp_spec=_ilu.spec_from_file_location('_nedo_deep_preflight_standalone',Path(__file__).resolve().with_name('deep_preflight.py'))
             _dp=_ilu.module_from_spec(_dp_spec);_sys.modules['_nedo_deep_preflight_standalone']=_dp;_dp_spec.loader.exec_module(_dp)
         exact_mesh_clearance_gate=_dp.exact_mesh_clearance_gate
-    surfaces=(("source_base",h,t),("sim_proxy",low,lt)) if check_source_base else (("sim_proxy",low,lt),)
     reports={}
     for name,v,f in obstacles:
         target={"vertices":len(v),"triangles":len(f),"geometry_sha256":_digest(v),"topology_sha256":_digest(f)}
-        for label,points,faces in surfaces:
+        checks=(("source_base",h,t),("sim_proxy",low,lt)) if check_source_base else (("sim_proxy",low,lt),)
+        for label,points,faces in checks:
             rec=exact_mesh_clearance_gate(points*unit,faces,v*unit,f,minimum_m=minimum_mm*.001,
                                           require_closed=name in contacts["soft_cage_targets"])
             target[label]=rec
@@ -773,10 +773,9 @@ def _strict_rest_clearance(h,t,low,lt,obstacles,contacts,unit,minimum_mm,*,check
                 raise ValueError(f"Actual {label} F0 clearance to {name!r} failed (>={minimum_mm:g} mm required): {rec}. No proxy installed.")
         reports[name]=target
     if not reports:raise ValueError("No actual strict-clearance targets.")
-    scope=("actual evaluated F0 source base and SIM proxy vs registered body/rigid/all soft cages; no motion or visual-shell release"
-           if check_source_base else
-           "actual evaluated F0 auto-cleared SIM proxy vs registered body/rigid/all soft cages (source base left unmodified); no motion or visual-shell release")
-    return {"minimum_mm":minimum_mm,"scope":scope,
+    scope=("actual evaluated F0 source base and SIM proxy" if check_source_base else
+           "actual evaluated F0 SIM proxy (source base left unmodified)")
+    return {"minimum_mm":minimum_mm,"scope":scope+" vs registered body/rigid/all soft cages; no motion or visual-shell release",
             "soft_cage_count":len(contacts["soft_cage_targets"]),"targets":reports}
 
 
