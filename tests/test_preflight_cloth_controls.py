@@ -1000,6 +1000,9 @@ def test_scene_preroll_pose_ramp_open_error_fails_closed_and_cleans_up(addon, mo
         "cloth_pin_cage_clearance",
         "rest_intersections",
     }
-    assert all(v == {"skipped": True} for v in metrics.values())
+    assert all(
+        v == {"skipped": True, "reason": "Cannot establish true pre-roll bind pose: Rig/LockedBone"}
+        for v in metrics.values()
+    )
     assert cleanup_order == ["ramp_close", "restore_mods", "frame_restore"]
     assert ctx.scene.frame_current == 9 and ctx.scene.frame_subframe == 0.25
