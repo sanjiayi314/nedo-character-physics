@@ -103,62 +103,438 @@ def _det(points):
                               points[..., 3, :] - points[..., 0, :]))
 
 
+_GRID_MAX_DIM = 16384
+_MAX_CELLS_PER_PRIM = 64
+_MAX_CELLS_PER_QUERY = 64
+_QUERY_CHUNK_SIZE = 2048
+_MAX_RAW_PAIRS = 262144
+_OVERFLOW_PAIR_BUDGET = 262144
+
+
+def _clip_halfspace_batch(poly, counts, signed):
+    """Vectorized Sutherland-Hodgman clip of B convex polygons against 1 halfspace."""
+    b, v, _ = poly.shape
+    idx = np.arange(v, dtype=np.int64)[None, :]
+    valid = idx < counts[:, None]
+    next_idx = np.where(idx + 1 < counts[:, None], idx + 1, 0)
+    rows = np.arange(b, dtype=np.int64)[:, None]
+    q = poly[rows, next_idx]
+    sp = signed
+    sq = signed[rows, next_idx]
+
+    in_p = sp >= 0.0
+    in_q = sq >= 0.0
+    keep_p = valid & in_p
+    cross = valid & (in_p != in_q)
+
+    denom = sp - sq
+    t = np.divide(sp, denom, out=np.zeros_like(sp), where=cross)
+    inter = poly + (q - poly) * t[:, :, None]
+
+    emit = np.empty((b, 2 * v), dtype=bool)
+    emit[:, 0::2] = keep_p
+    emit[:, 1::2] = cross
+    new_counts = emit.sum(axis=1)
+    alive = new_counts > 0
+    if not np.any(alive):
+        return np.empty((0, 0, 3), dtype=np.float64), np.empty(0, dtype=np.int64), alive
+
+    emit_a = emit[alive]
+    counts_a = new_counts[alive]
+    cand = np.empty((int(counts_a.size), 2 * v, 3), dtype=np.float64)
+    cand[:, 0::2, :] = poly[alive]
+    cand[:, 1::2, :] = inter[alive]
+
+    max_v = int(counts_a.max())
+    pos = np.cumsum(emit_a, axis=1) - 1
+    bi, si = np.nonzero(emit_a)
+    out = np.zeros((int(counts_a.size), max_v, 3), dtype=np.float64)
+    out[bi, pos[bi, si]] = cand[bi, si]
+    return out, counts_a, alive
+
+
+def _polygon_area2_batch(poly, counts):
+    """Return 2x area for each convex polygon (B, V, 3) with vertex count >= 3."""
+    v = poly.shape[1]
+    e1 = poly[:, 1:-1, :] - poly[:, 0:1, :]
+    e2 = poly[:, 2:, :] - poly[:, 0:1, :]
+    tri_valid = np.arange(2, v, dtype=np.int64)[None, :] < counts[:, None]
+    norms = np.linalg.norm(np.cross(e1, e2), axis=2)
+    return (norms * tri_valid).sum(axis=1)
+
+
+def _strict_triangle_tet_batch(tris, normals, offsets, tolerance):
+    """Batch strict-interior triangle/tet test in float64."""
+    n = len(tris)
+    if n == 0:
+        return np.empty(0, dtype=bool)
+    result = np.zeros(n, dtype=bool)
+    active = np.arange(n, dtype=np.int64)
+    poly = np.asarray(tris, dtype=np.float64)
+    counts = np.full(n, 3, dtype=np.int64)
+    act_normals = normals
+    act_offsets = offsets
+    for k in range(4):
+        signed = np.einsum("bvi,bi->bv", poly, act_normals[:, k, :]) - act_offsets[:, k, None] - tolerance
+        poly, counts, alive = _clip_halfspace_batch(poly, counts, signed)
+        if not len(counts):
+            return result
+        if not np.all(alive):
+            active = active[alive]
+            act_normals = act_normals[alive]
+            act_offsets = act_offsets[alive]
+    enough = counts >= 3
+    if not np.any(enough):
+        return result
+    if not np.all(enough):
+        poly = poly[enough]
+        counts = counts[enough]
+        active = active[enough]
+        act_normals = act_normals[enough]
+        act_offsets = act_offsets[enough]
+
+    center = poly.sum(axis=1) / counts[:, None]
+    plane_vals = np.einsum("bi,bki->bk", center, act_normals) - act_offsets
+    inside = np.all(plane_vals > tolerance, axis=1)
+    if not np.any(inside):
+        return result
+    if not np.all(inside):
+        poly = poly[inside]
+        counts = counts[inside]
+        active = active[inside]
+
+    scale = _polygon_area2_batch(poly, counts)
+    result[active[scale > tolerance * tolerance]] = True
+    return result
+
+
 def _strict_triangle_tet(tri, normals, offsets, tolerance):
     # Clip against all inward-facing halfspaces in SI, then check the convex
     # intersection polygon's centroid strictly inside all planes. This also
     # catches a contained cloth triangle with no boundary edge crossings.
-    poly = tri
-    for normal, offset in zip(normals, offsets):
-        if len(poly) == 0:
-            return False
-        signed = poly @ normal - offset - tolerance
-        next_poly = []
-        for i, p in enumerate(poly):
-            j = (i + 1) % len(poly)
-            q = poly[j]
-            sp, sq = signed[i], signed[j]
-            if sp >= 0:
-                next_poly.append(p)
-            if (sp >= 0) != (sq >= 0):
-                next_poly.append(p + (q - p) * (sp / (sp - sq)))
-        poly = np.asarray(next_poly)
-    if len(poly) < 3:
-        return False
-    center = poly.mean(axis=0)
-    if np.any(center @ normals.T - offsets <= tolerance):
-        return False
-    scale = np.linalg.norm(np.cross(poly[1:-1] - poly[0], poly[2:] - poly[0]), axis=1).sum()
-    return bool(scale > tolerance * tolerance)
+    return bool(_strict_triangle_tet_batch(
+        np.asarray(tri, dtype=np.float64)[None],
+        np.asarray(normals, dtype=np.float64)[None],
+        np.asarray(offsets, dtype=np.float64)[None],
+        tolerance,
+    )[0])
+
+
+def _coplanar_face_overlap_batch(tris, faces, normals, tolerance, *, check_coplanar=True):
+    """Batch positive-area common planar region test in float64."""
+    n = len(tris)
+    if n == 0:
+        return np.empty(0, dtype=bool)
+    result = np.zeros(n, dtype=bool)
+    active = np.arange(n, dtype=np.int64)
+    poly = np.asarray(tris, dtype=np.float64)
+    act_faces = faces
+    act_normals = normals
+    if check_coplanar:
+        dist = np.einsum("bvi,bi->bv", poly - act_faces[:, 0, None, :], act_normals)
+        cop = np.all(np.abs(dist) <= tolerance, axis=1)
+        if not np.any(cop):
+            return result
+        if not np.all(cop):
+            poly = poly[cop]
+            active = active[cop]
+            act_faces = act_faces[cop]
+            act_normals = act_normals[cop]
+
+    counts = np.full(len(active), 3, dtype=np.int64)
+    centers = act_faces.mean(axis=1)
+    for i in range(3):
+        p = act_faces[:, i, :]
+        q = act_faces[:, (i + 1) % 3, :]
+        inward = np.cross(act_normals, q - p)
+        inward /= np.linalg.norm(inward, axis=1)[:, None]
+        flip = np.einsum("bi,bi->b", centers - p, inward) < 0.0
+        inward = np.where(flip[:, None], -inward, inward)
+        signed = np.einsum("bvi,bi->bv", poly - p[:, None, :], inward) - tolerance
+        poly, counts, alive = _clip_halfspace_batch(poly, counts, signed)
+        if not len(counts):
+            return result
+        if not np.all(alive):
+            active = active[alive]
+            act_faces = act_faces[alive]
+            act_normals = act_normals[alive]
+            centers = centers[alive]
+
+    enough = counts >= 3
+    if not np.any(enough):
+        return result
+    if not np.all(enough):
+        poly = poly[enough]
+        counts = counts[enough]
+        active = active[enough]
+
+    area2 = _polygon_area2_batch(poly, counts)
+    result[active[area2 > tolerance * tolerance]] = True
+    return result
 
 
 def _coplanar_face_overlap(tri, face, normal, tolerance):
     """Positive-area common planar region, excluding point/edge touching."""
-    if np.any(np.abs((tri-face[0]) @ normal) > tolerance):
-        return False
-    poly = tri
-    center = face.mean(axis=0)
-    for i, p in enumerate(face):
-        q = face[(i+1)%3]
-        inward = np.cross(normal, q-p)
-        inward /= np.linalg.norm(inward)
-        if (center-p) @ inward < 0:
-            inward = -inward
-        if not len(poly):
-            return False
-        signed = (poly-p) @ inward - tolerance
-        clipped = []
-        for j, v in enumerate(poly):
-            k = (j+1)%len(poly)
-            sv, sw = signed[j], signed[k]
-            if sv >= 0:
-                clipped.append(v)
-            if (sv >= 0) != (sw >= 0):
-                clipped.append(v+(poly[k]-v)*(sv/(sv-sw)))
-        poly = np.asarray(clipped)
-    if len(poly) < 3:
-        return False
-    area2 = np.linalg.norm(np.cross(poly[1:-1]-poly[0], poly[2:]-poly[0]), axis=1).sum()
-    return bool(area2 > tolerance*tolerance)
+    return bool(_coplanar_face_overlap_batch(
+        np.asarray(tri, dtype=np.float64)[None],
+        np.asarray(face, dtype=np.float64)[None],
+        np.asarray(normal, dtype=np.float64)[None],
+        tolerance,
+        check_coplanar=True,
+    )[0])
+
+
+def _expand_box_cells(ids, lo_idx, hi_idx, gy, gz):
+    """Expand 3D integer cell ranges into flat linearized cell keys and item IDs."""
+    sx = hi_idx[:, 0] - lo_idx[:, 0] + 1
+    sy = hi_idx[:, 1] - lo_idx[:, 1] + 1
+    sz = hi_idx[:, 2] - lo_idx[:, 2] + 1
+    counts = sx * sy * sz
+    total = int(counts.sum())
+    if total == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+    rep = np.repeat(np.arange(len(ids), dtype=np.int64), counts)
+    offsets = np.cumsum(counts) - counts
+    local = np.arange(total, dtype=np.int64) - np.repeat(offsets, counts)
+    sy_rep = np.repeat(sy, counts)
+    sz_rep = np.repeat(sz, counts)
+    dz = local % sz_rep
+    tmp = local // sz_rep
+    dy = tmp % sy_rep
+    dx = tmp // sy_rep
+    ix = lo_idx[rep, 0] + dx
+    iy = lo_idx[rep, 1] + dy
+    iz = lo_idx[rep, 2] + dz
+    keys = (ix * gy + iy) * gz + iz
+    return keys, ids[rep]
+
+
+def _dedup_pairs(tri_ids, prim_ids, num_prims):
+    """Deduplicate (tri_id, prim_id) pairs in deterministic ascending order."""
+    if not len(tri_ids):
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+    max_tri = int(tri_ids.max())
+    if (max_tri + 1) * num_prims < (1 << 62):
+        keys = np.unique(tri_ids * np.int64(num_prims) + prim_ids)
+        return keys // np.int64(num_prims), keys % np.int64(num_prims)
+    pairs = np.unique(np.stack((tri_ids, prim_ids), axis=1), axis=0)
+    return pairs[:, 0], pairs[:, 1]
+
+
+def _chunked_aabb_pairs(q_ids, q_lo, q_hi, p_ids, p_lo, p_hi):
+    """Yield (tri_id, prim_id) pairs with overlapping AABBs using bounded memory."""
+    nq = len(q_ids)
+    np_ = len(p_ids)
+    if nq == 0 or np_ == 0:
+        return
+    if nq <= np_:
+        q_step = max(1, _OVERFLOW_PAIR_BUDGET // max(1, np_))
+        for qs in range(0, nq, q_step):
+            qe = min(nq, qs + q_step)
+            sub_qlo = q_lo[qs:qe]
+            sub_qhi = q_hi[qs:qe]
+            p_step = max(1, _OVERFLOW_PAIR_BUDGET // max(1, qe - qs))
+            for ps in range(0, np_, p_step):
+                pe = min(np_, ps + p_step)
+                ov = np.all(
+                    (p_hi[ps:pe][None, :, :] >= sub_qlo[:, None, :])
+                    & (p_lo[ps:pe][None, :, :] <= sub_qhi[:, None, :]),
+                    axis=2,
+                )
+                qi, pi = np.nonzero(ov)
+                if len(qi):
+                    yield q_ids[qs + qi], p_ids[ps + pi]
+    else:
+        p_step = max(1, _OVERFLOW_PAIR_BUDGET // max(1, nq))
+        for ps in range(0, np_, p_step):
+            pe = min(np_, ps + p_step)
+            sub_plo = p_lo[ps:pe]
+            sub_phi = p_hi[ps:pe]
+            q_step = max(1, _OVERFLOW_PAIR_BUDGET // max(1, pe - ps))
+            for qs in range(0, nq, q_step):
+                qe = min(nq, qs + q_step)
+                ov = np.all(
+                    (sub_phi[None, :, :] >= q_lo[qs:qe, None, :])
+                    & (sub_plo[None, :, :] <= q_hi[qs:qe, None, :]),
+                    axis=2,
+                )
+                qi, pi = np.nonzero(ov)
+                if len(qi):
+                    yield q_ids[qs + qi], p_ids[ps + pi]
+
+
+def _iter_spatial_grid_candidates(prim_lo, prim_hi, tri_lo, tri_hi):
+    """Yield deduplicated (tri_ids, prim_ids) AABB-overlapping pairs via 3D uniform grid."""
+    num_prims = len(prim_lo)
+    num_tris = len(tri_lo)
+    if num_prims == 0 or num_tris == 0:
+        return
+
+    global_lo = prim_lo.min(axis=0)
+    global_hi = prim_hi.max(axis=0)
+    active_mask = np.all((tri_hi >= global_lo) & (tri_lo <= global_hi), axis=1)
+    active_tris = np.flatnonzero(active_mask)
+    if not len(active_tris):
+        return
+
+    extents = prim_hi - prim_lo
+    cell_size = np.ones(3, dtype=np.float64)
+    grid_dims = np.ones(3, dtype=np.int64)
+    for d in range(3):
+        span = float(global_hi[d] - global_lo[d])
+        if span <= 0.0:
+            continue
+        col = extents[:, d]
+        med = float(np.median(col))
+        if med <= 0.0:
+            pos_col = col[col > 0.0]
+            med = float(np.median(pos_col)) if pos_col.size else span
+        h = max(2.0 * med, span / float(_GRID_MAX_DIM), 1e-12)
+        gd = int(np.floor(span / h)) + 1
+        if gd >= _GRID_MAX_DIM:
+            gd = _GRID_MAX_DIM
+            h = span / float(_GRID_MAX_DIM - 1)
+        elif gd < 1:
+            gd = 1
+        cell_size[d] = h
+        grid_dims[d] = gd
+
+    max_idx_f = (grid_dims - 1).astype(np.float64)
+    gy = int(grid_dims[1])
+    gz = int(grid_dims[2])
+
+    p_lo_idx = np.clip(np.floor((prim_lo - global_lo) / cell_size), 0.0, max_idx_f).astype(np.int64)
+    p_hi_idx = np.clip(np.floor((prim_hi - global_lo) / cell_size), 0.0, max_idx_f).astype(np.int64)
+    p_span = p_hi_idx - p_lo_idx + 1
+    p_ncells = p_span[:, 0] * p_span[:, 1] * p_span[:, 2]
+    p_regular_mask = p_ncells <= _MAX_CELLS_PER_PRIM
+    reg_prim_ids = np.flatnonzero(p_regular_mask)
+    overflow_prim_ids = np.flatnonzero(~p_regular_mask)
+
+    if len(reg_prim_ids):
+        p_keys, p_vals = _expand_box_cells(
+            reg_prim_ids, p_lo_idx[reg_prim_ids], p_hi_idx[reg_prim_ids], gy, gz
+        )
+        sort_ord = np.argsort(p_keys)
+        sorted_keys = p_keys[sort_ord]
+        sorted_prim_ids = p_vals[sort_ord]
+        change = np.empty(len(sorted_keys), dtype=bool)
+        change[0] = True
+        change[1:] = sorted_keys[1:] != sorted_keys[:-1]
+        cell_starts = np.flatnonzero(change)
+        unique_keys = sorted_keys[cell_starts]
+        cell_counts = np.diff(np.append(cell_starts, len(sorted_keys)))
+    else:
+        unique_keys = np.empty(0, dtype=np.int64)
+        cell_starts = np.empty(0, dtype=np.int64)
+        cell_counts = np.empty(0, dtype=np.int64)
+        sorted_prim_ids = np.empty(0, dtype=np.int64)
+
+    act_lo = tri_lo[active_tris]
+    act_hi = tri_hi[active_tris]
+    q_lo_idx = np.clip(np.floor((act_lo - global_lo) / cell_size), 0.0, max_idx_f).astype(np.int64)
+    q_hi_idx = np.clip(np.floor((act_hi - global_lo) / cell_size), 0.0, max_idx_f).astype(np.int64)
+    q_span = q_hi_idx - q_lo_idx + 1
+    q_ncells = q_span[:, 0] * q_span[:, 1] * q_span[:, 2]
+    q_regular_mask = q_ncells <= _MAX_CELLS_PER_QUERY
+    reg_q_pos = np.flatnonzero(q_regular_mask)
+    overflow_q_pos = np.flatnonzero(~q_regular_mask)
+
+    def _filter_aabb(ct, cp):
+        m = (prim_hi[cp, 0] >= tri_lo[ct, 0]) & (prim_lo[cp, 0] <= tri_hi[ct, 0])
+        if not np.any(m):
+            return None, None
+        ct, cp = ct[m], cp[m]
+        m = (prim_hi[cp, 1] >= tri_lo[ct, 1]) & (prim_lo[cp, 1] <= tri_hi[ct, 1])
+        if not np.any(m):
+            return None, None
+        ct, cp = ct[m], cp[m]
+        m = (prim_hi[cp, 2] >= tri_lo[ct, 2]) & (prim_lo[cp, 2] <= tri_hi[ct, 2])
+        if not np.any(m):
+            return None, None
+        return ct[m], cp[m]
+
+    # 1. Regular queries vs regular spatial grid (chunked to bound memory).
+    if len(reg_q_pos) and len(unique_keys):
+        n_unique = len(unique_keys)
+        for cs in range(0, len(reg_q_pos), _QUERY_CHUNK_SIZE):
+            ce = min(len(reg_q_pos), cs + _QUERY_CHUNK_SIZE)
+            chunk_pos = reg_q_pos[cs:ce]
+            chunk_tri_ids = active_tris[chunk_pos]
+            q_keys, q_tids = _expand_box_cells(
+                chunk_tri_ids, q_lo_idx[chunk_pos], q_hi_idx[chunk_pos], gy, gz
+            )
+            if not len(q_keys):
+                continue
+            pos = np.searchsorted(unique_keys, q_keys)
+            in_bounds = pos < n_unique
+            hit_mask = np.zeros(len(q_keys), dtype=bool)
+            hit_mask[in_bounds] = unique_keys[pos[in_bounds]] == q_keys[in_bounds]
+            if not np.any(hit_mask):
+                continue
+            hit_pos = pos[hit_mask]
+            hit_tids = q_tids[hit_mask]
+            h_counts = cell_counts[hit_pos]
+            h_starts = cell_starts[hit_pos]
+            total_raw = int(h_counts.sum())
+            if total_raw <= _MAX_RAW_PAIRS:
+                cand_tri = np.repeat(hit_tids, h_counts)
+                offsets = np.cumsum(h_counts) - h_counts
+                local = np.arange(total_raw, dtype=np.int64) - np.repeat(offsets, h_counts)
+                cand_prim = sorted_prim_ids[np.repeat(h_starts, h_counts) + local]
+                ft, fp = _filter_aabb(cand_tri, cand_prim)
+                if ft is not None:
+                    yield _dedup_pairs(ft, fp, num_prims)
+            else:
+                cum = np.cumsum(h_counts)
+                sub_tris = []
+                sub_prims = []
+                start_i = 0
+                while start_i < len(h_counts):
+                    base = 0 if start_i == 0 else int(cum[start_i - 1])
+                    end_i = int(np.searchsorted(cum, base + _MAX_RAW_PAIRS, side="right"))
+                    if end_i <= start_i:
+                        end_i = start_i + 1
+                    sc = h_counts[start_i:end_i]
+                    ss = h_starts[start_i:end_i]
+                    st = hit_tids[start_i:end_i]
+                    sub_total = int(sc.sum())
+                    ct = np.repeat(st, sc)
+                    offs = np.cumsum(sc) - sc
+                    loc = np.arange(sub_total, dtype=np.int64) - np.repeat(offs, sc)
+                    cp = sorted_prim_ids[np.repeat(ss, sc) + loc]
+                    ft, fp = _filter_aabb(ct, cp)
+                    if ft is not None:
+                        sub_tris.append(ft)
+                        sub_prims.append(fp)
+                    start_i = end_i
+                if sub_tris:
+                    yield _dedup_pairs(np.concatenate(sub_tris), np.concatenate(sub_prims), num_prims)
+
+    # 2. Regular queries vs overflow primitives.
+    if len(reg_q_pos) and len(overflow_prim_ids):
+        reg_tri_ids = active_tris[reg_q_pos]
+        yield from _chunked_aabb_pairs(
+            reg_tri_ids,
+            act_lo[reg_q_pos],
+            act_hi[reg_q_pos],
+            overflow_prim_ids,
+            prim_lo[overflow_prim_ids],
+            prim_hi[overflow_prim_ids],
+        )
+
+    # 3. Overflow queries vs all primitives.
+    if len(overflow_q_pos):
+        ov_tri_ids = active_tris[overflow_q_pos]
+        all_prim_ids = np.arange(num_prims, dtype=np.int64)
+        yield from _chunked_aabb_pairs(
+            ov_tri_ids,
+            act_lo[overflow_q_pos],
+            act_hi[overflow_q_pos],
+            all_prim_ids,
+            prim_lo,
+            prim_hi,
+        )
 
 
 def _shared_face_topology(t):
@@ -176,55 +552,59 @@ def _shared_face_topology(t):
     opposite = np.stack((owner_order[starts[shared]]%4,owner_order[starts[shared]+1]%4),axis=1)
     return face_ids[shared],owner,opposite
 
-def _shared_face_intrusions(pos, t, tri, tolerance, topology):
-    face_ids,owner,opposite = topology
+
+def _shared_face_intrusions(pos, t, tri, tolerance, topology, tri_lo=None, tri_hi=None):
+    face_ids, owner, opposite = topology
     if not len(face_ids):
         return []
     faces = pos[face_ids]
-    normals = np.cross(faces[:,1]-faces[:,0],faces[:,2]-faces[:,0])
-    normals /= np.linalg.norm(normals,axis=1)[:,None]
-    side = np.einsum("ikj,ij->ik",pos[t[owner,opposite]]-faces[:,0,None,:],normals)
+    normals = np.cross(faces[:, 1] - faces[:, 0], faces[:, 2] - faces[:, 0])
+    normals /= np.linalg.norm(normals, axis=1)[:, None]
+    side = np.einsum("ikj,ij->ik", pos[t[owner, opposite]] - faces[:, 0, None, :], normals)
     # A folded pair no longer has an interior common face; never call that
     # geometry an empty/successful intrusion check.
-    if np.any(side[:,0]*side[:,1] >= 0):
+    if np.any(side[:, 0] * side[:, 1] >= 0):
         raise ValueError("shared tetrahedron faces lack opposite-side owners")
-    lo,hi = faces.min(axis=1),faces.max(axis=1)
-    order = np.argsort(lo[:,0],kind="stable")
-    starts_x = lo[order,0]
-    hits = []
-    for i, vertices in enumerate(tri):
-        qlo,qhi = vertices.min(axis=0),vertices.max(axis=0)
-        ids = order[:np.searchsorted(starts_x,qhi[0]+tolerance,side="right")]
-        ids = ids[np.all((hi[ids]>=qlo-tolerance)&(lo[ids]<=qhi+tolerance),axis=1)]
-        if len(ids):
-            plane_dist = np.einsum("ikj,ij->ik",vertices[None]-faces[ids,0,None,:],normals[ids])
-            ids = ids[np.all(np.abs(plane_dist)<=tolerance,axis=1)]
-        for j in ids:
-            if _coplanar_face_overlap(vertices,faces[j],normals[j],tolerance):
-                hits.append({"triangle_id":i,"face_vertex_ids":face_ids[j].tolist(),
-                             "neighbor_tet_ids":sorted(owner[j].tolist())})
-    return hits
+    lo, hi = faces.min(axis=1), faces.max(axis=1)
+    if tri_lo is None or tri_hi is None:
+        tri_lo, tri_hi = tri.min(axis=1), tri.max(axis=1)
+    padded_lo = tri_lo - tolerance
+    padded_hi = tri_hi + tolerance
+
+    raw_hits = []
+    for cand_tri, cand_face in _iter_spatial_grid_candidates(lo, hi, padded_lo, padded_hi):
+        tri_v = tri[cand_tri]
+        plane_dist = np.einsum("plj,pj->pl", tri_v - faces[cand_face, 0, None, :], normals[cand_face])
+        cop = np.all(np.abs(plane_dist) <= tolerance, axis=1)
+        if not np.any(cop):
+            continue
+        cop_tri = cand_tri[cop]
+        cop_face = cand_face[cop]
+        overlaps = _coplanar_face_overlap_batch(
+            tri_v[cop], faces[cop_face], normals[cop_face], tolerance, check_coplanar=False
+        )
+        if np.any(overlaps):
+            for i_val, j_val in zip(cop_tri[overlaps].tolist(), cop_face[overlaps].tolist()):
+                raw_hits.append((i_val, float(lo[j_val, 0]), j_val))
+
+    if not raw_hits:
+        return []
+    raw_hits.sort()
+    return [
+        {
+            "triangle_id": i_val,
+            "face_vertex_ids": face_ids[j_val].tolist(),
+            "neighbor_tet_ids": sorted(owner[j_val].tolist()),
+        }
+        for i_val, _, j_val in raw_hits
+    ]
 
 
-def triangle_tet_penetration(positions_m, tet_indices, cloth_positions_m, cloth_triangles, *, tolerance_m=1e-9, _shared_topology=None):
-    """Count strict-interior triangle/tet pairs and distinct intersecting IDs.
-
-    Sweep AABBs in one axis and vectorize candidate filtering; no all-pair
-    allocation. Degenerate tetrahedra or cloth triangles are rejected rather
-    than silently treated as clear.
-    """
-    pos = _points(positions_m, (None, 3), "positions")
-    cloth = _points(cloth_positions_m, (None, 3), "cloth_positions")
-    t = _ids(tet_indices, len(pos), "tets", 4)
-    f = _ids(cloth_triangles, len(cloth), "cloth_triangles", 3)
-    tol = float(tolerance_m)
-    if not np.isfinite(tol) or tol <= 0:
-        raise ValueError("invalid penetration tolerance")
+def _triangle_tet_penetration_validated(pos, t, cloth, f, *, tol=1e-9, shared_topology=None):
+    """Core penetration check assuming pos, cloth, t, f, and tol are already validated."""
     tet = pos[t]
     tri = cloth[f]
     lo, hi = tet.min(axis=1), tet.max(axis=1)
-    order = np.argsort(lo[:, 0], kind="stable")
-    starts = lo[order, 0]
     normals = []
     offsets = []
     for i, face in enumerate(((1, 2, 3), (0, 2, 3), (0, 1, 3), (0, 1, 2))):
@@ -242,37 +622,63 @@ def triangle_tet_penetration(positions_m, tet_indices, cloth_positions_m, cloth_
         offsets.append(np.einsum("ij,ij->i", normal, plane[:, 0]))
     normals = np.stack(normals, axis=1)
     offsets = np.stack(offsets, axis=1)
-    if np.any(np.linalg.norm(np.cross(tri[:, 1]-tri[:, 0], tri[:, 2]-tri[:, 0]), axis=1) <= tol**2):
+    if np.any(np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1) <= tol**2):
         raise ValueError("degenerate cloth triangle")
+
+    tri_lo, tri_hi = tri.min(axis=1), tri.max(axis=1)
     pairs = 0
     hit_tri, hit_tet = set(), set()
-    for i, vertices in enumerate(tri):
-        qlo, qhi = vertices.min(axis=0), vertices.max(axis=0)
-        ids = order[:np.searchsorted(starts, qhi[0], side="right")]
-        ids = ids[np.all((hi[ids] >= qlo) & (lo[ids] <= qhi), axis=1)]
-        if len(ids):
-            # Plane rejection before exact polygon clipping.
-            side = np.einsum("ikj,lj->ikl", normals[ids], vertices) - offsets[ids, :, None]
-            ids = ids[np.all(np.max(side, axis=2) > tol, axis=1)]
-        for j in ids:
-            if _strict_triangle_tet(vertices, normals[j], offsets[j], tol):
-                pairs += 1
-                hit_tri.add(i)
-                hit_tet.add(int(j))
-    if _shared_topology is None:
-        _shared_topology = _shared_face_topology(t)
-    shared_hits = _shared_face_intrusions(pos,t,tri,tol,_shared_topology)
+    for cand_tri, cand_tet in _iter_spatial_grid_candidates(lo, hi, tri_lo, tri_hi):
+        tri_v = tri[cand_tri]
+        tet_n = normals[cand_tet]
+        tet_o = offsets[cand_tet]
+        # Plane rejection before exact polygon clipping.
+        side = np.einsum("pkj,plj->pkl", tet_n, tri_v) - tet_o[:, :, None]
+        keep = np.all(np.max(side, axis=2) > tol, axis=1)
+        if not np.any(keep):
+            continue
+        k_tri = cand_tri[keep]
+        k_tet = cand_tet[keep]
+        strict = _strict_triangle_tet_batch(tri_v[keep], tet_n[keep], tet_o[keep], tol)
+        if np.any(strict):
+            h_tri = k_tri[strict]
+            h_tet = k_tet[strict]
+            pairs += int(len(h_tri))
+            hit_tri.update(h_tri.tolist())
+            hit_tet.update(h_tet.tolist())
+
+    if shared_topology is None:
+        shared_topology = _shared_face_topology(t)
+    shared_hits = _shared_face_intrusions(pos, t, tri, tol, shared_topology, tri_lo=tri_lo, tri_hi=tri_hi)
     shared_tri = {x["triangle_id"] for x in shared_hits}
     shared_tet = {i for x in shared_hits for i in x["neighbor_tet_ids"]}
     return {"pair_count": pairs, "triangle_count": len(hit_tri), "tet_count": len(hit_tet),
             "triangle_ids": sorted(hit_tri), "tet_ids": sorted(hit_tet),
             "solid_intrusion": {"strict_tet_pairs": pairs,
                 "shared_face_pairs": len(shared_hits),
-                "contact_record_count": pairs+len(shared_hits),
-                "triangle_count": len(hit_tri|shared_tri),
-                "triangle_ids": sorted(hit_tri|shared_tri),
-                "tet_ids": sorted(hit_tet|shared_tet),
+                "contact_record_count": pairs + len(shared_hits),
+                "triangle_count": len(hit_tri | shared_tri),
+                "triangle_ids": sorted(hit_tri | shared_tri),
+                "tet_ids": sorted(hit_tet | shared_tet),
                 "shared_face_hits": shared_hits}}
+
+
+def triangle_tet_penetration(positions_m, tet_indices, cloth_positions_m, cloth_triangles, *, tolerance_m=1e-9, _shared_topology=None):
+    """Count strict-interior triangle/tet pairs and distinct intersecting IDs.
+
+    Uses a pure-NumPy 3D uniform spatial grid broadphase with overflow buckets
+    and batched float64 polygon clipping; no all-pair allocation. Degenerate
+    tetrahedra or cloth triangles are rejected rather than silently treated as
+    clear.
+    """
+    pos = _points(positions_m, (None, 3), "positions")
+    cloth = _points(cloth_positions_m, (None, 3), "cloth_positions")
+    t = _ids(tet_indices, len(pos), "tets", 4)
+    f = _ids(cloth_triangles, len(cloth), "cloth_triangles", 3)
+    tol = float(tolerance_m)
+    if not np.isfinite(tol) or tol <= 0:
+        raise ValueError("invalid penetration tolerance")
+    return _triangle_tet_penetration_validated(pos, t, cloth, f, tol=tol, shared_topology=_shared_topology)
 
 
 def evaluate_closeup_metrics(*, rest_positions_m, positions_m, tet_indices,
@@ -383,7 +789,7 @@ def evaluate_closeup_metrics(*, rest_positions_m, positions_m, tet_indices,
                 per_frame.append({"frame": i, "valid": False, "reason": "nonfinite"})
                 continue
             try:
-                result = triangle_tet_penetration(pos[i], t, cp[i], fc, _shared_topology=shared)
+                result = _triangle_tet_penetration_validated(pos[i], t, cp[i], fc, shared_topology=shared)
             except ValueError as e:
                 per_frame.append({"frame": i, "valid": False, "reason": str(e)})
             else:
