@@ -768,6 +768,26 @@ def cloth_proxy_receipt_issue(context, settings):
     return None
 
 
+def _active_closeup_volume_bulk_pa(settings) -> float:
+    """Return positive finite ``closeup_volume_bulk_pa`` when enabled, else ``0.0``."""
+    raw = getattr(settings, "closeup_volume_bulk_pa", 0.0)
+    if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, (int, float, np.integer, np.floating)):
+        return 0.0
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.0
+    return val
+
+
+def _has_valid_soft_cage(settings) -> bool:
+    """Return True when at least one soft-body slot references a valid MESH cage."""
+    return any(
+        getattr(item, "cage_obj", None) is not None
+        and getattr(item.cage_obj, "type", None) == "MESH"
+        for item in (getattr(settings, "soft_items", ()) or ())
+    )
+
+
 def run_preflight_structured(
     context: bpy.types.Context,
     settings,
@@ -862,6 +882,25 @@ def run_preflight_structured(
             fix_op="nedo.fix_preflight_issue",
             fix_label_key="fix_iterations",
         )
+
+    closeup_bulk_pa = _active_closeup_volume_bulk_pa(settings)
+    if closeup_bulk_pa > 0.0:
+        if not _has_valid_soft_cage(settings):
+            _err(
+                "CLOSEUP_VOLUME_NEEDS_SOFT_CAGE",
+                f"Offline volume preservation (closeup_volume_bulk_pa={closeup_bulk_pa:g} Pa) "
+                "requires at least one valid soft-body cage.",
+                fix_op="nedo.fix_preflight_issue",
+                fix_label_key="fix_disable_closeup_volume",
+            )
+        if bool(getattr(settings, "draft_mode", False)):
+            _err(
+                "CLOSEUP_VOLUME_DRAFT_CONFLICT",
+                f"Offline volume preservation (closeup_volume_bulk_pa={closeup_bulk_pa:g} Pa) "
+                "cannot be combined with Draft Mode.",
+                fix_op="nedo.fix_preflight_issue",
+                fix_label_key="fix_disable_closeup_volume",
+            )
 
     if len(settings.cloth_items) == 0 and len(settings.soft_items) == 0:
         _err(
@@ -1367,6 +1406,20 @@ def run_preflight_structured(
                             fix_label_key="" if proxy_tgt else "fix_push_cloth",
                             details=dict(proxy_readonly_details) if proxy_tgt else None,
                         )
+                    elif "CLOSEUP_VOLUME_NEEDS_SOFT_CAGE" in m:
+                        _err(
+                            "CLOSEUP_VOLUME_NEEDS_SOFT_CAGE",
+                            f"[deep] {m}",
+                            fix_op="nedo.fix_preflight_issue",
+                            fix_label_key="fix_disable_closeup_volume",
+                        )
+                    elif "CLOSEUP_VOLUME_DRAFT_CONFLICT" in m:
+                        _err(
+                            "CLOSEUP_VOLUME_DRAFT_CONFLICT",
+                            f"[deep] {m}",
+                            fix_op="nedo.fix_preflight_issue",
+                            fix_label_key="fix_disable_closeup_volume",
+                        )
                     else:
                         _err("DEEP_PREFLIGHT_ERROR", f"[deep] {m}")
                 for m in d_warnings:
@@ -1660,6 +1713,21 @@ def export_job_bundle(
     soft_items = list(settings.soft_items)
     if not cloth_items and not soft_items:
         raise ValueError("At least one cloth item or soft-body item is required to export.")
+
+    closeup_bulk_pa = _active_closeup_volume_bulk_pa(settings)
+    if closeup_bulk_pa > 0.0:
+        if not _has_valid_soft_cage(settings):
+            raise ValueError(
+                "CLOSEUP_VOLUME_NEEDS_SOFT_CAGE: closeup_volume_bulk_pa > 0 requires at least one valid "
+                "soft-body cage. Disable Offline Volume Bulk (set closeup_volume_bulk_pa = 0) or add a "
+                "soft-body cage before exporting."
+            )
+        if bool(getattr(settings, "draft_mode", False)):
+            raise ValueError(
+                "CLOSEUP_VOLUME_DRAFT_CONFLICT: closeup_volume_bulk_pa > 0 cannot be combined with "
+                "draft_mode=True. Disable Offline Volume Bulk (set closeup_volume_bulk_pa = 0) or turn "
+                "off Draft Mode before exporting."
+            )
 
     sync_root = Path(bpy.path.abspath(str(sync_dir))).resolve()
     job_id = uuid.uuid4().hex

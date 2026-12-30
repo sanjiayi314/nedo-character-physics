@@ -2710,6 +2710,9 @@ def apply_preflight_fix(context: bpy.types.Context, settings, code: str, target:
         elif code_u == "CONTACT_RADIUS_INVALID":
             settings.body_contact_radius, settings.cloth_contact_radius = 0.002, 0.0015
             res = {"body_contact_radius": 0.002, "cloth_contact_radius": 0.0015}
+        elif code_u in ("CLOSEUP_VOLUME_NEEDS_SOFT_CAGE", "CLOSEUP_VOLUME_DRAFT_CONFLICT"):
+            settings.closeup_volume_bulk_pa = 0.0
+            res = {"closeup_volume_bulk_pa": 0.0}
         elif code_u == "AMD_REQUIRES_PER_CAGE":
             if not amd_requires_per_cage(context, settings):
                 raise ValueError(tr(context, "fix_amd_per_cage_stale"))

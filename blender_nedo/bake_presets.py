@@ -185,6 +185,17 @@ def apply_bake_preset(context, settings, preset):
         notes.append(_ITERATION_NOTE)
         notes.append("Enables 250000 Pa conservative volume-preservation energy per soft cage for offline baking only. Measure the actual accepted bake: volume, contact, inversion, and convergence are not guaranteed by a preset.")
         notes.append("For authored tight bands, review actual material stretch, stitch stiffness, and shrink schedule; these are not overridden by the preset.")
+        has_valid_soft_cage = any(
+            getattr(item, "cage_obj", None) is not None
+            and getattr(item.cage_obj, "type", None) == "MESH"
+            for item in (getattr(settings, "soft_items", ()) or ())
+        )
+        if not has_valid_soft_cage:
+            notes.append(
+                "No valid soft-body cage is currently configured in this scene. "
+                "Offline close-up volume preservation (closeup_volume_bulk_pa=250000 Pa) requires a soft-body cage; "
+                "pre-flight will flag CLOSEUP_VOLUME_NEEDS_SOFT_CAGE until a soft cage is added or closeup_volume_bulk_pa is set to 0."
+            )
     after = _snapshot(settings)
     changes = {key: {"before": val, "after": after["scene"][key]} for key, val in before["scene"].items() if not _equal(val, after["scene"][key])}
     for i, (old, new) in enumerate(zip(before["cloth"], after["cloth"])):

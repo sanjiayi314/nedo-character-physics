@@ -2347,6 +2347,11 @@ def run_job_dir(
             if closeup_bulk_pa and (mock_solve or
                     (resident_backend is not None and not getattr(resident_backend, "supports_closeup_volume_bulk", False))):
                 raise ValueError("Close-up volume energy requires a validated physical backend")
+            if closeup_bulk_pa:
+                if bool(cfg_solver.get("draft_mode", False)):
+                    raise ValueError("Close-up volume energy requires the full offline solver budget (incompatible with draft_mode)")
+                if not (config.get("softs") or []):
+                    raise ValueError("closeup_volume_bulk_pa requires a soft-body tetrahedral cage (config.softs is empty)")
         pinch_enabled = cfg_solver.get("soft_pinch_recovery",False)
         if type(pinch_enabled) is not bool:
             raise ValueError("soft_pinch_recovery must be boolean")

@@ -1495,6 +1495,27 @@ def _check_v060_config(cfg: dict, arrays: dict[str, np.ndarray], errors: list[st
     gravity = solver.get("gravity", 9.81)
     if not isinstance(gravity, (int, float)) or isinstance(gravity, bool) or not np.isfinite(gravity) or gravity < 0:
         errors.append("solver.gravity must be a finite number >= 0.")
+    raw_bulk = solver.get("closeup_volume_bulk_pa", 0.0)
+    if raw_bulk is not None:
+        if (
+            isinstance(raw_bulk, bool)
+            or not isinstance(raw_bulk, (int, float))
+            or not np.isfinite(raw_bulk)
+            or raw_bulk < 0.0
+            or raw_bulk > 1_000_000.0
+        ):
+            errors.append(
+                f"solver.closeup_volume_bulk_pa must be a finite number in [0, 1000000], got {raw_bulk!r}."
+            )
+        elif float(raw_bulk) > 0.0:
+            if not (cfg.get("softs") or []):
+                errors.append(
+                    "CLOSEUP_VOLUME_NEEDS_SOFT_CAGE: solver.closeup_volume_bulk_pa > 0 requires at least one soft-body cage."
+                )
+            if bool(solver.get("draft_mode", False)):
+                errors.append(
+                    "CLOSEUP_VOLUME_DRAFT_CONFLICT: solver.closeup_volume_bulk_pa > 0 cannot be combined with draft_mode=True."
+                )
     for j, s in enumerate(cfg.get("softs", []) or []):
         gs = s.get("gravity_scale", 1.0)
         if not isinstance(gs, (int, float)) or isinstance(gs, bool) or not np.isfinite(gs) or gs < 0 or gs > 1.0:
@@ -1789,6 +1810,25 @@ def run_deep_preflight_scene(
     frames = f0 + _sample_indices(f1 - f0 + 1, max_samples)
     proxy, body = settings.proxy_collider, settings.body_object
     softs = list(settings.soft_items)
+    raw_bulk = getattr(settings, "closeup_volume_bulk_pa", 0.0)
+    if (
+        not isinstance(raw_bulk, (bool, np.bool_))
+        and isinstance(raw_bulk, (int, float, np.integer, np.floating))
+        and np.isfinite(float(raw_bulk))
+        and float(raw_bulk) > 0.0
+    ):
+        has_valid_cage = any(
+            getattr(s, "cage_obj", None) is not None and getattr(s.cage_obj, "type", None) == "MESH"
+            for s in softs
+        )
+        if not has_valid_cage:
+            errors.append(
+                "CLOSEUP_VOLUME_NEEDS_SOFT_CAGE: closeup_volume_bulk_pa > 0 requires at least one valid soft-body cage."
+            )
+        if bool(getattr(settings, "draft_mode", False)):
+            errors.append(
+                "CLOSEUP_VOLUME_DRAFT_CONFLICT: closeup_volume_bulk_pa > 0 cannot be combined with draft_mode=True."
+            )
     cloth_slots = [(i, c) for i, c in enumerate(settings.cloth_items) if c.obj is not None]
     clothes = [c for _, c in cloth_slots]
     objs = [o for o in [proxy, body, *[c.obj for c in clothes], *[s.cage_obj for s in softs],

@@ -652,6 +652,7 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "fix_sync_frames": ("同步帧范围", "Sync Frames"),
     "fix_reset_contact": ("恢复碰撞厚度", "Reset Contact"),
     "fix_iterations": ("修复迭代次数", "Fix Iterations"),
+    "fix_disable_closeup_volume": ("关闭离线体积保真", "Disable Offline Volume"),
     "fix_build_proxy": ("一键生成代理", "Build Proxy"),
     "fix_move_mod": ("调整修改器顺序", "Reorder Mod"),
     "fix_scale": ("自动校正身高", "Fix Scale"),
@@ -763,6 +764,14 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "issue_FRAME_RANGE_INVALID": ("结束帧小于起始帧", "End frame < start frame"),
     "issue_CONTACT_RADIUS_INVALID": ("碰撞厚度数值无效", "Invalid contact radius"),
     "issue_SOLVER_ITERATIONS_LOW": ("迭代次数低于 30", "Iterations below 30"),
+    "issue_CLOSEUP_VOLUME_NEEDS_SOFT_CAGE": (
+        "离线体积保真需要软体笼（纯布料场景不可用）",
+        "Offline volume preservation requires a soft-body cage",
+    ),
+    "issue_CLOSEUP_VOLUME_DRAFT_CONFLICT": (
+        "离线体积保真与草稿预览模式互斥",
+        "Offline volume preservation conflicts with Draft Mode",
+    ),
     "issue_NO_SIM_ITEMS": ("尚未添加衣服或软体区", "No cloth or soft body added"),
     "issue_PROXY_MISSING": ("缺少身体碰撞代理", "Proxy collider missing"),
     "issue_PROXY_NOT_WATERTIGHT": ("碰撞代理未封闭水密", "Proxy is not watertight"),

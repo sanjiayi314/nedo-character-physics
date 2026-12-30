@@ -32,6 +32,7 @@ from contextlib import suppress
 import hashlib
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -489,6 +490,25 @@ def _draft_config_npy(payload: bytes) -> bytes:
     if not isinstance(config, dict) or not isinstance(config.get("solver", {}), dict):
         raise ValueError("Expected a job config object and solver object")
     solver = config.get("solver", {})
+    raw_bulk = solver.get("closeup_volume_bulk_pa", 0.0)
+    if raw_bulk is not None:
+        if (
+            isinstance(raw_bulk, bool)
+            or not isinstance(raw_bulk, (int, float))
+            or not math.isfinite(raw_bulk)
+            or raw_bulk < 0.0
+            or raw_bulk > 1_000_000.0
+        ):
+            raise ValueError(
+                f"Invalid solver.closeup_volume_bulk_pa={raw_bulk!r}: must be a finite number in [0, 1000000]."
+            )
+        if float(raw_bulk) > 0.0:
+            raise ValueError(
+                "CLOSEUP_VOLUME_DRAFT_CONFLICT: --draft mode cannot be used when "
+                f"solver.closeup_volume_bulk_pa={float(raw_bulk):g} Pa > 0. "
+                "Disable Offline Volume Bulk (set closeup_volume_bulk_pa=0) and re-export, "
+                "or run without --draft for the full offline solve."
+            )
     config["solver"] = solver
     solver["draft_mode"] = True
     solver["substeps"] = min(int(solver.get("substeps", 5)), 3)
