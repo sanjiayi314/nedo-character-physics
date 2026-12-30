@@ -14,7 +14,7 @@ from numbers import Real
 # callbacks or alter the legacy default export path.
 _STANDARD_SCENE = dict(
     substeps=5, iterations=30, global_poisson=0.42, global_soft_damping=6.0,
-    closeup_volume_bulk_pa=0.0,
+    closeup_volume_bulk_pa=0.0, closeup_volume_mode="CAGE", body_contact_surface_samples=False,
     preroll_frames=0, draft_mode=False, deep_preflight=False,
     use_strict_rest_clearance=False, minimum_rest_clearance_mm=2.5,
     broadphase_pair_capacity=524288, initial_overlap_exemption=False, soft_pinch_recovery=False,
@@ -33,8 +33,11 @@ _PRESETS = {
              auto_clearance_mm=2.5),
     ),
     "CLOSEUP_HIGH_PRECISION": (
+        # Keep Poisson 0.47 for inversion safety on real gravity-loaded characters;
+        # nodal (ANP) volume preservation localizes bulge without sacrificing minJ.
         dict(_STANDARD_SCENE, substeps=8, iterations=90, global_poisson=0.47,
-             closeup_volume_bulk_pa=250000.0,
+             closeup_volume_bulk_pa=250000.0, closeup_volume_mode="NODAL",
+             body_contact_surface_samples=True,
              preroll_frames=0, deep_preflight=True, use_strict_rest_clearance=True,
              broadphase_pair_capacity=1048576),
         dict(_STANDARD_CLOTH, strip_inner_shell=True, sanitize_topology=True,
@@ -42,7 +45,12 @@ _PRESETS = {
     ),
 }
 BAKE_PRESETS = tuple(_PRESETS)
-_RECEIPT_VERSION = 2
+_RECEIPT_VERSION = 3
+# Scene fields each older receipt schema did not have yet; they migrate as disabled.
+_FIELDS_ADDED_SINCE = {
+    1: ("closeup_volume_bulk_pa", "closeup_volume_mode", "body_contact_surface_samples"),
+    2: ("closeup_volume_mode", "body_contact_surface_samples"),
+}
 _ITERATION_NOTE = (
     "15-20 optimizer iterations cannot satisfy the existing P0-2 DAT minimum "
     "of 30; CLOSEUP_HIGH_PRECISION budgets 90, without relaxing that gate."
@@ -183,7 +191,8 @@ def apply_bake_preset(context, settings, preset):
         notes.append("Broadphase capacity is a request subject to existing device/memory limits.")
     if preset == "CLOSEUP_HIGH_PRECISION":
         notes.append(_ITERATION_NOTE)
-        notes.append("Enables 250000 Pa conservative volume-preservation energy per soft cage for offline baking only. Measure the actual accepted bake: volume, contact, inversion, and convergence are not guaranteed by a preset.")
+        notes.append("Enables 250000 Pa nodal (ANP) volume preservation with Poisson 0.47, and rigid body contact at cloth edge midpoints and centroids, for offline baking only. Measure the actual accepted bake: volume, contact, inversion, and convergence are not guaranteed by a preset.")
+        notes.append("Deep pre-flight rejects a proxy recessed more than 2 mm below the rigid body surface under the garment.")
         notes.append("For authored tight bands, review actual material stretch, stitch stiffness, and shrink schedule; these are not overridden by the preset.")
     after = _snapshot(settings)
     changes = {key: {"before": val, "after": after["scene"][key]} for key, val in before["scene"].items() if not _equal(val, after["scene"][key])}
@@ -209,6 +218,7 @@ def _validate_receipt_snapshot(snap):
     }
     cloth_ranges = {"merge_distance_m": (0., .001), "auto_clearance_mm": (0., 20.),
                     "target_tris": (4, 2147483647)}
+    choices = {"closeup_volume_mode": ("CAGE", "NODAL")}
     def validate(values, defaults, ranges):
         if not isinstance(values, dict) or values.keys() != defaults.keys():
             raise ValueError("Invalid bake preset receipt fields.")
@@ -216,6 +226,8 @@ def _validate_receipt_snapshot(snap):
             kind = type(defaults[key])
             if kind in (int, bool):
                 valid = type(value) is kind
+            elif kind is str:
+                valid = type(value) is str and value in choices[key]
             else:
                 valid = type(value) in (int, float) and math.isfinite(value)
             if valid and key in ranges:
@@ -233,20 +245,21 @@ def _validate_receipt_snapshot(snap):
 def restore_bake_preset(context, settings, receipt):
     """Restore only an intact receipt for this scene and unchanged preset fields."""
     _check_idle(context, settings)
-    if (not isinstance(receipt, dict) or receipt.get("version") not in (1, _RECEIPT_VERSION)
+    if (not isinstance(receipt, dict) or receipt.get("version") not in (*_FIELDS_ADDED_SINCE, _RECEIPT_VERSION)
             or receipt.get("ok") is not True or receipt.get("preset") not in _PRESETS
             or receipt.get("scene_name") != str(context.scene.name)):
         raise ValueError("Invalid bake preset restore receipt for this scene.")
     before, after = receipt.get("before"), receipt.get("after")
-    if receipt["version"] == 1:
-        # Version 1 receipts had no offline volume term. Only migrate the exact
-        # old schema, and require 0 in the current state for their stale check.
+    added = _FIELDS_ADDED_SINCE.get(receipt["version"])
+    if added:
+        # Migrate only the exact old schema. The stale check below then requires
+        # the newer controls to be disabled in the current scene.
         def migrate(snap):
-            old_keys = _STANDARD_SCENE.keys() - {"closeup_volume_bulk_pa"}
+            old_keys = _STANDARD_SCENE.keys() - set(added)
             if (not isinstance(snap, dict) or snap.keys() != {"scene", "cloth"}
                     or not isinstance(snap["scene"], dict) or snap["scene"].keys() != old_keys):
-                raise ValueError("Invalid version 1 bake preset receipt fields.")
-            return dict(snap, scene=dict(snap["scene"], closeup_volume_bulk_pa=0.0))
+                raise ValueError(f"Invalid version {receipt['version']} bake preset receipt fields.")
+            return dict(snap, scene=dict(snap["scene"], **{key: _STANDARD_SCENE[key] for key in added}))
         before, after = migrate(before), migrate(after)
     _validate_receipt_snapshot(before)
     _validate_receipt_snapshot(after)

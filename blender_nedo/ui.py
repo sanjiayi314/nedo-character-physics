@@ -1894,6 +1894,10 @@ class NEDO_PT_main(bpy.types.Panel):
             bulk.enabled = not settings.is_running
             bulk.prop(settings, "closeup_volume_bulk_pa", text=tr(context, "closeup_volume_bulk_pa"))
             bulk.label(text=tr(context, "closeup_volume_bulk_hint"), icon="INFO")
+            scope = bulk.row()
+            scope.enabled = settings.closeup_volume_bulk_pa > 0
+            scope.prop(settings, "closeup_volume_mode", text=tr(context, "closeup_volume_mode"))
+            bulk.prop(settings, "body_contact_surface_samples", text=tr(context, "body_contact_surface_samples"))
             adv2.prop(settings, "global_damping_rate", text=tr(context, "global_damping"))
             adv2.prop(settings, "body_contact_radius", text=tr(context, "body_rad"))
             adv2.prop(settings, "cloth_contact_radius", text=tr(context, "cloth_rad"))

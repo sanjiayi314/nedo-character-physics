@@ -489,6 +489,10 @@ def _items_normalization_mode(self, context):
     return get_enum_items("normalization_mode", context)
 
 
+def _items_closeup_volume_mode(self, context):
+    return get_enum_items("closeup_volume_mode", context)
+
+
 def _items_ui_mode(self, context):
     return get_enum_items("ui_mode", context)
 
@@ -1752,6 +1756,22 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
         max=1000000.0,
         soft_max=250000.0,
         precision=0,
+    )
+
+    closeup_volume_mode: EnumProperty(
+        name="Offline volume scope",
+        description="Scope of the offline volume bulk penalty; only used when the penalty is above 0",
+        items=_items_closeup_volume_mode,
+        default=0,  # CAGE
+    )
+
+    body_contact_surface_samples: BoolProperty(
+        name="Cloth face body contact",
+        description=(
+            "Offline baking only: also test cloth triangle edge midpoints and centroids against "
+            "the rigid body collider. A penalty force, not a zero-intersection guarantee"
+        ),
+        default=False,
     )
 
     global_soft_damping: FloatProperty(

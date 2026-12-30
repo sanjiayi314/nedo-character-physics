@@ -14,6 +14,9 @@ Gates
 5. ``audit_rest_intersections`` (+ ``audit_exported_job_bundle``): exact rest-pose triangle-triangle
    intersections (cloth-cloth, cloth-cage, cloth-proxy) and tet quality, matching the solver's own
    ``count_domain_intersections`` pre-DAT check.
+
+Close-up jobs (volume penalty or cloth face contact switched on) additionally run
+``audit_closeup_proxy_signed_gap``: rigid render skin under the garment must not stand above the proxy.
 """
 
 from __future__ import annotations
@@ -590,6 +593,90 @@ def resolve_non_soft_audit_mask(
         lo, hi = pr.min(axis=0) - float(aabb_margin_m), pr.max(axis=0) + float(aabb_margin_m)
         mask &= np.all((body >= lo) & (body <= hi), axis=1)
     return mask
+
+
+# ---------------------------------------------------------------------------
+# Close-up gate: signed proxy gap under the garment (opt-in close-up jobs only)
+# ---------------------------------------------------------------------------
+
+CLOSEUP_MAX_PROTRUSION_MM = 2.0
+
+
+def closeup_gate_enabled(bulk_pa: Any, surface_samples: Any) -> bool:
+    """True when either offline close-up control is switched on."""
+    return surface_samples is True or (
+        isinstance(bulk_pa, (int, float)) and not isinstance(bulk_pa, bool) and bulk_pa > 0)
+
+
+def audit_closeup_proxy_signed_gap(
+    body_render_rest: np.ndarray,
+    proxy_rest: np.ndarray,
+    proxy_faces: np.ndarray,
+    non_soft_mask: np.ndarray,
+    cloth_rest_list: Sequence[np.ndarray],
+    *,
+    search_radius_mm: float = 15.0,
+    max_protrusion_mm: float = CLOSEUP_MAX_PROTRUSION_MM,
+) -> dict:
+    """Signed height of rigid (``w == 0``) render skin above the proxy under the garment.
+
+    Positive means the visible body stands outside the rigid collider, so cloth
+    resting on the collider passes through the skin (a proxy recessed into a
+    rigid chest wall does this). Only ``non_soft_mask`` body vertices within
+    ``search_radius_mm`` of a cloth rest vertex are tested: soft vertices follow
+    their cage and the proxy is recessed under them on purpose. Cloth with vertex
+    spacing well above the radius is under-covered. ``max_protrusion_mm`` in the
+    result is the measured signed maximum; ``limit_mm`` is the threshold.
+    """
+    body = np.asarray(body_render_rest, dtype=np.float64)
+    proxy = np.asarray(proxy_rest, dtype=np.float64)
+    faces = np.asarray(proxy_faces, dtype=np.int64)
+    mask = np.asarray(non_soft_mask, dtype=bool)
+    if body.ndim != 2 or body.shape[1] != 3 or mask.shape != (len(body),):
+        raise ValueError("body_render_rest must be (N, 3) with a matching (N,) non_soft_mask.")
+    if proxy.ndim != 2 or proxy.shape[1] != 3 or faces.ndim != 2 or faces.shape[1] != 3 or not len(faces):
+        raise ValueError("proxy_rest must be (V, 3) with (F, 3) proxy_faces.")
+    cloths = [np.asarray(c, dtype=np.float64).reshape(-1, 3) for c in cloth_rest_list]
+    cloth = np.concatenate(cloths) if cloths else np.zeros((0, 3))
+    if not (np.isfinite(body).all() and np.isfinite(proxy).all() and np.isfinite(cloth).all()):
+        raise ValueError("Close-up gate inputs contain NaN/Inf.")
+    radius = float(search_radius_mm) / 1000.0
+    ids = np.zeros(0, dtype=np.int64)
+    if len(cloth):
+        in_box = np.all((body >= cloth.min(axis=0) - radius) & (body <= cloth.max(axis=0) + radius), axis=1)
+        ids = np.flatnonzero(mask & in_box)
+        if len(ids):
+            ids = ids[_min_dist(body[ids], cloth) <= radius]
+    result = {"ok": True, "level": "ok", "skipped": False, "covered_vertices": int(len(ids)),
+              "protruding_vertices": 0, "max_protrusion_mm": 0.0, "worst_vertex": None,
+              "limit_mm": float(max_protrusion_mm), "search_radius_mm": float(search_radius_mm)}
+    if not len(ids):
+        result.update(skipped=True, message="Close-up gate: no non-soft body vertex lies under the garment.")
+        return result
+    points = body[ids]
+    dist = points_to_surface_distance(points, proxy, faces) * 1000.0
+    signed = -dist  # inside until the winding test says outside
+    order = np.argsort(-dist, kind="stable")
+    for start in range(0, len(order), 512):
+        block = order[start : start + 512]
+        outside = block[~winding_inside(points[block], proxy, faces)]
+        signed[outside] = dist[outside]
+        # Distances only shrink from here: once under the limit with an outside hit, the maximum is exact.
+        if dist[block[-1]] <= max_protrusion_mm and (signed > 0.0).any():
+            break
+    worst = int(np.argmax(signed))
+    count = int((signed > max_protrusion_mm).sum())
+    result.update(max_protrusion_mm=float(signed[worst]), protruding_vertices=count, worst_vertex=int(ids[worst]))
+    if count:
+        result.update(ok=False, level="error", message=(
+            f"Close-up proxy gap: visible skin stands up to {signed[worst]:.1f} mm above the rigid proxy under "
+            f"the garment ({count} non-soft vertices over {max_protrusion_mm:g} mm, worst body vertex "
+            f"#{int(ids[worst])}), so cloth would sink into it. Lower proxy_voxel_size, or keep the proxy recess "
+            "from denting non-soft areas the garment covers, then rebuild the proxy."))
+    else:
+        result["message"] = (f"Close-up proxy gap: max {signed[worst]:.2f} mm over {len(ids)} covered "
+                             f"non-soft vertices (limit {max_protrusion_mm:g} mm).")
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1610,6 +1697,19 @@ def audit_exported_job_bundle(
     else:
         metrics["proxy_divergence"] = {"skipped": True}
 
+    # Close-up gate: only for jobs that switch on an offline close-up control.
+    if closeup_gate_enabled(solver.get("closeup_volume_bulk_pa"), solver.get("body_contact_surface_samples")):
+        rests = [arrays[f"cloth_{k}_rest"] for k in range(len(cloths)) if f"cloth_{k}_rest" in arrays]
+        if (body_render_frames is not None and non_soft_mask is not None and body_frames is not None
+                and body_faces is not None and rests):
+            gap = audit_closeup_proxy_signed_gap(np.asarray(body_render_frames)[0], body_frames[0], body_faces,
+                                                 non_soft_mask, rests)
+            metrics["closeup_proxy_signed_gap"] = gap
+            if not gap["ok"]:
+                errors.append(gap["message"])
+        else:
+            metrics["closeup_proxy_signed_gap"] = {"skipped": True}
+
     # Gate 3: pinned base stretch (proxy triangles nearest to every cage's pinned vertices)
     if body_frames is not None and body_faces is not None and cages:
         bf0 = body_frames[0].astype(np.float64)
@@ -1777,7 +1877,9 @@ def run_deep_preflight_scene(
     Gate 2 compares the armature-only render body (``NeDO_*`` caches muted) with the proxy over the
     soft-free (``target_vgroup == 0``) body vertices that lie > 6 mm from any soft-weighted vertex
     and, for a cropped collider (``nedo_collider_scope`` != ``FULL_BODY``), inside the proxy's
-    covered region. Gate 3 resolves the attachment mode per cage.
+    covered region. Gate 3 resolves the attachment mode per cage. Close-up jobs also report
+    ``metrics["closeup_proxy_signed_gap"]`` over body vertices with no soft-cage weight at all
+    (recess vertex groups stay included, since the render skin does not follow the recess).
     """
     import bpy  # noqa: F401  (Blender only)
 
@@ -1866,6 +1968,7 @@ def run_deep_preflight_scene(
         for s in softs:
             if s.target_body_obj == body and s.target_vgroup:
                 w = np.maximum(w, _extract_vgroup_weights(body, s.target_vgroup))
+        soft_only_w = w.copy()  # recessed but cage-free areas stay rigid for the close-up gate
         recess_vg = str(getattr(settings, "recess_vgroup", "") or "")
         if recess_vg and recess_vg in body.vertex_groups:
             w = np.maximum(w, _extract_vgroup_weights(body, recess_vg))
@@ -1928,6 +2031,16 @@ def run_deep_preflight_scene(
                 metrics["proxy_divergence"] = div
                 if div["level"] != "ok":
                     (errors if div["level"] == "error" else warnings).append(div["message"])
+            if clothes and closeup_gate_enabled(getattr(settings, "closeup_volume_bulk_pa", 0.0),
+                                                getattr(settings, "body_contact_surface_samples", False)):
+                rigid = resolve_non_soft_audit_mask(body_a[0], soft_only_w, proxy_rest=proxy_a[0],
+                                                    collider_scope=scope, covered_mask=covered,
+                                                    soft_margin_m=0.0, soft_threshold=0.0)
+                gap = audit_closeup_proxy_signed_gap(body_a[0], proxy_a[0], faces, rigid,
+                                                     [frames[0] for frames in cloth_f])
+                metrics["closeup_proxy_signed_gap"] = gap
+                if not gap["ok"]:
+                    errors.append(gap["message"])
     # Gate 3
     mode = str(getattr(settings, "pin_mode", "OFF")).lower()
     metrics["pinned_base_stretch"] = {"skipped": True}

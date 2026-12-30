@@ -108,6 +108,16 @@ def export_solver_controls(settings):
     # Omitting the disabled field preserves legacy manifests and numerical paths.
     if float(bulk) > 0.0:
         result["closeup_volume_bulk_pa"] = float(bulk)
+    mode = getattr(settings, "closeup_volume_mode", "CAGE")
+    if mode not in ("CAGE", "NODAL"):
+        raise ValueError("closeup_volume_mode must be 'CAGE' or 'NODAL'.")
+    if float(bulk) > 0.0 and mode == "NODAL":
+        result["closeup_volume_mode"] = "nodal"
+    surface = getattr(settings, "body_contact_surface_samples", False)
+    if type(surface) is not bool:
+        raise ValueError("body_contact_surface_samples must be boolean.")
+    if surface:
+        result["body_contact_surface_samples"] = True
     if getattr(settings, "ground_enabled", False):
         height = float(settings.ground_z)
         mu = float(settings.ground_friction)
