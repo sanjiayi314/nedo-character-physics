@@ -61,6 +61,28 @@ from .exporter import (
 )
 from .capsule_anatomy import CAPSULE_SPECS, CapsuleAnatomy, fit_interior_segment
 from .gpudock_client import resolve_nedo_repo_dir
+from .live_preview_probe import (
+    _COMBINED_IMPORT_PROBE_CODE,
+    _PROBE_CACHE_LOCK,
+    _PY_LAUNCHER_CACHE,
+    _PY_LAUNCHER_CACHE_TTL_S,
+    _PYTHON_PROBE_CACHE,
+    _PYTHON_PROBE_CACHE_TTL_S,
+    _PythonProbeResult,
+    _PythonResolveSnapshot,
+    _build_sanitized_subprocess_env,
+    _candidate_worker_pythons_from_snapshot,
+    _env_cache_fingerprint,
+    _is_unc_path,
+    _is_windows_store_stub,
+    _probe_python_capabilities,
+    _probe_python_imports as _default_probe_python_imports_impl,
+    _resolve_live_preview_python_from_candidates as _resolve_from_candidates_impl,
+    _resolve_py_launcher_exe as _resolve_py_launcher_exe_impl,
+    _stat_file_stamp,
+    _validate_python_executable as _validate_python_executable_impl,
+    clear_live_preview_probe_caches,
+)
 from .properties import get_addon_preferences
 from .proxy_collider import disable_export_modifiers, ensure_object_mode, restore_modifiers
 
@@ -150,24 +172,6 @@ def resolve_live_runtime_root(context: bpy.types.Context | None = None) -> Path:
     )
 
 
-def _build_sanitized_subprocess_env() -> dict[str, str]:
-    """Return an isolated environment stripped of Blender Python overrides."""
-    env = os.environ.copy()
-    for key in (
-        "PYTHONHOME",
-        "PYTHONPATH",
-        "PYTHONSTARTUP",
-        "BLENDER_SYSTEM_SCRIPTS",
-        "BLENDER_USER_SCRIPTS",
-        "BLENDER_SYSTEM_DATAFILES",
-        "BLENDER_USER_DATAFILES",
-    ):
-        env.pop(key, None)
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["PYTHONUTF8"] = "1"
-    return env
-
-
 def _import_runtime_module(root: Path, module_name: str, rel_path: str | Path):
     """Lazily import a runtime module under ``root`` without mutating ``sys.path`` permanently."""
     resolved_root = Path(root).resolve()
@@ -239,22 +243,6 @@ def _verify_live_protocol_compat(lp: Any) -> None:
         )
 
 
-def _is_windows_store_stub(path: Path) -> bool:
-    if sys.platform != "win32":
-        return False
-    low = str(path).lower().replace("/", "\\")
-    return "\\microsoft\\windowsapps\\" in low
-
-
-def _is_unc_path(raw: str) -> bool:
-    """Return True if ``raw`` is a Windows UNC, mixed-separator UNC, device, or extended-length path."""
-    s = str(raw or "").strip()
-    if sys.platform == "win32":
-        norm = s.replace("/", "\\").lower()
-        return norm.startswith("\\\\")
-    return False
-
-
 def _blender_binary_resolved() -> str:
     try:
         bp = getattr(bpy.app, "binary_path", "") or ""
@@ -269,69 +257,14 @@ def _validate_python_executable(
     raw_path: str | Path,
     *,
     allow_embedded_blender_python: bool = False,
+    blender_bin: str | None = None,
 ) -> tuple[bool, str, str]:
-    """Validate that ``raw_path`` is a local executable Python interpreter (never Blender GUI binary)."""
-    raw_s = str(raw_path or "").strip()
-    if not raw_s:
-        return False, "", "Empty Python executable path."
-    if _is_unc_path(raw_s):
-        return False, "", f"Network UNC or device Python path is not allowed: {raw_s!r}."
-
-    p = Path(raw_s)
-    if not p.is_absolute():
-        return False, "", f"Python executable path must be absolute: {raw_s!r}."
-    if sys.platform == "win32":
-        if not (len(p.drive) == 2 and p.drive[0].isalpha() and p.drive[1] == ":" and p.root == "\\"):
-            return False, "", f"Windows Python executable must use a local drive-letter path: {raw_s!r}."
-    if _is_windows_store_stub(p):
-        return False, "", f"Windows Store Python alias is not a usable worker interpreter: {raw_s!r}."
-    try:
-        if not p.is_file():
-            return False, "", f"Python executable not found: {raw_s!r}."
-        abs_str = os.path.abspath(str(p))
-        resolved_p = p.resolve()
-        resolved_str = str(resolved_p)
-        resolved_cf = resolved_str.casefold()
-    except OSError as exc:
-        return False, "", f"Cannot inspect Python executable {raw_s!r}: {exc}"
-
-    if _is_unc_path(resolved_str):
-        return False, "", f"Resolved Python executable points to a network UNC or device path: {resolved_str!r}."
-    if sys.platform == "win32":
-        if not (
-            len(resolved_p.drive) == 2
-            and resolved_p.drive[0].isalpha()
-            and resolved_p.drive[1] == ":"
-            and resolved_p.root == "\\"
-        ):
-            return False, "", f"Resolved Windows Python executable must use a local drive-letter path: {resolved_str!r}."
-    if _is_windows_store_stub(resolved_p):
-        return False, "", f"Resolved Python executable points to a Windows Store alias: {resolved_str!r}."
-
-    if sys.platform == "win32":
-        if p.suffix.lower() != ".exe":
-            return False, "", f"Windows Python executable must end with .exe: {abs_str!r}."
-    else:
-        if not os.access(abs_str, os.X_OK):
-            return False, "", f"Python executable is not marked executable: {abs_str!r}."
-
-    # Always exclude Blender's GUI application executable for EVERY backend (including mock).
-    blender_bin = _blender_binary_resolved()
-    stem_low = p.stem.lower()
-    if (blender_bin and resolved_cf == blender_bin) or stem_low == "blender" or stem_low.startswith("blender-"):
-        return False, "", f"Blender application binary cannot be used as worker Python: {abs_str!r}."
-
-    if not allow_embedded_blender_python and sys.executable:
-        try:
-            if resolved_cf == str(Path(sys.executable).resolve()).casefold():
-                return False, "", f"Blender's embedded Python cannot be used for GPU Live Preview: {abs_str!r}."
-        except OSError:
-            pass
-
-    if not (stem_low == "py" or stem_low.startswith("python")):
-        return False, "", f"Executable does not look like a Python interpreter: {abs_str!r}."
-
-    return True, abs_str, ""
+    resolved_blender_bin = _blender_binary_resolved() if blender_bin is None else str(blender_bin)
+    return _validate_python_executable_impl(
+        raw_path,
+        allow_embedded_blender_python=allow_embedded_blender_python,
+        blender_bin=resolved_blender_bin,
+    )
 
 
 def _probe_python_imports(
@@ -341,43 +274,15 @@ def _probe_python_imports(
     env: Mapping[str, str],
     timeout_s: float = 6.0,
 ) -> tuple[bool, str]:
-    """Verify candidate is a working Python interpreter with required imports."""
-    check_expr = (
-        "import sys, wgpu, numpy; print('NEDO_PY_OK:' + sys.executable)"
-        if require_wgpu
-        else "import sys, numpy; print('NEDO_PY_OK:' + sys.executable)"
+    return _default_probe_python_imports_impl(
+        py_exe,
+        require_wgpu=require_wgpu,
+        env=env,
+        timeout_s=timeout_s,
     )
-    creationflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)) if sys.platform == "win32" else 0
-    try:
-        proc = subprocess.run(
-            [py_exe, "-B", "-s", "-c", check_expr],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=float(timeout_s),
-            env=dict(env),
-            creationflags=creationflags,
-        )
-        if proc.returncode == 0 and "NEDO_PY_OK:" in (proc.stdout or ""):
-            return True, ""
-        # Retry without -s in case user installed packages in user-site
-        proc2 = subprocess.run(
-            [py_exe, "-B", "-c", check_expr],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=float(timeout_s),
-            env=dict(env),
-            creationflags=creationflags,
-        )
-        if proc2.returncode == 0 and "NEDO_PY_OK:" in (proc2.stdout or ""):
-            return True, ""
-        detail = (proc2.stderr or proc2.stdout or proc.stderr or "").strip()[-300:]
-        return False, detail or f"Interpreter exited with code {proc2.returncode}"
-    except Exception as exc:
-        return False, str(exc)
+
+
+_DEFAULT_PROBE_PYTHON_IMPORTS = _probe_python_imports
 
 
 def _normalize_backend(raw: str | None, context: bpy.types.Context | None = None) -> str:
@@ -391,35 +296,63 @@ def _normalize_backend(raw: str | None, context: bpy.types.Context | None = None
     return b
 
 
-def _resolve_py_launcher_exe(py_launcher: Path, env: Mapping[str, str] | None = None) -> str:
-    """Validate and resolve the Windows ``py.exe`` launcher to an actual ``python.exe`` path using sanitized env."""
-    ok_launcher, abs_launcher, _err = _validate_python_executable(
-        py_launcher,
-        allow_embedded_blender_python=False,
-    )
-    if not ok_launcher:
-        return ""
+def _resolve_py_launcher_exe(
+    py_launcher: Path,
+    env: Mapping[str, str] | None = None,
+    *,
+    blender_bin: str | None = None,
+) -> str:
+    resolved_blender_bin = _blender_binary_resolved() if blender_bin is None else str(blender_bin)
+    return _resolve_py_launcher_exe_impl(py_launcher, env=env, blender_bin=resolved_blender_bin)
+
+
+def _snapshot_live_preview_python_config(
+    context: bpy.types.Context | None = None,
+    *,
+    explicit_python: str | Path | None = None,
+    backend: str | None = None,
+    include_runtime: bool = False,
+) -> _PythonResolveSnapshot:
+    """Capture all ``bpy`` preferences and environment state on the main thread for thread-safe resolution."""
+    _require_main_thread("_snapshot_live_preview_python_config")
+    eff_backend = _normalize_backend(backend, context)
+    prefs = get_addon_preferences(context)
+
+    explicit_source: tuple[str, str] | None = None
+    if explicit_python is not None and str(explicit_python).strip():
+        explicit_source = ("explicit worker_python", bpy.path.abspath(str(explicit_python).strip()))
+    elif prefs is not None and (getattr(prefs, "live_preview_python_path", "") or "").strip():
+        pref_py = (getattr(prefs, "live_preview_python_path", "") or "").strip()
+        explicit_source = ("AddonPreferences.live_preview_python_path", bpy.path.abspath(pref_py))
+    elif os.environ.get("NEDO_LIVE_PYTHON", "").strip():
+        explicit_source = ("NEDO_LIVE_PYTHON", os.environ.get("NEDO_LIVE_PYTHON", "").strip())
+
+    pref_fallbacks: list[str] = []
+    if prefs is not None:
+        for attr in ("local_python_path", "amd_opencl_python_path", "gpudock_python_path"):
+            pref_py = (getattr(prefs, attr, "") or "").strip()
+            if pref_py:
+                pref_fallbacks.append(bpy.path.abspath(pref_py))
+
+    sanitized_env = _build_sanitized_subprocess_env()
+    lp = None
+    runtime_root = None
     try:
-        creationflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)) if sys.platform == "win32" else 0
-        run_env = dict(env) if env is not None else _build_sanitized_subprocess_env()
-        out = subprocess.check_output(
-            [abs_launcher, "-c", "import sys; print(sys.executable)"],
-            stderr=subprocess.DEVNULL,
-            timeout=5.0,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=run_env,
-            creationflags=creationflags,
-        ).strip()
-        if out:
-            line = out.splitlines()[-1].strip()
-            ok, abs_py, _err2 = _validate_python_executable(line, allow_embedded_blender_python=False)
-            if ok:
-                return abs_py
+        lp, runtime_root = _import_live_protocol(context)
+        sanitized_env = lp.build_isolated_worker_env(isolated=True)
     except Exception:
-        pass
-    return ""
+        if include_runtime:
+            raise
+
+    return _PythonResolveSnapshot(
+        backend=eff_backend,
+        explicit_source=explicit_source,
+        pref_fallback_paths=tuple(pref_fallbacks),
+        sanitized_env=dict(sanitized_env),
+        blender_bin=_blender_binary_resolved(),
+        runtime_root=runtime_root,
+        lp=lp,
+    )
 
 
 def _candidate_worker_pythons(
@@ -428,98 +361,44 @@ def _candidate_worker_pythons(
     explicit_python: str | Path | None = None,
     backend: str = "auto",
 ) -> list[str]:
-    """Return ordered unique validated Python executable candidates for the external Live Preview worker.
+    """Return ordered unique validated Python executable candidates for the external Live Preview worker."""
+    snapshot = _snapshot_live_preview_python_config(
+        context,
+        explicit_python=explicit_python,
+        backend=backend,
+    )
+    return _candidate_worker_pythons_from_snapshot(snapshot)
 
-    Explicit overrides (argument, AddonPreferences ``live_preview_python_path``, or ``NEDO_LIVE_PYTHON``)
-    are validated strictly and NEVER silently fall through to unrelated system interpreters if invalid.
-    """
-    prefs = get_addon_preferences(context)
-    sanitized_env = _build_sanitized_subprocess_env()
 
-    explicit_sources: list[tuple[str, str]] = []
-    if explicit_python is not None and str(explicit_python).strip():
-        explicit_sources.append(("explicit worker_python", bpy.path.abspath(str(explicit_python).strip())))
-    elif prefs is not None and (getattr(prefs, "live_preview_python_path", "") or "").strip():
-        pref_py = (getattr(prefs, "live_preview_python_path", "") or "").strip()
-        explicit_sources.append(("AddonPreferences.live_preview_python_path", bpy.path.abspath(pref_py)))
-    elif os.environ.get("NEDO_LIVE_PYTHON", "").strip():
-        explicit_sources.append(("NEDO_LIVE_PYTHON", os.environ.get("NEDO_LIVE_PYTHON", "").strip()))
+_DEFAULT_CANDIDATE_WORKER_PYTHONS = _candidate_worker_pythons
 
-    if explicit_sources:
-        src_label, raw_exp = explicit_sources[0]
-        ok, abs_py, err = _validate_python_executable(
-            raw_exp,
-            allow_embedded_blender_python=(backend == "mock"),
-        )
-        if not ok:
-            raise ValueError(f"Invalid {src_label}: {err}")
-        if sys.platform == "win32" and Path(abs_py).stem.lower() == "py":
-            resolved = _resolve_py_launcher_exe(Path(abs_py), env=sanitized_env)
-            if not resolved:
-                raise ValueError(f"Invalid {src_label}: failed to resolve py launcher {abs_py!r} to a valid Python interpreter.")
-            abs_py = resolved
-        return [abs_py]
 
-    raw_list: list[str] = []
-    for env_var in ("VIRTUAL_ENV", "CONDA_PREFIX"):
-        env_root = os.environ.get(env_var, "").strip()
-        if not env_root:
-            continue
-        r = Path(env_root)
-        if sys.platform == "win32":
-            raw_list.extend([str(r / "Scripts" / "python.exe"), str(r / "python.exe")])
-        else:
-            raw_list.extend([str(r / "bin" / "python3"), str(r / "bin" / "python")])
+def _resolve_live_preview_python_from_candidates(
+    cands: list[str],
+    *,
+    eff_backend: str,
+    sanitized_env: Mapping[str, str],
+    explicit_present: bool,
+) -> str:
+    override = _probe_python_imports if _probe_python_imports is not _DEFAULT_PROBE_PYTHON_IMPORTS else None
+    return _resolve_from_candidates_impl(
+        cands,
+        eff_backend=eff_backend,
+        sanitized_env=sanitized_env,
+        explicit_present=explicit_present,
+        probe_imports_override=override,
+    )
 
-    path_dirs = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
-    exe_names = ("python3.exe", "python.exe") if sys.platform == "win32" else ("python3", "python")
-    for exe_name in exe_names:
-        for pdir in path_dirs:
-            raw_list.append(str(Path(pdir) / exe_name))
-        found = shutil.which(exe_name)
-        if found:
-            raw_list.append(found)
 
-    if sys.platform == "win32":
-        py_launcher = shutil.which("py")
-        if py_launcher:
-            resolved_py = _resolve_py_launcher_exe(Path(py_launcher), env=sanitized_env)
-            if resolved_py:
-                raw_list.append(resolved_py)
-
-    if prefs is not None:
-        for attr in ("local_python_path", "amd_opencl_python_path", "gpudock_python_path"):
-            pref_py = (getattr(prefs, attr, "") or "").strip()
-            if pref_py:
-                raw_list.append(bpy.path.abspath(pref_py))
-
-    out: list[str] = []
-    seen: set[str] = set()
-    for raw in raw_list:
-        ok, abs_str, _err = _validate_python_executable(
-            raw,
-            allow_embedded_blender_python=False,
-        )
-        if not ok:
-            continue
-        if sys.platform == "win32" and Path(abs_str).stem.lower() == "py":
-            abs_str = _resolve_py_launcher_exe(Path(abs_str), env=sanitized_env)
-            if not abs_str:
-                continue
-        key = abs_str.casefold()
-        if key not in seen:
-            seen.add(key)
-            out.append(abs_str)
-
-    # Last-resort fallback for mock backend ONLY: Blender's embedded python executable (NEVER blender.exe!)
-    if not out and backend == "mock" and sys.executable:
-        ok, abs_emb, _err = _validate_python_executable(
-            sys.executable,
-            allow_embedded_blender_python=True,
-        )
-        if ok:
-            out.append(abs_emb)
-    return out
+def _resolve_live_preview_python_from_snapshot(snapshot: _PythonResolveSnapshot) -> str:
+    """Thread-safe end-to-end Python resolution from a main-thread ``_PythonResolveSnapshot``."""
+    cands = _candidate_worker_pythons_from_snapshot(snapshot)
+    return _resolve_live_preview_python_from_candidates(
+        cands,
+        eff_backend=snapshot.backend,
+        sanitized_env=snapshot.sanitized_env,
+        explicit_present=(snapshot.explicit_source is not None),
+    )
 
 
 def resolve_live_preview_python(
@@ -530,72 +409,117 @@ def resolve_live_preview_python(
 ) -> str:
     """Resolve and verify the best Python executable for Live Preview."""
     _require_main_thread("resolve_live_preview_python")
-    eff_backend = _normalize_backend(backend, context)
-    cands = _candidate_worker_pythons(context, explicit_python=explicit_python, backend=eff_backend)
-    if not cands:
-        return ""
-
-    sanitized_env = _build_sanitized_subprocess_env()
-    try:
-        lp, _root = _import_live_protocol(context)
-        sanitized_env = lp.build_isolated_worker_env(isolated=True)
-    except Exception:
-        pass
-
-    explicit_present = bool(
-        (explicit_python is not None and str(explicit_python).strip())
-        or (
-            get_addon_preferences(context) is not None
-            and (getattr(get_addon_preferences(context), "live_preview_python_path", "") or "").strip()
-        )
-        or os.environ.get("NEDO_LIVE_PYTHON", "").strip()
+    snapshot = _snapshot_live_preview_python_config(
+        context,
+        explicit_python=explicit_python,
+        backend=backend,
+    )
+    if _candidate_worker_pythons is not _DEFAULT_CANDIDATE_WORKER_PYTHONS:
+        cands = _candidate_worker_pythons(context, explicit_python=explicit_python, backend=snapshot.backend)
+    else:
+        cands = _candidate_worker_pythons_from_snapshot(snapshot)
+    return _resolve_live_preview_python_from_candidates(
+        cands,
+        eff_backend=snapshot.backend,
+        sanitized_env=snapshot.sanitized_env,
+        explicit_present=(snapshot.explicit_source is not None),
     )
 
-    if eff_backend == "mock":
-        last_err = ""
-        for cand in cands[:6]:
-            ok, err = _probe_python_imports(cand, require_wgpu=False, env=sanitized_env)
-            if ok:
-                return cand
-            last_err = err
-        if explicit_present:
-            raise ValueError(f"Configured Live Preview Python failed interpreter/numpy verification: {last_err}")
-        return ""
 
-    # GPU backends: require working `wgpu` + `numpy` and fail fast BEFORE tetrahedralization
-    first_np_python = ""
-    last_err = ""
-    checked = cands[:6]
-    for cand in checked:
-        ok_wgpu, err_wgpu = _probe_python_imports(cand, require_wgpu=True, env=sanitized_env)
-        if ok_wgpu:
-            return cand
-        last_err = err_wgpu
-        if not first_np_python:
-            ok_np, _err_np = _probe_python_imports(cand, require_wgpu=False, env=sanitized_env)
-            if ok_np:
-                first_np_python = cand
+def _format_live_env_check_result(
+    eff_backend: str,
+    py_exe: str,
+    worker_script: Path,
+    info: Mapping[str, Any],
+) -> dict[str, Any]:
+    ok = bool(info.get("ok", False))
+    adapter = str(info.get("adapter", "") or "")
+    actual_backend = str(info.get("backend", eff_backend) or eff_backend).upper()
+    reason = str(info.get("reason", "") or "")
 
-    if explicit_present:
-        if first_np_python:
-            raise ValueError(
-                f"Configured Live Preview Python ({first_np_python}) is missing `wgpu`: "
-                f"run `{first_np_python} -m pip install wgpu numpy scipy` or switch Live Preview Backend to Mock."
+    if ok:
+        message = f"Live Preview Ready: {adapter or 'GPU'} ({actual_backend})"
+    else:
+        low = reason.lower()
+        if "wgpu" in low and ("no module" in low or "unavailable" in low or "import" in low):
+            message = (
+                "Live Preview needs `wgpu` in the worker Python: run `pip install wgpu numpy scipy` "
+                "(or set Live Preview Python in Add-on Preferences)."
             )
-        raise ValueError(f"Configured Live Preview Python failed interpreter verification: {last_err}")
+        else:
+            message = f"Live Preview unavailable: {reason or 'probe failed'}"
 
-    if first_np_python:
-        raise RuntimeError(
-            f"No Python with `wgpu` found for Live Preview ({eff_backend.upper()}; checked {len(checked)} "
-            f"interpreter(s), e.g. {first_np_python}). Install `wgpu` (`pip install wgpu numpy scipy`) "
-            f"and set 'Live Preview Python' in Add-on Preferences (or switch Backend to Mock)."
+    out = {
+        **info,
+        "ok": ok,
+        "worker_python": py_exe,
+        "worker_script": str(worker_script),
+        "message": message,
+    }
+    if not ok:
+        out["error"] = reason or message
+    return out
+
+
+def _format_live_env_check_error(raw_backend: str, exc: BaseException) -> dict[str, Any]:
+    err_msg = str(exc)
+    low = err_msg.lower()
+    if "wgpu" in low and ("missing" in low or "no module" in low or "no python with" in low):
+        msg = (
+            "Live Preview unavailable: missing `wgpu` — install `pip install wgpu numpy scipy` "
+            "and set Live Preview Python in Add-on Preferences."
         )
-    if checked and last_err:
-        raise RuntimeError(
-            f"No usable Python with `wgpu` found for Live Preview ({eff_backend.upper()}): {last_err}. "
-            "Set 'Live Preview Python' in Add-on Preferences (`pip install wgpu numpy scipy`)."
+    else:
+        msg = f"Live Preview unavailable: {err_msg}"
+    return {
+        "ok": False,
+        "backend": raw_backend,
+        "worker_python": "",
+        "adapter": "",
+        "reason": err_msg,
+        "error": err_msg,
+        "message": msg,
+    }
+
+
+def _run_live_env_check_from_snapshot(
+    snapshot: _PythonResolveSnapshot,
+    *,
+    timeout_s: float = 15.0,
+) -> dict[str, Any]:
+    """Thread-safe env check worker (ZERO ``bpy`` access)."""
+    eff_backend = snapshot.backend
+    try:
+        lp = snapshot.lp
+        root = snapshot.runtime_root
+        if lp is None or root is None:
+            raise FileNotFoundError("NeDO Live Preview runtime not available.")
+        py_exe = _resolve_live_preview_python_from_snapshot(snapshot)
+        if not py_exe:
+            hint = (
+                "No valid external Python found for Live Preview. Set 'Live Preview Python' in Add-on Preferences "
+                "or install Python with `pip install wgpu numpy scipy`."
+            )
+            return {
+                "ok": False,
+                "backend": eff_backend,
+                "worker_python": "",
+                "adapter": "",
+                "reason": hint,
+                "error": hint,
+                "message": hint,
+            }
+        worker_script = root / "worker" / "live_preview_worker.py"
+        info = lp.probe_worker_env(
+            py_exe,
+            worker_script=worker_script,
+            backend=eff_backend,
+            timeout_s=float(timeout_s),
+            isolated_env=True,
         )
-    return ""
+        return _format_live_env_check_result(eff_backend, py_exe, worker_script, info)
+    except Exception as exc:
+        return _format_live_env_check_error(eff_backend, exc)
 
 
 def check_live_preview_environment(
@@ -636,52 +560,142 @@ def check_live_preview_environment(
             timeout_s=float(timeout_s),
             isolated_env=True,
         )
-        ok = bool(info.get("ok", False))
-        adapter = str(info.get("adapter", "") or "")
-        actual_backend = str(info.get("backend", eff_backend) or eff_backend).upper()
-        reason = str(info.get("reason", "") or "")
-
-        if ok:
-            message = f"Live Preview Ready: {adapter or 'GPU'} ({actual_backend})"
-        else:
-            low = reason.lower()
-            if "wgpu" in low and ("no module" in low or "unavailable" in low or "import" in low):
-                message = (
-                    "Live Preview needs `wgpu` in the worker Python: run `pip install wgpu numpy scipy` "
-                    "(or set Live Preview Python in Add-on Preferences)."
-                )
-            else:
-                message = f"Live Preview unavailable: {reason or 'probe failed'}"
-
-        out = {
-            **info,
-            "ok": ok,
-            "worker_python": py_exe,
-            "worker_script": str(worker_script),
-            "message": message,
-        }
-        if not ok:
-            out["error"] = reason or message
-        return out
+        return _format_live_env_check_result(eff_backend, py_exe, worker_script, info)
     except Exception as exc:
-        err_msg = str(exc)
-        low = err_msg.lower()
-        if "wgpu" in low and ("missing" in low or "no module" in low or "no python with" in low):
-            msg = (
-                "Live Preview unavailable: missing `wgpu` — install `pip install wgpu numpy scipy` "
-                "and set Live Preview Python in Add-on Preferences."
-            )
-        else:
-            msg = f"Live Preview unavailable: {err_msg}"
-        return {
-            "ok": False,
-            "backend": raw_backend,
-            "worker_python": "",
-            "adapter": "",
-            "reason": err_msg,
-            "error": err_msg,
-            "message": msg,
-        }
+        return _format_live_env_check_error(raw_backend, exc)
+
+
+_ENV_CHECK_LOCK = threading.Lock()
+_ENV_CHECK_STATE: dict[str, Any] = {
+    "running": False,
+    "generation": 0,
+    "result": None,
+    "timer": None,
+    "scene_ptr": 0,
+    "scene_name": "",
+    "op_name": "nedo.check_live_preview_env",
+}
+
+
+def is_live_preview_env_check_running() -> bool:
+    with _ENV_CHECK_LOCK:
+        return bool(_ENV_CHECK_STATE["running"])
+
+
+def cancel_live_preview_env_check() -> None:
+    """Invalidate any in-flight async environment check and unregister its polling timer."""
+    with _ENV_CHECK_LOCK:
+        _ENV_CHECK_STATE["generation"] = int(_ENV_CHECK_STATE["generation"]) + 1
+        _ENV_CHECK_STATE["running"] = False
+        _ENV_CHECK_STATE["result"] = None
+        timer_fn = _ENV_CHECK_STATE.get("timer")
+        _ENV_CHECK_STATE["timer"] = None
+    if timer_fn is not None:
+        try:
+            if bpy.app.timers.is_registered(timer_fn):
+                bpy.app.timers.unregister(timer_fn)
+        except Exception:
+            pass
+
+
+def start_live_preview_env_check_async(
+    context: bpy.types.Context,
+    *,
+    worker_python: str | Path | None = None,
+    backend: str | None = None,
+    timeout_s: float = 15.0,
+    op_name: str = "nedo.check_live_preview_env",
+) -> dict[str, Any]:
+    """Snapshot config on main thread and run environment probe in a daemon thread with timer polling."""
+    _require_main_thread("start_live_preview_env_check_async")
+    with _ENV_CHECK_LOCK:
+        if _ENV_CHECK_STATE["running"]:
+            return {"ok": True, "already_running": True}
+
+    scene = getattr(context, "scene", None)
+    settings = getattr(scene, "nedo_settings", None) if scene is not None else None
+    scene_ptr = int(scene.as_pointer()) if scene is not None else 0
+    scene_name = _safe_rna_name(scene, "") if scene is not None else ""
+
+    try:
+        snapshot = _snapshot_live_preview_python_config(
+            context,
+            explicit_python=worker_python,
+            backend=backend,
+            include_runtime=True,
+        )
+    except Exception as exc:
+        raw_b = str(backend or "").strip().lower() or "auto"
+        res = _format_live_env_check_error(raw_b, exc)
+        if settings is not None:
+            settings.live_preview_env_ready = False
+            settings.live_preview_env_status = str(res.get("message", ""))[:220]
+            try:
+                settings.last_report_json = json.dumps({"op": op_name, **res}, ensure_ascii=False)
+            except Exception:
+                pass
+        _tag_view3d_redraw()
+        return {"ok": False, "started": False, **res}
+
+    with _ENV_CHECK_LOCK:
+        gen = int(_ENV_CHECK_STATE["generation"]) + 1
+        _ENV_CHECK_STATE["generation"] = gen
+        _ENV_CHECK_STATE["running"] = True
+        _ENV_CHECK_STATE["result"] = None
+        _ENV_CHECK_STATE["scene_ptr"] = scene_ptr
+        _ENV_CHECK_STATE["scene_name"] = scene_name
+        _ENV_CHECK_STATE["op_name"] = str(op_name)
+
+    if settings is not None:
+        settings.live_preview_env_status = "Checking Live Preview GPU..."
+    _tag_view3d_redraw()
+
+    def _worker() -> None:
+        res = _run_live_env_check_from_snapshot(snapshot, timeout_s=float(timeout_s))
+        with _ENV_CHECK_LOCK:
+            if int(_ENV_CHECK_STATE["generation"]) == gen:
+                _ENV_CHECK_STATE["result"] = res
+
+    def _poll_env_check() -> float | None:
+        with _ENV_CHECK_LOCK:
+            if int(_ENV_CHECK_STATE["generation"]) != gen or not _ENV_CHECK_STATE["running"]:
+                if _ENV_CHECK_STATE.get("timer") is _poll_env_check:
+                    _ENV_CHECK_STATE["timer"] = None
+                return None
+            res = _ENV_CHECK_STATE.get("result")
+            if res is None:
+                return 0.1
+            _ENV_CHECK_STATE["running"] = False
+            _ENV_CHECK_STATE["result"] = None
+            if _ENV_CHECK_STATE.get("timer") is _poll_env_check:
+                _ENV_CHECK_STATE["timer"] = None
+            sc_ptr = int(_ENV_CHECK_STATE.get("scene_ptr", 0))
+            sc_name = str(_ENV_CHECK_STATE.get("scene_name", "") or "")
+            recorded_op = str(_ENV_CHECK_STATE.get("op_name", "nedo.check_live_preview_env"))
+
+        sc_now = _find_scene_by_ptr_or_name(sc_ptr, sc_name)
+        st_now = getattr(sc_now, "nedo_settings", None) if sc_now is not None else None
+        if st_now is not None:
+            ok = bool(res.get("ok", False))
+            msg = str(res.get("message", "") or "")
+            try:
+                st_now.live_preview_env_ready = ok
+                st_now.live_preview_env_status = msg[:220]
+                st_now.last_report_json = json.dumps({"op": recorded_op, **res}, ensure_ascii=False)
+            except Exception:
+                pass
+        _tag_view3d_redraw()
+        return None
+
+    with _ENV_CHECK_LOCK:
+        _ENV_CHECK_STATE["timer"] = _poll_env_check
+    try:
+        bpy.app.timers.register(_poll_env_check, first_interval=0.05, persistent=False)
+    except Exception:
+        cancel_live_preview_env_check()
+        raise
+    threading.Thread(target=_worker, name="nedo-live-env-check", daemon=True).start()
+    return {"ok": True, "started": True, "generation": gen}
 
 
 # ---------------------------------------------------------------------------
@@ -1678,16 +1692,54 @@ def _resilient_restore_export_modifiers(
     return errors
 
 
-def _prepare_scene_live_model(
+@dataclass
+class _SceneLivePrepSnapshot:
+    """Split main-thread scene snapshot + pure-NumPy background payload for model preparation."""
+
+    body_ptr: int
+    body_name: str
+    body_mesh_ptr: int
+    collider_ptr: int
+    collider_name: str
+    collider_mesh_ptr: int
+    arm_ptr: int
+    arm_name: str
+    arm_data_ptr: int
+    soft_item_indices: list[int]
+    cage_obj_names: list[str]
+    cage_bindings: list[tuple[int, str, int, int, tuple[int, int, int, int], str]]
+    pin_attachment_modes: list[str]
+    tracked_capsules: list[_TrackedCapsule]
+    has_proxy_collider: bool
+    body_topo_fp: tuple[int, int, int, int]
+    body_conn_hash: str
+    collider_topo_fp: tuple[int, int, int, int]
+    collider_conn_hash: str
+    skin_patches: tuple[Any, ...]
+    # Pure-Python / NumPy background payload (ZERO bpy references)
+    runtime_root: Path
+    cache_path: Path
+    cage_arrays: dict[str, np.ndarray]
+    cage_metas: list[dict[str, Any]]
+    updates_list: list[dict[str, Any]]
+    capsules_rest_nedo: list[Any]
+    physics_dt: float
+    substeps_per_frame: int
+    iterations: int
+    n_target_verts: int
+    n_collider_verts: int
+
+
+def _snapshot_scene_live_model(
     context: bpy.types.Context,
     settings,
     *,
-    worker_python: str,
     runtime_root: Path,
     lp,
     failed_rollbacks_out: list[dict[str, Any]] | None = None,
-) -> _SceneLiveBindings:
-    """Extract rest cages/body/proxy in Blender, hit warm cache or tet-build in worker Python."""
+) -> _SceneLivePrepSnapshot:
+    """Stage A (main thread): extract rest cages/body/proxy & compute cache key cleanly."""
+    _require_main_thread("_snapshot_scene_live_model")
     scene = context.scene
     view_layer = context.view_layer
     body_obj, soft_entries = _collect_valid_soft_items(settings)
@@ -1999,45 +2051,158 @@ def _prepare_scene_live_model(
     fps = max(1.0, float(scene.render.fps) / float(scene.render.fps_base or 1.0))
     physics_dt = 1.0 / 96.0
     substeps_per_frame = max(1, min(6, int(round((1.0 / fps) / physics_dt))))
+    updates_list = [
+        {"cage_index": ci, **_read_soft_item_params_dict(settings, soft_entries[ci][1], up_axis_nedo)}
+        for ci in range(len(soft_entries))
+    ]
+    return _SceneLivePrepSnapshot(
+        body_ptr=int(body_obj.as_pointer()),
+        body_name=body_obj.name,
+        body_mesh_ptr=int(body_obj.data.as_pointer()),
+        collider_ptr=int(collider_obj.as_pointer()),
+        collider_name=collider_obj.name,
+        collider_mesh_ptr=int(collider_obj.data.as_pointer()),
+        arm_ptr=int(arm_obj.as_pointer()) if arm_obj is not None else 0,
+        arm_name=arm_obj.name if arm_obj is not None else "",
+        arm_data_ptr=int(arm_obj.data.as_pointer()) if arm_obj is not None and arm_obj.data is not None else 0,
+        soft_item_indices=soft_indices,
+        cage_obj_names=cage_names,
+        cage_bindings=cage_bindings,
+        pin_attachment_modes=pin_modes,
+        tracked_capsules=tracked_caps,
+        has_proxy_collider=has_proxy,
+        body_topo_fp=body_topo_fp,
+        body_conn_hash=body_conn_hash,
+        collider_topo_fp=collider_topo_fp,
+        collider_conn_hash=collider_conn_hash,
+        skin_patches=tuple(skin_patches),
+        runtime_root=runtime_root,
+        cache_path=cache_path,
+        cage_arrays=cage_arrays,
+        cage_metas=cage_metas,
+        updates_list=updates_list,
+        capsules_rest_nedo=capsules_rest_nedo,
+        physics_dt=physics_dt,
+        substeps_per_frame=substeps_per_frame,
+        iterations=iterations,
+        n_target_verts=len(target_v0_nedo),
+        n_collider_verts=len(collider_v0_nedo),
+    )
+
+
+def _terminate_subprocess_cleanly(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+def _run_prepare_worker_subprocess(
+    worker_python: str,
+    runtime_root: Path,
+    raw_npz: Path,
+    out_npz: Path,
+    *,
+    env: Mapping[str, str],
+    timeout_s: float = 120.0,
+    cancel_event: threading.Event | None = None,
+    proc_register: Any = None,
+) -> tuple[int, str, str]:
+    """Run ``_PREPARE_WORKER_CODE`` in a cancellable subprocess with UTF-8 decoding."""
+    creationflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)) if sys.platform == "win32" else 0
+    proc = subprocess.Popen(
+        [worker_python, "-B", "-c", _PREPARE_WORKER_CODE, str(runtime_root), str(raw_npz), str(out_npz)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=dict(env),
+        creationflags=creationflags,
+    )
+    if proc_register is not None:
+        proc_register(proc)
+    deadline = time.monotonic() + float(timeout_s)
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                _terminate_subprocess_cleanly(proc)
+                raise RuntimeError("Live Preview startup was cancelled during preparation.")
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                _terminate_subprocess_cleanly(proc)
+                raise subprocess.TimeoutExpired(proc.args, float(timeout_s))
+            try:
+                stdout_s, stderr_s = proc.communicate(timeout=min(0.05, rem))
+                return int(proc.returncode or 0), stdout_s or "", stderr_s or ""
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        if proc_register is not None:
+            proc_register(None)
+        if proc.poll() is None:
+            _terminate_subprocess_cleanly(proc)
+
+
+def _build_live_model_from_snapshot(
+    snap: _SceneLivePrepSnapshot,
+    *,
+    worker_python: str,
+    lp,
+    cancel_event: threading.Event | None = None,
+    proc_register: Any = None,
+) -> tuple[Any, bool]:
+    """Stage B (thread-safe, zero ``bpy``): hit warm cache or run ``_PREPARE_WORKER_CODE``."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise RuntimeError("Live Preview startup was cancelled during preparation.")
 
     cache_hit = False
     model = None
-    if cache_path.is_file():
+    if snap.cache_path.is_file():
         try:
-            cached = lp.load_live_model_npz(cache_path)
+            cached = lp.load_live_model_npz(snap.cache_path)
             if _validate_cached_live_model(
                 cached,
-                expected_cage_names=cage_names,
-                n_target_verts=len(target_v0_nedo),
-                n_collider_verts=len(collider_v0_nedo),
+                expected_cage_names=snap.cage_obj_names,
+                n_target_verts=snap.n_target_verts,
+                n_collider_verts=snap.n_collider_verts,
             ):
-                # Refresh live UI material, tissue, capsules, iterations & timestep on top of cached tet topology
-                updates_list = [
-                    {"cage_index": ci, **_read_soft_item_params_dict(settings, soft_entries[ci][1], up_axis_nedo)}
-                    for ci in range(len(soft_entries))
-                ]
-                lp.recompute_live_model_materials(cached, {"cages": updates_list})
-                cached.capsules_rest = list(capsules_rest_nedo)
-                cached.max_capsules = max(16, len(capsules_rest_nedo))
-                cached.physics_dt = physics_dt
-                cached.substeps_per_frame = substeps_per_frame
-                cached.iterations = iterations
+                lp.recompute_live_model_materials(cached, {"cages": snap.updates_list})
+                cached.capsules_rest = list(snap.capsules_rest_nedo)
+                cached.max_capsules = max(16, len(snap.capsules_rest_nedo))
+                cached.physics_dt = snap.physics_dt
+                cached.substeps_per_frame = snap.substeps_per_frame
+                cached.iterations = snap.iterations
                 model = cached
                 cache_hit = True
         except Exception:
             model = None
 
     if model is None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Live Preview startup was cancelled during preparation.")
         meta = {
             "schema_version": _MODEL_CACHE_SCHEMA,
-            "has_proxy_collider": has_proxy,
-            "physics_dt": physics_dt,
-            "substeps_per_frame": substeps_per_frame,
-            "iterations": iterations,
-            "cages": cage_metas,
-            "capsules_rest": [c.to_dict() for c in capsules_rest_nedo],
+            "has_proxy_collider": snap.has_proxy_collider,
+            "physics_dt": snap.physics_dt,
+            "substeps_per_frame": snap.substeps_per_frame,
+            "iterations": snap.iterations,
+            "cages": snap.cage_metas,
+            "capsules_rest": [c.to_dict() for c in snap.capsules_rest_nedo],
         }
-        cage_arrays["meta_json"] = np.frombuffer(
+        arrays = dict(snap.cage_arrays)
+        arrays["meta_json"] = np.frombuffer(
             json.dumps(meta, separators=(",", ":")).encode("utf-8"), dtype=np.uint8
         )
         tmp_dir = Path(tempfile.mkdtemp(prefix="nedo_live_prep_"))
@@ -2045,50 +2210,91 @@ def _prepare_scene_live_model(
             raw_npz = tmp_dir / "raw_rest.npz"
             out_npz = tmp_dir / "prepared_live_model.npz"
             with open(raw_npz, "wb") as fh:
-                np.savez(fh, **cage_arrays)
+                np.savez(fh, **arrays)
 
-            creationflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)) if sys.platform == "win32" else 0
-            proc = subprocess.run(
-                [worker_python, "-B", "-c", _PREPARE_WORKER_CODE, str(runtime_root), str(raw_npz), str(out_npz)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=120.0,
+            rc, stdout_s, stderr_s = _run_prepare_worker_subprocess(
+                worker_python,
+                snap.runtime_root,
+                raw_npz,
+                out_npz,
                 env=lp.build_isolated_worker_env(isolated=True),
-                creationflags=creationflags,
+                timeout_s=120.0,
+                cancel_event=cancel_event,
+                proc_register=proc_register,
             )
-            if proc.returncode != 0 or not out_npz.is_file():
-                err_tail = (proc.stderr or proc.stdout or "").strip()[-600:]
-                raise RuntimeError(f"Live model preparation failed (rc={proc.returncode}): {err_tail}")
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("Live Preview startup was cancelled during preparation.")
+            if rc != 0 or not out_npz.is_file():
+                err_tail = (stderr_s or stdout_s or "").strip()[-600:]
+                raise RuntimeError(f"Live model preparation failed (rc={rc}): {err_tail}")
 
             model = lp.load_live_model_npz(out_npz)
             try:
-                _atomic_publish_cache_file(out_npz, cache_path, lp)
+                _atomic_publish_cache_file(out_npz, snap.cache_path, lp)
             except Exception:
                 pass
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    return model, cache_hit
+
+
+def _materialize_bindings_from_snapshot(
+    snap: _SceneLivePrepSnapshot,
+    model: Any,
+    cache_hit: bool,
+) -> _SceneLiveBindings:
+    """Resolve live Blender objects on main thread from a completed ``_SceneLivePrepSnapshot``."""
+    _require_main_thread("_materialize_bindings_from_snapshot")
+    body_obj = _find_object_by_ptr_or_name(snap.body_ptr, snap.body_name)
+    if body_obj is None or body_obj.type != "MESH" or body_obj.data is None or int(body_obj.data.as_pointer()) != snap.body_mesh_ptr:
+        raise RuntimeError(f"Source body '{snap.body_name}' changed or was deleted during preparation.")
+    collider_obj = _find_object_by_ptr_or_name(snap.collider_ptr, snap.collider_name)
+    if collider_obj is None or collider_obj.type != "MESH" or collider_obj.data is None or int(collider_obj.data.as_pointer()) != snap.collider_mesh_ptr:
+        raise RuntimeError(f"Collider '{snap.collider_name}' changed or was deleted during preparation.")
+    arm_obj = _find_object_by_ptr_or_name(snap.arm_ptr, snap.arm_name) if snap.arm_ptr else None
+    if snap.arm_ptr and (arm_obj is None or arm_obj.data is None or int(arm_obj.data.as_pointer()) != snap.arm_data_ptr):
+        raise RuntimeError(f"Armature '{snap.arm_name}' changed or was deleted during preparation.")
     return _SceneLiveBindings(
         body_obj=body_obj,
         collider_obj=collider_obj,
         arm_obj=arm_obj,
-        soft_item_indices=soft_indices,
-        cage_obj_names=cage_names,
-        cage_bindings=cage_bindings,
-        pin_attachment_modes=pin_modes,
-        tracked_capsules=tracked_caps,
+        soft_item_indices=snap.soft_item_indices,
+        cage_obj_names=snap.cage_obj_names,
+        cage_bindings=snap.cage_bindings,
+        pin_attachment_modes=snap.pin_attachment_modes,
+        tracked_capsules=snap.tracked_capsules,
         model=model,
-        model_cache_path=cache_path,
+        model_cache_path=snap.cache_path,
         cache_hit=cache_hit,
-        has_proxy_collider=has_proxy,
-        body_topo_fp=body_topo_fp,
-        body_conn_hash=body_conn_hash,
-        collider_topo_fp=collider_topo_fp,
-        collider_conn_hash=collider_conn_hash,
-        skin_patches=tuple(skin_patches),
+        has_proxy_collider=snap.has_proxy_collider,
+        body_topo_fp=snap.body_topo_fp,
+        body_conn_hash=snap.body_conn_hash,
+        collider_topo_fp=snap.collider_topo_fp,
+        collider_conn_hash=snap.collider_conn_hash,
+        skin_patches=snap.skin_patches,
     )
+
+
+def _prepare_scene_live_model(
+    context: bpy.types.Context,
+    settings,
+    *,
+    worker_python: str,
+    runtime_root: Path,
+    lp,
+    failed_rollbacks_out: list[dict[str, Any]] | None = None,
+) -> _SceneLiveBindings:
+    """Extract rest cages/body/proxy in Blender, hit warm cache or tet-build in worker Python."""
+    snap = _snapshot_scene_live_model(
+        context,
+        settings,
+        runtime_root=runtime_root,
+        lp=lp,
+        failed_rollbacks_out=failed_rollbacks_out,
+    )
+    model, cache_hit = _build_live_model_from_snapshot(snap, worker_python=worker_python, lp=lp)
+    return _materialize_bindings_from_snapshot(snap, model, cache_hit)
 
 
 # ---------------------------------------------------------------------------
@@ -2647,6 +2853,7 @@ def _on_persistent_redo_post(*args: Any) -> None:
 
 @bpy.app.handlers.persistent
 def _on_persistent_load_post(*_args: Any) -> None:
+    cancel_live_preview_env_check()
     _reconcile_persisted_preview_datablocks(None, trigger="load_post")
 
 
@@ -2662,6 +2869,7 @@ def register_live_preview_persistent_handlers() -> None:
 
 def unregister_live_preview_persistent_handlers() -> None:
     """Remove addon-lifetime reconciliation handlers cleanly on addon unregister."""
+    cancel_live_preview_env_check()
     _SESSION._last_undo_restore_meta = None
     for hlist, fn in (
         (bpy.app.handlers.undo_post, _on_persistent_undo_post),
@@ -2684,6 +2892,11 @@ class LivePreviewSession:
         self._session_token: str = ""
         self._in_tick: bool = False
         self._preparing_guard: bool = False
+        self._prep_lock = threading.Lock()
+        self._prep_cancel_event: threading.Event | None = None
+        self._prep_proc: subprocess.Popen | None = None
+        self._prep_timer: Any = None
+        self._prep_result: dict[str, Any] | None = None
         self._pending_cleanup: bool = False
         self._last_cleanup_errors: list[str] = []
         self._last_undo_restore_meta: dict[str, Any] | None = None
@@ -3316,15 +3529,27 @@ class LivePreviewSession:
 
     # --- Startup & Teardown ---
 
-    def start(
-        self,
-        context: bpy.types.Context,
-        *,
-        worker_python: str | Path | None = None,
-        backend: str | None = None,
-    ) -> dict[str, Any]:
-        """Transition ``IDLE -> PREPARING -> RUNNING`` transactionally."""
-        _require_main_thread("start_live_preview")
+    def _cancel_async_prep(self) -> None:
+        with self._prep_lock:
+            ev = self._prep_cancel_event
+            proc = self._prep_proc
+            timer_fn = self._prep_timer
+            self._prep_cancel_event = None
+            self._prep_proc = None
+            self._prep_timer = None
+            self._prep_result = None
+        if ev is not None:
+            ev.set()
+        if timer_fn is not None:
+            try:
+                if bpy.app.timers.is_registered(timer_fn):
+                    bpy.app.timers.unregister(timer_fn)
+            except Exception:
+                pass
+        if proc is not None:
+            _terminate_subprocess_cleanly(proc)
+
+    def _reset_for_start(self, context: bpy.types.Context) -> tuple[bpy.types.Scene, Any, int]:
         if self._pending_cleanup:
             retry = self.stop(reason="retry_cleanup_before_start")
             if not retry.get("ok", False):
@@ -3422,11 +3647,248 @@ class LivePreviewSession:
             min_j=1.0,
             param_rev=0,
         )
+        return scene, settings, my_gen
 
+    def _finish_start_from_bindings(
+        self,
+        context: bpy.types.Context,
+        scene: bpy.types.Scene,
+        settings: Any,
+        bindings: _SceneLiveBindings,
+        *,
+        lp: Any,
+        runtime_root: Path,
+        eff_backend: str,
+        py_exe: str,
+        my_gen: int,
+    ) -> dict[str, Any]:
+        """Stage C (main thread): spawn worker, mount preview mesh, hide body, transition to RUNNING."""
         def _assert_still_preparing() -> None:
             if self.state != STATE_PREPARING or self.session_generation != my_gen:
                 raise RuntimeError("Live Preview startup was cancelled during preparation.")
 
+        _assert_still_preparing()
+        body_obj = bindings.body_obj
+        collider_obj = bindings.collider_obj
+        self.body_name = body_obj.name
+        self._body_obj_ptr = int(body_obj.as_pointer())
+        self._body_mesh_ptr = int(body_obj.data.as_pointer())
+        self._body_topo_fp = bindings.body_topo_fp
+        self._body_conn_hash = bindings.body_conn_hash
+        self.collider_name = collider_obj.name
+        self._collider_obj_ptr = int(collider_obj.as_pointer())
+        self._collider_mesh_ptr = int(collider_obj.data.as_pointer())
+        self._collider_topo_fp = bindings.collider_topo_fp
+        self._collider_conn_hash = bindings.collider_conn_hash
+        self.arm_name = bindings.arm_obj.name if bindings.arm_obj is not None else ""
+        self._arm_obj_ptr = int(bindings.arm_obj.as_pointer()) if bindings.arm_obj is not None else 0
+        self._arm_data_ptr = (
+            int(bindings.arm_obj.data.as_pointer())
+            if bindings.arm_obj is not None and bindings.arm_obj.data is not None
+            else 0
+        )
+        self.cage_names = list(bindings.cage_obj_names)
+        self._cage_bindings = list(bindings.cage_bindings)
+        self.soft_item_indices = list(bindings.soft_item_indices)
+        self.pin_attachment_modes = list(bindings.pin_attachment_modes)
+        self._tracked_capsules = list(bindings.tracked_capsules)
+        self._prev_capsule_mids = None
+        self.model = bindings.model
+        self.cache_hit = bindings.cache_hit
+        self.n_body_verts = len(body_obj.data.vertices)
+        self.n_collider_verts = len(collider_obj.data.vertices)
+        self._up_axis_nedo = tuple(self.model.cages[0].tissue_up_axis) if self.model.cages else (0.0, 1.0, 0.0)
+
+        self._body_buf_flat = np.empty(self.n_body_verts * 3, dtype=np.float32)
+        self._collider_buf_flat = np.empty(self.n_collider_verts * 3, dtype=np.float32)
+        self._out_coords = np.empty((self.n_body_verts, 3), dtype=np.float32)
+        self._last_cage_delta_bl = None
+        self._last_frame = None
+        self._pack_skinning_maps()
+        offset = 0
+        patches = {ci: (ids, patch) for ci, ids, patch in getattr(bindings, "skin_patches", ())}
+        for ci, cage in enumerate(self.model.cages):
+            if cage.skin_body_vert_indices is None or cage.skin_tet_ids is None or cage.skin_weights is None:
+                continue
+            end = offset + len(cage.skin_body_vert_indices)
+            if ci in patches:
+                ids, patch = patches[ci]
+                if not np.array_equal(ids[:len(patch.weights)], self._packed_skin_body_ids[offset:end]):
+                    raise ValueError("Skin patch does not match prepared live model")
+                self._skin_patches.append((slice(offset, end), ids, patch))
+            offset = end
+
+        # Spawn resident external GPU (or mock) worker via LivePreviewClient (assign BEFORE start() for rollback!)
+        worker_script = runtime_root / "worker" / "live_preview_worker.py"
+        client = lp.LivePreviewClient(
+            self.model,
+            worker_python=py_exe,
+            worker_script=worker_script,
+            backend=eff_backend,
+            startup_timeout_s=25.0,
+            isolated_env=True,
+        )
+        self.client = client
+        init_info = client.start()
+        _assert_still_preparing()
+        self.shm_name = str(client.shm_name or "")
+        self.backend_used = str(init_info.get("backend", eff_backend))
+        self.adapter_name = str(init_info.get("adapter", ""))
+
+        # Create independent ownership-tagged preview mesh & object WITHOUT touching any pre-existing user objects!
+        preview_mesh = body_obj.data.copy()
+        preview_mesh.name = f"{PREVIEW_MESH_PREFIX}{body_obj.name}"
+        preview_mesh[PREVIEW_OWNER_PROP] = self._session_token
+        preview_mesh[PREVIEW_KIND_PROP] = "mesh"
+        preview_mesh[PREVIEW_ORIG_NAME_PROP] = preview_mesh.name
+        self.preview_mesh_name = preview_mesh.name
+        self._preview_mesh_ptr = int(preview_mesh.as_pointer())
+        self._preview_conn_hash = _mesh_connectivity_hash(preview_mesh)
+        if preview_mesh.shape_keys is not None:
+            preview_mesh.shape_keys.animation_data_clear()
+
+        preview_obj = bpy.data.objects.new(f"{PREVIEW_OBJ_PREFIX}{body_obj.name}", preview_mesh)
+        preview_obj[PREVIEW_OWNER_PROP] = self._session_token
+        preview_obj[PREVIEW_KIND_PROP] = "object"
+        preview_obj[PREVIEW_ORIG_NAME_PROP] = preview_obj.name
+        preview_obj[PREVIEW_BODY_PROP] = body_obj.name
+        preview_obj[PREVIEW_SCENE_PROP] = scene.name
+        self.preview_obj_name = preview_obj.name
+        self._preview_obj_ptr = int(preview_obj.as_pointer())
+
+        # Preserve object-linked material overrides without duplicating material datablocks
+        for src_slot, dst_slot in zip(body_obj.material_slots, preview_obj.material_slots):
+            if src_slot.link == "OBJECT":
+                dst_slot.link = "OBJECT"
+                dst_slot.material = src_slot.material
+
+        # Strip shape keys ONLY on the temporary preview mesh so foreach_set is never overridden
+        if preview_mesh.shape_keys is not None:
+            for kb in list(preview_mesh.shape_keys.key_blocks)[::-1]:
+                preview_obj.shape_key_remove(kb)
+
+        preview_obj.hide_render = True
+        preview_obj.hide_select = True
+        preview_obj.matrix_world = body_obj.matrix_world.copy()
+
+        # B1: Link preview_obj ONLY to the immutable Scene master collection (NEVER ordinary named user
+        # collections) and anchor a C-level Scene ID* pointer so persistent reconcile can never mistake a
+        # renamed user duplicate or replacement collection for session-owned data!
+        scene.collection.objects.link(preview_obj)
+        self._preview_collection_names = [scene.collection.name]
+        self._preview_collection_ptrs = [int(scene.collection.as_pointer())]
+        scene[PREVIEW_SCENE_OBJ_REF_PROP] = preview_obj
+        scene[PREVIEW_SCENE_TOKEN_PROP] = self._session_token
+        self._init_m5_normals(body_obj, preview_obj, settings)
+
+        # Temporarily mute any existing baked NeDO_SoftBody* MESH_CACHE modifiers on body_obj
+        self._saved_soft_cache_mods = []
+        for mod in body_obj.modifiers:
+            if mod.type == "MESH_CACHE" and mod.name.startswith("NeDO_SoftBody") and mod.show_viewport:
+                self._saved_soft_cache_mods.append((int(mod.as_pointer()), mod.name, bool(mod.show_viewport)))
+                mod.show_viewport = False
+
+        # Ensure proxy_collider stays depsgraph-live via eye-icon if it was monitor-hidden (explicit view_layer ptr!)
+        self._orig_proxy_vis = None
+        if collider_obj != body_obj and collider_obj.hide_viewport:
+            px_layers: list[tuple[int, str, bool]] = []
+            for vl in scene.view_layers:
+                if collider_obj.name in vl.objects:
+                    px_layers.append((int(vl.as_pointer()), vl.name, bool(collider_obj.hide_get(view_layer=vl))))
+            self._orig_proxy_vis = {
+                "ptr": self._collider_obj_ptr,
+                "name": collider_obj.name,
+                "hide_viewport": bool(collider_obj.hide_viewport),
+                "layer_hides": px_layers,
+            }
+            collider_obj.hide_viewport = False
+            for vl_ptr, vl_name, _orig_h in px_layers:
+                vl = _find_view_layer_by_ptr_or_name(scene, vl_ptr, vl_name)
+                if vl is not None and collider_obj.name in vl.objects:
+                    collider_obj.hide_set(True, view_layer=vl)
+
+        # Capture original body visibility across all view layers (with RNA pointers!) BEFORE mutating!
+        body_layers: list[tuple[int, str, bool]] = []
+        for vl in scene.view_layers:
+            if body_obj.name in vl.objects:
+                body_layers.append((int(vl.as_pointer()), vl.name, bool(body_obj.hide_get(view_layer=vl))))
+        self._body_vis_snapshot = {
+            "ptr": self._body_obj_ptr,
+            "name": body_obj.name,
+            "hide_viewport": bool(body_obj.hide_viewport),
+            "hide_render": bool(body_obj.hide_render),
+            "layer_hides": body_layers,
+        }
+        # Persist restoration snapshot on owned preview object for undo/redo/load reconciliation
+        preview_obj[PREVIEW_RESTORE_PROP] = json.dumps(self._build_restore_meta(), separators=(",", ":"))
+
+        # Hide original body strictly via Eye-icon hide_set(True, view_layer=vl), NEVER hide_viewport=True!
+        if body_obj.hide_viewport:
+            body_obj.hide_viewport = False
+        for vl_ptr, vl_name, _orig_h in body_layers:
+            vl = _find_view_layer_by_ptr_or_name(scene, vl_ptr, vl_name)
+            if vl is not None and body_obj.name in vl.objects:
+                body_obj.hide_set(True, view_layer=vl)
+
+        # Initialize clock & parameter snapshots
+        self._last_frame_index = None
+        self._last_pose_mono = time.perf_counter()
+        self._last_present_mono = self._last_pose_mono
+        self._sim_time = 0.0
+        self._last_sent_pins_nedo = None
+        self._fps_ema = 0.0
+        self._last_param_snapshots = self._capture_param_snapshots(settings)
+        self.frame_dirty = True
+        self.pose_dirty = True
+
+        self._register_handlers()
+        self.state = STATE_RUNNING
+
+        # Push initial pose immediately and REQUIRE ok=True, active=True, AND a confirmed pushed_seq! (M05)
+        init_tick = self.tick(context, force_push=True)
+        if (
+            init_tick.get("ok") is not True
+            or not init_tick.get("active")
+            or init_tick.get("pushed_seq") is None
+            or self.state != STATE_RUNNING
+        ):
+            raise RuntimeError(
+                self.last_error
+                or f"Initial live preview pose submission failed (reason={init_tick.get('reason', 'not_pushed')})."
+            )
+
+        status_msg = f"Live ({self.backend_used.upper()}): {self.adapter_name or 'ready'}"
+        self._sync_scene_ui_props(status=status_msg)
+        _tag_view3d_redraw()
+
+        return {
+            "ok": True,
+            "state": self.state,
+            "session_generation": int(self.session_generation),
+            "backend": self.backend_used,
+            "adapter": self.adapter_name,
+            "worker_python": self.worker_python,
+            "body": self.body_name,
+            "preview_object": self.preview_obj_name,
+            "cages": list(self.cage_names),
+            "num_verts": int(self.model.num_verts),
+            "num_tets": int(self.model.num_tets),
+            "num_pins": int(self.model.num_pins),
+            "num_capsules": len(self._tracked_capsules),
+            "cache_hit": bool(self.cache_hit),
+            "shm_name": self.shm_name,
+        }
+
+    def start(
+        self,
+        context: bpy.types.Context,
+        *,
+        worker_python: str | Path | None = None,
+        backend: str | None = None,
+    ) -> dict[str, Any]:
+        """Transition ``IDLE -> PREPARING -> RUNNING`` transactionally."""
+        _require_main_thread("start_live_preview")
+        scene, settings, my_gen = self._reset_for_start(context)
         try:
             eff_backend = _normalize_backend(backend, context)
             lp, runtime_root = _import_live_protocol(context)
@@ -3456,218 +3918,179 @@ class LivePreviewSession:
                 self._preparing_guard = False
                 if failed_prep_rollbacks:
                     self._pending_prep_restores.extend(failed_prep_rollbacks)
-            _assert_still_preparing()
-
-            body_obj = bindings.body_obj
-            collider_obj = bindings.collider_obj
-            self.body_name = body_obj.name
-            self._body_obj_ptr = int(body_obj.as_pointer())
-            self._body_mesh_ptr = int(body_obj.data.as_pointer())
-            self._body_topo_fp = bindings.body_topo_fp
-            self._body_conn_hash = bindings.body_conn_hash
-            self.collider_name = collider_obj.name
-            self._collider_obj_ptr = int(collider_obj.as_pointer())
-            self._collider_mesh_ptr = int(collider_obj.data.as_pointer())
-            self._collider_topo_fp = bindings.collider_topo_fp
-            self._collider_conn_hash = bindings.collider_conn_hash
-            self.arm_name = bindings.arm_obj.name if bindings.arm_obj is not None else ""
-            self._arm_obj_ptr = int(bindings.arm_obj.as_pointer()) if bindings.arm_obj is not None else 0
-            self._arm_data_ptr = (
-                int(bindings.arm_obj.data.as_pointer())
-                if bindings.arm_obj is not None and bindings.arm_obj.data is not None
-                else 0
+            return self._finish_start_from_bindings(
+                context,
+                scene,
+                settings,
+                bindings,
+                lp=lp,
+                runtime_root=runtime_root,
+                eff_backend=eff_backend,
+                py_exe=py_exe,
+                my_gen=my_gen,
             )
-            self.cage_names = list(bindings.cage_obj_names)
-            self._cage_bindings = list(bindings.cage_bindings)
-            self.soft_item_indices = list(bindings.soft_item_indices)
-            self.pin_attachment_modes = list(bindings.pin_attachment_modes)
-            self._tracked_capsules = list(bindings.tracked_capsules)
-            self._prev_capsule_mids = None
-            self.model = bindings.model
-            self.cache_hit = bindings.cache_hit
-            self.n_body_verts = len(body_obj.data.vertices)
-            self.n_collider_verts = len(collider_obj.data.vertices)
-            self._up_axis_nedo = tuple(self.model.cages[0].tissue_up_axis) if self.model.cages else (0.0, 1.0, 0.0)
+        except Exception as exc:
+            self.last_error = str(exc)
+            self.stop(reason="startup_error", error_message=str(exc))
+            raise
 
-            self._body_buf_flat = np.empty(self.n_body_verts * 3, dtype=np.float32)
-            self._collider_buf_flat = np.empty(self.n_collider_verts * 3, dtype=np.float32)
-            self._out_coords = np.empty((self.n_body_verts, 3), dtype=np.float32)
-            self._last_cage_delta_bl = None
-            self._last_frame = None
-            self._pack_skinning_maps()
-            offset = 0
-            patches = {ci: (ids, patch) for ci, ids, patch in getattr(bindings, "skin_patches", ())}
-            for ci, cage in enumerate(self.model.cages):
-                if cage.skin_body_vert_indices is None or cage.skin_tet_ids is None or cage.skin_weights is None:
-                    continue
-                end = offset + len(cage.skin_body_vert_indices)
-                if ci in patches:
-                    ids, patch = patches[ci]
-                    if not np.array_equal(ids[:len(patch.weights)], self._packed_skin_body_ids[offset:end]):
-                        raise ValueError("Skin patch does not match prepared live model")
-                    self._skin_patches.append((slice(offset, end), ids, patch))
-                offset = end
-
-            # Spawn resident external GPU (or mock) worker via LivePreviewClient (assign BEFORE start() for rollback!)
-            worker_script = runtime_root / "worker" / "live_preview_worker.py"
-            client = lp.LivePreviewClient(
-                self.model,
-                worker_python=py_exe,
-                worker_script=worker_script,
-                backend=eff_backend,
-                startup_timeout_s=25.0,
-                isolated_env=True,
+    def start_async(
+        self,
+        context: bpy.types.Context,
+        *,
+        worker_python: str | Path | None = None,
+        backend: str | None = None,
+        on_complete: Any = None,
+    ) -> dict[str, Any]:
+        """Interactive non-blocking start: main-thread snapshot -> background resolve/prep -> timer mount."""
+        _require_main_thread("start_live_preview_async")
+        scene, settings, my_gen = self._reset_for_start(context)
+        try:
+            py_snapshot = _snapshot_live_preview_python_config(
+                context,
+                explicit_python=worker_python,
+                backend=backend,
+                include_runtime=True,
             )
-            self.client = client
-            init_info = client.start()
-            _assert_still_preparing()
-            self.shm_name = str(client.shm_name or "")
-            self.backend_used = str(init_info.get("backend", eff_backend))
-            self.adapter_name = str(init_info.get("adapter", ""))
+            eff_backend = py_snapshot.backend
+            lp = py_snapshot.lp
+            runtime_root = py_snapshot.runtime_root
+            assert lp is not None and runtime_root is not None
+            self._lp = lp
 
-            # Create independent ownership-tagged preview mesh & object WITHOUT touching any pre-existing user objects!
-            preview_mesh = body_obj.data.copy()
-            preview_mesh.name = f"{PREVIEW_MESH_PREFIX}{body_obj.name}"
-            preview_mesh[PREVIEW_OWNER_PROP] = self._session_token
-            preview_mesh[PREVIEW_KIND_PROP] = "mesh"
-            preview_mesh[PREVIEW_ORIG_NAME_PROP] = preview_mesh.name
-            self.preview_mesh_name = preview_mesh.name
-            self._preview_mesh_ptr = int(preview_mesh.as_pointer())
-            self._preview_conn_hash = _mesh_connectivity_hash(preview_mesh)
-            if preview_mesh.shape_keys is not None:
-                preview_mesh.shape_keys.animation_data_clear()
-
-            preview_obj = bpy.data.objects.new(f"{PREVIEW_OBJ_PREFIX}{body_obj.name}", preview_mesh)
-            preview_obj[PREVIEW_OWNER_PROP] = self._session_token
-            preview_obj[PREVIEW_KIND_PROP] = "object"
-            preview_obj[PREVIEW_ORIG_NAME_PROP] = preview_obj.name
-            preview_obj[PREVIEW_BODY_PROP] = body_obj.name
-            preview_obj[PREVIEW_SCENE_PROP] = scene.name
-            self.preview_obj_name = preview_obj.name
-            self._preview_obj_ptr = int(preview_obj.as_pointer())
-
-            # Preserve object-linked material overrides without duplicating material datablocks
-            for src_slot, dst_slot in zip(body_obj.material_slots, preview_obj.material_slots):
-                if src_slot.link == "OBJECT":
-                    dst_slot.link = "OBJECT"
-                    dst_slot.material = src_slot.material
-
-            # Strip shape keys ONLY on the temporary preview mesh so foreach_set is never overridden
-            if preview_mesh.shape_keys is not None:
-                for kb in list(preview_mesh.shape_keys.key_blocks)[::-1]:
-                    preview_obj.shape_key_remove(kb)
-
-            preview_obj.hide_render = True
-            preview_obj.hide_select = True
-            preview_obj.matrix_world = body_obj.matrix_world.copy()
-
-            # B1: Link preview_obj ONLY to the immutable Scene master collection (NEVER ordinary named user
-            # collections) and anchor a C-level Scene ID* pointer so persistent reconcile can never mistake a
-            # renamed user duplicate or replacement collection for session-owned data!
-            scene.collection.objects.link(preview_obj)
-            self._preview_collection_names = [scene.collection.name]
-            self._preview_collection_ptrs = [int(scene.collection.as_pointer())]
-            scene[PREVIEW_SCENE_OBJ_REF_PROP] = preview_obj
-            scene[PREVIEW_SCENE_TOKEN_PROP] = self._session_token
-            self._init_m5_normals(body_obj, preview_obj, settings)
-
-            # Temporarily mute any existing baked NeDO_SoftBody* MESH_CACHE modifiers on body_obj
-            self._saved_soft_cache_mods = []
-            for mod in body_obj.modifiers:
-                if mod.type == "MESH_CACHE" and mod.name.startswith("NeDO_SoftBody") and mod.show_viewport:
-                    self._saved_soft_cache_mods.append((int(mod.as_pointer()), mod.name, bool(mod.show_viewport)))
-                    mod.show_viewport = False
-
-            # Ensure proxy_collider stays depsgraph-live via eye-icon if it was monitor-hidden (explicit view_layer ptr!)
-            self._orig_proxy_vis = None
-            if collider_obj != body_obj and collider_obj.hide_viewport:
-                px_layers: list[tuple[int, str, bool]] = []
-                for vl in scene.view_layers:
-                    if collider_obj.name in vl.objects:
-                        px_layers.append((int(vl.as_pointer()), vl.name, bool(collider_obj.hide_get(view_layer=vl))))
-                self._orig_proxy_vis = {
-                    "ptr": self._collider_obj_ptr,
-                    "name": collider_obj.name,
-                    "hide_viewport": bool(collider_obj.hide_viewport),
-                    "layer_hides": px_layers,
-                }
-                collider_obj.hide_viewport = False
-                for vl_ptr, vl_name, _orig_h in px_layers:
-                    vl = _find_view_layer_by_ptr_or_name(scene, vl_ptr, vl_name)
-                    if vl is not None and collider_obj.name in vl.objects:
-                        collider_obj.hide_set(True, view_layer=vl)
-
-            # Capture original body visibility across all view layers (with RNA pointers!) BEFORE mutating!
-            body_layers: list[tuple[int, str, bool]] = []
-            for vl in scene.view_layers:
-                if body_obj.name in vl.objects:
-                    body_layers.append((int(vl.as_pointer()), vl.name, bool(body_obj.hide_get(view_layer=vl))))
-            self._body_vis_snapshot = {
-                "ptr": self._body_obj_ptr,
-                "name": body_obj.name,
-                "hide_viewport": bool(body_obj.hide_viewport),
-                "hide_render": bool(body_obj.hide_render),
-                "layer_hides": body_layers,
-            }
-            # Persist restoration snapshot on owned preview object for undo/redo/load reconciliation
-            preview_obj[PREVIEW_RESTORE_PROP] = json.dumps(self._build_restore_meta(), separators=(",", ":"))
-
-            # Hide original body strictly via Eye-icon hide_set(True, view_layer=vl), NEVER hide_viewport=True!
-            if body_obj.hide_viewport:
-                body_obj.hide_viewport = False
-            for vl_ptr, vl_name, _orig_h in body_layers:
-                vl = _find_view_layer_by_ptr_or_name(scene, vl_ptr, vl_name)
-                if vl is not None and body_obj.name in vl.objects:
-                    body_obj.hide_set(True, view_layer=vl)
-
-            # Initialize clock & parameter snapshots
-            self._last_frame_index = None
-            self._last_pose_mono = time.perf_counter()
-            self._last_present_mono = self._last_pose_mono
-            self._sim_time = 0.0
-            self._last_sent_pins_nedo = None
-            self._fps_ema = 0.0
-            self._last_param_snapshots = self._capture_param_snapshots(settings)
-            self.frame_dirty = True
-            self.pose_dirty = True
-
-            self._register_handlers()
-            self.state = STATE_RUNNING
-
-            # Push initial pose immediately and REQUIRE ok=True, active=True, AND a confirmed pushed_seq! (M05)
-            init_tick = self.tick(context, force_push=True)
-            if (
-                init_tick.get("ok") is not True
-                or not init_tick.get("active")
-                or init_tick.get("pushed_seq") is None
-                or self.state != STATE_RUNNING
-            ):
-                raise RuntimeError(
-                    self.last_error
-                    or f"Initial live preview pose submission failed (reason={init_tick.get('reason', 'not_pushed')})."
+            failed_prep_rollbacks: list[dict[str, Any]] = []
+            self._preparing_guard = True
+            try:
+                prep_snap = _snapshot_scene_live_model(
+                    context,
+                    settings,
+                    runtime_root=runtime_root,
+                    lp=lp,
+                    failed_rollbacks_out=failed_prep_rollbacks,
                 )
+            finally:
+                self._preparing_guard = False
+                if failed_prep_rollbacks:
+                    self._pending_prep_restores.extend(failed_prep_rollbacks)
 
-            status_msg = f"Live ({self.backend_used.upper()}): {self.adapter_name or 'ready'}"
-            self._sync_scene_ui_props(status=status_msg)
+            # Register lifecycle handlers during STATE_PREPARING so load_pre / undo_pre / unregister cancel safely.
+            self._register_handlers()
+            cancel_ev = threading.Event()
+            with self._prep_lock:
+                self._prep_cancel_event = cancel_ev
+                self._prep_proc = None
+                self._prep_result = None
+
+            def _register_proc(p: subprocess.Popen | None) -> None:
+                with self._prep_lock:
+                    if self._prep_cancel_event is cancel_ev:
+                        self._prep_proc = p
+
+            def _bg_prepare() -> None:
+                try:
+                    if cancel_ev.is_set():
+                        return
+                    py_exe = _resolve_live_preview_python_from_snapshot(py_snapshot)
+                    if not py_exe:
+                        raise RuntimeError(
+                            "No valid external Python found for Live Preview. Set 'Live Preview Python' in Add-on Preferences "
+                            "or install `wgpu numpy scipy`."
+                        )
+                    if cancel_ev.is_set():
+                        return
+                    model, cache_hit = _build_live_model_from_snapshot(
+                        prep_snap,
+                        worker_python=py_exe,
+                        lp=lp,
+                        cancel_event=cancel_ev,
+                        proc_register=_register_proc,
+                    )
+                    if cancel_ev.is_set():
+                        return
+                    payload = {"ok": True, "py_exe": py_exe, "model": model, "cache_hit": cache_hit}
+                except Exception as exc:
+                    payload = {"ok": False, "error": str(exc)}
+                with self._prep_lock:
+                    if self._prep_cancel_event is cancel_ev and self.session_generation == my_gen:
+                        self._prep_result = payload
+
+            def _poll_async_prep() -> float | None:
+                if self.state != STATE_PREPARING or self.session_generation != my_gen:
+                    with self._prep_lock:
+                        if self._prep_timer is _poll_async_prep:
+                            self._prep_timer = None
+                    return None
+                ctx_now = getattr(bpy, "context", None)
+                sc_now = self._get_scene()
+                ctx_sc = getattr(ctx_now, "scene", None) if ctx_now is not None else None
+                if sc_now is None or (ctx_sc is not None and int(ctx_sc.as_pointer()) != self._scene_ptr):
+                    self.stop(reason="scene_switched", error_message="Active Blender scene changed during preparation.")
+                    return None
+                st_now = getattr(sc_now, "nedo_settings", None)
+                if st_now is None or bool(getattr(st_now, "is_running", False)):
+                    self.stop(reason="prep_aborted", error_message="Live Preview preparation aborted.")
+                    return None
+
+                with self._prep_lock:
+                    res = self._prep_result
+                    if res is None:
+                        return 0.05
+                    self._prep_result = None
+                    if self._prep_timer is _poll_async_prep:
+                        self._prep_timer = None
+                    self._prep_cancel_event = None
+                    self._prep_proc = None
+
+                if not res.get("ok", False):
+                    err_msg = str(res.get("error") or "Live Preview preparation failed.")
+                    self.last_error = err_msg
+                    self.stop(reason="startup_error", error_message=err_msg)
+                    if on_complete is not None:
+                        try:
+                            on_complete(False, {"ok": False, "error": err_msg}, ctx_now, st_now)
+                        except Exception:
+                            pass
+                    return None
+
+                try:
+                    if (
+                        len(st_now.soft_items) != self._soft_items_count
+                        or self._snapshot_soft_items_signature(st_now) != self._soft_items_signature
+                    ):
+                        raise RuntimeError("Soft-body cage list changed during preparation.")
+                    py_exe = str(res["py_exe"])
+                    self.worker_python = py_exe
+                    bindings = _materialize_bindings_from_snapshot(prep_snap, res["model"], bool(res["cache_hit"]))
+                    start_res = self._finish_start_from_bindings(
+                        ctx_now,
+                        sc_now,
+                        st_now,
+                        bindings,
+                        lp=lp,
+                        runtime_root=runtime_root,
+                        eff_backend=eff_backend,
+                        py_exe=py_exe,
+                        my_gen=my_gen,
+                    )
+                    if on_complete is not None:
+                        on_complete(True, start_res, ctx_now, st_now)
+                except Exception as exc:
+                    err_msg = str(exc)
+                    self.last_error = err_msg
+                    self.stop(reason="startup_error", error_message=err_msg)
+                    if on_complete is not None:
+                        try:
+                            on_complete(False, {"ok": False, "error": err_msg}, ctx_now, st_now)
+                        except Exception:
+                            pass
+                return None
+
+            with self._prep_lock:
+                self._prep_timer = _poll_async_prep
+            bpy.app.timers.register(_poll_async_prep, first_interval=0.05, persistent=False)
+            threading.Thread(target=_bg_prepare, name="nedo-live-prep", daemon=True).start()
             _tag_view3d_redraw()
-
-            return {
-                "ok": True,
-                "state": self.state,
-                "session_generation": int(self.session_generation),
-                "backend": self.backend_used,
-                "adapter": self.adapter_name,
-                "worker_python": self.worker_python,
-                "body": self.body_name,
-                "preview_object": self.preview_obj_name,
-                "cages": list(self.cage_names),
-                "num_verts": int(self.model.num_verts),
-                "num_tets": int(self.model.num_tets),
-                "num_pins": int(self.model.num_pins),
-                "num_capsules": len(self._tracked_capsules),
-                "cache_hit": bool(self.cache_hit),
-                "shm_name": self.shm_name,
-            }
+            return {"ok": True, "state": STATE_PREPARING, "session_generation": int(my_gen), "async": True}
         except Exception as exc:
             self.last_error = str(exc)
             self.stop(reason="startup_error", error_message=str(exc))
@@ -4521,9 +4944,14 @@ class LivePreviewSession:
                 "cleanup_errors": ["stop() called re-entrantly while teardown is already in progress."],
             }
         if self.state == STATE_IDLE and not self._pending_cleanup:
+            self._cancel_async_prep()
             return {"ok": True, "state": STATE_IDLE, "reason": self.stop_reason or reason, "cleanup_errors": []}
 
+        was_preparing = self.state == STATE_PREPARING
         self.state = STATE_STOPPING
+        if was_preparing:
+            self.session_generation += 1
+        self._cancel_async_prep()
         self.stop_reason = str(reason)
         if error_message:
             self.last_error = str(error_message)
@@ -4931,6 +5359,17 @@ def start_live_preview_session(
 ) -> dict[str, Any]:
     _require_main_thread("start_live_preview_session")
     return _SESSION.start(context, worker_python=worker_python, backend=backend)
+
+
+def start_live_preview_session_async(
+    context: bpy.types.Context,
+    *,
+    worker_python: str | Path | None = None,
+    backend: str | None = None,
+    on_complete: Any = None,
+) -> dict[str, Any]:
+    _require_main_thread("start_live_preview_session_async")
+    return _SESSION.start_async(context, worker_python=worker_python, backend=backend, on_complete=on_complete)
 
 
 def stop_live_preview_session(*, reason: str = "STOP") -> dict[str, Any]:

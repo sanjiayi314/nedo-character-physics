@@ -33,7 +33,7 @@ _ADDON = """
 __init__.py amd_opencl_client.py amd_rebind.py api.py bake_exporter.py bake_preset_ops.py bake_presets.py blender_manifest.toml
 cloth_controls.py deep_preflight.py exporter.py express_tools.py garment_transfer.py
 _amd_budget_sanitize.py amd_broadphase_preflight.py garment_roles.py cloth_proxy.py cloth_proxy_effects.py ring_centerline.py soft_tie_transport.py
-gpudock_client.py i18n.py importer.py live_preview.py operators.py properties.py
+gpudock_client.py i18n.py importer.py live_preview.py live_preview_probe.py operators.py properties.py
 proxy_collider.py proxy_motion.py safe_npz.py soft_cage_builder.py sparse_transport.py ui.py
 normal_transport.py preview_normal_adapter.py preroll.py proxy_preprocess.py
 capsule_anatomy.py runtime_bootstrap.py runtime_hardware.py runtime_panel.py runtime_process.py

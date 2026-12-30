@@ -258,36 +258,52 @@ def _draw_live_preview_controls(
     """Compact bilingual M2 Live Viewport Preview controls for Express Card 2 and Pro Step 3."""
     lp_box = layout.box()
     lp_active = bool(getattr(settings, "live_preview_active", False))
+    lp_state = str(getattr(settings, "live_preview_state", "") or "").upper()
+    env_checking = False
+    try:
+        from .live_preview import is_live_preview_env_check_running  # noqa: PLC0415
+
+        env_checking = bool(is_live_preview_env_check_running())
+    except Exception:
+        env_checking = False
     if not lp_active:
         if hasattr(settings, "live_preview_transport_normals"):
             normals_row = lp_box.row(align=True)
-            normals_row.enabled = not settings.is_running
+            normals_row.enabled = (not settings.is_running) and (not env_checking)
             normals_row.prop(settings, "live_preview_transport_normals", text=tr(context, "live_preview_transport_normals"))
         row = lp_box.row(align=True)
         row.scale_y = 1.15
         sub_start = row.row(align=True)
-        sub_start.enabled = (not settings.is_running) and (len(settings.soft_items) > 0)
+        sub_start.enabled = (not settings.is_running) and (not env_checking) and (len(settings.soft_items) > 0)
         sub_start.operator("nedo.start_live_preview", text=tr(context, "btn_live_start"), icon="PLAY")
         sub_chk = row.row(align=True)
-        sub_chk.enabled = not settings.is_running
-        sub_chk.operator("nedo.check_live_preview_env", text="", icon="CHECKMARK")
+        sub_chk.enabled = (not settings.is_running) and (not env_checking)
+        sub_chk.operator("nedo.check_live_preview_env", text="", icon="TIME" if env_checking else "CHECKMARK")
         if len(settings.soft_items) == 0:
             lp_box.label(text=tr(context, "live_preview_no_soft_hint"), icon="INFO")
-        env_msg = str(getattr(settings, "live_preview_env_status", "") or "")
-        if env_msg:
-            env_ready = bool(getattr(settings, "live_preview_env_ready", False))
-            env_row = lp_box.row(align=True)
-            env_row.label(
-                text=localize_runtime_text(context, env_msg),
-                icon="CHECKMARK" if env_ready else "ERROR",
-            )
-            if not env_ready:
-                op_lp_prefs = env_row.operator(
-                    "preferences.addon_show",
-                    text=tr(context, "btn_open_gpu_prefs"),
-                    icon="PREFERENCES",
+        if env_checking:
+            lp_box.label(text=tr(context, "live_preview_checking_env"), icon="TIME")
+        else:
+            env_msg = str(getattr(settings, "live_preview_env_status", "") or "")
+            if env_msg:
+                env_ready = bool(getattr(settings, "live_preview_env_ready", False))
+                env_row = lp_box.row(align=True)
+                env_row.label(
+                    text=localize_runtime_text(context, env_msg),
+                    icon="CHECKMARK" if env_ready else "ERROR",
                 )
-                op_lp_prefs.module = __package__
+                if not env_ready:
+                    op_lp_prefs = env_row.operator(
+                        "preferences.addon_show",
+                        text=tr(context, "btn_open_gpu_prefs"),
+                        icon="PREFERENCES",
+                    )
+                    op_lp_prefs.module = __package__
+    elif lp_state == "PREPARING":
+        row = lp_box.row(align=True)
+        row.scale_y = 1.15
+        row.operator("nedo.stop_live_preview", text=tr(context, "btn_live_cancel_prep"), icon="CANCEL")
+        lp_box.label(text=tr(context, "live_preview_preparing"), icon="TIME")
     else:
         row = lp_box.row(align=True)
         row.scale_y = 1.15

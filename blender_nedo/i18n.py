@@ -588,8 +588,11 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "btn_check_live_env": ("检测实时预览 GPU", "Check Live Preview GPU"),
     "btn_live_start": ("▶ 实时预览", "▶ Live Preview"),
     "btn_live_stop": ("■ 停止预览", "■ Stop Preview"),
+    "btn_live_cancel_prep": ("取消准备", "Cancel Prep"),
     "btn_live_reset": ("重置", "Reset"),
     "live_preview_label": ("视口实时预览", "Live Viewport Preview"),
+    "live_preview_checking_env": ("正在后台检测实时预览 GPU...", "Checking Live Preview GPU..."),
+    "live_preview_preparing": ("正在后台准备实时预览模型...", "Preparing Live Preview model..."),
     "live_preview_no_soft_hint": ("请先生成软体笼以启用实时预览", "Build soft-body cages first to enable Live Preview"),
     "live_preview_transport_normals": ("实验性自定义法线随动", "Transport authored normals (experimental)"),
     "live_preview_auto_stop_hint": (

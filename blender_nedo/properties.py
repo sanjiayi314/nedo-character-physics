@@ -750,7 +750,20 @@ class NedoAddonPreferences(bpy.types.AddonPreferences):
         box_live.label(text=tr(context, "pref_live_box"), icon="PLAY")
         box_live.prop(self, "live_preview_python_path", text=tr(context, "pref_live_py"))
         box_live.prop(self, "live_preview_backend", text=tr(context, "pref_live_backend"))
-        box_live.operator("nedo.check_live_preview_env", text=tr(context, "btn_check_live_env"), icon="CHECKMARK")
+        env_checking = False
+        try:
+            from .live_preview import is_live_preview_env_check_running  # noqa: PLC0415
+
+            env_checking = bool(is_live_preview_env_check_running())
+        except Exception:
+            env_checking = False
+        row_chk = box_live.row(align=True)
+        row_chk.enabled = not env_checking
+        row_chk.operator(
+            "nedo.check_live_preview_env",
+            text=tr(context, "live_preview_checking_env" if env_checking else "btn_check_live_env"),
+            icon="TIME" if env_checking else "CHECKMARK",
+        )
 
 
 class NedoClothItem(bpy.types.PropertyGroup):

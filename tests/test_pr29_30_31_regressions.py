@@ -57,10 +57,12 @@ def test_pr29_scene_synced_operator_properties_declare_skip_save():
 def test_pr30_subprocess_text_calls_specify_utf8_encoding():
     targets = {
         "blender_nedo/gpudock_client.py": {"probe_local_env", "_run_bridge_json_command"},
-        "blender_nedo/live_preview.py": {
-            "_probe_python_imports",
+        "blender_nedo/live_preview_probe.py": {
+            "_probe_python_capabilities",
             "_resolve_py_launcher_exe",
-            "_prepare_scene_live_model",
+        },
+        "blender_nedo/live_preview.py": {
+            "_run_prepare_worker_subprocess",
         },
         "nedo_hybrid/live_protocol.py": {"probe_worker_env"},
     }
@@ -85,7 +87,7 @@ def test_pr30_subprocess_text_calls_specify_utf8_encoding():
                             rel_path,
                             node.name,
                         )
-    assert checked == 7
+    assert checked == 6
 
 
 def test_pr31_anti_poke_local_smooth_normalization_and_reset():

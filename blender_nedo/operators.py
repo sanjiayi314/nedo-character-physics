@@ -87,13 +87,17 @@ from . import amd_rebind
 from .i18n import tr
 from .importer import clear_nedo_caches, import_job_result, rebind_verified_amd_caches
 from .live_preview import (
+    cancel_live_preview_env_check,
     check_live_preview_environment,
+    clear_live_preview_probe_caches,
     ensure_live_preview_stopped,
     get_live_preview_session,
     is_live_preview_active,
     register_live_preview_persistent_handlers,
     reset_live_preview_session,
+    start_live_preview_env_check_async,
     start_live_preview_session,
+    start_live_preview_session_async,
     stop_live_preview_session,
     unregister_live_preview_persistent_handlers,
 )
@@ -5477,6 +5481,21 @@ class NEDO_OT_check_live_preview_env(bpy.types.Operator):
     )
 
     def execute(self, context: bpy.types.Context) -> set[str]:
+        if not bpy.app.background:
+            res = start_live_preview_env_check_async(
+                context,
+                worker_python=(self.worker_python or None),
+                backend=(self.backend or None),
+                op_name=self.bl_idname,
+            )
+            if res.get("already_running"):
+                self.report({"INFO"}, "Live Preview GPU check is already running.")
+                return {"CANCELLED"}
+            if not res.get("ok", False):
+                self.report({"WARNING"}, str(res.get("message") or "Live Preview unavailable"))
+                return {"FINISHED"}
+            self.report({"INFO"}, "Checking Live Preview GPU in background...")
+            return {"FINISHED"}
         settings = context.scene.nedo_settings
         try:
             res = check_live_preview_environment(
@@ -5668,6 +5687,88 @@ class NEDO_OT_start_live_preview(bpy.types.Operator):
         if is_live_preview_active():
             _store_report_json(settings, {"op": self.bl_idname, "ok": True, "already_active": True})
             self.report({"INFO"}, "NeDO Live Preview is already active.")
+            return {"FINISHED"}
+
+        use_async = (
+            self.start_modal
+            and not bpy.app.background
+            and context.window_manager is not None
+            and context.window is not None
+        )
+        if use_async:
+            op_id = self.bl_idname
+
+            def _on_async_start_done(ok: bool, res: dict, ctx_now, st_now) -> None:
+                if not ok:
+                    err_msg = str(res.get("error") or "Live Preview failed to start.")
+                    if st_now is not None:
+                        st_now.live_preview_env_ready = False
+                        low = err_msg.lower()
+                        if "wgpu" in low and ("missing" in low or "no module" in low or "no python with" in low):
+                            st_now.live_preview_env_status = (
+                                "Live Preview unavailable: missing `wgpu` — set Live Preview Python in GPU Setup"
+                            )[:220]
+                        else:
+                            st_now.live_preview_env_status = f"Live Preview unavailable: {err_msg}"[:220]
+                        _store_report_json(st_now, {"op": op_id, "ok": False, "error": err_msg})
+                    _tag_view3d_redraw()
+                    return
+                try:
+                    modal_ret = bpy.ops.nedo.live_preview_modal("INVOKE_DEFAULT")
+                except Exception as exc:
+                    stop_res = stop_live_preview_session(reason="modal_start_failed")
+                    if st_now is not None:
+                        _store_report_json(
+                            st_now,
+                            {
+                                "op": op_id,
+                                "ok": False,
+                                "error": f"Failed to launch Live Preview modal timer: {exc}",
+                                "cleanup_errors": list(stop_res.get("cleanup_errors", [])),
+                            },
+                        )
+                    _tag_view3d_redraw()
+                    return
+                if "RUNNING_MODAL" not in modal_ret:
+                    stop_res = stop_live_preview_session(reason="modal_start_failed")
+                    if st_now is not None:
+                        _store_report_json(
+                            st_now,
+                            {
+                                "op": op_id,
+                                "ok": False,
+                                "error": f"Live Preview modal loop rejected startup ({sorted(modal_ret)}).",
+                                "cleanup_errors": list(stop_res.get("cleanup_errors", [])),
+                            },
+                        )
+                    _tag_view3d_redraw()
+                    return
+                if st_now is not None:
+                    st_now.live_preview_env_ready = True
+                    adapter = str(res.get("adapter", "") or "")
+                    backend_u = str(res.get("backend", "") or "").upper()
+                    st_now.live_preview_env_status = f"Live Preview Ready: {adapter or 'GPU'} ({backend_u})"[:220]
+                    _store_report_json(st_now, {"op": op_id, **res})
+                _tag_view3d_redraw()
+
+            try:
+                prep_res = start_live_preview_session_async(
+                    context,
+                    worker_python=(self.worker_python or None),
+                    backend=(self.backend or None),
+                    on_complete=_on_async_start_done,
+                )
+            except Exception as exc:
+                err_msg = str(exc)
+                settings.live_preview_env_ready = False
+                settings.live_preview_env_status = f"Live Preview unavailable: {err_msg}"[:220]
+                _store_report_json(settings, {"op": self.bl_idname, "ok": False, "error": err_msg})
+                self.report({"ERROR"}, f"Live Preview failed to start: {err_msg}")
+                _tag_view3d_redraw()
+                return {"CANCELLED"}
+            _store_report_json(settings, {"op": self.bl_idname, **prep_res})
+            self.report({"INFO"}, "Preparing Live Preview in background...")
+            _tag_view3d_redraw()
             return {"FINISHED"}
 
         try:
@@ -5870,6 +5971,8 @@ def register() -> None:
 
 
 def unregister() -> None:
+    cancel_live_preview_env_check()
+    clear_live_preview_probe_caches()
     _cleanup_live_modal_timer()
     stop_live_preview_session(reason="unregister")
     unregister_live_preview_persistent_handlers()
