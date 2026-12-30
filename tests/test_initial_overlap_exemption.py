@@ -238,3 +238,129 @@ def test_near_parallel_native_grid_legacy_and_opt_in_agree_with_vector_gate():
     assert _triangles_intersect_exact(*p)  # untouched v0.8.3 baseline
     assert not _triangles_intersect_exact(*p,certify_separation=True)
     assert not dp.triangle_pairs_intersect(p[:3][None],p[3:][None],certify_separation=True)[0]
+
+
+def test_closed_form_feature_gap_vector_matches_lstsq_reference():
+    rng = np.random.default_rng(12345)
+
+    def ref_gap(a, b):
+        if len(a) == 1:
+            p = a[0]
+            e = (b[1:] - b[:1]).T
+            uv = np.linalg.lstsq(e, p - b[0], rcond=None)[0]
+            if uv.min() >= 0.0 and uv.sum() <= 1.0:
+                return b[0] + e @ uv - p
+            return min((io._pseg(p, q, r) - p for q, r in zip(b, np.roll(b, -1, axis=0))), key=np.linalg.norm)
+        d, e = a[1] - a[0], b[1] - b[0]
+        uv = np.linalg.lstsq(np.array([d, -e]).T, b[0] - a[0], rcond=None)[0]
+        cands = [io._pseg(p, *b) - p for p in a] + [q - io._pseg(q, *a) for q in b]
+        if uv.min() >= 0.0 and uv.max() <= 1.0:
+            cands.append(b[0] + e * uv[1] - a[0] - d * uv[0])
+        return min(cands, key=np.linalg.norm)
+
+    # Random VT and EE pairs + degenerate/parallel edge cases
+    vt_p = rng.normal(size=(64, 3))
+    vt_b = rng.normal(size=(64, 3, 3))
+    # Degenerate collinear triangle
+    vt_b[0] = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
+    batch_vt = io._batch_vt_gap_vectors(vt_p, vt_b)
+    for k in range(len(vt_p)):
+        got_s = io._feature_gap_vector(vt_p[k:k+1], vt_b[k])
+        want = ref_gap(vt_p[k:k+1], vt_b[k])
+        assert np.allclose(got_s, want, atol=1e-12, rtol=1e-12)
+        assert np.allclose(batch_vt[k], want, atol=1e-12, rtol=1e-12)
+
+    ee_a = rng.normal(size=(64, 2, 3))
+    ee_b = rng.normal(size=(64, 2, 3))
+    # Parallel segments
+    ee_a[0] = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    ee_b[0] = np.array([[0.25, 1.0, 0.0], [1.25, 1.0, 0.0]])
+    batch_ee = io._batch_ee_gap_vectors(ee_a, ee_b)
+    for k in range(len(ee_a)):
+        got_s = io._feature_gap_vector(ee_a[k], ee_b[k])
+        want = ref_gap(ee_a[k], ee_b[k])
+        assert np.allclose(got_s, want, atol=1e-12, rtol=1e-12)
+        assert np.allclose(batch_ee[k], want, atol=1e-12, rtol=1e-12)
+
+
+def test_vectorized_overlap_dat_and_retired_trajectory_parity():
+    base_tri = np.array([
+        [0.049, 1.211, -0.139],
+        [0.055, 1.225, -0.139],
+        [0.064, 1.211, -0.139],
+        [0.052, 1.216, -0.136],
+        [0.060, 1.218, -0.143],
+        [0.054, 1.222, -0.143],
+    ], dtype=np.float32).astype(np.float64)
+    n_pairs = 6
+    verts = np.vstack([base_tri + np.array([i * 0.3, 0.0, 0.0]) for i in range(n_pairs)])
+    faces = np.arange(n_pairs * 6, dtype=np.int32).reshape(-1, 3)
+    edges = np.unique(np.sort(faces[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), axis=1), axis=0)
+    pairs = faces.reshape(n_pairs, 2, 3).astype(np.int64)
+    model = SimpleNamespace(faces=faces, edges=edges, config=SimpleNamespace(cloth_contact_radius=0.002))
+    guard = io.OverlapDAT(None, model, pairs, verts)
+
+    old = verts[pairs].copy()
+    new = old.copy()
+    # Pair 0: unchanged (uniform translation)
+    new[0] += np.array([0.01, -0.02, 0.03])
+    # Pair 1: float32 common rotation
+    t = np.radians(2.0)
+    rot = np.array([[1, 0, 0], [0, np.cos(t), np.sin(t)], [0, -np.sin(t), np.cos(t)]])
+    new[1] = ((old[1] - [0, 1, 0]) @ rot + [0, 1, 0]).astype(np.float32).astype(np.float64)
+    # Pair 2: rigid translation separation (retires)
+    new[2, 1, :, 2] -= 0.05
+    # Pair 3: already separated, halfspace exit (retires)
+    old[3, 1, :, 2] -= 0.05
+    new[3, 1, :, 2] -= 0.10
+    new[3, 1, 1, 0] += 1e-4
+    # Pair 4: already retired, stays separated
+    guard.active[4] = False
+    old[4, 1, :, 2] -= 0.05
+    new[4, 1, :, 2] -= 0.08
+    # Pair 5: exact affine contraction
+    c5 = old[5].mean(axis=(0, 1), keepdims=True)
+    new[5] = c5 + (old[5] - c5) * 0.98
+
+    vt, ee = guard.certified_exclusions_coords(old, new)
+    # Verify against scalar predicates pair by pair
+    want_vt, want_ee = [], []
+    for i in range(n_pairs):
+        if not guard.active[i]:
+            continue
+        d = (new[i] - old[i]).reshape(6, 3)
+        if (d == d[:1]).all():
+            want_vt.extend(guard.vtk[i])
+            want_ee.extend(guard.eek[i])
+            continue
+        common = io._same_material_contact(old[i], new[i]) or io._rounded_common_motion(guard.reference[i], old[i], new[i])
+        exiting = not common and (io._translation_exit(old[i], new[i])[0] or io._strict_halfspace_exit(old[i], new[i]))
+        if not (common or exiting):
+            continue
+        xx, yy = old[i].reshape(6, 3), new[i].reshape(6, 3)
+        for kind, key, a, b, in_band in guard.features[i]:
+            live_band = in_band and (common or np.linalg.norm(io._feature_gap_vector(xx[a], xx[b])) <= guard.contact_radius + 1e-10)
+            if live_band or io._certified_clear_feature(xx, yy, a, b, guard.contact_radius):
+                (want_vt if kind == "vt" else want_ee).append(key)
+    assert sorted(set(vt)) == sorted(set(want_vt))
+    assert sorted(set(ee)) == sorted(set(want_ee))
+
+    guard.certify_accepted_coords(old, new)
+    assert guard.active.tolist() == [True, True, False, False, False, True]
+
+    # Test certify_retired_trajectory
+    guard.active[:] = False
+    start = old.copy()
+    start[:, 1, :, 2] -= 0.1
+    hist = np.stack([start + np.array([0, 0, 0]) for _ in range(4)], axis=0)
+    for s in range(4):
+        hist[s, :, 1, :, 2] -= 0.01 * (s + 1)
+    guard.certify_retired_trajectory(start, hist)
+
+    # Inject single-step crossing at step 2 of pair 3
+    bad_hist = hist.copy()
+    bad_hist[2, 3, 1, :, 2] += 1.0
+    bad_hist[3, 3, 1, :, 2] -= 1.0
+    with pytest.raises(ValueError, match="retired"):
+        guard.certify_retired_trajectory(start, bad_hist)
+

@@ -63,6 +63,11 @@ __kernel void gather_overlap_stencils(__global const float *xyz,
     size_t i=get_global_id(0);
     vstore3(vload3(ids[i],xyz),i,out);
 }
+__kernel void gather_overlap_stencils_slot(__global const float *xyz,
+        __global const int *ids, __global float *out, int offset) {
+    size_t i=get_global_id(0);
+    vstore3(vload3(ids[i],xyz),(size_t)offset+i,out);
+}
 """
 
 _STATIC_OVERLAP_PROOF=b"""
@@ -178,8 +183,10 @@ class Epoch:
                     raise ValueError("Invalid sparse overlap stencils in native solver order")
                 self.overlap_index=a.reserve(tag+"overlap_indices",4*pairs.size)
                 self.overlap_sample=a.reserve(tag+"overlap_coords",12*pairs.size)
+                self.overlap_max_steps=8+s.iterations
+                self.overlap_history=a.reserve(tag+"overlap_history",12*pairs.size*self.overlap_max_steps)
                 a.write(self.overlap_index,pairs.astype("<i4").tobytes())
-                a.compile(_OVERLAP_GATHER,("gather_overlap_stencils",))
+                a.compile(_OVERLAP_GATHER,("gather_overlap_stencils","gather_overlap_stencils_slot"))
                 self.overlap_shape=(*pairs.shape,3)
                 self.overlap_samples=0
                 self.overlap_proposals=0
@@ -220,7 +227,7 @@ class Epoch:
     def _static_overlap_prefilter(self,x,inertia,target):
         guard=self.overlap_guard
         eligible=[]
-        if self.prefilter_proof is not None:
+        if self.prefilter_proof is not None and np.any(guard.active):
             # Current is the exact uploaded float32 boundary, not a pose approximation.
             # Pin displacement must be bitwise zero along both predictors.
             for i,pair in enumerate(guard.pairs):
@@ -330,11 +337,14 @@ class Epoch:
         if float(dist)+1e-5*pose < s.dat_radius*.5:limit=1
         cur,after=self.x,self.ps0
         prior_overlap=tuple(self.overlap_excluded) if self.overlap_guard is not None else ()
+        retired_steps=0
+        retired_start=None
+        overlap_verts=self.overlap_index.size//4 if self.overlap_guard is not None else 0
+        g_fault=g.fault if g is not None else self.dat.fault
+        has_g=Scalar(C.c_int32,int(g is not None))
         if self.overlap_guard is None:
             with a.resident():
                 if self._packed_io:
-                    g_fault=g.fault if g is not None else self.dat.fault
-                    has_g=Scalar(C.c_int32,int(g is not None))
                     a.dispatch("clear_substep_faults",1,self.dat.fault,self.force.sticky,self.opt.err,g_fault,has_g)
                 if self.receipts:
                     self.broad.reseed(cur)
@@ -357,19 +367,53 @@ class Epoch:
                 if self._packed_io:
                     a.dispatch("pack_substep_status",1,self.dat.fault,self.force.sticky,self.broad.fault,
                                self.opt.err,self.broad.counts,g_fault,has_g,self._status_pack)
-        else:
+        elif not np.any(self.overlap_guard.active):
             self._static_overlap_prefilter(x,inertia,target)
-            accepted=None
+            self.dat.set_overlap_exclusions([],[])
+            retired_start=x[self.overlap_guard.pairs].astype(np.float64)
             with a.resident():
                 if self._packed_io:
-                    g_fault=g.fault if g is not None else self.dat.fault
-                    has_g=Scalar(C.c_int32,int(g is not None))
                     a.dispatch("clear_substep_faults",1,self.dat.fault,self.force.sticky,self.opt.err,g_fault,has_g)
                 if self.receipts:
                     self.broad.reseed(cur)
                 else:
                     self.broad.initialize(cur)
                 initial_target=self.dat.prepare_initial_target(self.target)
+                for j in range(limit):
+                    proposed=initial_target if j==0 else self.dat.choose(initial_target,cur)
+                    self._project(cur,proposed,after,initial=True)
+                    a.dispatch("gather_overlap_stencils_slot",overlap_verts,after,self.overlap_index,
+                               self.overlap_history,Scalar(C.c_int32,retired_steps*overlap_verts))
+                    retired_steps+=1
+                    self.broad.enqueue(after,self.dat.refresh)
+                    cur,after=after,self.ps1 if after is self.ps0 else self.ps0
+                for _ in range(it):
+                    grad=self.force.evaluate(cur,self.inertia,self.x,self.broad,body_stiffness=body_stiffness,
+                                             cloth_stiffness=cloth_stiffness)
+                    proposal=self.opt.step(grad,cur,self.inertia)
+                    self._project(cur,proposal,after)
+                    a.dispatch("gather_overlap_stencils_slot",overlap_verts,after,self.overlap_index,
+                               self.overlap_history,Scalar(C.c_int32,retired_steps*overlap_verts))
+                    retired_steps+=1
+                    self.opt.accept(after,cur)
+                    self.broad.enqueue(after,self.dat.refresh)
+                    cur,after=after,cur
+                if self._packed_io:
+                    a.dispatch("pack_substep_status",1,self.dat.fault,self.force.sticky,self.broad.fault,
+                               self.opt.err,self.broad.counts,g_fault,has_g,self._status_pack)
+        else:
+            self._static_overlap_prefilter(x,inertia,target)
+            accepted=None
+            with a.resident():
+                if self._packed_io:
+                    a.dispatch("clear_substep_faults",1,self.dat.fault,self.force.sticky,self.opt.err,g_fault,has_g)
+                if self.receipts:
+                    self.broad.reseed(cur)
+                else:
+                    self.broad.initialize(cur)
+                initial_target=self.dat.prepare_initial_target(self.target)
+            rem_initial=limit
+            rem_it=it
             for j in range(limit):
                 with a.resident():
                     proposed=initial_target if j==0 else self.dat.choose(initial_target,cur)
@@ -377,26 +421,62 @@ class Epoch:
                 with a.resident():
                     self.broad.enqueue(after,self.dat.refresh)
                 cur,after=after,self.ps1 if after is self.ps0 else self.ps0
-            for _ in range(it):
+                rem_initial=limit-1-j
+                if not np.any(self.overlap_guard.active):
+                    break
+            if np.any(self.overlap_guard.active):
+                for k in range(it):
+                    with a.resident():
+                        grad=self.force.evaluate(cur,self.inertia,self.x,self.broad,body_stiffness=body_stiffness,
+                                                 cloth_stiffness=cloth_stiffness)
+                        proposal=self.opt.step(grad,cur,self.inertia)
+                    accepted=self._guarded_project(cur,proposal,after,old=accepted)
+                    with a.resident():
+                        self.opt.accept(after,cur)
+                        self.broad.enqueue(after,self.dat.refresh)
+                    cur,after=after,cur
+                    rem_it=it-1-k
+                    if not np.any(self.overlap_guard.active):
+                        break
+            if not np.any(self.overlap_guard.active) and (rem_initial>0 or rem_it>0):
+                self.dat.set_overlap_exclusions([],[])
+                retired_start=accepted
                 with a.resident():
-                    grad=self.force.evaluate(cur,self.inertia,self.x,self.broad,body_stiffness=body_stiffness,
-                                             cloth_stiffness=cloth_stiffness)
-                    proposal=self.opt.step(grad,cur,self.inertia)
-                accepted=self._guarded_project(cur,proposal,after,old=accepted)
-                with a.resident():
-                    self.opt.accept(after,cur)
-                    self.broad.enqueue(after,self.dat.refresh)
-                cur,after=after,cur
-            if self._packed_io:
+                    for _ in range(rem_initial):
+                        proposed=self.dat.choose(initial_target,cur)
+                        self._project(cur,proposed,after,initial=True)
+                        a.dispatch("gather_overlap_stencils_slot",overlap_verts,after,self.overlap_index,
+                                   self.overlap_history,Scalar(C.c_int32,retired_steps*overlap_verts))
+                        retired_steps+=1
+                        self.broad.enqueue(after,self.dat.refresh)
+                        cur,after=after,self.ps1 if after is self.ps0 else self.ps0
+                    for _ in range(rem_it):
+                        grad=self.force.evaluate(cur,self.inertia,self.x,self.broad,body_stiffness=body_stiffness,
+                                                 cloth_stiffness=cloth_stiffness)
+                        proposal=self.opt.step(grad,cur,self.inertia)
+                        self._project(cur,proposal,after)
+                        a.dispatch("gather_overlap_stencils_slot",overlap_verts,after,self.overlap_index,
+                                   self.overlap_history,Scalar(C.c_int32,retired_steps*overlap_verts))
+                        retired_steps+=1
+                        self.opt.accept(after,cur)
+                        self.broad.enqueue(after,self.dat.refresh)
+                        cur,after=after,cur
+                    if self._packed_io:
+                        a.dispatch("pack_substep_status",1,self.dat.fault,self.force.sticky,self.broad.fault,
+                                   self.opt.err,self.broad.counts,g_fault,has_g,self._status_pack)
+            elif self._packed_io:
                 with a.resident():
                     a.dispatch("pack_substep_status",1,self.dat.fault,self.force.sticky,self.broad.fault,
                                self.opt.err,self.broad.counts,g_fault,has_g,self._status_pack)
+        overlap_hist_raw=None
         if self._packed_io:
             out_req=a.read_async(cur)
             frac_req=a.read_async(self.dat.fraction)
             ref_req=a.read_async(self.broad.reference) if want_reference else None
             hist_reqs=(a.read_async(self.opt.hgrad),a.read_async(self.opt.hupdate),
                        a.read_async(self.opt.hscale)) if read_history else None
+            skip_req=a.read_async(self.dat.overlap_skip_count) if self.overlap_guard is not None else None
+            overlap_hist_req=a.read_async(self.overlap_history) if retired_steps>0 else None
             dat_f,force_f,bf_flags,bf_vt,bf_ee,opt_err,count_vt,count_ee,ground_f=struct.unpack(
                 _STATUS_FMT,a.read(self._status_pack))
             self.dat.check_status(dat_f,ground_f)
@@ -420,6 +500,14 @@ class Epoch:
             if not (0<=counts[0]<=s.broad.vt_capacity and 0<=counts[1]<=s.broad.ee_capacity):
                 raise FloatingPointError("Invalid packed OpenCL pair counts")
             reference=ref_req.as_array("<f4",(n,3)) if ref_req is not None else None
+            if skip_req is not None:
+                observed=struct.unpack("<II",skip_req.raw())
+                if any(v>r-p for v,r,p in zip(observed,self.overlap_excluded,prior_overlap)):
+                    raise RuntimeError("Native overlap filter accounting exceeds approved keys")
+                for k,v in enumerate(observed):
+                    self.overlap_actual_skipped[k]+=v
+            if overlap_hist_req is not None:
+                overlap_hist_raw=overlap_hist_req.as_array("<f4")
         else:
             self.dat.check();self.force.check()
             self.broad.check_boundary()
@@ -435,12 +523,26 @@ class Epoch:
             reference=None
             if want_reference:
                 reference=np.frombuffer(a.read(self.broad.reference),dtype="<f4").copy().reshape(n,3)
-        if self.overlap_guard is not None:
-            observed=struct.unpack("<II",a.read(self.dat.overlap_skip_count))
-            if any(v>r-p for v,r,p in zip(observed,self.overlap_excluded,prior_overlap)):
-                raise RuntimeError("Native overlap filter accounting exceeds approved keys")
-            for k,v in enumerate(observed):
-                self.overlap_actual_skipped[k]+=v
+            if self.overlap_guard is not None:
+                observed=struct.unpack("<II",a.read(self.dat.overlap_skip_count))
+                if any(v>r-p for v,r,p in zip(observed,self.overlap_excluded,prior_overlap)):
+                    raise RuntimeError("Native overlap filter accounting exceeds approved keys")
+                for k,v in enumerate(observed):
+                    self.overlap_actual_skipped[k]+=v
+            if retired_steps>0:
+                overlap_hist_raw=np.frombuffer(a.read(self.overlap_history),dtype="<f4").copy()
+        if retired_steps>0:
+            hist=overlap_hist_raw[:retired_steps*overlap_verts*3].reshape((retired_steps,*self.overlap_shape))
+            self.overlap_samples+=1
+            if not np.isfinite(hist).all():
+                raise FloatingPointError("Nonfinite OpenCL initial overlap stencil")
+            if self.prefilter_frozen is not None:
+                indices,expected=self.prefilter_frozen
+                for step_coords in hist:
+                    if step_coords[indices].astype("<f4").tobytes()!=expected:
+                        raise ValueError("Certified static overlap stencil moved during native substep")
+            self.overlap_guard.certify_retired_trajectory(retired_start,hist.astype(np.float64))
+            self.overlap_proposals+=retired_steps
         self.receipts.append({"iterations":it,"initial_limit":limit,"counts":counts,
              "seconds":time.perf_counter()-tick})
         self.clean=True

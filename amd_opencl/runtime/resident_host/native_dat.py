@@ -145,21 +145,43 @@ class NativeDAT:
             self.overlap_buffers=tuple(arena.reserve(tag+"overlap_"+k,8*c)
                 for k,c in zip(("vt","ee"),self.overlap_cap))
             self.overlap_counts=(0,0)
+            self._overlap_cached_keys=((),())
+            self._overlap_host_bufs=tuple(np.zeros(c,dtype="<i8") for c in self.overlap_cap)
             self.overlap_skip_count=arena.reserve(tag+"overlap_actual_skipped",8)
 
     def set_overlap_exclusions(self, vt, ee):
         if not self.overlap:
             raise ValueError("No proposal-local overlap stage")
+        if (isinstance(vt,(list,tuple)) and isinstance(ee,(list,tuple))
+                and not vt and not ee and self._overlap_cached_keys==((),())):
+            self.overlap_counts=(0,0)
+            return
+        parsed=[]
+        for raw,cap,limit in zip((vt,ee),self.overlap_cap,(self.n*self.nf,self.ne*self.ne)):
+            if isinstance(raw,(list,tuple)) and not raw:
+                arr=None
+                key_tuple=()
+            else:
+                arr=np.asarray(sorted(set(raw)),dtype="<i8")
+                if len(arr)>cap or (len(arr) and (arr[0]<0 or arr[-1]>=limit)):
+                    raise ValueError("Overlap certificate keys outside resident DAT ABI")
+                key_tuple=tuple(arr.tolist()) if len(arr) else ()
+            parsed.append((arr,key_tuple))
         counts=[]
-        for keys,cap,buf,limit in zip((vt,ee),self.overlap_cap,self.overlap_buffers,
-                                      (self.n*self.nf,self.ne*self.ne)):
-            keys=np.asarray(sorted(set(keys)),dtype="<i8")
-            if (len(keys)>cap or (len(keys) and (keys[0]<0 or keys[-1]>=limit))):
-                raise ValueError("Overlap certificate keys outside resident DAT ABI")
-            full=np.zeros(cap,dtype="<i8")
-            full[:len(keys)]=keys
-            self.a.write(buf,full.tobytes())
-            counts.append(len(keys))
+        cached=list(self._overlap_cached_keys)
+        for idx,(arr,key_tuple) in enumerate(parsed):
+            if key_tuple!=cached[idx]:
+                host=self._overlap_host_bufs[idx]
+                prev_len=len(cached[idx])
+                new_len=len(key_tuple)
+                if new_len:
+                    host[:new_len]=arr
+                if prev_len>new_len:
+                    host[new_len:prev_len]=0
+                self.a.write(self.overlap_buffers[idx],host.tobytes())
+                cached[idx]=key_tuple
+            counts.append(len(key_tuple))
+        self._overlap_cached_keys=tuple(cached)
         self.overlap_counts=tuple(counts)
     def exclusion_args(self,i):
         return (self.overlap_buffers[i],self.qi(self.overlap_counts[i]),self.overlap_skip_count) if self.overlap else ()
