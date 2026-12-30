@@ -468,7 +468,7 @@ def _peek_checkpoint_frame_index(ckpt_path: Path | None) -> int | None:
         return None
 
 
-def _skin_target(soft, tet_frames, arrays):
+def _skin_target(soft, tet_frames, arrays, *, preserve_plateau=False):
     """Generate the unweighted PC2 samples for one cage's active target."""
     skinned = apply_barycentric_skinning(
         tet_frames, soft.tet_result.skin_tets, soft.tet_result.skin_weights
@@ -490,7 +490,7 @@ def _skin_target(soft, tet_frames, arrays):
         pose = np.concatenate([base, rim[frame]])
         if patch is None:
             patch = SkinPatch(arrays[key + "triangles"], weights[:, 0], pose, arrays[key + "axis"])
-        delta = patch.transfer(pose, (samples - base) * weights)
+        delta = patch.transfer(pose, (samples - base) * weights, preserve_plateau=preserve_plateau)
         # Blender's MESH_CACHE (or the combined-target compositor below)
         # applies the original artist group exactly once.
         skinned[frame] = base + delta / weights
@@ -1519,10 +1519,17 @@ def _run_neural_solve(
     if "closeup_volume_bulk_pa" in solver_cfg_dict:
         from .cage_volume import parse_closeup_volume_bulk_pa
         closeup_bulk_pa = parse_closeup_volume_bulk_pa(solver_cfg_dict["closeup_volume_bulk_pa"])
+    from .cage_volume import parse_closeup_volume_mode
+    from .body_surface_contact import parse_body_contact_surface_samples
+    closeup_volume_mode = parse_closeup_volume_mode(solver_cfg_dict.get("closeup_volume_mode"))
+    body_contact_surface_samples = parse_body_contact_surface_samples(
+        solver_cfg_dict.get("body_contact_surface_samples"))
     if closeup_bulk_pa:
         from .cage_volume import attach_closeup_volume
         if draft:
             raise ValueError("Close-up volume energy requires the full offline solver budget")
+    if body_contact_surface_samples:
+        from .body_surface_contact import attach_body_surface_contact
     damping_rate = max(0.0, float(solver_cfg_dict.get("damping_rate", 0.0)))
     soft_damping = max(0.0, float(solver_cfg_dict.get("soft_damping", 0.0)))
     body_contact_radius = float(solver_cfg_dict.get("body_contact_radius", 0.002))
@@ -1723,17 +1730,22 @@ def _run_neural_solve(
             if created.normalization_mode != norm_mode:
                 raise RuntimeError(f"CPU host silently changed normalization_mode={norm_mode!r}")
             if closeup_bulk_pa:
-                attach_closeup_volume(created, closeup_bulk_pa)
+                attach_closeup_volume(created, closeup_bulk_pa, mode=closeup_volume_mode)
+            if body_contact_surface_samples:
+                attach_body_surface_contact(created, body_contact_surface_samples)
             return created
         if component_filter:
             raise ValueError("Component broadphase filter currently requires CPU or AMD OpenCL backend")
         # Pin updates must pass through the predictor and DAT.
+        eager = overlap_opts or pinch_option or closeup_bulk_pa or body_contact_surface_samples
         created = HybridSolver(model, network, body_faces_t,
                             config=default_hybrid_solver_config(iterations=iterations, allow_draft=draft,
-                                 **({"cuda_graph":False,"reuse_contacts":False} if overlap_opts or pinch_option or closeup_bulk_pa else {})),
+                                 **({"cuda_graph":False,"reuse_contacts":False} if eager else {})),
                             prescribe_pins=False, normalization_mode=norm_mode, domain_info=domain_info)
         if closeup_bulk_pa:
-            attach_closeup_volume(created, closeup_bulk_pa)
+            attach_closeup_volume(created, closeup_bulk_pa, mode=closeup_volume_mode)
+        if body_contact_surface_samples:
+            attach_body_surface_contact(created, body_contact_surface_samples)
         return created
 
     solver = new_solver()
@@ -2247,6 +2259,8 @@ def _run_neural_solve(
         metrics["pinch_recovery_receipt"] = pinch_policy.receipt()
     if closeup_bulk_pa:
         metrics["closeup_volume"] = solver._closeup_volume_energy.receipt()
+    if body_contact_surface_samples:
+        metrics["body_surface_contact"] = solver._body_surface_contact.receipt()
     return out_frames, metrics
 
 
@@ -2343,12 +2357,23 @@ def run_job_dir(
         k = config.get("preroll_frames",0)
         has_overlap = bool(len(arrays.get("ignored_self_pairs",())))
         cfg_solver = config.get("solver") or {}
+        closeup_bulk_pa = 0.0
         if "closeup_volume_bulk_pa" in cfg_solver:
             from .cage_volume import parse_closeup_volume_bulk_pa
             closeup_bulk_pa = parse_closeup_volume_bulk_pa(cfg_solver["closeup_volume_bulk_pa"])
             if closeup_bulk_pa and (mock_solve or
                     (resident_backend is not None and not getattr(resident_backend, "supports_closeup_volume_bulk", False))):
                 raise ValueError("Close-up volume energy requires a validated physical backend")
+        from .cage_volume import parse_closeup_volume_mode
+        from .body_surface_contact import parse_body_contact_surface_samples
+        if (parse_closeup_volume_mode(cfg_solver.get("closeup_volume_mode")) == "nodal" and closeup_bulk_pa
+                and resident_backend is not None
+                and not getattr(resident_backend, "supports_closeup_volume_nodal", False)):
+            raise ValueError("Nodal close-up volume energy requires a validated physical backend")
+        if (parse_body_contact_surface_samples(cfg_solver.get("body_contact_surface_samples"))
+                and (mock_solve or (resident_backend is not None
+                                    and not getattr(resident_backend, "supports_body_surface_contact", False)))):
+            raise ValueError("Surface-sample body contact requires a validated physical backend")
         pinch_enabled = cfg_solver.get("soft_pinch_recovery",False)
         if type(pinch_enabled) is not bool:
             raise ValueError("soft_pinch_recovery must be boolean")
@@ -2597,7 +2622,7 @@ def run_job_dir(
                     tet_frames_j = sim_frames[:, tet_slice, :]
                     vg_mask = s.target_weights > 0.0
                     if np.any(vg_mask):
-                        skinned = _skin_target(s, tet_frames_j, arrays)
+                        skinned = _skin_target(s, tet_frames_j, arrays, preserve_plateau=closeup_bulk_pa > 0)
                         w_sub = np.clip(s.target_weights[vg_mask], 0.0, 1.0).astype(np.float32)
                         delta = (skinned - first_s.target_frames[:, vg_mask, :]) * w_sub[None, :, None]
                         disp_accum[:, vg_mask, :] += delta
@@ -2617,7 +2642,7 @@ def run_job_dir(
                     out_target_nedo = s.target_frames.copy()
                     vg_mask = s.target_weights > 0.0
                     if np.any(vg_mask):
-                        skinned = _skin_target(s, tet_frames_j, arrays)
+                        skinned = _skin_target(s, tet_frames_j, arrays, preserve_plateau=closeup_bulk_pa > 0)
                         out_target_nedo[:, vg_mask, :] = skinned
                     local_bl_j = nedo_world_to_bl_local_frames(out_target_nedo, s.target_inv_world)
                     write_pc2(outbox_dir / s.output_pc2, local_bl_j, start_frame=0.0, sample_rate=1.0)

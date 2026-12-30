@@ -67,6 +67,8 @@ class OpenCLBridge:
     supports_animation_overlap=True
     supports_soft_pinch_recovery=True
     supports_closeup_volume_bulk=True
+    supports_closeup_volume_nodal=True
+    supports_body_surface_contact=True
     supported_normalization_modes=frozenset(("per_cage","dual_domain","unified"))
     def __init__(self,root,*,adapter,cancel_check=None):
         self.adapter=adapter
@@ -102,13 +104,14 @@ class OpenCLBridge:
             CompliantPinEnergy, _GroundComplementarity, _GroundEnergy, _GroundStitchGradient,
         )
         from nedo_hybrid.soft_gravity import SoftGravityCompensationEnergy
-        from nedo_hybrid.cage_volume import CageVolumeEnergy
+        from nedo_hybrid.cage_volume import CageVolumeEnergy, NodalVolumeEnergy
+        from nedo_hybrid.body_surface_contact import BodySurfaceContactEnergy
         rt=sv.runtime
         en=sv.energy
         tape=[]
         seen=set()
         kkt_tags=[]
-        ground=stitch=pins=gravity=volume=None
+        ground=stitch=pins=gravity=volume=surface=None
         while type(en) not in (rt.TetEnergy,rt.Energy):
             if id(en) in seen:
                 raise ValueError("Cyclic native force chain")
@@ -139,11 +142,16 @@ class OpenCLBridge:
             elif cls is CompliantPinEnergy and pins is None:
                 pins=en
                 tape.append("compliant")
-            elif cls is CageVolumeEnergy and volume is None:
+            elif cls in (CageVolumeEnergy,NodalVolumeEnergy) and volume is None:
                 if type(en.base) is not rt.TetEnergy:
                     raise ValueError("Cage-volume energy must directly wrap the physical tetra energy")
                 volume=en
-                tape.append("cage_volume")
+                tape.append("cage_volume" if cls is CageVolumeEnergy else "nodal_volume")
+            elif cls is BodySurfaceContactEnergy and surface is None:
+                if type(en.base) not in (rt.TetEnergy,rt.Energy,CageVolumeEnergy,NodalVolumeEnergy):
+                    raise ValueError("Surface contact must directly wrap the physical or volume energy")
+                surface=en
+                tape.append("surface_contact")
             elif cls is SoftGravityCompensationEnergy and gravity is None:
                 gravity=en
                 tape.append("soft_gravity")
@@ -153,14 +161,25 @@ class OpenCLBridge:
         return en,tuple(reversed(tape)),ground,stitch,pins,gravity,tuple(kkt_tags)
 
     @staticmethod
-    def _cage_volume_wrapper(sv,order):
-        if "cage_volume" not in order:return None
-        from nedo_hybrid.cage_volume import CageVolumeEnergy
+    def _stage_wrapper(sv,order,stage,cls):
+        if stage not in order:return None
         en=sv.energy
         # _wrappers already verified the complete force chain and its acyclic order.
-        while type(en) is not CageVolumeEnergy:
+        while type(en) is not cls:
             en=en.base
         return en
+
+    @staticmethod
+    def _cage_volume_wrapper(sv,order):
+        from nedo_hybrid.cage_volume import CageVolumeEnergy
+        return OpenCLBridge._stage_wrapper(sv,order,"cage_volume",CageVolumeEnergy)
+
+    @staticmethod
+    def _optional_wrappers(sv,order):
+        from nedo_hybrid.cage_volume import NodalVolumeEnergy
+        from nedo_hybrid.body_surface_contact import BodySurfaceContactEnergy
+        return (OpenCLBridge._stage_wrapper(sv,order,"nodal_volume",NodalVolumeEnergy),
+                OpenCLBridge._stage_wrapper(sv,order,"surface_contact",BodySurfaceContactEnergy))
 
     def _ground(self, sv, wrapper, kkt_tags, order):
         from nedo_hybrid.cloth_controls import _GroundDAT
@@ -254,13 +273,27 @@ class OpenCLBridge:
             cage_volume=CageVolumeSpec.from_model(cpu(m.rest,F),tets,int(info.num_cloth_verts),
                cpu(info.tet_cage_ids,"<i8"),cpu(volume.tets,"<i8"),cpu(volume.tet_cage_ids,"<i8"),
                cpu(volume.rest_cage_volumes,"<f8"),cpu(volume.cage_ids,"<i8"),volume.bulk_pa)
+        nodal,surface=self._optional_wrappers(sv,order)
+        nodal_volume=surface_contact=None
+        if nodal is not None:
+            from native_volume import NodalVolumeSpec
+            nodal_volume=NodalVolumeSpec.from_model(cpu(m.rest,F),tets,int(sv.domain_info.num_cloth_verts),
+               cpu(nodal.tets,"<i8"),cpu(nodal.rest_node_volumes,"<f8"),nodal.bulk_pa)
+        if surface is not None:
+            if (surface.radius!=float(c.body_contact_radius)
+                    or surface.stiffness!=float(c.body_contact_stiffness)
+                    or surface.plane_points is None):
+                raise ValueError("Surface contact disagrees with the model or has no substep planes")
+            from native_force import SurfaceContactSpec
+            surface_contact=SurfaceContactSpec(cpu(surface.faces,I,(-1,3)),int(surface.plane_points.shape[1]))
         fc=ForceSpec(n,cpu(m.vertex_mass,F),faces,edges,cpu(m.dm_inverse,F,(-1,2,2)),cpu(m.face_area,F),
               cpu(m.bending_indices,I,(-1,4)),cpu(m.bending_weight,F),tets,tet_dm,tet_vol,
               stitch_rows,ratios,float(c.dt),float(c.gravity),cloth_mu,bulk,slope,mu,lam,ks,
               float(c.body_contact_radius),float(c.cloth_contact_radius),float(c.body_contact_stiffness),
               float(c.cloth_contact_stiffness),float(m.material.friction),
               float(m.material.friction if m.material.cloth_friction is None else m.material.cloth_friction),
-              float(c.friction_eps*c.dt),float(getattr(cfg,"edge_degenerate_eps",1e-5)),bool(en.has_cloth_elasticity),order,amendments,stitch_plan,attachment_stiffness,cage_volume)
+              float(c.friction_eps*c.dt),float(getattr(cfg,"edge_degenerate_eps",1e-5)),bool(en.has_cloth_elasticity),order,amendments,stitch_plan,attachment_stiffness,cage_volume,
+              nodal_volume,surface_contact)
         cap=min(-6.5,math.log(.5*cfg.dat_gamma*cfg.query_radius))
         opt=OptSpec.from_cpu_optimizer(sv.optimizer,m.pinned,cap)
         args=(broad,fc,opt,float(sv.dat.radius),float(sv.dat.gamma),body[0].shape[1] if body else 0,
@@ -325,6 +358,14 @@ class OpenCLBridge:
         if volume is not None:
             key+=(id(volume),float(volume.bulk_pa),signature(volume.tets),signature(volume.tet_cage_ids),
                   signature(volume.rest_cage_volumes),tuple(int(i) for i in volume.cage_ids))
+        nodal,surface=self._optional_wrappers(solver,order)
+        if nodal is not None:
+            key+=(id(nodal),float(nodal.bulk_pa),signature(nodal.tets),signature(nodal.rest_node_volumes))
+        if surface is not None:
+            if surface.plane_points is None:
+                raise ValueError("Surface-contact planes were not prepared for this substep")
+            key+=(id(surface),signature(surface.faces),int(surface.plane_points.shape[1]),
+                  surface.radius,surface.stiffness)
         dm=solver.model.dm_inverse
         if self.last is None or self.last["key"]!=key:
             self._retire()
@@ -337,6 +378,10 @@ class OpenCLBridge:
                 layout["ordered_stitch"]=spec.force.stitch_plan.metrics()
             if spec.force.cage_volume is not None:
                 layout["cage_volume"]=spec.force.cage_volume.metrics()
+            if spec.force.nodal_volume is not None:
+                layout["nodal_volume"]=spec.force.nodal_volume.metrics()
+            if spec.force.surface_contact is not None:
+                layout["surface_contact"]=spec.force.surface_contact.metrics()
             self.last={"key":key,"epoch":Epoch(spec,adapter=self.adapter,
                        **({} if guard is None else {"overlap_guard":guard})),"dm_epoch":dm._version,
                        "dm_refreshes":0,"optimizer_layout":layout}
@@ -351,6 +396,8 @@ class OpenCLBridge:
             if stitch.targets is None or str(stitch.targets.dtype)!="torch.float32":
                 raise ValueError("A finite FP32 attachment target is required each substep")
             boundary["attachment_targets"]=cpu(stitch.targets,F)
+        if surface is not None:
+            boundary["surface_planes"]=(cpu(surface.plane_points,F),cpu(surface.plane_normals,F))
         # Concrete, independent CPU snapshot is the public contract. Cache
         # immutable bytes, never a Tensor version (NumPy/data aliases can mutate
         # backing storage without incrementing a torch version counter).

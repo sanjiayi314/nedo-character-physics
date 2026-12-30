@@ -103,6 +103,30 @@ def _det(points):
                               points[..., 3, :] - points[..., 0, :]))
 
 
+def decompose_rigid_motion(rest_m, current_m):
+    """Kabsch split of matched points into one rigid motion and residual deformation.
+
+    ``translation_mm`` is the centroid displacement and ``rotation_deg`` the
+    rotation angle. ``derigid_positions_m`` is the current shape with both
+    removed, so ``derigid_positions_m - rest_m`` is deformation only. Report it
+    next to raw values: a soft body drifting as a whole is not a negative bulge.
+    """
+    rest = _points(rest_m, (None, 3), "rest_m")
+    current = _points(current_m, (len(rest), 3), "current_m")
+    if len(rest) < 3:
+        raise ValueError("rigid decomposition needs at least three points")
+    c0, c1 = rest.mean(axis=0), current.mean(axis=0)
+    u, s, vt = np.linalg.svd((rest - c0).T @ (current - c1))
+    if not s[1] > 1e-12 * s[0]:
+        raise ValueError("rigid rotation is undefined for collinear points")
+    d = np.array([1.0, 1.0, np.sign(np.linalg.det(u @ vt))])
+    rotation = (u * d) @ vt  # row vectors: current ~= (rest - c0) @ rotation + c1
+    angle = np.arccos(np.clip((np.trace(rotation) - 1.0) / 2.0, -1.0, 1.0))
+    return {"translation_mm": ((c1 - c0) * 1000.0).tolist(),
+            "rotation_deg": float(np.degrees(angle)),
+            "derigid_positions_m": (current - c1) @ rotation.T + c0}
+
+
 def _strict_triangle_tet(tri, normals, offsets, tolerance):
     # Clip against all inward-facing halfspaces in SI, then check the convex
     # intersection polygon's centroid strictly inside all planes. This also

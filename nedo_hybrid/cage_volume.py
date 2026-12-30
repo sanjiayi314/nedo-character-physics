@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in conservative bulk energy on closed connected soft-body volumes.
 
-This mixed/mean-volume penalty complements the existing local SNH material:
-E_c = kappa * (V_c - V0_c)**2 / (2*V0_c).
-It contains no positional targets, surface-offsetting step or post-DAT edits.
+Both modes complement the existing local SNH material with
+E = kappa * (V - V0)**2 / (2*V0).
+``cage`` applies it to each physical cage's total volume. ``nodal`` applies it
+to each vertex's dual volume (Bonet-Burton averaged nodal pressure, ANP), which
+keeps displaced tissue local without the locking of per-tetrahedron volume.
+Neither contains positional targets, surface-offsetting steps or post-DAT edits.
 """
 from __future__ import annotations
 
@@ -12,6 +15,15 @@ import numbers
 import numpy as np
 
 MAX_CLOSEUP_VOLUME_BULK_PA = 1_000_000.0
+VALID_CLOSEUP_VOLUME_MODES = ("cage", "nodal")
+
+
+def parse_closeup_volume_mode(value) -> str:
+    if value is None:
+        return "cage"
+    if not isinstance(value, str) or value not in VALID_CLOSEUP_VOLUME_MODES:
+        raise ValueError("closeup_volume_mode must be 'cage' or 'nodal'")
+    return value
 
 
 def parse_closeup_volume_bulk_pa(value) -> float:
@@ -114,12 +126,13 @@ def _validate_closed_connected_components(tets, groups) -> None:
             raise ValueError("close-up volume boundary vertex has disconnected fans")
 
 
-class CageVolumeEnergy:
-    """Wrap the existing tetrahedral energy; leave the DAT and pin pipeline intact."""
+class _ClosedSoftVolumeEnergy:
+    """Validated closed soft-cage topology and per-tetrahedron volume geometry."""
+
+    term = ""
 
     def __init__(self, base, model, bulk_pa):
         import torch
-        from .cloth_controls import _reject_unwrapped_energy_attr
         self.base = base
         self.model = model
         self.bulk_pa = parse_closeup_volume_bulk_pa(bulk_pa)
@@ -153,9 +166,7 @@ class CageVolumeEnergy:
         rest_volume = self._geometry(model.rest)[0]
         if not torch.isfinite(rest_volume).all() or (rest_volume <= 0).any():
             raise ValueError("close-up volume requires finite positive rest tetrahedra")
-        self.rest_cage_volumes = self._reduce(rest_volume).contiguous()
-        if not torch.isfinite(self.rest_cage_volumes).all() or (self.rest_cage_volumes <= 0).any():
-            raise ValueError("close-up volume has invalid rest physical-cage volumes")
+        self._rest_tet_volume = rest_volume.contiguous()
 
     def __getattr__(self, name):
         from .cloth_controls import _reject_unwrapped_energy_attr
@@ -171,30 +182,27 @@ class CageVolumeEnergy:
         dc = torch.cross(a, b, dim=-1) / 6.
         return (a * da).sum(-1), (-da - db - dc, da, db, dc)
 
-    def _reduce(self, tet_volume):
-        import torch
-        return torch.zeros(len(self.cage_ids), dtype=tet_volume.dtype, device=tet_volume.device).index_add_(
-            0, self.tet_cage_ids, tet_volume)
-
-    def energy_gradient(self, x, *, gradient=True):
+    def _candidate_geometry(self, x):
         import torch
         v, derivatives = self._geometry(x)
         if not torch.isfinite(v).all() or (v <= 0).any():
             raise FloatingPointError("close-up volume encountered an inverted/nonfinite candidate")
-        e = (self._reduce(v) - self.rest_cage_volumes) / self.rest_cage_volumes
-        energy = (0.5 * self.bulk_pa * self.rest_cage_volumes * e.square()).sum()
+        return v, derivatives
+
+    @staticmethod
+    def _checked_energy(energy):
+        import torch
         if not torch.isfinite(energy):
             raise FloatingPointError("nonfinite close-up volume energy")
-        if not gradient:
-            return energy, None
-        pressure = (self.bulk_pa * e)[self.tet_cage_ids]
-        result = torch.zeros_like(x, dtype=torch.float64)
-        for corner, derivative in enumerate(derivatives):
-            result.index_add_(0, self.tets[:, corner], pressure.unsqueeze(1) * derivative)
-        result = result.to(x.dtype)
+        return energy
+
+    @staticmethod
+    def _checked_gradient(result, dtype):
+        import torch
+        result = result.to(dtype)
         if not torch.isfinite(result).all():
             raise FloatingPointError("nonfinite close-up volume gradient")
-        return energy, result
+        return result
 
     def gradient(self, candidate, *args, **kwargs):
         base_gradient = self.base.gradient(candidate, *args, **kwargs)
@@ -205,8 +213,39 @@ class CageVolumeEnergy:
     def evaluate(self, candidate, *args, **kwargs):
         total, terms = self.base.evaluate(candidate, *args, **kwargs)
         extra, _ = self.energy_gradient(candidate, gradient=False)
-        terms["closeup_cage_volume"] = extra.to(total.dtype)
-        return total + terms["closeup_cage_volume"], terms
+        terms[self.term] = extra.to(total.dtype)
+        return total + terms[self.term], terms
+
+
+class CageVolumeEnergy(_ClosedSoftVolumeEnergy):
+    """Wrap the existing tetrahedral energy; leave the DAT and pin pipeline intact."""
+
+    term = "closeup_cage_volume"
+
+    def __init__(self, base, model, bulk_pa):
+        import torch
+        super().__init__(base, model, bulk_pa)
+        self.rest_cage_volumes = self._reduce(self._rest_tet_volume).contiguous()
+        if not torch.isfinite(self.rest_cage_volumes).all() or (self.rest_cage_volumes <= 0).any():
+            raise ValueError("close-up volume has invalid rest physical-cage volumes")
+
+    def _reduce(self, tet_volume):
+        import torch
+        return torch.zeros(len(self.cage_ids), dtype=tet_volume.dtype, device=tet_volume.device).index_add_(
+            0, self.tet_cage_ids, tet_volume)
+
+    def energy_gradient(self, x, *, gradient=True):
+        import torch
+        v, derivatives = self._candidate_geometry(x)
+        e = (self._reduce(v) - self.rest_cage_volumes) / self.rest_cage_volumes
+        energy = self._checked_energy((0.5 * self.bulk_pa * self.rest_cage_volumes * e.square()).sum())
+        if not gradient:
+            return energy, None
+        pressure = (self.bulk_pa * e)[self.tet_cage_ids]
+        result = torch.zeros_like(x, dtype=torch.float64)
+        for corner, derivative in enumerate(derivatives):
+            result.index_add_(0, self.tets[:, corner], pressure.unsqueeze(1) * derivative)
+        return energy, self._checked_gradient(result, x.dtype)
 
     def receipt(self):
         return {
@@ -219,12 +258,67 @@ class CageVolumeEnergy:
         }
 
 
-def attach_closeup_volume(solver, bulk_pa):
+class NodalVolumeEnergy(_ClosedSoftVolumeEnergy):
+    """Averaged nodal pressure: E = sum_i kappa/2 * V0_i * ((V_i - V0_i) / V0_i)**2.
+
+    V_i is a quarter of the incident tetrahedron volumes. All reductions run in
+    FP64 in tetrahedron-then-corner order, mirrored by nodal_volume_221.cl.
+    """
+
+    term = "closeup_nodal_volume"
+
+    def __init__(self, base, model, bulk_pa):
+        import torch
+        super().__init__(base, model, bulk_pa)
+        self.num_cloth_verts = int(model.hybrid_info.num_cloth_verts)
+        self._num_verts = len(model.rest)
+        self.rest_node_volumes = self._nodes(self._rest_tet_volume).contiguous()
+        soft = self.rest_node_volumes[self.num_cloth_verts:]
+        if not torch.isfinite(soft).all() or (soft <= 0).any():
+            raise ValueError("close-up volume requires finite positive rest node volumes")
+
+    def _nodes(self, tet_volume):
+        import torch
+        return torch.zeros(self._num_verts, dtype=tet_volume.dtype, device=tet_volume.device).index_add_(
+            0, self.tets.reshape(-1), (0.25 * tet_volume).repeat_interleave(4))
+
+    def energy_gradient(self, x, *, gradient=True):
+        import torch
+        v, derivatives = self._candidate_geometry(x)
+        nc = self.num_cloth_verts
+        rest = self.rest_node_volumes[nc:]
+        e = (self._nodes(v)[nc:] - rest) / rest
+        energy = self._checked_energy((0.5 * self.bulk_pa * rest * e.square()).sum())
+        if not gradient:
+            return energy, None
+        p = torch.zeros(self._num_verts, dtype=torch.float64, device=v.device)
+        p[nc:] = self.bulk_pa * e
+        t = self.tets
+        tet_pressure = (((p[t[:, 0]] + p[t[:, 1]]) + p[t[:, 2]]) + p[t[:, 3]]) * 0.25
+        corners = tet_pressure[:, None, None] * torch.stack(derivatives, dim=1)
+        result = torch.zeros_like(x, dtype=torch.float64).index_add_(0, t.reshape(-1), corners.reshape(-1, 3))
+        return energy, self._checked_gradient(result, x.dtype)
+
+    def receipt(self):
+        return {
+            "method": "per-node conservative averaged-nodal-pressure (ANP)",
+            "mode": "nodal",
+            "bulk_pa": self.bulk_pa,
+            "num_nodes": self._num_verts - self.num_cloth_verts,
+            "rest_total_volume_m3": float(self._rest_tet_volume.sum()),
+            "topology": "positive face-connected closed manifold",
+            "contact_pipeline": "energy gradient before DAT",
+        }
+
+
+def attach_closeup_volume(solver, bulk_pa, mode="cage"):
     """Return the same solver; disabled mode creates no wrapper or GPU resources."""
     bulk_pa = parse_closeup_volume_bulk_pa(bulk_pa)
+    mode = parse_closeup_volume_mode(mode)
     if bulk_pa == 0:
         return solver
-    energy = CageVolumeEnergy(solver.energy, solver.model, bulk_pa)
+    cls = NodalVolumeEnergy if mode == "nodal" else CageVolumeEnergy
+    energy = cls(solver.energy, solver.model, bulk_pa)
     solver.energy = energy
     solver._closeup_volume_energy = energy
     solver.iteration_graph = None

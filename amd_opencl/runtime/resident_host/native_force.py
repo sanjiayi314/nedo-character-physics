@@ -17,6 +17,7 @@ LOCK={
  "tet_grad_221.cl":"3cb5aaa93efeb15645b3861e56d89e34360812021de31d4ad786141622c33f05",
  "cloth_angle_port/atan2_ref221.cl":"bffdb2bee87d8dd3fd8eaabac11469333a52c6327948c3cce95bb5d183a1cb6f",
  "stitch_port/ordered_stitch.cl":"88dc7a71d4c17804fc601141e2ae770aee70810cca351a744763d2b035016403",
+ "body_surface_contact_221.cl":"e023c7d992c592f76984e8b022decb51bebd53351d693ba12f2911e04e2e05e1",
 }
 
 def read_source(name,locked=True):
@@ -40,6 +41,26 @@ def graph_slots(table,n):
     off=np.r_[0,np.cumsum(np.bincount(flat[ix],minlength=n))].astype(I)
     if len(off)!=n+1 or off[-1]!=len(order) or len(order)>=2**31:raise ValueError("Unsafe reduction table")
     return off,order
+
+SURFACE_KERNELS=("surface_contact_load221","surface_contact_gather221")
+
+@dataclass(frozen=True)
+class SurfaceContactSpec:
+    faces:np.ndarray
+    planes:int
+
+    def validate(self,n):
+        f=self.faces
+        if (not isinstance(f,np.ndarray) or f.dtype!=I or f.ndim!=2 or f.shape[1]!=3 or not len(f)
+                or len(f)*4>=2**31 or f.min()<0 or f.max()>=n
+                or np.any((f[:,0]==f[:,1])|(f[:,1]==f[:,2])|(f[:,2]==f[:,0]))
+                or type(self.planes) is not int or not 0<self.planes<=32):
+            raise ValueError("Invalid surface-contact specification")
+        return self
+
+    def metrics(self):
+        return {"triangles":len(self.faces),"samples_per_triangle":4,"planes_per_sample":self.planes,
+                "reduction":"fp64_ordered_face_samples"}
 
 @dataclass(frozen=True)
 class ForceSpec:
@@ -78,6 +99,8 @@ class ForceSpec:
     stitch_plan:object=None
     attachment_stiffness:float=0.0
     cage_volume:object=None
+    nodal_volume:object=None
+    surface_contact:object=None
 
     def validate(self):
         n=self.n
@@ -104,6 +127,15 @@ class ForceSpec:
             if type(self.cage_volume) is not CageVolumeSpec:
                 raise ValueError("Unverified cage-volume spec")
             self.cage_volume.validate(n,self.tets)
+        if self.nodal_volume is not None:
+            from native_volume import NodalVolumeSpec
+            if type(self.nodal_volume) is not NodalVolumeSpec or self.cage_volume is not None:
+                raise ValueError("Unverified or duplicate nodal-volume spec")
+            self.nodal_volume.validate(n,self.tets)
+        if self.surface_contact is not None:
+            if type(self.surface_contact) is not SurfaceContactSpec:
+                raise ValueError("Unverified surface-contact spec")
+            self.surface_contact.validate(n)
         numbers=(self.dt,self.gravity,self.cloth_mu,self.cloth_bulk,self.cloth_slope,self.tet_mu,self.tet_lam,
           self.stitch_stiffness,self.body_radius,self.contact_radius,self.body_stiffness,self.contact_stiffness,self.friction,
           self.contact_friction,self.epsilon,self.edge_epsilon)
@@ -136,11 +168,17 @@ class NativeForce:
                            attachment_stiffness=s.attachment_stiffness,prefix=tag+"sparse_stitch/")
         has_stitch=bool(len(s.stitch) or self.stitch_stage)
         order=s.order or (("stitch",) if has_stitch else ())
-        valid={"stitch","ground_friction","ground_kkt","compliant","soft_gravity","cage_volume"}
+        valid={"stitch","ground_friction","ground_kkt","compliant","soft_gravity","cage_volume",
+               "nodal_volume","surface_contact"}
+        volume_stage=("cage_volume" if s.cage_volume is not None else
+                      "nodal_volume" if s.nodal_volume is not None else None)
         if (any(k not in valid for k in order) or order.count("stitch")!=has_stitch
                 or order.count("ground_friction")!=bool(ground)
                 or order.count("cage_volume")!=(s.cage_volume is not None)
-                or (s.cage_volume is not None and (not order or order[0]!="cage_volume"))
+                or order.count("nodal_volume")!=(s.nodal_volume is not None)
+                or order.count("surface_contact")!=(s.surface_contact is not None)
+                or (volume_stage and (not order or order[0]!=volume_stage))
+                or (s.surface_contact is not None and order.index("surface_contact")!=bool(volume_stage))
                 or (ground is None and "ground_kkt" in order)
                 or (self.amendments is None and ({"compliant","soft_gravity"} & set(order)))):
             raise ValueError("Unverified ordered OpenCL force-stage inventory")
@@ -171,6 +209,13 @@ class NativeForce:
         if s.cage_volume is not None:
             from native_volume import NativeCageVolume
             self.volume=NativeCageVolume(arena,scalar,s.cage_volume,s.tets,self.tm,s.n,self.sticky,tag=tag+"cage_volume/")
+        elif s.nodal_volume is not None:
+            from native_volume import NativeNodalVolume
+            self.volume=NativeNodalVolume(arena,scalar,s.nodal_volume,s.tets,self.tm,s.n,self.sticky,tag=tag+"nodal_volume/")
+        self.surface=None
+        if s.surface_contact is not None:
+            self.surface=NativeSurfaceContact(arena,scalar,s.surface_contact,s.n,self.sticky,
+                                              radius=s.body_radius,tag=tag+"surface_contact/")
         if len(s.stitch) and self.stitch_stage is None:
             arena.compile(read_source("stitch_port/ordered_stitch.cl"),("stitch_grad_disjoint",))
             self.st=self.up("st",s.stitch);self.srat=self.up("srat",s.ratios)
@@ -180,8 +225,13 @@ class NativeForce:
         self.ar.write(b,raw or bytes(4));return b
     def qi(self,k):return self.S(C.c_int32,int(k))
     def qf(self,k):return self.S(C.c_float,float(k))
-    def begin_inputs(self,body,changed_metric=None,*,pin_boundary=None,attachment_targets=None):
+    def begin_inputs(self,body,changed_metric=None,*,pin_boundary=None,attachment_targets=None,
+                     surface_planes=None):
         a=self.ar
+        if self.surface is not None:
+            self.surface.begin(surface_planes)
+        elif surface_planes is not None:
+            raise ValueError("Surface planes supplied without an enabled native surface-contact stage")
         if self.stitch_stage is not None:
             self.stitch_stage.begin(attachment_targets)
         elif attachment_targets is not None:
@@ -209,10 +259,10 @@ class NativeForce:
                 a.write(b,raw)
                 if cache:self._body_bytes[index]=raw
         elif len(body):raise ValueError("Declared no body planes for epoch")
-    def begin(self,body,changed_metric=None,*,pin_boundary=None,attachment_targets=None):
+    def begin(self,body,changed_metric=None,*,pin_boundary=None,attachment_targets=None,surface_planes=None):
         self.ar.write(self.sticky,bytes(4))
         self.begin_inputs(body,changed_metric=changed_metric,pin_boundary=pin_boundary,
-                          attachment_targets=attachment_targets)
+                          attachment_targets=attachment_targets,surface_planes=surface_planes)
     def evaluate(self,position,inertia,previous,cat,*,body_stiffness=None,cloth_stiffness=None):
         s=self.s;n=self.n;a=self.ar
         bk=float(s.body_stiffness if body_stiffness is None else body_stiffness)
@@ -234,8 +284,11 @@ class NativeForce:
             a.dispatch("tet_gather",n,self.toff,self.tids,self.ts,out,tmp)
             out,tmp=tmp,out
         for stage in self.order:
-            if stage=="cage_volume":
+            if stage in ("cage_volume","nodal_volume"):
                 self.volume.dispatch(position,out,tmp)
+                out,tmp=tmp,out
+            elif stage=="surface_contact":
+                self.surface.dispatch(position,out,tmp,bk)
                 out,tmp=tmp,out
             elif stage=="stitch":
                 if self.stitch_stage is not None:
@@ -258,3 +311,37 @@ class NativeForce:
             self.stitch_stage.end()
     def check(self):
         self.check_status(int.from_bytes(self.ar.read(self.sticky),"little"))
+
+
+class NativeSurfaceContact:
+    """Cloth face-sample rigid contact; planes are replaced at every substep boundary."""
+
+    def __init__(self,arena,scalar,spec,n,sticky,*,radius,tag="force/surface_contact/"):
+        self.s=spec.validate(n);self.a=arena;self.S=scalar;self.n=n;self.sticky=sticky
+        self.radius=float(radius);self.ns=4*len(spec.faces);self._ready=False
+        arena.compile(read_source("body_surface_contact_221.cl"),SURFACE_KERNELS)
+        rows=self.ns*spec.planes
+        off,slot=graph_slots(spec.faces,n)
+        def upload(k,x):
+            b=arena.reserve(tag+k,x.nbytes);arena.write(b,x.tobytes());return b
+        self.faces=upload("faces",spec.faces)
+        self.voff=upload("vertex_offsets",off);self.slots=upload("vertex_slots",slot)
+        self.q=arena.reserve(tag+"plane_points",12*rows);self.nrm=arena.reserve(tag+"plane_normals",12*rows)
+        self.load=arena.reserve(tag+"load",8*rows);self.extra=arena.reserve(tag+"extra_gradient",12*n)
+
+    def begin(self,planes):
+        self._ready=False
+        if planes is None or len(planes)!=2:
+            raise ValueError("Missing surface-contact planes for this substep")
+        shape=(self.ns,self.s.planes,3)
+        q=expected(planes[0],shape,F,"surface plane points",True)
+        n=expected(planes[1],shape,F,"surface plane normals",True)
+        self.a.write(self.q,q.tobytes());self.a.write(self.nrm,n.tobytes())
+        self._ready=True
+
+    def dispatch(self,x,base,out,stiffness):
+        if not self._ready:raise RuntimeError("Surface contact requires a valid substep boundary")
+        a=self.a;k=self.S(C.c_int32,self.s.planes)
+        a.dispatch(SURFACE_KERNELS[0],self.ns,x,self.faces,self.q,self.nrm,k,self.S(C.c_double,self.radius),
+                   self.S(C.c_double,0.25*(float(stiffness)/self.radius)),self.load,self.sticky)
+        a.dispatch(SURFACE_KERNELS[1],self.n,self.voff,self.slots,self.load,self.nrm,k,base,self.extra,out,self.sticky)

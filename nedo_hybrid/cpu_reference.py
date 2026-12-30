@@ -497,8 +497,11 @@ class CpuReferenceSolver:
             count = len(control.body_next)
             if count < self.body_vertex_minimum:
                 raise ValueError("Body topology exceeds available vertices")
-            body = self.body_query.query(x, _vectors(control.body_next, count, "body_next"),
-                                         _vectors(control.body_current, count, "body_current"))
+            body_next = _vectors(control.body_next, count, "body_next")
+            body = self.body_query.query(x, body_next, _vectors(control.body_current, count, "body_current"))
+            surface = getattr(self, "_body_surface_contact", None)
+            if surface is not None:
+                surface.update_planes(x, body_next, self.body_query.faces)
         # Match the upstream moving spring target at this particular substep. In
         # the add-on, standard Ground KKT may wrap StitchEnergy; never let that
         # change whether its attachment receives the current body-space target.

@@ -290,7 +290,7 @@ class Epoch:
         return self.opt.read_history()
     def substep(self,x,inertia,target,hgrad,hupdate,hscale,planes,*,dm=None,body_stiffness=None,
                 cloth_stiffness=None,want_reference=False,iterations=None,pin_boundary=None,
-                attachment_targets=None,read_history=True):
+                attachment_targets=None,read_history=True,surface_planes=None):
         if not self.clean:raise RuntimeError("Discard poisoned epoch before continuing")
         self.clean=False
         s=self.s;a=self.a;n=s.force.n
@@ -307,6 +307,7 @@ class Epoch:
         amendments={}
         if pin_boundary is not None:amendments["pin_boundary"]=pin_boundary
         if attachment_targets is not None:amendments["attachment_targets"]=attachment_targets
+        if surface_planes is not None:amendments["surface_planes"]=surface_planes
         if self._packed_io:
             self.force.begin_inputs(planes,changed_metric=dm,**amendments)
             self.dat.begin(clear_fault=False,clear_refresh=False)

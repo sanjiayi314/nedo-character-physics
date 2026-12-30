@@ -1341,7 +1341,12 @@ class HybridSolver:
                 f"{self.normalization_mode} requires state.history.log_scale shape (1, {len(self.domain_order)}, 3), "
                 f"got {tuple(state.history.log_scale.shape)}"
             )
-        return super().prepare(state, control)
+        result = super().prepare(state, control)
+        surface = getattr(self, "_body_surface_contact", None)
+        if surface is not None:
+            # Same substep boundary as the vertex body planes queried above.
+            surface.update_planes(state.positions, control.body_next, self.body_query.faces)
+        return result
 
     @torch.no_grad()
     def pre_roll(
@@ -1438,6 +1443,10 @@ class HybridSolver:
             row["body_max_depth_mm"] = float((-gap).clamp_min(0).max().item() * 1000.0)
         else:
             row["body_max_depth_mm"] = 0.0
+        surface = getattr(self, "_body_surface_contact", None)
+        if surface is not None and body is not None:
+            # Vertex depth alone reads 0 while a triangle chord cuts the body.
+            row["body_surface_max_depth_mm"] = surface.max_depth_mm(state.positions, body, self.body_query.faces)
 
         if state.history is not None:
             row["log_scale"] = state.history.log_scale[0].detach().cpu().tolist()
