@@ -202,12 +202,19 @@ def _extract_exporter_function(name: str):
 
 def test_pin_release_frame_export_conversion_is_zero_based():
     conv = _extract_exporter_function("pin_release_frame_to_job")
+    assert conv(None, 0) is None
     assert conv(None, 1) is None
+    assert conv(-1, 0) is None
     assert conv(-1, 1) is None
-    assert conv(0, 1) is None
-    assert conv(11, 1) == 10  # 1-based Blender frame 11 with frame_start=1 -> exported frame 10
+    assert conv(0, 0) == 0
+    assert conv(0, 1) == 0  # frame 0 before frame_start=1 clamps to exported frame 0
+    assert conv(0, 21) == 0
+    assert conv(11, 1) == 10  # Blender frame 11 with frame_start=1 -> exported frame 10
     assert conv(25, 21) == 4
     assert conv(5, 21) == 0  # release before the first exported frame -> free from frame 0
+    for bad in (True, False, np.bool_(True), np.bool_(False)):
+        with pytest.raises(ValueError):
+            conv(bad, 0)
 
 
 def test_pin_release_frame_job_npz_roundtrip_and_backward_compat(tmp_path: Path):
