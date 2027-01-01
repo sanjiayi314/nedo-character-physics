@@ -815,7 +815,7 @@ class NedoClothItem(bpy.types.PropertyGroup):
     pin_release_frame: IntProperty(
         name="Pin Release Frame",
         description=(
-            "1-based Blender frame at which this garment's Pin vertices are released to fall freely "
+            "Blender frame (0 or higher) at which this garment's Pin vertices are released to fall freely "
             "(-1 = keep pinned for the entire solve)"
         ),
         default=-1,
@@ -1694,7 +1694,7 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
     )
     post_release_frame: IntProperty(
         name="Post-Release Frame",
-        description="1-based Blender frame for staged friction (-1 = auto earliest release/seam open)",
+        description="Blender frame (0 or higher) for staged friction (-1 = auto earliest release/seam open)",
         default=-1,
         min=-1,
     )

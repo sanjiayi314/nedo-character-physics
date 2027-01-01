@@ -82,16 +82,22 @@ def nedo_to_bl(pts: np.ndarray) -> np.ndarray:
 
 
 def pin_release_frame_to_job(pin_release_frame: int | None, frame_start: int) -> int | None:
-    """Convert a 1-based Blender ``pin_release_frame`` to the 0-based exported frame index.
+    """Convert a Blender event frame to the 0-based exported frame index.
 
-    ``None``, ``-1`` (and ``0``) mean "never release" and export ``None``. Otherwise returns
-    ``max(0, pin_release_frame - frame_start)`` so a release at/before the first exported frame
-    frees the cloth from frame 0 (matches ``nedo_hybrid.runner`` semantics).
+    ``None`` and negative values (``-1``) mean "never trigger" and export ``None``. Any
+    non-negative integer frame (including ``0``) is mapped to
+    ``max(0, pin_release_frame - int(frame_start))`` so an event at or before the first
+    exported frame triggers at exported frame ``0`` (matching ``nedo_hybrid.runner`` and
+    ``seam_open_frame`` semantics).
     """
     if pin_release_frame is None:
         return None
+    if isinstance(pin_release_frame, bool) or (
+        type(pin_release_frame).__module__ == "numpy" and type(pin_release_frame).__name__ in ("bool", "bool_")
+    ):
+        raise ValueError(f"Event frame must be None or an integer, got {pin_release_frame!r}.")
     value = int(pin_release_frame)
-    if value <= 0:
+    if value < 0:
         return None
     return max(0, value - int(frame_start))
 

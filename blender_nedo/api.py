@@ -4656,11 +4656,13 @@ def configure_solver(
 
 
 def _normalize_pin_release_frame(value: int | None) -> int:
-    """Map ``None``/negative/zero to ``-1`` (never) and keep positive 1-based frames."""
+    """Map ``None``/negative values to ``-1`` (never) and keep non-negative Blender frames (including ``0``)."""
     if value is None:
         return -1
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"pin_release_frame must be an integer, got {value!r}.")
     iv = int(value)
-    return iv if iv >= 1 else -1
+    return iv if iv >= 0 else -1
 
 
 def add_cloth(
@@ -4675,8 +4677,9 @@ def add_cloth(
     """Register one cloth mesh (appending to ``settings.cloth_items``).
 
     ``pin_vgroup`` defaults to ``"Pin"`` when such a vertex group exists. ``pin_release_frame``
-    is a 1-based Blender frame (``-1`` = never release): the garment's Pin vertices follow the
-    animation up to ``pin_release_frame - 1`` and are free from ``pin_release_frame`` on.
+    is a non-negative Blender frame including ``0`` (``-1`` = never release): the garment's Pin
+    vertices follow the animation up to ``pin_release_frame - 1`` and are free from
+    ``pin_release_frame`` on.
     ``pin_stiffness`` (``0`` = hard pin, ``> 0`` = compliant spring) and ``pin_axes``
     (``XYZ`` / ``Z`` / ``XY`` / ``X`` / ``Y``) configure compliant pins; ``None`` keeps the defaults.
     """
@@ -4713,7 +4716,7 @@ def add_cloth(
             slot.pin_vgroup = str(pin_vgroup)
         elif not slot.pin_vgroup and "Pin" in c_obj.vertex_groups:
             slot.pin_vgroup = "Pin"
-        if not already_registered or norm_rel >= 1:
+        if not already_registered or norm_rel >= 0:
             slot.pin_release_frame = norm_rel
         if stiffness_v is not None:
             slot.pin_stiffness = stiffness_v
@@ -4969,7 +4972,8 @@ def add_cross_stitch(
     """Stitch ``vgroup_a`` on one registered cloth to ``vgroup_b`` on another.
 
     ``cloth_a`` / ``cloth_b`` may be registered cloth object names, objects or indices into
-    ``settings.cloth_items``. ``break_frame`` is a 1-based Blender frame (``-1`` keeps the stitch closed).
+    ``settings.cloth_items``. ``break_frame`` is a non-negative Blender frame including ``0``
+    (``-1`` keeps the stitch closed).
     Each vertex group must have the same nonzero count of positive-weight vertices.
     """
     ctx = _resolve_context(context)
@@ -4994,7 +4998,7 @@ def add_cross_stitch(
         stiffness_v = float(stiffness)
         if not (math.isfinite(stiffness_v) and stiffness_v >= 1.0):
             raise ValueError(f"stiffness must be finite and >= 1, got {stiffness!r}.")
-        brk = int(break_frame)
+        brk = _validated_int(break_frame, "break_frame", min_val=-1, max_val=_BLENDER_MAXFRAME)
         _guard_cloth_control_change(ctx, settings, [settings.cloth_items[a].obj, settings.cloth_items[b].obj])
         lp_guard = ensure_live_preview_stopped(ctx, reason="api.add_cross_stitch")
         _require_live_preview_stopped_ok("add_cross_stitch", lp_guard)
@@ -5003,7 +5007,7 @@ def add_cross_stitch(
         item.cloth_b_index = b
         item.vgroup_a = str(vgroup_a)
         item.vgroup_b = str(vgroup_b)
-        item.break_frame = brk if brk >= 1 else -1
+        item.break_frame = brk if brk >= 0 else -1
         item.stiffness = stiffness_v
         settings.cross_stitch_active_index = len(settings.cross_stitch_items) - 1
         return _store_last_report(
