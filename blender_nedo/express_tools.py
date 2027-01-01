@@ -27,7 +27,11 @@ from mathutils import Euler, Matrix, Quaternion, Vector
 from mathutils.bvhtree import BVHTree
 import numpy as np
 
-from .exporter import TOPOLOGY_CHANGING_MODIFIER_TYPES, amd_requires_per_cage
+from .exporter import (
+    TOPOLOGY_CHANGING_MODIFIER_TYPES,
+    amd_requires_per_cage,
+    broadphase_component_filter_unsupported,
+)
 from .i18n import tr
 from .proxy_collider import (
     create_watertight_proxy,
@@ -2715,6 +2719,11 @@ def apply_preflight_fix(context: bpy.types.Context, settings, code: str, target:
                 raise ValueError(tr(context, "fix_amd_per_cage_stale"))
             settings.normalization_mode = "PER_CAGE"
             res = {"normalization_mode": "PER_CAGE"}
+        elif code_u == "BROADPHASE_COMPONENT_FILTER_UNSUPPORTED":
+            if not broadphase_component_filter_unsupported(context, settings):
+                raise ValueError(tr(context, "fix_disable_component_filter_stale"))
+            settings.broadphase_component_filter = False
+            res = {"broadphase_component_filter": False}
         elif code_u == "PROXY_DIVERGENCE":
             was_vp_hidden = bool(
                 settings.proxy_collider is not None and getattr(settings.proxy_collider, "hide_viewport", False)

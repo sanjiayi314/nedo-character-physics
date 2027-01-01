@@ -1622,8 +1622,8 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
         min=524288, max=2097152, default=524288,
     )
     broadphase_component_filter: BoolProperty(
-        name="Live component bounds filter",
-        description="Skip only provably disjoint live component bounds; never disable an interacting pair",
+        name="Live component bounds filter (CPU / AMD OpenCL only)",
+        description="Skip only provably disjoint live component bounds; never disable an interacting pair (CPU reference or AMD OpenCL backend only)",
         default=False,
     )
     soft_pinch_recovery: BoolProperty(

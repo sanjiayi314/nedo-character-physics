@@ -52,6 +52,28 @@ def amd_requires_per_cage(context, settings) -> bool:
     return selected_local_device(prefs) == DEVICE and not amd_opencl_experimental_normalization_enabled(prefs)
 
 
+def broadphase_component_filter_unsupported(context, settings) -> bool:
+    """True when broadphase_component_filter is enabled on an unsupported backend."""
+    if not bool(getattr(settings, "broadphase_component_filter", False)):
+        return False
+    mode = str(getattr(settings, "execution_mode", "") or "").strip().upper()
+    if mode == "GPUDOCK_DIRECT":
+        return True
+    if mode != "LOCAL_SOLVE":
+        return False
+    from .amd_opencl_client import DEVICE, selected_local_device
+    from .properties import get_addon_preferences
+
+    return selected_local_device(get_addon_preferences(context)) != DEVICE
+
+
+def broadphase_component_filter_folder_sync_warning(context, settings) -> bool:
+    """True when broadphase_component_filter is enabled with Folder Sync export."""
+    if not bool(getattr(settings, "broadphase_component_filter", False)):
+        return False
+    return str(getattr(settings, "execution_mode", "") or "").strip().upper() == "FOLDER_SYNC"
+
+
 # ---------------------------------------------------------------------------
 # Self-contained coordinate & manifest protocol (matches nedo_hybrid 100%)
 # ---------------------------------------------------------------------------
@@ -1218,6 +1240,21 @@ def run_preflight_structured(
             "AMD OpenCL Preview with >1 soft cage requires Optimizer Mode = Per-Cage (PER_CAGE).",
             fix_op="nedo.fix_preflight_issue",
             fix_label_key="fix_amd_per_cage",
+        )
+
+    if broadphase_component_filter_unsupported(context, settings):
+        _err(
+            "BROADPHASE_COMPONENT_FILTER_UNSUPPORTED",
+            "Live component bounds filter currently requires CPU or AMD OpenCL backend; "
+            "disable it for CUDA or Colab GPUDock solves.",
+            fix_op="nedo.fix_preflight_issue",
+            fix_label_key="fix_disable_component_filter",
+        )
+    elif broadphase_component_filter_folder_sync_warning(context, settings):
+        _warn(
+            "BROADPHASE_COMPONENT_FILTER_CPU_AMD_ONLY",
+            "Live component bounds filter requires a CPU or AMD OpenCL worker; "
+            "syncing this bundle to Colab CUDA will fail.",
         )
 
     has_errors = any(it.severity == "error" for it in issues)
