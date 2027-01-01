@@ -19,6 +19,7 @@ from .proxy_collider import ensure_object_mode
 
 
 _USD_VALID_EXTS = (".usd", ".usda", ".usdc", ".usdz")
+_PREROLL_PLAYBACK_DIR_RE = re.compile(r"preroll_playback(?:_[0-9a-f]{32})?")
 
 
 def _is_helper_mesh_object(obj: bpy.types.Object, settings) -> bool:
@@ -194,7 +195,7 @@ def export_baked_cache(
                 if (m.type == "MESH_CACHE" and m.name.startswith("NeDO_") and
                         (m.show_viewport or m.show_render)):
                     path = Path(bpy.path.abspath(m.filepath))
-                    if re.fullmatch(r"preroll_playback_[0-9a-f]{32}", path.parent.name):
+                    if _PREROLL_PLAYBACK_DIR_RE.fullmatch(path.parent.name):
                         begin = int(m.frame_start)
                         cache_ranges.append((begin, begin + read_pc2_header(path)["num_samples"] - 1))
     if cache_ranges:
