@@ -819,6 +819,7 @@ class TinyNedoGpuSolver:
             "n_c2": mk_pipe(m_nedo, "nedo_coarse2"),
             "n_prolong": mk_pipe(m_nedo, "nedo_prolong"),
             "n_update": mk_pipe(m_nedo, "nedo_update"),
+            "n_scale": mk_pipe(m_nedo, "nedo_scale"),
             "n_finish": mk_pipe(m_nedo, "nedo_finish"),
             "dat_init": mk_pipe(m_dat, "dat_init"),
             "dat_apply_pred": mk_pipe(m_dat, "dat_apply_pred"),
@@ -1233,16 +1234,25 @@ class TinyNedoGpuSolver:
                 ),
                 self.wg_v,
             ),
+            "n_scale": (
+                p["n_scale"],
+                (
+                    bg(p["n_scale"], 0, [(0, self.nedo_u), (1, self.weights_buf)]),
+                    bg(p["n_scale"], 1, [(4, self.log_scale_buf)]),
+                    bg(p["n_scale"], 2, [(4, self.pool_acc_buf)]),
+                ),
+                1,
+            ),
             "n_finish": (
                 p["n_finish"],
                 (
-                    bg(p["n_finish"], 0, [(0, self.nedo_u), (1, self.weights_buf)]),
+                    bg(p["n_finish"], 0, [(0, self.nedo_u)]),
                     bg(
                         p["n_finish"],
                         1,
                         [(1, self.raw_grad_buf), (4, self.log_scale_buf), (5, self.update_out_buf)],
                     ),
-                    bg(p["n_finish"], 2, [(3, self.dir_buf), (4, self.pool_acc_buf)]),
+                    bg(p["n_finish"], 2, [(3, self.dir_buf)]),
                 ),
                 self.wg_v,
             ),
@@ -1321,6 +1331,7 @@ class TinyNedoGpuSolver:
                 "n_c2",
                 "n_prolong",
                 "n_update",
+                "n_scale",
                 "n_finish",
                 "dat_init",
             )

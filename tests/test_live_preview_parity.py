@@ -2525,3 +2525,342 @@ def test_sync_hot_params_if_changed_sends_incremental_diff_without_tissue_up_axi
             if k == "blender_nedo" or k.startswith("blender_nedo.") or k in stubs:
                 sys.modules.pop(k, None)
         sys.modules.update(saved)
+
+
+# ---------------------------------------------------------------------------
+# 6. Tiny-NeDO v2 WGSL shared-memory weight cache & nedo_scale pass regressions
+# ---------------------------------------------------------------------------
+
+
+def _extract_wgsl_fn_body(wgsl_src: str, fn_name: str) -> str:
+    """Extract the full body (including outer braces) of a WGSL function by name."""
+    import re
+
+    m = re.search(rf"\bfn\s+{re.escape(fn_name)}\s*\(", wgsl_src)
+    assert m is not None, f"WGSL entry point {fn_name!r} not found"
+    brace_start = wgsl_src.index("{", m.end())
+    depth = 0
+    for pos in range(brace_start, len(wgsl_src)):
+        ch = wgsl_src[pos]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return wgsl_src[brace_start : pos + 1]
+    raise AssertionError(f"Unclosed braces in WGSL function {fn_name!r}")
+
+
+def test_tiny_nedo_wgsl_shared_cache_and_scale_pass_structure() -> None:
+    """Verify nedo_update stages weights through <=16 KiB workgroup SRAM and nedo_scale runs as a 1-WG pass."""
+    import ast
+    import re
+
+    adir = live_assets_dir()
+    wgsl_src = (adir / "tiny_nedo_v2.wgsl").read_text(encoding="utf-8")
+    manifest = json.loads((adir / "tiny_nedo_v2_w32.manifest.json").read_text(encoding="utf-8"))
+    tensors = manifest["tensors"]
+
+    # 1. Manifest contiguity matches the 4 staged weight loads in nedo_update
+    assert tensors["proj_w"]["offset"] + tensors["proj_w"]["length"] == tensors["proj_b"]["offset"]
+    assert tensors["proj_w"]["length"] + tensors["proj_b"]["length"] == 1056
+    assert tensors["w3"]["offset"] + tensors["w3"]["length"] == tensors["b3"]["offset"]
+    assert tensors["w3"]["length"] + tensors["b3"]["length"] == 2112
+    assert tensors["w4"]["offset"] + tensors["w4"]["length"] == tensors["b4"]["offset"]
+    assert tensors["w4"]["length"] + tensors["b4"]["length"] == 2080
+    assert tensors["d1_w"]["offset"] + tensors["d1_w"]["length"] == tensors["d1_b"]["offset"]
+    assert tensors["d1_b"]["offset"] + tensors["d1_b"]["length"] == tensors["d2_w"]["offset"]
+    assert tensors["d2_w"]["offset"] + tensors["d2_w"]["length"] == tensors["d2_b"]["offset"]
+    assert (
+        tensors["d1_w"]["length"]
+        + tensors["d1_b"]["length"]
+        + tensors["d2_w"]["length"]
+        + tensors["d2_b"]["length"]
+        == 1188
+    )
+
+    # 2. nedo_update uses single <=16 KiB wg_shared array, no wg_pool_local, and no direct compute reads from weights[]
+    assert "wg_pool_local" not in wgsl_src
+    m_shared = re.search(r"var<workgroup>\s+wg_shared\s*:\s*array<f32,\s*(\d+)>\s*;", wgsl_src)
+    assert m_shared is not None, "Expected var<workgroup> wg_shared: array<f32, 2112>;"
+    wg_shared_elems = int(m_shared.group(1))
+    assert wg_shared_elems == 2112
+    assert wg_shared_elems * 4 <= 16384  # WebGPU maxComputeWorkgroupStorageSize floor
+
+    update_body = _extract_wgsl_fn_body(wgsl_src, "nedo_update")
+    # Every weights[...] access inside nedo_update must be a cooperative load into wg_shared[idx]
+    weight_accesses = re.findall(r"weights\[([^\]]+)\]", update_body)
+    assert weight_accesses == [
+        "OFF_PROJ_W + idx",
+        "OFF_W3 + idx",
+        "OFF_W4 + idx",
+        "OFF_D1_W + idx",
+    ], f"Unexpected direct weights[] accesses in nedo_update: {weight_accesses}"
+    for forbidden in ("OFF_PROJ_B", "OFF_B3", "OFF_B4", "OFF_D1_B", "OFF_D2_W", "OFF_D2_B"):
+        assert f"weights[{forbidden}" not in update_body
+
+    # All workgroupBarrier() calls in nedo_update must be at top-level uniform control flow (brace depth == 1)
+    depth = 0
+    barriers_found = 0
+    for line in update_body.splitlines():
+        code = line.split("//", 1)[0]
+        if "workgroupBarrier()" in code:
+            assert depth == 1, f"Non-uniform workgroupBarrier() at brace depth {depth}: {line}"
+            barriers_found += 1
+        depth += code.count("{") - code.count("}")
+    assert barriers_found >= 9  # 4*(load+use) + pooling
+
+    # 3. nedo_scale entry point exists with @workgroup_size(32) and 256 B workgroup SRAM
+    assert re.search(r"@compute\s+@workgroup_size\(32\)\s*fn\s+nedo_scale\b", wgsl_src)
+    assert re.search(r"var<workgroup>\s+wg_scale_pooled\s*:\s*array<f32,\s*32>\s*;", wgsl_src)
+    assert re.search(r"var<workgroup>\s+wg_scale_sh\s*:\s*array<f32,\s*32>\s*;", wgsl_src)
+    scale_body = _extract_wgsl_fn_body(wgsl_src, "nedo_scale")
+    assert "pool_acc[tid]" in scale_body
+    assert "OFF_S1_W" in scale_body and "OFF_S2_W" in scale_body
+    assert "log_scale[1]" in scale_body
+
+    # 4. nedo_finish is simplified: no weights, no pool_acc, no wg_next_scale, no workgroupBarrier
+    assert "wg_next_scale" not in wgsl_src
+    finish_body = _extract_wgsl_fn_body(wgsl_src, "nedo_finish")
+    for removed in ("weights", "pool_acc", "workgroupBarrier", "OFF_S1_", "OFF_S2_"):
+        assert removed not in finish_body, f"Unexpected {removed!r} remaining in nedo_finish"
+    assert "exp(log_scale[1].xyz)" in finish_body
+    assert "update_out[i]" in finish_body
+
+    # 5. worker/live_preview_worker.py registers n_scale, binds it with 1 WG, trims n_finish bindings, and orders _iter_ops
+    worker_src = WORKER_SCRIPT.read_text(encoding="utf-8")
+    tree = ast.parse(worker_src)
+
+    found_n_scale_pipe = False
+    found_n_scale_stage = False
+    found_n_finish_stage = False
+    iter_ops_keys: list[str] | None = None
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            for k, v in zip(node.keys, node.values):
+                if isinstance(k, ast.Constant) and k.value == "n_scale":
+                    if (
+                        isinstance(v, ast.Call)
+                        and isinstance(v.func, ast.Name)
+                        and v.func.id == "mk_pipe"
+                        and len(v.args) == 2
+                        and isinstance(v.args[1], ast.Constant)
+                        and v.args[1].value == "nedo_scale"
+                    ):
+                        found_n_scale_pipe = True
+                    elif isinstance(v, ast.Tuple) and len(v.elts) == 3:
+                        # (p["n_scale"], (bg0, bg1, bg2), 1)
+                        assert isinstance(v.elts[2], ast.Constant) and v.elts[2].value == 1
+                        found_n_scale_stage = True
+                elif isinstance(k, ast.Constant) and k.value == "n_finish":
+                    if isinstance(v, ast.Tuple) and len(v.elts) == 3:
+                        bgs_tuple = v.elts[1]
+                        stage_text = ast.unparse(bgs_tuple)
+                        assert "weights_buf" not in stage_text, "n_finish must not bind unused weights_buf"
+                        assert "pool_acc_buf" not in stage_text, "n_finish must not bind unused pool_acc_buf"
+                        assert "nedo_u" in stage_text and "log_scale_buf" in stage_text and "dir_buf" in stage_text
+                        found_n_finish_stage = True
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Attribute) and tgt.attr == "_iter_ops":
+                    # Extract string keys from the list comprehension inside self._iter_ops
+                    for sub in ast.walk(node.value):
+                        if isinstance(sub, ast.comprehension) and isinstance(sub.iter, ast.Tuple):
+                            iter_ops_keys = [
+                                elt.value for elt in sub.iter.elts if isinstance(elt, ast.Constant)
+                            ]
+
+    assert found_n_scale_pipe, "n_scale pipeline not registered in live_preview_worker.py"
+    assert found_n_scale_stage, "n_scale stage (with 1 workgroup) not defined in live_preview_worker.py"
+    assert found_n_finish_stage, "n_finish stage not found in live_preview_worker.py"
+    assert iter_ops_keys is not None, "_iter_ops stage list not found"
+    idx_u = iter_ops_keys.index("n_update")
+    assert iter_ops_keys[idx_u : idx_u + 3] == ["n_update", "n_scale", "n_finish"]
+
+
+def test_tiny_nedo_staged_cache_and_scale_pass_numerical_parity() -> None:
+    """FP32 simulation confirms staged wg_shared nedo_update + nedo_scale + nedo_finish matches original exactly."""
+    adir = live_assets_dir()
+    weights = np.frombuffer((adir / "tiny_nedo_v2_w32.f32.bin").read_bytes(), dtype=np.float32)
+
+    W = 32
+    HIDDEN = 64
+    WG_SIZE = 64
+    NORM_EPS = np.float32(1.0e-5)
+    MIN_LS = np.float32(-11.5)
+    MAX_LS = np.float32(0.5)
+    POOL_SCALE = np.float32(4096.0)
+
+    OFF_PROJ_W, OFF_PROJ_B = 1536, 2560
+    OFF_W3, OFF_B3 = 2592, 4640
+    OFF_W4, OFF_B4 = 4704, 6752
+    OFF_D1_W, OFF_D1_B = 6784, 7808
+    OFF_D2_W, OFF_D2_B = 7840, 7968
+    OFF_S1_W, OFF_S1_B = 7972, 8996
+    OFF_S2_W, OFF_S2_B = 9028, 9156
+
+    def safe_tanh(x: np.float32) -> np.float32:
+        return np.float32(math.tanh(float(np.clip(x, np.float32(-15.0), np.float32(15.0)))))
+
+    def silu(x: np.float32) -> np.float32:
+        xc = float(np.clip(x, np.float32(-20.0), np.float32(20.0)))
+        return np.float32(float(x) / (1.0 + math.exp(-xc)))
+
+    def gelu(x: np.float32) -> np.float32:
+        xf = float(x)
+        ax = abs(xf * 0.7071067811865476)
+        s = 1.0 if xf >= 0.0 else -1.0
+        t = 1.0 / (1.0 + 0.3275911 * ax)
+        poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t
+        erf_v = s * (1.0 - poly * math.exp(-ax * ax))
+        return np.float32(0.5 * xf * (1.0 + erf_v))
+
+    for num_verts in (64, 73):  # full workgroup + partial tail workgroup
+        rng = np.random.default_rng(1000 + num_verts)
+        h0_buf = rng.standard_normal((num_verts, W)).astype(np.float32)
+        v_buf = rng.standard_normal((num_verts, W)).astype(np.float32)
+        raw_grad_w = (rng.random(num_verts) < 0.2).astype(np.float32)
+        log_scale_0 = np.array([-4.0, -3.5, -4.2], dtype=np.float32)
+
+        # Build simple 2-neighbor CSR
+        csr_row_ptr = np.arange(0, 2 * num_verts + 1, 2, dtype=np.uint32)
+        csr_neighbors = np.empty(2 * num_verts, dtype=np.uint32)
+        for i in range(num_verts):
+            csr_neighbors[2 * i] = (i + 1) % num_verts
+            csr_neighbors[2 * i + 1] = (i + num_verts - 1) % num_verts
+
+        # Reference (original direct weights[] + monolithic nedo_finish)
+        dir_ref = np.zeros((num_verts, 3), dtype=np.float32)
+        pool_ref = np.zeros(W, dtype=np.int64)
+        n_wg = (num_verts + WG_SIZE - 1) // WG_SIZE
+        for wg in range(n_wg):
+            wg_hln = np.zeros((WG_SIZE, W), dtype=np.float32)
+            for tid in range(WG_SIZE):
+                i = wg * WG_SIZE + tid
+                if i >= num_verts:
+                    continue
+                m = np.float32(0.5) * (v_buf[csr_neighbors[2 * i]] + v_buf[csr_neighbors[2 * i + 1]])
+                r = h0_buf[i] + weights[OFF_PROJ_B : OFF_PROJ_B + W] + m @ weights[OFF_PROJ_W : OFF_PROJ_W + W * W].reshape(W, W)
+                r = r.astype(np.float32)
+                r_mean = np.float32(np.mean(r, dtype=np.float32))
+                r_inv = np.float32(1.0 / math.sqrt(float(np.mean((r - r_mean) ** 2, dtype=np.float32)) + float(NORM_EPS)))
+                r_ln = ((r - r_mean) * r_inv).astype(np.float32)
+                mid_pre = weights[OFF_B3 : OFF_B3 + HIDDEN] + r_ln @ weights[OFF_W3 : OFF_W3 + W * HIDDEN].reshape(W, HIDDEN)
+                mid = np.array([gelu(np.float32(v)) for v in mid_pre], dtype=np.float32)
+                h_out = (r + weights[OFF_B4 : OFF_B4 + W] + mid @ weights[OFF_W4 : OFF_W4 + HIDDEN * W].reshape(HIDDEN, W)).astype(np.float32)
+                h_mean = np.float32(np.mean(h_out, dtype=np.float32))
+                h_inv = np.float32(1.0 / math.sqrt(float(np.mean((h_out - h_mean) ** 2, dtype=np.float32)) + float(NORM_EPS)))
+                h_ln = ((h_out - h_mean) * h_inv).astype(np.float32)
+                wg_hln[tid] = h_ln
+                dh_pre = weights[OFF_D1_B : OFF_D1_B + W] + h_ln @ weights[OFF_D1_W : OFF_D1_W + W * W].reshape(W, W)
+                dh = np.array([silu(np.float32(v)) for v in dh_pre], dtype=np.float32)
+                d2_w = weights[OFF_D2_W : OFF_D2_W + W * 4].reshape(W, 4)[:, :3]
+                d3 = (weights[OFF_D2_B : OFF_D2_B + 3] + dh @ d2_w).astype(np.float32)
+                dir_ref[i] = [safe_tanh(d3[0]), safe_tanh(d3[1]), safe_tanh(d3[2])]
+            for c in range(W):
+                s = np.float32(np.sum(wg_hln[:, c], dtype=np.float32))
+                pool_ref[c] += int(round(float(s * POOL_SCALE)))
+
+        inv_n = np.float32(1.0 / (float(POOL_SCALE) * float(num_verts)))
+        pooled_ref = (pool_ref.astype(np.float32) * inv_n).astype(np.float32)
+        sh_pre_ref = weights[OFF_S1_B : OFF_S1_B + W] + pooled_ref @ weights[OFF_S1_W : OFF_S1_W + W * W].reshape(W, W)
+        sh_ref = np.array([silu(np.float32(v)) for v in sh_pre_ref], dtype=np.float32)
+        s2_w = weights[OFF_S2_W : OFF_S2_W + W * 4].reshape(W, 4)[:, :3]
+        z_ref = (weights[OFF_S2_B : OFF_S2_B + 3] + sh_ref @ s2_w).astype(np.float32)
+        ctrl_ref = np.array([np.float32(2.0 * float(safe_tanh(np.float32(z_ref[c] * 0.5))) - 1.0) for c in range(3)], dtype=np.float32)
+        ls1_ref = np.clip(log_scale_0 + ctrl_ref, MIN_LS, MAX_LS).astype(np.float32)
+        scale_ref = np.exp(ls1_ref).astype(np.float32)
+        free_mask = np.where(raw_grad_w < 0.5, 1.0, 0.0).astype(np.float32)
+        upd_ref = (dir_ref * scale_ref[None, :] * free_mask[:, None]).astype(np.float32)
+
+        # New staged wg_shared nedo_update + single-WG nedo_scale + simplified nedo_finish
+        dir_new = np.zeros((num_verts, 3), dtype=np.float32)
+        pool_new = np.zeros(W, dtype=np.int64)
+        for wg in range(n_wg):
+            wg_shared = np.zeros(2112, dtype=np.float32)
+            r_arr = np.zeros((WG_SIZE, W), dtype=np.float32)
+            r_ln_arr = np.zeros((WG_SIZE, W), dtype=np.float32)
+            mid_arr = np.zeros((WG_SIZE, HIDDEN), dtype=np.float32)
+            h_ln_arr = np.zeros((WG_SIZE, W), dtype=np.float32)
+
+            # Stage A: load 1056 from OFF_PROJ_W
+            for tid in range(WG_SIZE):
+                for idx in range(tid, 1056, WG_SIZE):
+                    wg_shared[idx] = weights[OFF_PROJ_W + idx]
+            for tid in range(WG_SIZE):
+                i = wg * WG_SIZE + tid
+                if i < num_verts:
+                    m = np.float32(0.5) * (v_buf[csr_neighbors[2 * i]] + v_buf[csr_neighbors[2 * i + 1]])
+                    pb = OFF_PROJ_B - OFF_PROJ_W
+                    r = (h0_buf[i] + wg_shared[pb : pb + W] + m @ wg_shared[: W * W].reshape(W, W)).astype(np.float32)
+                    r_arr[tid] = r
+                    r_mean = np.float32(np.mean(r, dtype=np.float32))
+                    r_inv = np.float32(1.0 / math.sqrt(float(np.mean((r - r_mean) ** 2, dtype=np.float32)) + float(NORM_EPS)))
+                    r_ln_arr[tid] = ((r - r_mean) * r_inv).astype(np.float32)
+
+            # Stage B: load 2112 from OFF_W3
+            for tid in range(WG_SIZE):
+                for idx in range(tid, 2112, WG_SIZE):
+                    wg_shared[idx] = weights[OFF_W3 + idx]
+            for tid in range(WG_SIZE):
+                i = wg * WG_SIZE + tid
+                if i < num_verts:
+                    b3_off = OFF_B3 - OFF_W3
+                    mid_pre = wg_shared[b3_off : b3_off + HIDDEN] + r_ln_arr[tid] @ wg_shared[: W * HIDDEN].reshape(W, HIDDEN)
+                    mid_arr[tid] = np.array([gelu(np.float32(v)) for v in mid_pre], dtype=np.float32)
+
+            # Stage C: load 2080 from OFF_W4
+            for tid in range(WG_SIZE):
+                for idx in range(tid, 2080, WG_SIZE):
+                    wg_shared[idx] = weights[OFF_W4 + idx]
+            for tid in range(WG_SIZE):
+                i = wg * WG_SIZE + tid
+                if i < num_verts:
+                    b4_off = OFF_B4 - OFF_W4
+                    h_out = (r_arr[tid] + wg_shared[b4_off : b4_off + W] + mid_arr[tid] @ wg_shared[: HIDDEN * W].reshape(HIDDEN, W)).astype(np.float32)
+                    h_mean = np.float32(np.mean(h_out, dtype=np.float32))
+                    h_inv = np.float32(1.0 / math.sqrt(float(np.mean((h_out - h_mean) ** 2, dtype=np.float32)) + float(NORM_EPS)))
+                    h_ln_arr[tid] = ((h_out - h_mean) * h_inv).astype(np.float32)
+
+            # Stage D: load 1188 from OFF_D1_W
+            for tid in range(WG_SIZE):
+                for idx in range(tid, 1188, WG_SIZE):
+                    wg_shared[idx] = weights[OFF_D1_W + idx]
+            for tid in range(WG_SIZE):
+                i = wg * WG_SIZE + tid
+                if i < num_verts:
+                    d1b = OFF_D1_B - OFF_D1_W
+                    d2w = OFF_D2_W - OFF_D1_W
+                    d2b = OFF_D2_B - OFF_D1_W
+                    dh_pre = wg_shared[d1b : d1b + W] + h_ln_arr[tid] @ wg_shared[: W * W].reshape(W, W)
+                    dh = np.array([silu(np.float32(v)) for v in dh_pre], dtype=np.float32)
+                    d3 = (wg_shared[d2b : d2b + 3] + dh @ wg_shared[d2w : d2w + W * 4].reshape(W, 4)[:, :3]).astype(np.float32)
+                    dir_new[i] = [safe_tanh(d3[0]), safe_tanh(d3[1]), safe_tanh(d3[2])]
+
+            # Reuse wg_shared[0..2047] for local pooling
+            for tid in range(WG_SIZE):
+                wg_shared[tid * W : (tid + 1) * W] = h_ln_arr[tid]
+            for tid in range(W):
+                s = np.float32(np.sum(wg_shared[tid : WG_SIZE * W : W], dtype=np.float32))
+                pool_new[tid] += int(round(float(s * POOL_SCALE)))
+
+        # nedo_scale (1 WG of 32 threads)
+        wg_scale_pooled = (pool_new.astype(np.float32) * inv_n).astype(np.float32)
+        wg_scale_sh = np.array(
+            [silu(np.float32(weights[OFF_S1_B + o] + np.dot(wg_scale_pooled, weights[OFF_S1_W + o : OFF_S1_W + W * W : W]))) for o in range(W)],
+            dtype=np.float32,
+        )
+        z_new = (weights[OFF_S2_B : OFF_S2_B + 3] + wg_scale_sh @ s2_w).astype(np.float32)
+        ctrl_new = np.array([np.float32(2.0 * float(safe_tanh(np.float32(z_new[c] * 0.5))) - 1.0) for c in range(3)], dtype=np.float32)
+        ls1_new = np.clip(log_scale_0 + ctrl_new, MIN_LS, MAX_LS).astype(np.float32)
+
+        # nedo_finish (wg_v WGs)
+        scale_new = np.exp(ls1_new).astype(np.float32)
+        upd_new = (dir_new * scale_new[None, :] * free_mask[:, None]).astype(np.float32)
+
+        assert np.array_equal(dir_new, dir_ref), f"dir_buf mismatch for N={num_verts}"
+        assert np.array_equal(pool_new, pool_ref), f"pool_acc mismatch for N={num_verts}"
+        assert np.array_equal(ls1_new, ls1_ref), f"log_scale[1] mismatch for N={num_verts}"
+        assert np.array_equal(upd_new, upd_ref), f"update_out mismatch for N={num_verts}"
+

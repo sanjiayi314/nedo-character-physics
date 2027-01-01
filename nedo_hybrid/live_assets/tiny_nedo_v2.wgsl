@@ -309,8 +309,8 @@ fn nedo_prolong(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// STAGE 3: nedo_update (7 storage buffers)
-var<workgroup> wg_pool_local: array<f32, 2048>;
+// STAGE 3: nedo_update (7 storage buffers, 8.25 KiB staged SRAM cache + pooling)
+var<workgroup> wg_shared: array<f32, 2112>;
 
 @compute @workgroup_size(64)
 fn nedo_update(
@@ -321,8 +321,17 @@ fn nedo_update(
     let tid = lid.x;
     let is_active = i < u_nedo.num_verts;
 
+    var r: array<f32, 32>;
+    var r_ln: array<f32, 32>;
+    var mid: array<f32, 64>;
     var h_ln: array<f32, 32>;
     for (var c: u32 = 0u; c < W; c++) { h_ln[c] = 0.0; }
+
+    // Stage A: proj_w (1024) + proj_b (32) = 1056 f32 starting at OFF_PROJ_W
+    for (var idx: u32 = tid; idx < 1056u; idx += WG_SIZE) {
+        wg_shared[idx] = weights[OFF_PROJ_W + idx];
+    }
+    workgroupBarrier();
 
     if (is_active) {
         let start = csr_row_ptr[i];
@@ -338,11 +347,10 @@ fn nedo_update(
         for (var c: u32 = 0u; c < W; c++) { m[c] *= inv_deg; }
 
         let base = i * W;
-        var r: array<f32, 32>;
         var r_mean = 0.0;
         for (var o: u32 = 0u; o < W; o++) {
-            var acc = h0_buf[base + o] + weights[OFF_PROJ_B + o];
-            for (var k: u32 = 0u; k < W; k++) { acc += m[k] * weights[OFF_PROJ_W + k * W + o]; }
+            var acc = h0_buf[base + o] + wg_shared[(OFF_PROJ_B - OFF_PROJ_W) + o];
+            for (var k: u32 = 0u; k < W; k++) { acc += m[k] * wg_shared[k * W + o]; }
             r[o] = acc;
             r_mean += acc;
         }
@@ -350,21 +358,37 @@ fn nedo_update(
         var r_var = 0.0;
         for (var o: u32 = 0u; o < W; o++) { let d = r[o] - r_mean; r_var += d * d; }
         let r_inv_std = inverseSqrt(r_var * (1.0 / 32.0) + NORM_EPS);
-        var r_ln: array<f32, 32>;
         for (var o: u32 = 0u; o < W; o++) { r_ln[o] = (r[o] - r_mean) * r_inv_std; }
+    }
+    workgroupBarrier();
 
-        var mid: array<f32, 64>;
+    // Stage B: w3 (2048) + b3 (64) = 2112 f32 starting at OFF_W3
+    for (var idx: u32 = tid; idx < 2112u; idx += WG_SIZE) {
+        wg_shared[idx] = weights[OFF_W3 + idx];
+    }
+    workgroupBarrier();
+
+    if (is_active) {
         for (var o: u32 = 0u; o < HIDDEN; o++) {
-            var acc = weights[OFF_B3 + o];
-            for (var k: u32 = 0u; k < W; k++) { acc += r_ln[k] * weights[OFF_W3 + k * HIDDEN + o]; }
+            var acc = wg_shared[(OFF_B3 - OFF_W3) + o];
+            for (var k: u32 = 0u; k < W; k++) { acc += r_ln[k] * wg_shared[k * HIDDEN + o]; }
             mid[o] = gelu(acc);
         }
+    }
+    workgroupBarrier();
 
+    // Stage C: w4 (2048) + b4 (32) = 2080 f32 starting at OFF_W4
+    for (var idx: u32 = tid; idx < 2080u; idx += WG_SIZE) {
+        wg_shared[idx] = weights[OFF_W4 + idx];
+    }
+    workgroupBarrier();
+
+    if (is_active) {
         var h_out: array<f32, 32>;
         var h_mean = 0.0;
         for (var o: u32 = 0u; o < W; o++) {
-            var acc = r[o] + weights[OFF_B4 + o];
-            for (var k: u32 = 0u; k < HIDDEN; k++) { acc += mid[k] * weights[OFF_W4 + k * W + o]; }
+            var acc = r[o] + wg_shared[(OFF_B4 - OFF_W4) + o];
+            for (var k: u32 = 0u; k < HIDDEN; k++) { acc += mid[k] * wg_shared[k * W + o]; }
             h_out[o] = acc;
             h_mean += acc;
         }
@@ -373,62 +397,72 @@ fn nedo_update(
         for (var o: u32 = 0u; o < W; o++) { let d = h_out[o] - h_mean; h_var += d * d; }
         let h_inv_std = inverseSqrt(h_var * (1.0 / 32.0) + NORM_EPS);
         for (var o: u32 = 0u; o < W; o++) { h_ln[o] = (h_out[o] - h_mean) * h_inv_std; }
+    }
+    workgroupBarrier();
 
+    // Stage D: d1_w (1024) + d1_b (32) + d2_w (128) + d2_b (4) = 1188 f32 starting at OFF_D1_W
+    for (var idx: u32 = tid; idx < 1188u; idx += WG_SIZE) {
+        wg_shared[idx] = weights[OFF_D1_W + idx];
+    }
+    workgroupBarrier();
+
+    if (is_active) {
         var dh: array<f32, 32>;
         for (var o: u32 = 0u; o < W; o++) {
-            var acc = weights[OFF_D1_B + o];
-            for (var k: u32 = 0u; k < W; k++) { acc += h_ln[k] * weights[OFF_D1_W + k * W + o]; }
+            var acc = wg_shared[(OFF_D1_B - OFF_D1_W) + o];
+            for (var k: u32 = 0u; k < W; k++) { acc += h_ln[k] * wg_shared[k * W + o]; }
             dh[o] = silu(acc);
         }
-        var d3 = vec3<f32>(weights[OFF_D2_B], weights[OFF_D2_B + 1u], weights[OFF_D2_B + 2u]);
+        let d2_b_off = OFF_D2_B - OFF_D1_W;
+        let d2_w_off = OFF_D2_W - OFF_D1_W;
+        var d3 = vec3<f32>(wg_shared[d2_b_off], wg_shared[d2_b_off + 1u], wg_shared[d2_b_off + 2u]);
         for (var k: u32 = 0u; k < W; k++) {
             let v = dh[k];
-            let row = OFF_D2_W + k * 4u;
-            d3.x += v * weights[row];
-            d3.y += v * weights[row + 1u];
-            d3.z += v * weights[row + 2u];
+            let row = d2_w_off + k * 4u;
+            d3.x += v * wg_shared[row];
+            d3.y += v * wg_shared[row + 1u];
+            d3.z += v * wg_shared[row + 2u];
         }
         dir_buf[i] = vec4<f32>(safe_tanh(d3.x), safe_tanh(d3.y), safe_tanh(d3.z), 1.0);
     }
+    workgroupBarrier();
 
+    // Reuse wg_shared[0..2047] for workgroup-local pooling reduction
     let pbase = tid * W;
-    for (var c: u32 = 0u; c < W; c++) { wg_pool_local[pbase + c] = h_ln[c]; }
+    for (var c: u32 = 0u; c < W; c++) { wg_shared[pbase + c] = h_ln[c]; }
     workgroupBarrier();
 
     if (tid < W) {
         var sum = 0.0;
-        for (var t: u32 = 0u; t < WG_SIZE; t++) { sum += wg_pool_local[t * W + tid]; }
+        for (var t: u32 = 0u; t < WG_SIZE; t++) { sum += wg_shared[t * W + tid]; }
         atomicAdd(&pool_acc[tid], i32(round(sum * POOL_SCALE)));
     }
 }
 
-// STAGE 4: nedo_finish (6 storage buffers)
-var<workgroup> wg_next_scale: vec3<f32>;
+// STAGE 4a: nedo_scale — Global scale MLP (single workgroup, 3 storage buffers, 256 B SRAM)
+var<workgroup> wg_scale_pooled: array<f32, 32>;
+var<workgroup> wg_scale_sh: array<f32, 32>;
 
-@compute @workgroup_size(64)
-fn nedo_finish(
-    @builtin(global_invocation_id) gid: vec3<u32>,
+@compute @workgroup_size(32)
+fn nedo_scale(
     @builtin(local_invocation_id) lid: vec3<u32>,
-    @builtin(workgroup_id) wid: vec3<u32>,
 ) {
     let tid = lid.x;
-    let i = gid.x;
+    let inv_n = 1.0 / (POOL_SCALE * f32(max(u_nedo.num_verts, 1u)));
+    wg_scale_pooled[tid] = f32(atomicLoad(&pool_acc[tid])) * inv_n;
+    workgroupBarrier();
+
+    var acc = weights[OFF_S1_B + tid];
+    for (var k: u32 = 0u; k < W; k++) {
+        acc += wg_scale_pooled[k] * weights[OFF_S1_W + k * W + tid];
+    }
+    wg_scale_sh[tid] = silu(acc);
+    workgroupBarrier();
 
     if (tid == 0u) {
-        let inv_n = 1.0 / (POOL_SCALE * f32(max(u_nedo.num_verts, 1u)));
-        var pooled: array<f32, 32>;
-        for (var c: u32 = 0u; c < W; c++) {
-            pooled[c] = f32(atomicLoad(&pool_acc[c])) * inv_n;
-        }
-        var sh: array<f32, 32>;
-        for (var o: u32 = 0u; o < W; o++) {
-            var acc = weights[OFF_S1_B + o];
-            for (var k: u32 = 0u; k < W; k++) { acc += pooled[k] * weights[OFF_S1_W + k * W + o]; }
-            sh[o] = silu(acc);
-        }
         var z = vec3<f32>(weights[OFF_S2_B], weights[OFF_S2_B + 1u], weights[OFF_S2_B + 2u]);
         for (var k: u32 = 0u; k < W; k++) {
-            let v = sh[k];
+            let v = wg_scale_sh[k];
             let row = OFF_S2_W + k * 4u;
             z.x += v * weights[row];
             z.y += v * weights[row + 1u];
@@ -440,16 +474,20 @@ fn nedo_finish(
             2.0 * safe_tanh(z.z * 0.5) - 1.0
         );
         let next_ls = clamp(log_scale[0].xyz + ctrl, vec3<f32>(MIN_LOG_SCALE), vec3<f32>(MAX_LOG_SCALE));
-        if (wid.x == 0u) {
-            log_scale[1] = vec4<f32>(next_ls, 0.0);
-        }
-        wg_next_scale = exp(next_ls);
+        log_scale[1] = vec4<f32>(next_ls, 0.0);
     }
-    workgroupBarrier();
+}
 
+// STAGE 4b: nedo_finish (4 storage buffers)
+@compute @workgroup_size(64)
+fn nedo_finish(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+) {
+    let i = gid.x;
     if (i < u_nedo.num_verts) {
+        let next_scale = exp(log_scale[1].xyz);
         let free_mask = select(0.0, 1.0, raw_grad[i].w < 0.5);
         let d = dir_buf[i];
-        update_out[i] = vec4<f32>(wg_next_scale * d.xyz * free_mask, free_mask);
+        update_out[i] = vec4<f32>(next_scale * d.xyz * free_mask, free_mask);
     }
 }
