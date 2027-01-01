@@ -10,6 +10,8 @@ from types import ModuleType, SimpleNamespace as NS
 import numpy as np
 import pytest
 
+from test_llm_api_parity import addon
+
 ROOT = Path(__file__).resolve().parents[1] / "blender_nedo"
 
 
@@ -203,3 +205,118 @@ def test_offline_bulk_export_rejects_invalid_authoring_state(env, invalid):
     export = import_module(env.p.__package__ + ".cloth_controls").export_solver_controls
     with pytest.raises(ValueError, match="closeup_volume_bulk_pa"):
         export(env.settings)
+
+
+def _closeup_sample_payload():
+    rest = [[1., 0., 0.], [1., 0., .01], [1., 0., .02], [0., 1., 0.], [0., 0., 0.]]
+    motion = [rest, [v[:] for v in rest], rest]
+    motion[1][1][0] -= .002
+    motion[1][0][0] += .001
+    motion[1][2][0] += .001
+    return dict(
+        rest_positions_m=rest,
+        positions_m=motion,
+        tet_indices=[[0, 3, 4, 1]],
+        pin_indices=[4],
+        pin_targets_m=[[0., 0., 0.]],
+        load_frame_indices=[1],
+        release_frame_indices=[2],
+        surface_indices=[0, 1, 2, 3],
+        axis_origin_m=[0., 0., 0.],
+        axis_direction=[0., 0., 1.],
+        band_center_m=.01,
+        band_width_m=.01,
+        sample_source="unit test sample",
+    )
+
+
+def _run_measure_closeup(addon, filepath, *, saved=True, lang="EN", abspath_fn=None):
+    ops = importlib.import_module(f"{addon.__name__}.bake_preset_ops")
+    i18n = importlib.import_module(f"{addon.__name__}.i18n")
+    ops.bpy.data.is_saved = saved
+    ops.bpy.path.abspath.reset_mock()
+    ops.bpy.path.abspath.side_effect = abspath_fn
+    settings = NS(last_report_json="", ui_language=lang)
+    ctx = NS(scene=NS(nedo_settings=settings))
+    op = ops.NEDO_OT_measure_closeup()
+    op.filepath = filepath
+    reported = []
+    op.report = lambda kinds, message: reported.append((kinds, message))
+    outcome = op.execute(ctx)
+    receipt = json.loads(settings.last_report_json)
+    return outcome, receipt, reported, ctx, i18n, ops
+
+
+def test_measure_closeup_resolves_relative_path_when_saved(addon, tmp_path):
+    sample_file = tmp_path / "samples" / "closeup.json"
+    sample_file.parent.mkdir(parents=True)
+    sample_file.write_text(json.dumps(_closeup_sample_payload()), encoding="utf-8")
+    calls = []
+
+    def resolve(path):
+        calls.append(path)
+        return str(tmp_path / path[2:])
+
+    outcome, receipt, reported, ctx, i18n, _ops = _run_measure_closeup(
+        addon, "  //samples/closeup.json  ", saved=True, abspath_fn=resolve
+    )
+    assert calls == ["//samples/closeup.json"]
+    assert outcome == {"FINISHED"}
+    assert receipt["op"] == "api.measure_closeup"
+    assert receipt["ok"] is True
+    assert receipt["sampled_only"] is True
+    assert reported == [({"INFO"}, i18n.tr(ctx, "closeup_measure_done"))]
+
+
+@pytest.mark.parametrize("lang", ["EN", "ZH"])
+def test_measure_closeup_rejects_relative_path_when_unsaved(addon, lang):
+    def forbid_abspath(_path):
+        raise AssertionError("bpy.path.abspath must not be called for unsaved .blend files")
+
+    outcome, receipt, reported, ctx, i18n, _ops = _run_measure_closeup(
+        addon, "//sample.json", saved=False, lang=lang, abspath_fn=forbid_abspath
+    )
+    expected = i18n.tr(ctx, "closeup_measure_unsaved_path")
+    assert outcome == {"CANCELLED"}
+    assert receipt == {"op": "api.measure_closeup", "ok": False, "error": expected}
+    assert reported == [({"ERROR"}, expected)]
+
+
+def test_measure_closeup_accepts_absolute_path(addon, tmp_path):
+    sample_file = tmp_path / "sample.json"
+    sample_file.write_text(json.dumps(_closeup_sample_payload()), encoding="utf-8")
+
+    def forbid_abspath(_path):
+        raise AssertionError("bpy.path.abspath should not be called for absolute paths")
+
+    outcome, receipt, reported, ctx, i18n, _ops = _run_measure_closeup(
+        addon, str(sample_file), saved=False, abspath_fn=forbid_abspath
+    )
+    assert outcome == {"FINISHED"}
+    assert receipt["op"] == "api.measure_closeup"
+    assert receipt["ok"] is True
+    assert reported == [({"INFO"}, i18n.tr(ctx, "closeup_measure_done"))]
+
+
+@pytest.mark.parametrize("bad_path", ["", "   "])
+@pytest.mark.parametrize("lang", ["EN", "ZH"])
+def test_measure_closeup_rejects_blank_path(addon, bad_path, lang):
+    outcome, receipt, reported, ctx, i18n, _ops = _run_measure_closeup(
+        addon, bad_path, saved=True, lang=lang
+    )
+    expected = i18n.tr(ctx, "closeup_measure_empty_path")
+    assert outcome == {"CANCELLED"}
+    assert receipt == {"op": "api.measure_closeup", "ok": False, "error": expected}
+    assert reported == [({"ERROR"}, expected)]
+
+
+def test_measure_closeup_missing_path_returns_cancelled_and_stores_receipt(addon, tmp_path):
+    missing = tmp_path / "does_not_exist.json"
+    outcome, receipt, reported, _ctx, _i18n, _ops = _run_measure_closeup(
+        addon, str(missing), saved=True
+    )
+    assert outcome == {"CANCELLED"}
+    assert receipt["op"] == "api.measure_closeup"
+    assert receipt["ok"] is False
+    assert receipt["error"]
+    assert reported == [({"ERROR"}, receipt["error"])]

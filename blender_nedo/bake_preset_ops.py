@@ -3,9 +3,24 @@
 from __future__ import annotations
 
 import json
+import os
 
 import bpy
 from bpy.props import EnumProperty, StringProperty
+
+
+def _resolve_sample_filepath(filepath, context) -> str:
+    """Resolve and validate sample JSON paths, including Blender '//' relative paths."""
+    from .i18n import tr
+
+    path = str(filepath or "").strip()
+    if not path:
+        raise ValueError(tr(context, "closeup_measure_empty_path"))
+    if path.startswith("//"):
+        if not bpy.data.is_saved:
+            raise ValueError(tr(context, "closeup_measure_unsaved_path"))
+        return os.path.normpath(bpy.path.abspath(path))
+    return path
 
 
 class NEDO_OT_apply_bake_preset(bpy.types.Operator):
@@ -52,9 +67,10 @@ class NEDO_OT_measure_closeup(bpy.types.Operator):
         from .i18n import tr
         settings = context.scene.nedo_settings
         try:
+            filepath = _resolve_sample_filepath(self.filepath, context)
             # Bounded same-handle read: no unbounded file read or user-provided shape allocation.
             limit = 16 * 1024 * 1024
-            with open(self.filepath, "rb") as handle:
+            with open(filepath, "rb") as handle:
                 raw = handle.read(limit + 1)
             if len(raw) > limit:
                 raise ValueError("Sample JSON exceeds 16 MiB; use API for larger samples.")
