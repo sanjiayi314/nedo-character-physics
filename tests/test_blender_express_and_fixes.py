@@ -981,6 +981,56 @@ def main() -> None:
         settings.execution_mode = "LOCAL_SOLVE"
         settings.normalization_mode = "PER_CAGE"
 
+    # 7e. broadphase_component_filter backend compatibility matrix + 1-click fix
+    try:
+        settings.broadphase_component_filter = True
+        # GPUDOCK_DIRECT -> blocking error + 1-click fix disables switch
+        settings.execution_mode = "GPUDOCK_DIRECT"
+        iss_filter_colab = exporter.run_preflight_structured(ctx, settings, deep=False)
+        assert any(
+            it.code == "BROADPHASE_COMPONENT_FILTER_UNSUPPORTED" and it.severity == "error"
+            for it in iss_filter_colab
+        ), f"Missing BROADPHASE_COMPONENT_FILTER_UNSUPPORTED on GPUDOCK_DIRECT: {iss_filter_colab}"
+        assert bpy.ops.nedo.fix_preflight_issue(code="BROADPHASE_COMPONENT_FILTER_UNSUPPORTED") == {"FINISHED"}
+        assert settings.broadphase_component_filter is False
+        iss_filter_colab_ok = exporter.run_preflight_structured(ctx, settings, deep=False)
+        assert not any(
+            it.code in {"BROADPHASE_COMPONENT_FILTER_UNSUPPORTED", "BROADPHASE_COMPONENT_FILTER_CPU_AMD_ONLY"}
+            for it in iss_filter_colab_ok
+        )
+
+        # LOCAL_SOLVE with AUTO/CUDA/CPU -> blocking error; AMD_OPENCL -> allowed
+        settings.execution_mode = "LOCAL_SOLVE"
+        for dev_name in ("AUTO", "CUDA", "CPU"):
+            settings.broadphase_component_filter = True
+            amd_mod.selected_local_device = (lambda _prefs, _d=dev_name: _d)
+            iss_dev = exporter.run_preflight_structured(ctx, settings, deep=False)
+            assert any(
+                it.code == "BROADPHASE_COMPONENT_FILTER_UNSUPPORTED" and it.severity == "error"
+                for it in iss_dev
+            ), f"Missing BROADPHASE_COMPONENT_FILTER_UNSUPPORTED on LOCAL_SOLVE/{dev_name}: {iss_dev}"
+
+        settings.broadphase_component_filter = True
+        amd_mod.selected_local_device = lambda _prefs: amd_mod.DEVICE
+        iss_amd_filter = exporter.run_preflight_structured(ctx, settings, deep=False)
+        assert not any(
+            it.code in {"BROADPHASE_COMPONENT_FILTER_UNSUPPORTED", "BROADPHASE_COMPONENT_FILTER_CPU_AMD_ONLY"}
+            for it in iss_amd_filter
+        )
+
+        # FOLDER_SYNC -> non-blocking warning only
+        settings.execution_mode = "FOLDER_SYNC"
+        iss_sync_filter = exporter.run_preflight_structured(ctx, settings, deep=False)
+        assert any(
+            it.code == "BROADPHASE_COMPONENT_FILTER_CPU_AMD_ONLY" and it.severity == "warning"
+            for it in iss_sync_filter
+        ), f"Missing BROADPHASE_COMPONENT_FILTER_CPU_AMD_ONLY on FOLDER_SYNC: {iss_sync_filter}"
+        assert not any(it.code == "BROADPHASE_COMPONENT_FILTER_UNSUPPORTED" for it in iss_sync_filter)
+    finally:
+        amd_mod.selected_local_device = orig_sel_dev
+        settings.execution_mode = "LOCAL_SOLVE"
+        settings.broadphase_component_filter = False
+
     print(f"[PASS] 7. V2 express_prepare ({len(settings.soft_items)} cages), BOUNCE proxy sync, Action/Pin/SharedMesh guards, parent-safe split, 5-case AMD matrix")
 
     # 8. Studio Preview Camera (must NOT hijack user object) & Fast MP4 Export (P0-02 compositor + P1-09 frame_step/temp cam)

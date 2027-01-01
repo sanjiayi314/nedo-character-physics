@@ -664,6 +664,11 @@ _STRINGS: dict[str, tuple[str, str]] = {
         "当前不需切换为每笼一域。请重新运行预检。",
         "Per-Cage is not required here. Run Pre-Flight Check again.",
     ),
+    "fix_disable_component_filter": ("关闭部件包围盒筛选", "Disable Component Filter"),
+    "fix_disable_component_filter_stale": (
+        "当前无需关闭实时部件包围盒筛选。请重新运行预检。",
+        "Live component bounds filter does not need to be disabled here. Run Pre-Flight Check again.",
+    ),
     "fix_proxy_visibility": ("修复代理可见性", "Fix Proxy Visibility"),
     "issue_AMD_BROADPHASE_EXCEEDED": ("AMD 宽相候选对超限", "AMD broad-phase candidate capacity exceeded"),
     "issue_AMD_BROADPHASE_NEAR_LIMIT": ("AMD 宽相接近容量上限", "AMD broad-phase capacity near limit"),
@@ -675,7 +680,18 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "btn_restore_cloth_source": ("撤销代理和跟随", "Restore garment source"),
     "cloth_follower_drawer": ("代理与随动高级参数", "Proxy & Follower Options"),
     "broadphase_pair_capacity": ("宽相容量请求（受设备预算限制）", "Broadphase capacity request (device-limited)"),
-    "broadphase_component_filter": ("实时部件包围盒前置筛选（不关闭碰撞）", "Live component bounds filter (keeps all possible collisions)"),
+    "broadphase_component_filter": (
+        "实时部件包围盒前置筛选（仅 CPU / AMD OpenCL）",
+        "Live component bounds filter (CPU / AMD OpenCL only)",
+    ),
+    "hint_component_filter_cpu_amd_only": (
+        "仅限 CPU 或 AMD OpenCL 后端（CUDA / Colab 不支持）",
+        "CPU or AMD OpenCL backend only (unsupported on CUDA / Colab)",
+    ),
+    "hint_component_filter_folder_sync": (
+        "目录同步仅支持提交至 CPU 或 AMD OpenCL 节点（Colab CUDA 将失败）",
+        "Folder Sync requires a CPU or AMD OpenCL worker (fails on Colab CUDA)",
+    ),
     "soft_pinch_recovery": ("局部夹死有界恢复（可有残余穿透）", "Bounded local pinch recovery (may retain penetration)"),
     "pinch_receipt": ("局部恢复帧数 / 最大残余穿透 mm", "Local recovery frames / max residual penetration mm"),
     "pinch_fuse": ("夹死恢复已熔断", "Pinch recovery fuse triggered"),
@@ -757,6 +773,14 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "fix_manual_pin": ("请手动调整固定组或启用弹性固定", "Adjust manual pin group or enable pin stiffness"),
     "fix_repin": ("重新避笼固定", "Re-Pin Away"),
     "issue_AMD_REQUIRES_PER_CAGE": ("AMD 多软体笼需使用逐笼归一化", "AMD multi-cage requires Per-Cage mode"),
+    "issue_BROADPHASE_COMPONENT_FILTER_UNSUPPORTED": (
+        "实时部件包围盒筛选仅支持 CPU 或 AMD OpenCL 后端",
+        "Live component bounds filter requires CPU or AMD OpenCL backend",
+    ),
+    "issue_BROADPHASE_COMPONENT_FILTER_CPU_AMD_ONLY": (
+        "实时部件包围盒筛选仅支持 CPU / AMD OpenCL（Colab CUDA 将报错）",
+        "Live component bounds filter is CPU/AMD OpenCL only (fails on Colab CUDA)",
+    ),
     "issue_PROXY_DIVERGENCE": ("碰撞代理未跟随身体移动", "Proxy collider diverged from body"),
     "issue_CLOTH_INITIAL_OVERLAP": ("已审计的初始交叠对（新交叠不豁免）", "Audited initial overlap pairs (new overlaps not exempt)"),
     "issue_CLOTH_PIN_STAB": ("衣服固定点在运动中刺入软体笼", "Cloth pin stabs into soft cage"),

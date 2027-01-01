@@ -990,7 +990,20 @@ def _draw_long_dance_controls(parent, context, settings):
     preset = col.operator("wm.context_set_int", text=tr(context, "dense_dance_preset"))
     preset.data_path = "scene.nedo_settings.broadphase_pair_capacity"
     preset.value = 1048576
-    col.prop(settings, "broadphase_component_filter", text=tr(context, "broadphase_component_filter"))
+    mode = str(getattr(settings, "execution_mode", "") or "").strip().upper()
+    local_dev = selected_local_device(get_addon_preferences(context))
+    filter_enabled = bool(getattr(settings, "broadphase_component_filter", False))
+    filter_unsupported = mode == "GPUDOCK_DIRECT" or (mode == "LOCAL_SOLVE" and local_dev != AMD_OPENCL_DEVICE)
+    filter_row = col.row()
+    filter_row.enabled = (not filter_unsupported) or filter_enabled
+    filter_row.prop(settings, "broadphase_component_filter", text=tr(context, "broadphase_component_filter"))
+    if filter_unsupported:
+        col.label(
+            text=tr(context, "hint_component_filter_cpu_amd_only"),
+            icon="ERROR" if filter_enabled else "INFO",
+        )
+    elif mode == "FOLDER_SYNC" and filter_enabled:
+        col.label(text=tr(context, "hint_component_filter_folder_sync"), icon="INFO")
     col.prop(settings, "soft_pinch_recovery", text=tr(context, "soft_pinch_recovery"))
 
 

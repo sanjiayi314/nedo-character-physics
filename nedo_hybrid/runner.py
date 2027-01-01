@@ -1506,6 +1506,8 @@ def _run_neural_solve(
     component_filter = solver_cfg_dict.get("broadphase_component_filter",False)
     if type(component_filter) is not bool:
         raise ValueError("broadphase_component_filter must be boolean")
+    if component_filter and cpu_checkout is None:
+        raise ValueError("Component broadphase filter currently requires CPU or AMD OpenCL backend")
     fps = max(float(config.get("fps", 30.0)), 1.0)
     substeps, iterations, draft = _solver_budget(solver_cfg_dict)
     pinch_policy = PinchRecovery(pinch_option, int(config.get("frame_start",0)),num_frames,substeps)
