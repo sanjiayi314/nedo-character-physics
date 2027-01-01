@@ -313,6 +313,8 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "release_rebound": ("\u91ca\u653e\u56de\u5f39", "Release rebound"),
     "closeup_sampled_only": ("\u4ec5\u6837\u672c\u6d4b\u91cf\uff0c\u975e\u9a8c\u6536", "Sample metrics only, not acceptance"),
     "closeup_measure_failed": ("\u6d4b\u91cf\u5931\u8d25", "Measurement failed"),
+    "closeup_measure_empty_path": ("\u8bf7\u9009\u62e9\u91c7\u6837 JSON \u6587\u4ef6\u8def\u5f84\u3002", "Select a sample JSON file path."),
+    "closeup_measure_unsaved_path": ("\u8bf7\u5148\u4fdd\u5b58 .blend \u6587\u4ef6\uff0c\u6216\u4f7f\u7528\u7edd\u5bf9\u91c7\u6837 JSON \u8def\u5f84\u3002", "Save the .blend file first, or use an absolute sample JSON path."),
     "managed_preference_applied": ("已将通过自检的 Python 路径填入偏好设置。", "Verified Python path applied to Preferences."),
     "managed_online_disabled": ("Blender 已禁用网络访问，未开始下载。可使用离线资源后手动设置已验证的 Python 路径。", "Blender online access is disabled; downloads were not started. Use offline resources and manually set the verified Python path."),
     "managed_refresh": ("刷新安装状态", "Refresh installation status"),
