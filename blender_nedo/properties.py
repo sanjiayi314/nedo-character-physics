@@ -1234,6 +1234,13 @@ class NedoSceneSettings(bpy.types.PropertyGroup):
         options={"SKIP_SAVE"},
     )
 
+    live_preview_warning: StringProperty(
+        name="Live Preview Warning",
+        description="Persistent session-level warning for the active Live Preview session (e.g. skipped non-primary cages)",
+        default="",
+        options={"SKIP_SAVE"},
+    )
+
     live_preview_env_ready: BoolProperty(
         name="Live Preview GPU Ready",
         description="True when the last Live Preview GPU probe succeeded",

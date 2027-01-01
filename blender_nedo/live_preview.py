@@ -1415,10 +1415,35 @@ class _SceneLiveBindings:
     collider_topo_fp: tuple[int, int, int, int]
     collider_conn_hash: str
     skin_patches: tuple = ()
+    skipped_cages: tuple[dict[str, Any], ...] = ()
 
 
-def _collect_valid_soft_items(settings) -> tuple[bpy.types.Object, list[tuple[int, Any]]]:
-    """Identify primary target body and all valid soft_items strictly belonging to it."""
+def _format_skipped_cages_warning(
+    primary_body_name: str,
+    skipped_cages: list[dict[str, Any]],
+    *,
+    max_listed: int = 3,
+) -> str:
+    if not skipped_cages:
+        return ""
+    listed_parts = [
+        f"{entry.get('cage_name', '')} ({entry.get('target_body_name', '')})"
+        for entry in skipped_cages[:max_listed]
+    ]
+    remaining = len(skipped_cages) - max_listed
+    if remaining > 0:
+        listed_parts.append(f"+{remaining} more")
+    listed = ", ".join(listed_parts)
+    return (
+        f"Live Preview skipped {len(skipped_cages)} non-primary soft cage(s) ({listed}); "
+        f"only primary body '{primary_body_name}' is previewed. Use offline bake for multi-body scenes."
+    )
+
+
+def _collect_valid_soft_items(
+    settings,
+) -> tuple[bpy.types.Object, list[tuple[int, Any]], list[dict[str, Any]]]:
+    """Identify primary target body, matching valid soft_items, and skipped non-primary soft cages."""
     configured_body = getattr(settings, "body_object", None)
     if configured_body is not None:
         if configured_body.type != "MESH" or configured_body.data is None or len(configured_body.data.vertices) == 0:
@@ -1444,21 +1469,43 @@ def _collect_valid_soft_items(settings) -> tuple[bpy.types.Object, list[tuple[in
 
     if configured_body is not None:
         primary_body = configured_body
-        filtered = [
-            (idx, it)
-            for idx, it in valid
-            if (it.target_body_obj or primary_body) == primary_body
-        ]
+        filtered: list[tuple[int, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        for idx, it in valid:
+            tgt = getattr(it, "target_body_obj", None) or primary_body
+            if tgt == primary_body:
+                filtered.append((idx, it))
+            else:
+                skipped.append(
+                    {
+                        "slot_index": int(idx),
+                        "cage_name": str(getattr(it.cage_obj, "name", "")),
+                        "target_body_name": str(getattr(tgt, "name", "")),
+                    }
+                )
         if not filtered:
             raise ValueError(
                 f"No valid Soft-Body Cage targets the configured Body Object '{primary_body.name}'. "
                 "Assign matching soft cages or update Body Mesh first."
             )
-        return primary_body, filtered
+        return primary_body, filtered, skipped
 
     primary_body = valid[0][1].target_body_obj
-    filtered = [(idx, it) for idx, it in valid if it.target_body_obj == primary_body]
-    return primary_body, filtered
+    filtered = []
+    skipped = []
+    for idx, it in valid:
+        tgt = getattr(it, "target_body_obj", None)
+        if tgt == primary_body:
+            filtered.append((idx, it))
+        else:
+            skipped.append(
+                {
+                    "slot_index": int(idx),
+                    "cage_name": str(getattr(it.cage_obj, "name", "")),
+                    "target_body_name": str(getattr(tgt, "name", "")),
+                }
+            )
+    return primary_body, filtered, skipped
 
 
 def _world_aabb(obj: bpy.types.Object) -> tuple[np.ndarray, np.ndarray]:
@@ -1690,7 +1737,7 @@ def _prepare_scene_live_model(
     """Extract rest cages/body/proxy in Blender, hit warm cache or tet-build in worker Python."""
     scene = context.scene
     view_layer = context.view_layer
-    body_obj, soft_entries = _collect_valid_soft_items(settings)
+    body_obj, soft_entries, skipped_cages = _collect_valid_soft_items(settings)
     arm_obj = _find_body_armature(body_obj)
     collider_obj, has_proxy = _resolve_verified_proxy_collider(settings, body_obj, arm_obj, soft_entries)
 
@@ -2088,6 +2135,7 @@ def _prepare_scene_live_model(
         collider_topo_fp=collider_topo_fp,
         collider_conn_hash=collider_conn_hash,
         skin_patches=tuple(skin_patches),
+        skipped_cages=tuple(skipped_cages),
     )
 
 
@@ -2720,6 +2768,8 @@ class LivePreviewSession:
         self.cage_names: list[str] = []
         self._cage_bindings: list[tuple[int, str, int, int, tuple[int, int, int, int], str]] = []
         self.soft_item_indices: list[int] = []
+        self.skipped_cages: list[dict[str, Any]] = []
+        self.warnings: list[str] = []
         self.pin_attachment_modes: list[str] = []
         self._last_global_pin_mode: str = "OFF"
         self._pending_pin_mode_reset: tuple[list[str], str] | None = None
@@ -2868,6 +2918,7 @@ class LivePreviewSession:
         self,
         *,
         status: str | None = None,
+        warning: str | None = None,
         fps: float | None = None,
         worker_ms: float | None = None,
         min_j: float | None = None,
@@ -2883,6 +2934,8 @@ class LivePreviewSession:
                 settings.live_preview_state = self.state
             if status is not None and hasattr(settings, "live_preview_status"):
                 settings.live_preview_status = str(status)[:220]
+            if warning is not None and hasattr(settings, "live_preview_warning"):
+                settings.live_preview_warning = str(warning)
             if fps is not None and hasattr(settings, "live_preview_fps"):
                 settings.live_preview_fps = float(max(0.0, fps))
             if worker_ms is not None and hasattr(settings, "live_preview_worker_ms"):
@@ -3368,6 +3421,8 @@ class LivePreviewSession:
         self.cage_names = []
         self._cage_bindings = []
         self.soft_item_indices = []
+        self.skipped_cages = []
+        self.warnings = []
         self.pin_attachment_modes = []
         self._last_global_pin_mode = str(getattr(settings, "pin_mode", "OFF") or "OFF").upper()
         self._pending_pin_mode_reset = None
@@ -3417,6 +3472,7 @@ class LivePreviewSession:
         self.reset_jumps_sent = 0
         self._sync_scene_ui_props(
             status="Preparing live preview...",
+            warning="",
             fps=0.0,
             worker_ms=0.0,
             min_j=1.0,
@@ -3480,6 +3536,9 @@ class LivePreviewSession:
             self.cage_names = list(bindings.cage_obj_names)
             self._cage_bindings = list(bindings.cage_bindings)
             self.soft_item_indices = list(bindings.soft_item_indices)
+            self.skipped_cages = [dict(entry) for entry in getattr(bindings, "skipped_cages", ())]
+            warning_msg = _format_skipped_cages_warning(self.body_name, self.skipped_cages)
+            self.warnings = [warning_msg] if warning_msg else []
             self.pin_attachment_modes = list(bindings.pin_attachment_modes)
             self._tracked_capsules = list(bindings.tracked_capsules)
             self._prev_capsule_mids = None
@@ -3648,7 +3707,7 @@ class LivePreviewSession:
                 )
 
             status_msg = f"Live ({self.backend_used.upper()}): {self.adapter_name or 'ready'}"
-            self._sync_scene_ui_props(status=status_msg)
+            self._sync_scene_ui_props(status=status_msg, warning=warning_msg)
             _tag_view3d_redraw()
 
             return {
@@ -3661,6 +3720,8 @@ class LivePreviewSession:
                 "body": self.body_name,
                 "preview_object": self.preview_obj_name,
                 "cages": list(self.cage_names),
+                "skipped_cages": [dict(entry) for entry in self.skipped_cages],
+                "warnings": list(self.warnings),
                 "num_verts": int(self.model.num_verts),
                 "num_tets": int(self.model.num_tets),
                 "num_pins": int(self.model.num_pins),
@@ -4845,8 +4906,10 @@ class LivePreviewSession:
             self.last_error = "; ".join(cleanup_errors)
         if self._m5_normals_diag.get("state") not in ("OFF", "LEGACY_FALLBACK"):
             self._set_m5_normals_status({**self._m5_normals_diag, "state": "STOPPED"})
+        self.skipped_cages = []
+        self.warnings = []
         final_msg = error_message if error_message else (f"Stopped ({reason})" if ok else f"Cleanup error: {cleanup_errors[0]}")
-        self._sync_scene_ui_props(status=final_msg, fps=0.0, worker_ms=0.0)
+        self._sync_scene_ui_props(status=final_msg, warning="", fps=0.0, worker_ms=0.0)
         _tag_view3d_redraw()
 
         out: dict[str, Any] = {
@@ -4882,6 +4945,8 @@ class LivePreviewSession:
             "body": self.body_name,
             "preview_object": self.preview_obj_name if is_active else "",
             "cages": list(self.cage_names),
+            "skipped_cages": [dict(entry) for entry in self.skipped_cages],
+            "warnings": list(self.warnings),
             "cache_hit": bool(self.cache_hit),
             "shm_name": self.shm_name if is_active else "",
             "fps": round(float(self._fps_ema), 2),

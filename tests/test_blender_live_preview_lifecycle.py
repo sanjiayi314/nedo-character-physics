@@ -1787,6 +1787,135 @@ def _run_audit_regression_suite(
     print("[PASS] [AUDIT] M01 v3: Scene A fallback w/ Scene B meta, mismatched ownership/token rejected, duplicate-token visibility recovered OK")
 
 
+def _run_skipped_cages_warning_regression(*, body_obj: bpy.types.Object, backend: str = "mock") -> None:
+    """Verify non-primary soft cages are reported in API, operator WARNING, and UI warning banner."""
+    ctx = bpy.context
+    scene = ctx.scene
+    settings = scene.nedo_settings
+    api = importlib.import_module("blender_nedo.api")
+    lp_mod = importlib.import_module("blender_nedo.live_preview")
+    ops_mod = importlib.import_module("blender_nedo.operators")
+    ui_mod = importlib.import_module("blender_nedo.ui")
+
+    # Create a secondary body mesh and 4 extra soft cages targeting it
+    sec_mesh = bpy.data.meshes.new("NeDO_Test_SecondaryBody_Mesh")
+    sec_mesh.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], [], [(0, 1, 2, 3)])
+    sec_mesh.update()
+    sec_body = bpy.data.objects.new("NeDO_Test_SecondaryBody", sec_mesh)
+    scene.collection.objects.link(sec_body)
+
+    extra_cages: list[bpy.types.Object] = []
+    extra_meshes: list[bpy.types.Mesh] = []
+    orig_body_obj = settings.body_object
+    orig_soft_count = len(settings.soft_items)
+    try:
+        for idx in range(4):
+            cm = bpy.data.meshes.new(f"NeDO_Test_SecCage_{idx}_Mesh")
+            cm.from_pydata([(0, 0, 0), (0.2, 0, 0), (0.2, 0.2, 0), (0, 0.2, 0.2)], [], [(0, 1, 2), (0, 1, 3), (1, 2, 3), (2, 0, 3)])
+            cm.update()
+            co = bpy.data.objects.new(f"NeDO_Test_SecCage_{idx}", cm)
+            scene.collection.objects.link(co)
+            extra_meshes.append(cm)
+            extra_cages.append(co)
+
+        # Case 1: settings.body_object is configured and 1 non-primary cage exists
+        settings.body_object = body_obj
+        extra_slot = settings.soft_items.add()
+        extra_slot.cage_obj = extra_cages[0]
+        extra_slot.target_body_obj = sec_body
+
+        start_res = api.start_live_preview(backend=backend, start_modal=False, context=ctx)
+        assert start_res["ok"] is True
+        assert len(start_res["skipped_cages"]) == 1
+        assert start_res["skipped_cages"][0]["cage_name"] == extra_cages[0].name
+        assert start_res["skipped_cages"][0]["target_body_name"] == sec_body.name
+        assert start_res["skipped_cages"][0]["slot_index"] == orig_soft_count
+        assert len(start_res["warnings"]) == 1
+        assert extra_cages[0].name in start_res["warnings"][0]
+        assert sec_body.name in start_res["warnings"][0]
+        assert settings.live_preview_warning == start_res["warnings"][0]
+
+        status_res = api.get_live_preview_status(context=ctx)
+        assert status_res["skipped_cages"] == start_res["skipped_cages"]
+        assert status_res["warnings"] == start_res["warnings"]
+
+        # Verify UI active panel renders live_preview_warning
+        ops_l, props_l, labels_l = [], [], []
+        ui_mod._draw_live_preview_controls(_FakeUILayout(ops_l, props_l, labels_l), ctx, settings)
+        assert any(extra_cages[0].name in lbl for lbl in labels_l), f"UI missing warning banner: {labels_l}"
+
+        # Stop clears warning and session lists
+        api.stop_live_preview(reason="test_skipped_clear", context=ctx)
+        assert settings.live_preview_warning == ""
+        stopped_status = api.get_live_preview_status(context=ctx)
+        assert stopped_status["skipped_cages"] == []
+        assert stopped_status["warnings"] == []
+
+        # Case 2: settings.body_object is None with multiple distinct target_body_obj cages (>3 skipped)
+        settings.body_object = None
+        for idx in range(1, 4):
+            sl = settings.soft_items.add()
+            sl.cage_obj = extra_cages[idx]
+            sl.target_body_obj = sec_body
+
+        # Exercise NEDO_OT_start_live_preview.execute directly to capture self.report level
+        reports: list[tuple[set[str], str]] = []
+        op_inst = object.__new__(ops_mod.NEDO_OT_start_live_preview)
+        op_inst.bl_idname = "nedo.start_live_preview"
+        op_inst.worker_python = ""
+        op_inst.backend = backend
+        op_inst.start_modal = False
+        op_inst.report = lambda level, msg: reports.append((set(level), str(msg)))
+        ret = ops_mod.NEDO_OT_start_live_preview.execute(op_inst, ctx)
+        assert ret == {"FINISHED"}
+        assert len(reports) == 1 and reports[0][0] == {"WARNING"}, f"Expected WARNING report, got {reports}"
+        assert "4" in reports[0][1] and "+1 more" in reports[0][1]
+        assert "+1 more" in settings.live_preview_warning
+        st2 = api.get_live_preview_status(context=ctx)
+        assert len(st2["skipped_cages"]) == 4
+        api.stop_live_preview(reason="test_skipped_multi", context=ctx)
+        assert settings.live_preview_warning == ""
+
+        # Case 3: Restart with single-body setup clears any prior warning and reports INFO
+        while len(settings.soft_items) > orig_soft_count:
+            settings.soft_items.remove(len(settings.soft_items) - 1)
+        settings.body_object = body_obj
+        settings.live_preview_warning = "stale warning"
+        reports.clear()
+        ret = ops_mod.NEDO_OT_start_live_preview.execute(op_inst, ctx)
+        assert ret == {"FINISHED"}
+        assert len(reports) == 1 and reports[0][0] == {"INFO"}, f"Expected INFO report, got {reports}"
+        assert settings.live_preview_warning == ""
+        api.stop_live_preview(reason="test_clean_restart", context=ctx)
+
+        # Case 4: Configured body_object with 0 matching cages still raises ValueError
+        settings.body_object = sec_body
+        raised = False
+        try:
+            lp_mod._collect_valid_soft_items(settings)
+        except ValueError as exc:
+            raised = sec_body.name in str(exc)
+        assert raised, "Expected ValueError when configured body_object has no matching soft cages"
+    finally:
+        if lp_mod.is_live_preview_active():
+            api.stop_live_preview(reason="test_skipped_cleanup", context=ctx)
+        while len(settings.soft_items) > orig_soft_count:
+            settings.soft_items.remove(len(settings.soft_items) - 1)
+        settings.body_object = orig_body_obj
+        settings.live_preview_warning = ""
+        for co in extra_cages:
+            if co.name in bpy.data.objects:
+                bpy.data.objects.remove(co, do_unlink=True)
+        for cm in extra_meshes:
+            if cm.name in bpy.data.meshes:
+                bpy.data.meshes.remove(cm)
+        if sec_body.name in bpy.data.objects:
+            bpy.data.objects.remove(sec_body, do_unlink=True)
+        if sec_mesh.name in bpy.data.meshes:
+            bpy.data.meshes.remove(sec_mesh)
+    print("[PASS] 0c. Live Preview skipped non-primary cages reported via API, WARNING, UI banner, and cleared on stop/restart")
+
+
 def main() -> None:
     _ensure_addon()
     body_obj, rig_obj = _build_showcase_with_two_cages()
@@ -1796,6 +1925,9 @@ def main() -> None:
     # Verify bilingual ZH/EN UI draw in Express & Pro modes (IDLE & RUNNING) + AddonPreferences
     _verify_bilingual_ui_draw(ctx, settings)
     print("[PASS] 0. Bilingual ZH/EN UI draw verified for Express, Pro, and AddonPreferences (IDLE & RUNNING)")
+
+    # Verify skipped non-primary soft cage warnings (API, operator WARNING, UI banner, clear on stop/restart)
+    _run_skipped_cages_warning_regression(body_obj=body_obj, backend="mock")
 
     # Verify fast-fail (<1s, BEFORE tetrahedralization) when GPU worker Python lacks `wgpu`
     lp_mod = importlib.import_module("blender_nedo.live_preview")

@@ -315,6 +315,9 @@ def _draw_live_preview_controls(
         normals_status = str(getattr(settings, "live_preview_normals_status", "") or "")
         if normals_status:
             _draw_wrapped_label(lp_box, normals_status, width=34, icon="INFO", context=context)
+        preview_warning = str(getattr(settings, "live_preview_warning", "") or "")
+        if preview_warning:
+            _draw_wrapped_label(lp_box, preview_warning, width=34, icon="ERROR", context=context)
 
 
 def _count_selected_body_verts(body_obj: bpy.types.Object | None) -> int:

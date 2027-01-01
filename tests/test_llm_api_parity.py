@@ -4955,6 +4955,7 @@ def test_ast_cloth_and_solver_property_parity(addon):
         "live_preview_active",
         "live_preview_state",
         "live_preview_status",
+        "live_preview_warning",
         "live_preview_env_ready",
         "live_preview_env_status",
         "live_preview_fps",

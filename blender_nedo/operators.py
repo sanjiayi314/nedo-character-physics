@@ -5735,10 +5735,24 @@ class NEDO_OT_start_live_preview(bpy.types.Operator):
         backend_u = str(res.get("backend", "") or "").upper()
         settings.live_preview_env_status = f"Live Preview Ready: {adapter or 'GPU'} ({backend_u})"[:220]
         _store_report_json(settings, {"op": self.bl_idname, **res})
-        self.report(
-            {"INFO"},
-            f"Live Preview started ({backend_u}: {adapter or 'ready'}, {res['num_tets']} tets, {len(res['cages'])} cage(s)).",
-        )
+        skipped = res.get("skipped_cages") or []
+        if skipped:
+            warnings = res.get("warnings") or []
+            warn_text = str(warnings[0]) if warnings else (
+                f"Skipped {len(skipped)} non-primary soft cage(s): "
+                + ", ".join(f"{s.get('cage_name', '')} ({s.get('target_body_name', '')})" for s in skipped[:3])
+                + (f", +{len(skipped) - 3} more" if len(skipped) > 3 else "")
+                + ". Live Preview only supports the primary body; use offline bake for multi-body scenes."
+            )
+            self.report(
+                {"WARNING"},
+                f"Live Preview started ({backend_u}: {adapter or 'ready'}, {res['num_tets']} tets, {len(res['cages'])} cage(s)); {warn_text}",
+            )
+        else:
+            self.report(
+                {"INFO"},
+                f"Live Preview started ({backend_u}: {adapter or 'ready'}, {res['num_tets']} tets, {len(res['cages'])} cage(s)).",
+            )
         _tag_view3d_redraw()
         return {"FINISHED"}
 
