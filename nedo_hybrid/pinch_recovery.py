@@ -189,10 +189,40 @@ class PinchRecovery:
         self.context=(affected,gap.detach().clone(),[(i,j) for _,i,j,_,_,_ in selected],x.detach().clone())
         return replace(body,collision_points=shifts)
 
-    def finish(self, solver, candidate, velocity, control):
+    def _check_tets(self, solver, candidate, message):
+        import torch
+        cells = solver.model.tets
+        if cells is not None and len(cells):
+            tet = candidate[cells].double()
+            j = torch.linalg.det(tet[:, 1:] - tet[:, :1]) / (6 * solver.model.tet_volume.double())
+            if not torch.isfinite(j).all() or (j <= 0).any():
+                self.reject(message)
+
+    def audit_cloth_penetration(self, solver, candidate, control):
+        """Audit cloth-only residual body penetration without querying soft-body vertices."""
+        body_query = getattr(solver, "body_query", None)
+        if body_query is None:
+            return 0.0
+        domain_info = getattr(solver, "domain_info", None)
+        nc = int(getattr(domain_info, "num_cloth_verts", 0))
+        if nc <= 0:
+            return 0.0
+        import torch
+        cloth_candidate = candidate[:nc]
+        actual = body_query.query(cloth_candidate, control.body_next, control.body_current)
+        raw = ((cloth_candidate[:, None] - actual.collision_points) * actual.collision_normals).sum(-1)
+        if not torch.isfinite(raw).all():
+            self.reject("excessive cloth residual penetration outside recovery")
+        max_pen = float((-raw).clamp_min(0).max()) if raw.numel() else 0.0
+        if max_pen > MAX_RESIDUAL:
+            self.reject("excessive cloth residual penetration outside recovery")
+        return max_pen
+
+    def finish(self, solver, candidate, velocity, control, *, tets_checked: bool = False):
         if not all(map(lambda t:bool(t.isfinite().all()),(candidate,velocity))):
             self.reject("nonfinite accepted candidate")
         import torch
+        tet_verified = bool(tets_checked)
         # Entire accepted state remains globally bounded for the optional
         # continuation mode, even in non-recovered substeps.
         if self.enabled and self._current is not None:
@@ -201,19 +231,10 @@ class PinchRecovery:
             ratio=solver.model.edge_ratios(candidate)
             if not torch.isfinite(ratio).all() or (len(ratio) and (ratio.max()>3 or ratio.min()<.33)):
                 self.reject("global edge deformation exceeds safe bound")
-            cells=solver.model.tets
-            if cells is not None and len(cells):
-                tet=candidate[cells].double()
-                j=torch.linalg.det(tet[:,1:]-tet[:,:1])/(6*solver.model.tet_volume.double())
-                if not torch.isfinite(j).all() or (j<=0).any():
-                    self.reject("global tetrahedron inverted")
+            if not tet_verified:
+                self._check_tets(solver, candidate, "global tetrahedron inverted")
+                tet_verified = True
         if self.context is None:
-            if self.enabled and getattr(solver,"body_query",None) is not None:
-                actual=solver.body_query.query(candidate,control.body_next,control.body_current)
-                raw=((candidate[:,None]-actual.collision_points)*actual.collision_normals).sum(-1)
-                nc=solver.domain_info.num_cloth_verts
-                if not torch.isfinite(raw).all() or (nc and float((-raw[:nc]).clamp_min(0).max())>MAX_RESIDUAL):
-                    self.reject("excessive cloth residual penetration outside recovery")
             return velocity
         affected, prior_gap, pair_ids, prior=self.context
         # Only validate original unmodified contact geometry. Every other
@@ -242,11 +263,9 @@ class PinchRecovery:
         if not torch.isfinite(ratios).all() or (len(ratios) and (ratios.max()>2 or ratios.min()<.5)):
             self.reject("edge quality outside safe range")
         model=solver.model
-        if model.tets is not None and len(model.tets):
-            tet=candidate[model.tets].double()
-            j=torch.linalg.det(tet[:,1:]-tet[:,:1])/(6*model.tet_volume.double())
-            if not torch.isfinite(j).all() or (j<=0).any():
-                self.reject("inverted tetrahedron")
+        if not tet_verified:
+            self._check_tets(solver, candidate, "inverted tetrahedron")
+            tet_verified = True
         # All non-body contacts continue through DAT. Independently audit
         # accepted cloth<->tet/self intersections, honoring only still-live A4.
         from .hybrid_solver import count_domain_intersections, _count_cross_intersections

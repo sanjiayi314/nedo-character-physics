@@ -598,7 +598,7 @@ class CpuReferenceSolver:
 
             velocity = _vectors((candidate - x) / dt, n, "result velocity")
             if pinch is not None:
-                velocity = pinch.finish(self, candidate, velocity, control)
+                velocity = pinch.finish(self, candidate, velocity, control, tets_checked=True)
         except BaseException:
             reject=getattr(self._resident_backend,"reject_substep",None)
             if callable(reject):reject()
