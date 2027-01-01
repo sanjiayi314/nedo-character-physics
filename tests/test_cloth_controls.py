@@ -695,3 +695,77 @@ def test_properties_stitch_stiffness_min_bound_contract():
                         found[(node.name, stmt.target.id)] = kw
     assert found[("NedoSceneSettings", "stitch_stiffness")]["min"] == 1.0
     assert found[("NedoCrossStitchItem", "stiffness")]["min"] == 1.0
+
+
+@pytest.mark.parametrize(
+    ("set_flag", "enable_initial"),
+    [
+        (True, True),
+        (True, False),
+        (False, True),
+    ],
+)
+def test_sync_seams_preserves_cpu_detector_component_filter(tmp_path, set_flag, enable_initial):
+    from nedo_hybrid.broadphase_budget import component_labels
+    from nedo_hybrid.cpu_reference import CpuDetector
+
+    cfg, cloths, solver, inverse, state = _setup(tmp_path, count=2)
+    solver.detector = CpuDetector(solver.model, solver.config)
+    if set_flag:
+        solver.broadphase_component_filter = True
+    if enable_initial:
+        solver.detector.enable_component_filter()
+    expected_labels = component_labels(
+        len(solver.model.rest), solver.model.faces.numpy(), solver.model.edges.numpy()
+    )
+
+    def assert_filtered_matches_unfiltered(detector):
+        assert isinstance(detector, CpuDetector)
+        assert detector.component_labels is not None
+        assert np.array_equal(detector.component_labels, expected_labels)
+        unfiltered = CpuDetector(detector.model, detector.config)
+        assert unfiltered.component_labels is None
+        for radius in (0.05, 0.15):
+            got = detector.detect(state.positions, radius)
+            ref = unfiltered.detect(state.positions, radius)
+            assert torch.equal(got.vertex_ids, ref.vertex_ids)
+            assert torch.equal(got.face_ids, ref.face_ids)
+            assert torch.equal(got.edge_a, ref.edge_a)
+            assert torch.equal(got.edge_b, ref.edge_b)
+
+    controls = ClothControls(cfg, cloths)
+    initial_detector = solver.detector
+    controls.bind(solver, inverse)
+    assert solver.detector is not initial_detector
+    assert_filtered_matches_unfiltered(solver.detector)
+
+    # Partial seam opening (ring 0 opens at frame 3, ring 1 stays closed).
+    bound_detector = solver.detector
+    controls.before_step(state, 3, 0.25)
+    assert solver.detector is not bound_detector
+    assert_filtered_matches_unfiltered(solver.detector)
+
+    # Full seam opening (ring 1 opens at frame 4).
+    partial_detector = solver.detector
+    controls.before_step(state, 4, 0.25)
+    assert solver.detector is not partial_detector
+    assert solver.detector.model is solver.model
+    assert_filtered_matches_unfiltered(solver.detector)
+
+
+def test_sync_seams_keeps_cpu_detector_component_filter_disabled_when_off(tmp_path):
+    from nedo_hybrid.cpu_reference import CpuDetector
+
+    cfg, cloths, solver, inverse, state = _setup(tmp_path, count=2)
+    solver.broadphase_component_filter = False
+    solver.detector = CpuDetector(solver.model, solver.config)
+    assert solver.detector.component_labels is None
+
+    controls = ClothControls(cfg, cloths)
+    controls.bind(solver, inverse)
+    assert solver.detector.component_labels is None
+    controls.before_step(state, 3, 0.25)
+    assert solver.detector.component_labels is None
+    controls.before_step(state, 4, 0.25)
+    assert solver.detector.component_labels is None
+

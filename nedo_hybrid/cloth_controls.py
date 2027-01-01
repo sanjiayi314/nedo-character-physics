@@ -625,7 +625,15 @@ class ClothControls:
                     solver.energy.gradient = _GroundStitchGradient(solver.energy.gradient, free, level)
                 else:
                     solver.energy = _GroundComplementarity(solver.energy, free, level)
-        solver.detector = type(solver.detector)(model, solver.config)
+        old_detector = solver.detector
+        component_filter = (
+            bool(getattr(solver, "broadphase_component_filter", False))
+            or getattr(old_detector, "component_labels", None) is not None
+        )
+        detector = type(old_detector)(model, solver.config)
+        if component_filter:
+            detector.enable_component_filter()
+        solver.detector = detector
         self._closed = closed
 
     def _stitch_stiffnesses(self, closed):
