@@ -2764,8 +2764,12 @@ def test_tiny_nedo_staged_cache_and_scale_pass_numerical_parity() -> None:
 
         inv_n = np.float32(1.0 / (float(POOL_SCALE) * float(num_verts)))
         pooled_ref = (pool_ref.astype(np.float32) * inv_n).astype(np.float32)
-        sh_pre_ref = weights[OFF_S1_B : OFF_S1_B + W] + pooled_ref @ weights[OFF_S1_W : OFF_S1_W + W * W].reshape(W, W)
-        sh_ref = np.array([silu(np.float32(v)) for v in sh_pre_ref], dtype=np.float32)
+        sh_ref = np.empty(W, dtype=np.float32)
+        for o in range(W):
+            acc = np.float32(weights[OFF_S1_B + o])
+            for k in range(W):
+                acc = np.float32(acc + np.float32(pooled_ref[k] * weights[OFF_S1_W + k * W + o]))
+            sh_ref[o] = silu(acc)
         s2_w = weights[OFF_S2_W : OFF_S2_W + W * 4].reshape(W, 4)[:, :3]
         z_ref = (weights[OFF_S2_B : OFF_S2_B + 3] + sh_ref @ s2_w).astype(np.float32)
         ctrl_ref = np.array([np.float32(2.0 * float(safe_tanh(np.float32(z_ref[c] * 0.5))) - 1.0) for c in range(3)], dtype=np.float32)
@@ -2847,10 +2851,12 @@ def test_tiny_nedo_staged_cache_and_scale_pass_numerical_parity() -> None:
 
         # nedo_scale (1 WG of 32 threads)
         wg_scale_pooled = (pool_new.astype(np.float32) * inv_n).astype(np.float32)
-        wg_scale_sh = np.array(
-            [silu(np.float32(weights[OFF_S1_B + o] + np.dot(wg_scale_pooled, weights[OFF_S1_W + o : OFF_S1_W + W * W : W]))) for o in range(W)],
-            dtype=np.float32,
-        )
+        wg_scale_sh = np.empty(W, dtype=np.float32)
+        for tid in range(W):
+            acc = np.float32(weights[OFF_S1_B + tid])
+            for k in range(W):
+                acc = np.float32(acc + np.float32(wg_scale_pooled[k] * weights[OFF_S1_W + k * W + tid]))
+            wg_scale_sh[tid] = silu(acc)
         z_new = (weights[OFF_S2_B : OFF_S2_B + 3] + wg_scale_sh @ s2_w).astype(np.float32)
         ctrl_new = np.array([np.float32(2.0 * float(safe_tanh(np.float32(z_new[c] * 0.5))) - 1.0) for c in range(3)], dtype=np.float32)
         ls1_new = np.clip(log_scale_0 + ctrl_new, MIN_LS, MAX_LS).astype(np.float32)
