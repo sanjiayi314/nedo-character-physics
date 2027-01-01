@@ -300,7 +300,13 @@ class PreparedNativeAttachment:
                 if any(tuple(q) not in edges for q in binds.tolist()):
                     raise ValueError("Interior special stitch must reference a real post-sanitation cloth edge")
             vt,ee = stitch_filter_keys(m.faces,m.edges,self.n,solver.config.filter_rings,rows,ratios)
+            component_filter = (
+                bool(getattr(solver, "broadphase_component_filter", False))
+                or getattr(detector, "component_labels", None) is not None
+            )
             detector = type(detector)(replace(m,vertex_triangle_filter=vt,edge_edge_filter=ee),solver.config)
+            if component_filter:
+                detector.enable_component_filter()
         solver.attach_stitch_energy(rows,ratios,s.stitch_stiffness,ids,s.attachment_stiffness)
         solver.detector = detector
         return BoundNativeAttachment(s.body_count,body_ids,bary,local,attachment_targets)

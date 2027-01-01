@@ -651,3 +651,122 @@ def test_real_signed_worker_matches_same_exact_cpu_physical_fixture(physical,tmp
             json.dump(summary,f,indent=2,allow_nan=False)
             f.write("\n")
 
+
+def test_prepared_native_attachment_bind_preserves_cpu_detector_component_filter(tmp_path):
+    from types import SimpleNamespace
+    import torch
+    from nedo_hybrid.broadphase_budget import component_labels
+    from nedo_hybrid.cpu_reference import CpuDetector
+    from nedo_hybrid.hybrid_model import HybridModelBuilder, reorder_hybrid
+    from nedo_hybrid.hybrid_solver import default_hybrid_solver_config
+    from nedo_hybrid.runner import _build_hybrid_bundle_torch, _prepare_job_meshes
+
+    class _StubEnergy:
+        pass
+
+    class _StubSolver:
+        def __init__(self, model, *, fail_attach=False):
+            self.model = model
+            self.config = default_hybrid_solver_config(cuda_graph=False, reuse_contacts=False)
+            self.runtime = SimpleNamespace(Energy=_StubEnergy)
+            self.energy = _StubEnergy()
+            self.detector = CpuDetector(model, self.config)
+            self._fail_attach = fail_attach
+
+        def attach_stitch_energy(self, rows, ratios, ks, ids, ka):
+            if self._fail_attach:
+                raise RuntimeError("attach failed")
+            self.energy = SimpleNamespace(rows=rows, ratios=ratios, ks=ks, ids=ids, ka=ka, base=self.energy)
+
+    def _build_case(empty_rows=False):
+        cfg, arrays, _, _ = fixture.fixture()
+        if empty_rows:
+            cfg[ni.KEY]["stitch_stiffness"] = 0.0
+            arrays[ni.ARRAYS[0]] = np.empty((0, 3), I)
+            arrays[ni.ARRAYS[1]] = np.empty(0, F)
+        cloths, softs, nc, nt = _prepare_job_meshes(cfg, arrays, tmp_path, None)
+        bundle, _ = _build_hybrid_bundle_torch(cloths, softs, nc, nt, torch.device("cpu"))
+        _, inv = reorder_hybrid(bundle)
+        model = HybridModelBuilder(bundle).build()
+        prepared = ni.parse_native_attachment(cfg, arrays, allow=True).prepare(cloths)
+        return model, bundle.initial_positions, inv, prepared
+
+    model, positions, inv, prepared = _build_case(empty_rows=False)
+    expected_labels = component_labels(len(model.rest), model.faces.numpy(), model.edges.numpy())
+
+    def _stub_filter_keys(faces, edges, n, rings, rows, ratios):
+        extra_vt = torch.cat([model.vertex_triangle_filter, torch.tensor([0], dtype=model.vertex_triangle_filter.dtype)])
+        return extra_vt, model.edge_edge_filter
+
+    # 1. Enabled via solver.broadphase_component_filter (with and without pre-enabled detector)
+    #    and via detector.enable_component_filter() alone.
+    for set_flag, enable_initial in ((True, True), (True, False), (False, True)):
+        solver = _StubSolver(model)
+        if set_flag:
+            solver.broadphase_component_filter = True
+        if enable_initial:
+            solver.detector.enable_component_filter()
+        old_detector = solver.detector
+        prepared.bind(
+            solver,
+            inv,
+            stitch_filter_keys=_stub_filter_keys,
+            attachment_targets=lambda *args: None,
+        )
+        assert solver.detector is not old_detector
+        assert solver.detector.component_labels is not None
+        assert np.array_equal(solver.detector.component_labels, expected_labels)
+        unfiltered = CpuDetector(solver.detector.model, solver.config)
+        assert unfiltered.component_labels is None
+        got = solver.detector.detect(positions, 0.05)
+        ref = unfiltered.detect(positions, 0.05)
+        assert torch.equal(got.vertex_ids, ref.vertex_ids)
+        assert torch.equal(got.face_ids, ref.face_ids)
+        assert torch.equal(got.edge_a, ref.edge_a)
+        assert torch.equal(got.edge_b, ref.edge_b)
+
+    # 2. Disabled filter keeps component_labels as None on rebuilt detector.
+    solver_off = _StubSolver(model)
+    solver_off.broadphase_component_filter = False
+    old_off = solver_off.detector
+    prepared.bind(
+        solver_off,
+        inv,
+        stitch_filter_keys=_stub_filter_keys,
+        attachment_targets=lambda *args: None,
+    )
+    assert solver_off.detector is not old_off
+    assert solver_off.detector.component_labels is None
+
+    # 3. Failure in attach_stitch_energy leaves original solver.detector untouched.
+    solver_fail = _StubSolver(model, fail_attach=True)
+    solver_fail.broadphase_component_filter = True
+    solver_fail.detector.enable_component_filter()
+    old_fail = solver_fail.detector
+    with pytest.raises(RuntimeError, match="attach failed"):
+        prepared.bind(
+            solver_fail,
+            inv,
+            stitch_filter_keys=_stub_filter_keys,
+            attachment_targets=lambda *args: None,
+        )
+    assert solver_fail.detector is old_fail
+
+    # 4. Empty stitch rows do not rebuild detector and preserve existing component_labels.
+    model_e, _, inv_e, prepared_e = _build_case(empty_rows=True)
+    for enable_initial in (True, False):
+        solver_e = _StubSolver(model_e)
+        if enable_initial:
+            solver_e.broadphase_component_filter = True
+            solver_e.detector.enable_component_filter()
+        old_e = solver_e.detector
+        prepared_e.bind(
+            solver_e,
+            inv_e,
+            stitch_filter_keys=_stub_filter_keys,
+            attachment_targets=lambda *args: None,
+        )
+        assert solver_e.detector is old_e
+        assert (solver_e.detector.component_labels is not None) == enable_initial
+
+
