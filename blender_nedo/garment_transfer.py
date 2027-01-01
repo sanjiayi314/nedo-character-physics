@@ -765,6 +765,7 @@ def attach_thin_follower_pc2(
     attach: bool = True,
     midline_x: float | None = None,
     anchor_refs=(),
+    session=None,
 ) -> dict:
     """Bake a thin-layer follower cache for ``garment_obj`` from ``body_obj``'s soft cache.
 
@@ -803,44 +804,77 @@ def attach_thin_follower_pc2(
             raise ValueError("Explicit tube endpoints cannot be combined with legacy ribbon/groove or KNN settings.")
         from .soft_tie_transport import bake_anchored
         return bake_anchored(scene,body_obj,garment_obj,out_pc2_path,anchor_refs,context=ctx,
-                             frame_start=f0,frame_end=f1,mod_name=mod_name,attach=attach)
+                             frame_start=f0,frame_end=f1,mod_name=mod_name,attach=attach,session=session)
     n_frames = f1 - f0 + 1
     orig_frame = scene.frame_current
+    use_session = (
+        session is not None
+        and session.body == body_obj
+        and session.has_kinematic_body
+        and session.frame_start <= f0
+        and f1 <= session.frame_end
+    )
     saved_garment = disable_export_modifiers([garment_obj])
-    saved_body_flags = [(m, bool(m.show_viewport), bool(m.show_render)) for m in body_caches]
+    saved_body_flags = [] if use_session else [(m, bool(m.show_viewport), bool(m.show_render)) for m in body_caches]
     ribbon_saved = _disable_topology_modifiers(outer_ribbon_obj) if outer_ribbon_obj is not None else None
     try:
         arm_frames = soft_frames = g_world = rib_frames = None
         g_inv = np.empty((n_frames, 4, 4))
-        for t in range(n_frames):
-            scene.frame_set(f0 + t)
+        if use_session:
+            soft_list = [session.soft_body[(f0 + t - session.frame_start) * session.subsamples] for t in range(n_frames)]
+            arm_list = [session.kinematic_body[(f0 + t - session.frame_start) * session.subsamples] for t in range(n_frames)]
+            soft_frames = np.stack(soft_list)
+            arm_frames = np.stack(arm_list)
+            for t in range(n_frames):
+                scene.frame_set(f0 + t)
+                ctx.view_layer.update()
+                dg = ctx.evaluated_depsgraph_get()
+                g_pts, g_inv[t] = _eval_world_points(garment_obj, dg)
+                rib_pts = _eval_world_points(outer_ribbon_obj, dg)[0] if outer_ribbon_obj is not None else None
+                if g_world is None:
+                    g_world = np.empty((n_frames, *g_pts.shape))
+                    if rib_pts is not None:
+                        rib_frames = np.empty((n_frames, *rib_pts.shape))
+                g_world[t] = g_pts
+                if rib_frames is not None:
+                    rib_frames[t] = rib_pts
+        else:
+            # Pass 1: evaluate soft body with caches enabled (1 toggle).
             for m, _sv, _sr in saved_body_flags:
                 m.show_viewport = m.show_render = True
-            ctx.view_layer.update()
-            soft_pts, _ = _eval_world_points(body_obj, ctx.evaluated_depsgraph_get())
+            for t in range(n_frames):
+                scene.frame_set(f0 + t)
+                ctx.view_layer.update()
+                soft_pts, _ = _eval_world_points(body_obj, ctx.evaluated_depsgraph_get())
+                if soft_frames is None:
+                    soft_frames = np.empty((n_frames, *soft_pts.shape))
+                soft_frames[t] = soft_pts
+            # Pass 2: evaluate kinematic body and garment with caches disabled (1 toggle).
             for m, _sv, _sr in saved_body_flags:
                 m.show_viewport = m.show_render = False
-            ctx.view_layer.update()
-            dg = ctx.evaluated_depsgraph_get()
-            arm_pts, _ = _eval_world_points(body_obj, dg)
-            g_pts, g_inv[t] = _eval_world_points(garment_obj, dg)
-            rib_pts = _eval_world_points(outer_ribbon_obj, dg)[0] if outer_ribbon_obj is not None else None
-            if arm_frames is None:
-                arm_frames = np.empty((n_frames, *arm_pts.shape))
-                soft_frames = np.empty_like(arm_frames)
-                g_world = np.empty((n_frames, *g_pts.shape))
-                if rib_pts is not None:
-                    rib_frames = np.empty((n_frames, *rib_pts.shape))
-            arm_frames[t], soft_frames[t], g_world[t] = arm_pts, soft_pts, g_pts
-            if rib_frames is not None:
-                rib_frames[t] = rib_pts
+            for t in range(n_frames):
+                scene.frame_set(f0 + t)
+                ctx.view_layer.update()
+                dg = ctx.evaluated_depsgraph_get()
+                arm_pts, _ = _eval_world_points(body_obj, dg)
+                g_pts, g_inv[t] = _eval_world_points(garment_obj, dg)
+                rib_pts = _eval_world_points(outer_ribbon_obj, dg)[0] if outer_ribbon_obj is not None else None
+                if arm_frames is None:
+                    arm_frames = np.empty((n_frames, *arm_pts.shape))
+                    g_world = np.empty((n_frames, *g_pts.shape))
+                    if rib_pts is not None:
+                        rib_frames = np.empty((n_frames, *rib_pts.shape))
+                arm_frames[t], g_world[t] = arm_pts, g_pts
+                if rib_frames is not None:
+                    rib_frames[t] = rib_pts
     finally:
         for m, sv, sr in saved_body_flags:
             m.show_viewport, m.show_render = sv, sr
         restore_modifiers(saved_garment)
         if ribbon_saved is not None:
             restore_modifiers(ribbon_saved)
-        scene.frame_set(orig_frame)
+        if not use_session:
+            scene.frame_set(orig_frame)
 
     rel = None if outer_release_frame is None else max(0, int(outer_release_frame) - f0)
     frames_world, info = compute_thin_follower_frames(
@@ -913,7 +947,7 @@ def _eval_world_triangles(obj, depsgraph, unit=1.0):
 
 def bake_triangle_frame_pc2(scene, parent, garment, body, out_pc2_path, *,
                             context, frame_start, frame_end, mod_name,
-                            rigid=False, anchor_vertex_group=None):
+                            rigid=False, anchor_vertex_group=None, session=None):
     """Actual evaluated source/parent PC2; never changes source geometry or solver slots.
 
     Frame-by-frame topology/attachment proof and BODY intersections are scoped

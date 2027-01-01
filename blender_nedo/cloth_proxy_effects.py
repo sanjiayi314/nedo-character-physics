@@ -280,10 +280,11 @@ def _chart_barriers(mesh, tris):
     return np.asarray(sorted(marked), dtype=np.int32).reshape(-1, 2)
 
 
-def _center_faces(A, faces, centers):
-    from mathutils.bvhtree import BVHTree
-    bvh = BVHTree.FromPolygons(A.tolist(), faces.tolist(), all_triangles=True)
-    result = [bvh.find_nearest(c)[2] for c in centers]
+def _center_faces(A, faces, centers, *, tree=None):
+    if tree is None:
+        from mathutils.bvhtree import BVHTree
+        tree = BVHTree.FromPolygons(A.tolist(), faces.tolist(), all_triangles=True)
+    result = [tree.find_nearest(c)[2] for c in centers]
     if any(i is None for i in result):
         raise ValueError("A centerline anchor has no high surface.")
     return np.asarray(result, dtype=np.int32)
@@ -402,9 +403,18 @@ def _interframe_minima(prev, now, state):
             float(ratio[state['circum']].min()))
 
 
-def _skin_bvh(skin, faces):
+def _mesh_connectivity(mesh):
+    loops = np.empty(len(mesh.loops), dtype=np.int32)
+    starts = np.empty(len(mesh.polygons), dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", loops)
+    mesh.polygons.foreach_get("loop_start", starts)
+    return loops, starts
+
+
+def _skin_bvh(skin, faces, *, faces_list=None):
     from mathutils.bvhtree import BVHTree
-    return BVHTree.FromPolygons(skin.tolist(), faces.tolist(), all_triangles=True)
+    poly_list = faces.tolist() if faces_list is None else faces_list
+    return BVHTree.FromPolygons(skin.tolist(), poly_list, all_triangles=True)
 
 
 def _skin_cuts(X, trim_faces, skin, skin_faces, unit, tree):
@@ -449,8 +459,8 @@ def _skin_correction(Y, tri, inv, nr, skin, faces, unit, tree, rest_pairs):
     return shift
 
 
-def _skin_probe(X, trim_faces, centers, skin, skin_faces, unit, tree=None):
-    tree = _skin_bvh(skin, skin_faces) if tree is None else tree
+def _skin_probe(X, trim_faces, centers, skin, skin_faces, unit, tree=None, *, faces_list=None):
+    tree = _skin_bvh(skin, skin_faces, faces_list=faces_list) if tree is None else tree
     cross = {tuple(row) for row in _skin_cuts(X, trim_faces, skin, skin_faces, unit, tree)}
     pos = np.concatenate((X, centers), axis=0)
     hit = [tree.find_nearest(p) for p in pos]
@@ -482,7 +492,7 @@ def _skin_quality(probe, baseline, nvert):
 
 
 
-def bake_ring_pc2(context, settings, high, trim, *, owner, body=None):
+def bake_ring_pc2(context, settings, high, trim, *, owner, body=None, session=None):
     """Bake each real cross-section from ONE persistent material anchor on the base sheet."""
     import bpy
     from .importer import attach_pc2_mesh_cache, read_pc2_header
@@ -504,23 +514,30 @@ def bake_ring_pc2(context, settings, high, trim, *, owner, body=None):
         raise ValueError("Remove the prior visual cache before rebaking.")
     rings, edges, inv = _ring_map(trim.data)
     scene=context.scene; frame,sub=scene.frame_current,scene.frame_subframe
-    shells=[(m,m.show_viewport) for m in high.modifiers if m.type in {"SOLIDIFY","WEIGHTED_NORMAL"}]
+    subsamples = 4
+    use_session = (
+        session is not None
+        and session.high == high
+        and session.frame_start == start
+        and session.frame_end == start + count - 1
+        and session.subsamples == subsamples
+        and (body is None or session.body == body)
+    )
+    shells=[] if use_session else [(m,m.show_viewport) for m in high.modifiers if m.type in {"SOLIDIFY","WEIGHTED_NORMAL"}]
     arms=[(m,m.show_viewport,m.show_render) for m in trim.modifiers if m.type=="ARMATURE"]
-    frames=[]; outpath=None; mod=None; mod_name=None; ok=False
+    frames=[]; recon_frames=[]; outpath=None; mod=None; mod_name=None; ok=False
     try:
-        for m,_ in shells: m.show_viewport=False
-        scene.frame_set(start, subframe=0.); context.view_layer.update()
-        A, X = _world_points(high), _world_points(trim)
+        if use_session:
+            A = session.rest_high
+            X = session.get_rest_points(trim)
+        else:
+            for m,_ in shells: m.show_viewport=False
+            scene.frame_set(start, subframe=0.); context.view_layer.update()
+            A, X = _world_points(high), _world_points(trim)
         faces, tri = _triangles(high.data), _triangles(trim.data)
         # Blender may retessellate a deformed quad; material support uses the
         # fixed rest triangles. Check polygon loops instead of quad diagonal choice.
-        def connectivity(mesh):
-            loops = np.empty(len(mesh.loops), dtype=np.int32)
-            starts = np.empty(len(mesh.polygons), dtype=np.int32)
-            mesh.loops.foreach_get("vertex_index", loops)
-            mesh.polygons.foreach_get("loop_start", starts)
-            return loops, starts
-        loops0 = connectivity(high.data)
+        loops0 = session.high_conn if use_session else _mesh_connectivity(high.data)
         unit = float(scene.unit_settings.scale_length)
         state = _ring_qc_input(X, rings, edges, inv, tri, unit)
         ids = _center_faces(A, faces, X[rings].mean(axis=1))
@@ -528,37 +545,71 @@ def bake_ring_pc2(context, settings, high, trim, *, owner, body=None):
                                blocked_edges=_chart_barriers(high.data, faces), trim_faces=tri)
         rest_pairs = _triangle_pairs(X, tri)
         baseline_skin = None
+        skin_faces = None
+        skin_faces_list = None
+        rest_skin = None
+        rest_skin_tree = None
+        sample_skins = {}
+        sample_trees = {}
         if body is not None:
             if body == high or body == trim or body.type != "MESH":
                 raise ValueError("A distinct body skin mesh is required for a ring penetration gate.")
-            skin_faces = _triangles(body.data)
-            skin_conn = connectivity(body.data)
-            baseline_skin = _skin_probe(X, tri, X[rings].mean(1), _world_points(body), skin_faces, unit)
+            if use_session:
+                skin_faces = session.skin_faces
+                skin_faces_list = session.skin_faces_list
+                skin_conn = session.skin_conn
+                rest_skin = session.rest_body
+                rest_skin_tree = session.get_rest_body_bvh()
+            else:
+                skin_faces = _triangles(body.data)
+                skin_faces_list = skin_faces.tolist()
+                skin_conn = _mesh_connectivity(body.data)
+                rest_skin = _world_points(body)
+                rest_skin_tree = _skin_bvh(rest_skin, skin_faces, faces_list=skin_faces_list)
+            baseline_skin = _skin_probe(X, tri, X[rings].mean(1), rest_skin, skin_faces, unit, rest_skin_tree)
         previous = None
         prev_gram = None
         report = []
-        subsamples = 4
-        for sample in range(1 + (count - 1) * subsamples):
+        n_samples = 1 + (count - 1) * subsamples
+        for sample in range(n_samples):
             i = start + sample / subsamples
-            scene.frame_set(int(i), subframe=i - int(i)); context.view_layer.update()
-            dg=context.evaluated_depsgraph_get()
+            if not use_session:
+                scene.frame_set(int(i), subframe=i - int(i)); context.view_layer.update()
+                dg=context.evaluated_depsgraph_get()
             try:
-                B = _world_points(high, True, dg)
-                if B.shape != A.shape or not all(np.array_equal(a, b) for a, b in zip(loops0, connectivity(high.evaluated_get(dg).data))):
-                    raise ValueError("High driving surface topology changed.")
+                if use_session:
+                    B = session.high_points[sample]
+                    if B.shape != A.shape:
+                        raise ValueError("High driving surface topology changed.")
+                else:
+                    B = _world_points(high, True, dg)
+                    if B.shape != A.shape or not all(np.array_equal(a, b) for a, b in zip(loops0, _mesh_connectivity(high.evaluated_get(dg).data))):
+                        raise ValueError("High driving surface topology changed.")
                 target = _anchor_centers(A, B, bind)
                 correct = None
                 if baseline_skin is not None:
-                    real_body = body.evaluated_get(dg)
-                    if not all(np.array_equal(a, b) for a, b in zip(skin_conn, connectivity(real_body.data))):
-                        raise ValueError("Body topology changed; cannot verify skin penetration.")
-                    posed_skin = _world_points(body, True, dg)
-                    body_tree = _skin_bvh(posed_skin, skin_faces)
+                    if use_session:
+                        posed_skin = session.soft_body[sample]
+                        body_tree = session.get_sample_body_bvh(sample)
+                    else:
+                        real_body = body.evaluated_get(dg)
+                        if not all(np.array_equal(a, b) for a, b in zip(skin_conn, _mesh_connectivity(real_body.data))):
+                            raise ValueError("Body topology changed; cannot verify skin penetration.")
+                        posed_skin = _world_points(body, True, dg)
+                        if sample == 0 and rest_skin is not None and np.array_equal(posed_skin, rest_skin):
+                            body_tree = rest_skin_tree
+                        else:
+                            body_tree = _skin_bvh(posed_skin, skin_faces, faces_list=skin_faces_list)
+                        sample_skins[sample] = posed_skin
+                        sample_trees[sample] = body_tree
                     def correct(y):
                         return _skin_correction(y, tri, inv, len(rings), posed_skin, skin_faces, unit,
                                                 body_tree, baseline_skin[0])
                 Y = solve_centerline(bind, B, previous=previous, body_correction=correct)
-                M = np.asarray(trim.evaluated_get(dg).matrix_world, dtype=float)
+                if use_session:
+                    M = session.get_matrix_world(trim, sample)
+                else:
+                    M = np.asarray(trim.evaluated_get(dg).matrix_world, dtype=float)
                 lin = M[:3,:3]
                 gram = lin.T @ lin
                 if prev_gram is not None and not np.allclose(gram, prev_gram, rtol=1.e-7, atol=1.e-12):
@@ -580,7 +631,7 @@ def bake_ring_pc2(context, settings, high, trim, *, owner, body=None):
                         raise ValueError(f"LINEAR interframe minimum: all {al:.5g}, short {sh:.5g}, circum {ci:.5g}.")
                     row.update(linear_min_all=al, linear_min_short=sh, linear_min_circum=ci)
                 row['frame'] = i
-                report.append(row); frames.append(local)
+                report.append(row); frames.append(local); recon_frames.append(recon)
                 previous, prev_gram = recon, gram
             except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
                 raise ValueError(f"Frame {i}: {exc}") from exc
@@ -601,12 +652,10 @@ def bake_ring_pc2(context, settings, high, trim, *, owner, body=None):
         # Reuse a previous exact result only when every returned world coordinate agrees
         # bit-for-bit, not on an epsilon that could hide a new microscopic intersection.
         mids = []
-        for k in range(2*len(frames)-1):
-            i = start + k/(2.*subsamples)
-            scene.frame_set(int(i), subframe=i-int(i)); context.view_layer.update()
-            dg = context.evaluated_depsgraph_get()
-            real = _world_points(trim, True, dg)
-            M = np.asarray(trim.evaluated_get(dg).matrix_world, dtype=float)
+
+        def _verify_step(k, i, dg, step_ctx=None):
+            real = step_ctx.get_world_points(trim) if step_ctx is not None else _world_points(trim, True, dg)
+            M = step_ctx.get_matrix_world(trim) if step_ctx is not None else np.asarray(trim.evaluated_get(dg).matrix_world, dtype=float)
             is_sample = k % 2 == 0
             local_ref = frames[k//2] if is_sample else (frames[k//2].astype(float)+frames[k//2+1])*.5
             predicted = local_ref.astype(float) @ M[:3,:3].T + M[:3,3]
@@ -616,9 +665,9 @@ def bake_ring_pc2(context, settings, high, trim, *, owner, body=None):
             identical = np.array_equal(real, predicted)
             if is_sample and identical:
                 report[k//2].update(playback_checked=True, playback_error_mm=playback_mm)
-                continue
+                return
             try:
-                B = _world_points(high, True, dg)
+                B = step_ctx.get_world_points(high) if step_ctx is not None else _world_points(high, True, dg)
                 ref = _anchor_centers(A, B, bind)
                 row = _ring_qc(real, ref, state, self_pairs=_triangle_pairs(real, tri), rest_pairs=rest_pairs)
                 if is_sample:
@@ -633,8 +682,15 @@ def bake_ring_pc2(context, settings, high, trim, *, owner, body=None):
                             row['collapsed_rings'] or row['new_self_pairs']):
                         raise ValueError(f"Interpolated ring QC refused: {row}")
                 if baseline_skin is not None:
-                    posed_skin = _world_points(body, True, dg)
-                    probe = _skin_probe(real, tri, real[rings].mean(1), posed_skin, skin_faces, unit)
+                    if step_ctx is not None:
+                        posed_skin, probe_tree = step_ctx.get_body_bvh()
+                    else:
+                        posed_skin = _world_points(body, True, dg)
+                        if is_sample and (k // 2) in sample_skins and np.array_equal(posed_skin, sample_skins[k // 2]):
+                            probe_tree = sample_trees[k // 2]
+                        else:
+                            probe_tree = _skin_bvh(posed_skin, skin_faces, faces_list=skin_faces_list)
+                    probe = _skin_probe(real, tri, real[rings].mean(1), posed_skin, skin_faces, unit, probe_tree)
                     row.update(_skin_quality(probe, baseline_skin, len(X)))
                     if row['new_skin_transverse_pairs'] or row['new_skin_depth_max_mm'] > .001:
                         raise ValueError(f"Interpolated skin penetration: {row['new_skin_transverse_pairs']} new "
@@ -651,12 +707,28 @@ def bake_ring_pc2(context, settings, high, trim, *, owner, body=None):
                   "method_version":"CENTERLINE_SINGLE_ANCHOR_V1",
                   "visual_samples":len(frames),"visual_sample_rate":1./subsamples,
                   "body_penetration_checked":baseline_skin is not None,
-                  "short_edge_ratio_min":min(r['short_ratio'][0] for r in report),
-                  "short_edge_ratio_max":max(r['short_ratio'][1] for r in report),
-                  "worst_frame_attachment_p95_mm":max(r['center_p95_mm'] for r in report),
-                  "attachment_max_mm":max(r['center_max_mm'] for r in report),
                   "reference":"fixed material center / same-side rotation of rest offset",
-                  "frame_quality":report,"interpolated_quality":mids,"playback_checked_times":len(report)+len(mids)}
+                  "frame_quality":report,"interpolated_quality":mids}
+
+        def _finalize():
+            result.update(
+                short_edge_ratio_min=min(r['short_ratio'][0] for r in report),
+                short_edge_ratio_max=max(r['short_ratio'][1] for r in report),
+                worst_frame_attachment_p95_mm=max(r['center_p95_mm'] for r in report),
+                attachment_max_mm=max(r['center_max_mm'] for r in report),
+                playback_checked_times=len(report)+len(mids),
+            )
+
+        if use_session:
+            session.set_solved_world_points(trim, recon_frames)
+            session.register_playback_verifier(_verify_step, _finalize)
+        else:
+            for k in range(2*len(frames)-1):
+                i = start + k/(2.*subsamples)
+                scene.frame_set(int(i), subframe=i-int(i)); context.view_layer.update()
+                dg = context.evaluated_depsgraph_get()
+                _verify_step(k, i, dg)
+            _finalize()
         ok=True
         return result
     finally:
@@ -668,6 +740,7 @@ def bake_ring_pc2(context, settings, high, trim, *, owner, body=None):
             if outpath is not None:
                 for staged in (outpath, outpath.with_suffix(outpath.suffix+".tmp")):
                     if staged.is_file(): staged.unlink()
-        for m,vp in shells: m.show_viewport=vp
-        scene.frame_set(frame,subframe=sub); context.view_layer.update()
+        if not use_session:
+            for m,vp in shells: m.show_viewport=vp
+            scene.frame_set(frame,subframe=sub); context.view_layer.update()
 

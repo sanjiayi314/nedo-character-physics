@@ -1529,6 +1529,337 @@ def _prevalidate_frame_follower_objects(context,settings,proxy_or_cloth_name,bod
             raise ValueError(f'{name}: rigid anchor vertex group is missing or empty.')
 
 
+class _PlaybackStepContext:
+    """Per-step shared evaluation cache for unified playback verification.
+
+    Holds evaluated world points, transforms, and at most one temporary body BVH
+    for the current playback step so midpoint BVHs are never retained across steps.
+    """
+
+    def __init__(self, session, k, t, dg):
+        self._session = session
+        self.k = k
+        self.t = t
+        self.dg = dg
+        self._world_points = {}
+        self._matrix_world = {}
+        self._body_bvh = None
+
+    def get_world_points(self, ob):
+        key = id(ob)
+        pts = self._world_points.get(key)
+        if pts is None:
+            from .cloth_proxy_effects import _world_points
+            pts = _world_points(ob, True, self.dg)
+            self._world_points[key] = pts
+        return pts
+
+    def get_matrix_world(self, ob):
+        key = id(ob)
+        mat = self._matrix_world.get(key)
+        if mat is None:
+            mat = np.asarray(ob.evaluated_get(self.dg).matrix_world, dtype=float)
+            self._matrix_world[key] = mat
+        return mat
+
+    def get_body_bvh(self):
+        if self._body_bvh is None:
+            from .cloth_proxy_effects import _skin_bvh
+            session = self._session
+            S = self.get_world_points(session.body)
+            if (
+                self.k % 2 == 0
+                and (self.k // 2) in session.soft_body
+                and np.array_equal(S, session.soft_body[self.k // 2])
+            ):
+                tree = session.get_sample_body_bvh(self.k // 2)
+            else:
+                tree = _skin_bvh(S, session.skin_faces, faces_list=session.skin_faces_list)
+            self._body_bvh = (S, tree)
+        return self._body_bvh
+
+
+class FollowerBakeSession:
+    """Unified multi-follower timeline sampler, shared body BVH cache, and playback verifier."""
+
+    def __init__(
+        self,
+        context,
+        scene,
+        high,
+        body,
+        frame_start,
+        frame_end,
+        *,
+        subsamples=4,
+        ring_objects=(),
+        tie_objects=(),
+        anchored_tie_objects=(),
+        anchor_ref_objects=(),
+    ):
+        self.context = context
+        self.scene = scene
+        self.high = high
+        self.body = body
+        self.frame_start = int(frame_start)
+        self.frame_end = int(frame_end)
+        self.subsamples = int(subsamples)
+        self.n = 1 + (self.frame_end - self.frame_start) * self.subsamples
+        self.ring_objects = list(ring_objects)
+        self.tie_objects = list(tie_objects)
+        self.anchored_tie_objects = list(anchored_tie_objects)
+        # Deduplicate anchor_ref_objects while preserving order.
+        seen_refs = set()
+        self.anchor_ref_objects = []
+        for ob in anchor_ref_objects:
+            if id(ob) not in seen_refs:
+                seen_refs.add(id(ob))
+                self.anchor_ref_objects.append(ob)
+        self._ring_ids = {id(ob) for ob in self.ring_objects}
+        self._shells = {}
+        self._body_mods = []
+        self._entered = False
+
+        self.has_kinematic_body = False
+        self.rest_high = None
+        self.rest_body = None
+        self.high_conn = None
+        self.skin_faces = None
+        self.skin_faces_list = None
+        self.skin_conn = None
+
+        self.high_points = {}
+        self.soft_body = {}
+        self.kinematic_body = {}
+        self._rest_points = {}
+        self._obj_matrix_world = {id(ob): {} for ob in self.ring_objects + self.anchored_tie_objects}
+        self._obj_armed = {id(ob): {} for ob in self.anchored_tie_objects}
+        self._anchor_points = {}
+        self._solved_world_points = {}
+        self._rest_body_bvh = None
+        self._sample_body_bvhs = {}
+        self._verifiers = []
+
+    def _seek(self, t):
+        whole = int(np.floor(t))
+        self.scene.frame_set(whole, subframe=float(t - whole))
+        self.context.view_layer.update()
+        return self.context.evaluated_depsgraph_get()
+
+    def __enter__(self):
+        from .cloth_proxy_effects import _mesh_connectivity, _triangles
+
+        # Collect SOLIDIFY / WEIGHTED_NORMAL modifiers on high and anchor references.
+        shell_targets = []
+        if self.ring_objects or any(ob == self.high for ob in self.anchor_ref_objects):
+            shell_targets.append(self.high)
+        shell_targets.extend(self.anchor_ref_objects)
+        for ob in shell_targets:
+            for m in ob.modifiers:
+                if m.type in {'SOLIDIFY', 'WEIGHTED_NORMAL'}:
+                    key = m.as_pointer() if hasattr(m, 'as_pointer') else id(m)
+                    if key not in self._shells:
+                        self._shells[key] = (m, bool(m.show_viewport))
+
+        # Collect body soft-body cache modifiers when ties require kinematic body BA(t).
+        if self.body is not None and self.tie_objects:
+            has_legacy_ties = len(self.tie_objects) > len(self.anchored_tie_objects)
+            if has_legacy_ties:
+                bmods = [
+                    m for m in self.body.modifiers
+                    if m.type == 'MESH_CACHE' and m.name.startswith('NeDO_')
+                ]
+            else:
+                bmods = [
+                    m for m in self.body.modifiers
+                    if m.type == 'MESH_CACHE' and m.name.startswith('NeDO_SoftBody')
+                    and m.show_viewport and m.show_render
+                ]
+            self._body_mods = [(m, bool(m.show_viewport), bool(m.show_render)) for m in bmods]
+
+        for m, _ in self._shells.values():
+            m.show_viewport = False
+
+        self.high_conn = _mesh_connectivity(self.high.data)
+        if self.body is not None:
+            self.skin_faces = _triangles(self.body.data)
+            self.skin_faces_list = self.skin_faces.tolist()
+            self.skin_conn = _mesh_connectivity(self.body.data)
+
+        self._entered = True
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        for m, vp in self._shells.values():
+            m.show_viewport = vp
+        for m, vp, sr in self._body_mods:
+            m.show_viewport = vp
+            m.show_render = sr
+        self._sample_body_bvhs.clear()
+        self._rest_body_bvh = None
+        self.soft_body.clear()
+        self.kinematic_body.clear()
+        self.high_points.clear()
+        self._anchor_points.clear()
+        self._solved_world_points.clear()
+        self._obj_armed.clear()
+        self._obj_matrix_world.clear()
+        self._rest_points.clear()
+        self._verifiers.clear()
+        self._entered = False
+        return False
+
+    def sample_timeline(self):
+        from .cloth_proxy_effects import _mesh_connectivity, _world_points
+
+        needs_high = bool(self.ring_objects) or any(ob == self.high for ob in self.anchor_ref_objects)
+        need_subsamples = bool(self.ring_objects or self.anchored_tie_objects)
+        if need_subsamples:
+            sample_indices = range(self.n)
+        else:
+            sample_indices = range(0, self.n, self.subsamples)
+
+        # Pass 1: single-pass kinematic body BA(t) with body soft cache disabled once (2 toggles total).
+        if self.body is not None and self.tie_objects and self._body_mods:
+            has_legacy_ties = len(self.tie_objects) > len(self.anchored_tie_objects)
+            kin_indices = range(self.n) if self.anchored_tie_objects else range(0, self.n, self.subsamples)
+            for m, _, _ in self._body_mods:
+                m.show_viewport = False
+                if has_legacy_ties:
+                    m.show_render = False
+            try:
+                for k in kin_indices:
+                    t = self.frame_start + k / self.subsamples
+                    dg = self._seek(t)
+                    self.kinematic_body[k] = _world_points(self.body, True, dg)
+            finally:
+                for m, vp, sr in self._body_mods:
+                    m.show_viewport = vp
+                    if has_legacy_ties:
+                        m.show_render = sr
+            self.has_kinematic_body = True
+
+        # Pre-allocate external anchor_points dicts (excluding high and same-batch rings).
+        ext_anchor_objs = [
+            ob for ob in self.anchor_ref_objects
+            if ob != self.high and id(ob) not in self._ring_ids
+        ]
+        for ob in ext_anchor_objs:
+            self._anchor_points[id(ob)] = {}
+
+        # Pass 2: single-pass main sampling with soft body enabled and shells disabled.
+        for k in sample_indices:
+            t = self.frame_start + k / self.subsamples
+            dg = self._seek(t)
+            if k == 0:
+                self.rest_high = _world_points(self.high)
+                if self.body is not None:
+                    self.rest_body = _world_points(self.body)
+                for ob in self.ring_objects + self.tie_objects + self.anchor_ref_objects:
+                    key = id(ob)
+                    if key not in self._rest_points:
+                        self._rest_points[key] = _world_points(ob)
+            if needs_high:
+                B = _world_points(self.high, True, dg)
+                if self.ring_objects:
+                    if B.shape != self.rest_high.shape or not all(
+                        np.array_equal(a, b)
+                        for a, b in zip(self.high_conn, _mesh_connectivity(self.high.evaluated_get(dg).data))
+                    ):
+                        raise ValueError(f"Frame {t}: High driving surface topology changed.")
+                self.high_points[k] = B
+            if self.body is not None:
+                if self.ring_objects:
+                    real_body = self.body.evaluated_get(dg)
+                    if not all(
+                        np.array_equal(a, b)
+                        for a, b in zip(self.skin_conn, _mesh_connectivity(real_body.data))
+                    ):
+                        raise ValueError(f"Frame {t}: Body topology changed; cannot verify skin penetration.")
+                self.soft_body[k] = _world_points(self.body, True, dg)
+            for ob in self.ring_objects:
+                self._obj_matrix_world[id(ob)][k] = np.asarray(ob.evaluated_get(dg).matrix_world, dtype=float)
+            for ob in self.anchored_tie_objects:
+                self._obj_armed[id(ob)][k] = _world_points(ob, True, dg)
+                self._obj_matrix_world[id(ob)][k] = np.asarray(ob.evaluated_get(dg).matrix_world, dtype=float)
+            for ob in ext_anchor_objs:
+                self._anchor_points[id(ob)][k] = _world_points(ob, True, dg)
+
+    def get_rest_points(self, ob):
+        key = id(ob)
+        pts = self._rest_points.get(key)
+        if pts is None:
+            from .cloth_proxy_effects import _world_points
+            pts = _world_points(ob)
+            self._rest_points[key] = pts
+        return pts
+
+    def get_rest_body_bvh(self):
+        if self._rest_body_bvh is None:
+            if (
+                0 in self._sample_body_bvhs
+                and 0 in self.soft_body
+                and self.rest_body is not None
+                and np.array_equal(self.soft_body[0], self.rest_body)
+            ):
+                self._rest_body_bvh = self._sample_body_bvhs[0]
+            else:
+                from .cloth_proxy_effects import _skin_bvh
+                self._rest_body_bvh = _skin_bvh(
+                    self.rest_body, self.skin_faces, faces_list=self.skin_faces_list
+                )
+        return self._rest_body_bvh
+
+    def get_sample_body_bvh(self, k):
+        tree = self._sample_body_bvhs.get(k)
+        if tree is None:
+            S = self.soft_body[k]
+            if (
+                k == 0
+                and self._rest_body_bvh is not None
+                and self.rest_body is not None
+                and np.array_equal(S, self.rest_body)
+            ):
+                tree = self._rest_body_bvh
+            else:
+                from .cloth_proxy_effects import _skin_bvh
+                tree = _skin_bvh(S, self.skin_faces, faces_list=self.skin_faces_list)
+            self._sample_body_bvhs[k] = tree
+        return tree
+
+    def get_matrix_world(self, ob, k):
+        return self._obj_matrix_world[id(ob)][k]
+
+    def get_armed_points(self, ob, k):
+        return self._obj_armed[id(ob)][k]
+
+    def set_solved_world_points(self, ob, frames_list):
+        self._solved_world_points[id(ob)] = frames_list
+
+    def get_anchor_points(self, ob, k):
+        if ob == self.high:
+            return self.high_points[k]
+        key = id(ob)
+        if key in self._solved_world_points:
+            return self._solved_world_points[key][k]
+        return self._anchor_points[key][k]
+
+    def register_playback_verifier(self, verify_step_fn, finalize_fn):
+        self._verifiers.append((verify_step_fn, finalize_fn))
+
+    def verify_playback(self):
+        if not self._verifiers:
+            return
+        for k in range(2 * self.n - 1):
+            t = self.frame_start + k / (2.0 * self.subsamples)
+            dg = self._seek(t)
+            step_ctx = _PlaybackStepContext(self, k, t, dg)
+            for verify_step_fn, _ in self._verifiers:
+                verify_step_fn(k, t, dg, step_ctx=step_ctx)
+        for _, finalize_fn in self._verifiers:
+            finalize_fn()
+
+
 def bind_cloth_followers(context,settings,proxy_or_cloth_name,follower_names=(),*,body_name=None,
                          anti_poke_through_mm=1.5,anti_poke_group=None,trim_method='RING_PC2',
                          soft_tie_names=(),soft_tie_anchors=None,allow_visual_self_intersection=False,
@@ -1692,38 +2023,56 @@ def bind_cloth_followers(context,settings,proxy_or_cloth_name,follower_names=(),
         pending=bool(all_names) and _get_cache(proxy) is None
         if not pending and all_names:
             start,end=_frame_range(proxy,settings)
-            for name in rings:
-                from .cloth_proxy_effects import bake_ring_pc2
-                ob=trim_objects[name]
-                _record_arms(proxy,new,ob)
-                rec=bake_ring_pc2(context,settings,high,ob,owner=owner,body=body)
-                _owned_mod(new,proxy,ob,ob.modifiers[rec['modifier']],file=rec['file'])
-                outputs.append(dict(object_name=name,method='RING_PC2',**rec))
-            for name in ties:
-                from .garment_transfer import attach_thin_follower_pc2
-                ob=trim_objects[name]
-                if not any(m.type=='MESH_CACHE' and 'SoftBody' in m.name and m.show_viewport for m in body.modifiers):
+            if rings or ties:
+                if ties and not any(m.type=='MESH_CACHE' and 'SoftBody' in m.name and m.show_viewport for m in body.modifiers):
                     raise ValueError(f'{body.name}: an enabled body soft cache is needed for tie following.')
-                _record_arms(proxy,new,ob)
-                token=uuid4().hex
-                fp=resolve_visual_cache_root(settings)/'nedo_followers'/owner/(token+'.pc2')
-                modname='NeDO_ThinFollower_Cache_'+owner[:8]+'_'+token[:6]
-                if ob.modifiers.get(modname) or fp.exists():
-                    raise ValueError('Follower artifact naming collision.')
-                try:
-                    info=attach_thin_follower_pc2(scene,body,ob,fp,context=context,frame_start=start,
-                                                  frame_end=end,mod_name=modname,
-                                                  **({'anchor_refs':anchor_refs[name]} if name in anchor_refs else {}))
-                    _owned_mod(new,proxy,ob,ob.modifiers[modname],file=str(fp))
-                except Exception:
-                    m=ob.modifiers.get(modname)
-                    if m: ob.modifiers.remove(m)
-                    if fp.is_file(): fp.unlink()
-                    raise
-                for m in ob.modifiers:
-                    if m.type=='ARMATURE':
-                        _set_flags(m,[False,False])
-                outputs.append(dict(object_name=name,method='SOFT_TIE_PC2',**info))
+                ring_objs = [trim_objects[name] for name in rings]
+                tie_objs = [trim_objects[name] for name in ties]
+                anchored_tie_objs = [trim_objects[name] for name in ties if name in anchor_refs]
+                ref_objs = [row['object'] for rows in anchor_refs.values() for row in rows]
+                staged_outputs = []
+                with FollowerBakeSession(
+                    context, scene, high, body, start, end,
+                    ring_objects=ring_objs,
+                    tie_objects=tie_objs,
+                    anchored_tie_objects=anchored_tie_objs,
+                    anchor_ref_objects=ref_objs,
+                ) as bake_session:
+                    bake_session.sample_timeline()
+                    for name in rings:
+                        from .cloth_proxy_effects import bake_ring_pc2
+                        ob=trim_objects[name]
+                        _record_arms(proxy,new,ob)
+                        rec=bake_ring_pc2(context,settings,high,ob,owner=owner,body=body,session=bake_session)
+                        _owned_mod(new,proxy,ob,ob.modifiers[rec['modifier']],file=rec['file'])
+                        staged_outputs.append((name,'RING_PC2',rec))
+                    for name in ties:
+                        from .garment_transfer import attach_thin_follower_pc2
+                        ob=trim_objects[name]
+                        _record_arms(proxy,new,ob)
+                        token=uuid4().hex
+                        fp=resolve_visual_cache_root(settings)/'nedo_followers'/owner/(token+'.pc2')
+                        modname='NeDO_ThinFollower_Cache_'+owner[:8]+'_'+token[:6]
+                        if ob.modifiers.get(modname) or fp.exists():
+                            raise ValueError('Follower artifact naming collision.')
+                        try:
+                            info=attach_thin_follower_pc2(
+                                scene,body,ob,fp,context=context,frame_start=start,
+                                frame_end=end,mod_name=modname,session=bake_session,
+                                **({'anchor_refs':anchor_refs[name]} if name in anchor_refs else {}))
+                            _owned_mod(new,proxy,ob,ob.modifiers[modname],file=str(fp))
+                        except Exception:
+                            m=ob.modifiers.get(modname)
+                            if m: ob.modifiers.remove(m)
+                            if fp.is_file(): fp.unlink()
+                            raise
+                        for m in ob.modifiers:
+                            if m.type=='ARMATURE':
+                                _set_flags(m,[False,False])
+                        staged_outputs.append((name,'SOFT_TIE_PC2',info))
+                    bake_session.verify_playback()
+                for name, method, rec in staged_outputs:
+                    outputs.append(dict(object_name=name, method=method, **rec))
             for name in skins+list(rigids):
                 from .garment_transfer import bake_triangle_frame_pc2
                 ob=trim_objects[name]

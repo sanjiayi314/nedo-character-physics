@@ -219,11 +219,11 @@ def solve(X,rings,geo,armed,soft_delta,anchors,*,skin_push=None,unit=1.,proximit
     raise ValueError("Tube skin contact did not converge.")
 
 
-def _tri_anchor(A,F,points):
+def _tri_anchor(A,F,points,*,tree=None):
     from .cloth_proxy_effects import _center_faces
     from .ring_centerline import _bary
     points=np.asarray(points,dtype=float)
-    tri=F[_center_faces(A,F,points)]
+    tri=F[_center_faces(A,F,points,tree=tree)]
     return tri,_bary(A[tri],points)
 
 
@@ -232,6 +232,7 @@ def _edges(mesh):return np.array([tuple(x.vertices) for x in mesh.edges],dtype=i
 
 def bind_refs(refs,X,rings,geo,unit):
     from .cloth_proxy_effects import _world_points,_triangles
+    from .ring_centerline import _bary
     from mathutils.bvhtree import BVHTree
     C=X[rings].mean(1);rad=_norm(X[rings]-C[:,None]).max(1)
     endpoints=sorted(int(j) for ids,_,_ in geo for j in (ids[0],ids[-1]))
@@ -267,6 +268,8 @@ def bind_refs(refs,X,rings,geo,unit):
                     if d<=min(.005/unit,max(2.5*rad[j],.001/unit)):
                         offers[j].append((d,k,support,weights,C[j]-ctr));used=True
                 continue
+            ff = None
+            tree = None
             for j in endpoints:
                 limit=min(.005/unit,max(2.5*rad[j],.001/unit))
                 ctr=A[idx].mean(0); d=_norm(C[j]-ctr)
@@ -275,12 +278,16 @@ def bind_refs(refs,X,rings,geo,unit):
                 if d<=limit and _norm(A[idx]-ctr).max()<max(.030/unit,12*rad[j]):
                     offers[j].append((float(d),k,idx,None,C[j]-ctr));used=True;continue
                 # For a sheet use a persistent triangle on the nominated surface region.
-                ff=F[np.isin(F,idx).all(1)]
+                if ff is None:
+                    ff=F[np.isin(F,idx).all(1)]
                 if not len(ff):continue
-                tree=BVHTree.FromPolygons(A.tolist(),ff.tolist(),all_triangles=True);p,n,i,dist=tree.find_nearest(C[j])
+                if tree is None:
+                    tree=BVHTree.FromPolygons(A.tolist(),ff.tolist(),all_triangles=True)
+                p,n,i,dist=tree.find_nearest(C[j])
                 if i is None or dist>limit:continue
-                ids,w=_tri_anchor(A,ff,[C[j]])
-                base=(A[ids[0]]*w[0,:,None]).sum(0);offers[j].append((float(dist),k,ids[0],w[0],C[j]-base));used=True
+                tri_ids=ff[int(i)]
+                w=_bary(A[tri_ids][None],np.asarray([C[j]],dtype=float))[0]
+                base=(A[tri_ids]*w[:,None]).sum(0);offers[j].append((float(dist),k,tri_ids,w,C[j]-base));used=True
         if not used:raise ValueError("No tube cap is near the nominated tie anchor: "+ob.name)
     pairs={j:min(v,key=lambda t:t[0]) for j,v in offers.items() if len(v)}
     if not pairs:raise ValueError("No supported endpoint matched an explicit anchor.")
@@ -384,7 +391,7 @@ def _mid_metrics(actual, armed, rings, mid, delta, unit):
     return metrics
 
 
-def bake_anchored(scene,body,ob,path,refs,*,context,frame_start,frame_end,mod_name,attach=True,subsamples=4):
+def bake_anchored(scene,body,ob,path,refs,*,context,frame_start,frame_end,mod_name,attach=True,subsamples=4,session=None):
     import bpy
     from .cloth_proxy_effects import _ring_map,_triangles,_world_points,_ring_qc_input,_skin_bvh,_interframe_minima
     from .importer import attach_pc2_mesh_cache
@@ -400,46 +407,101 @@ def bake_anchored(scene,body,ob,path,refs,*,context,frame_start,frame_end,mod_na
     if any(m.type not in {'WEIGHTED_NORMAL','ARMATURE'} and m.show_viewport for m in ob.modifiers) or ob.data.shape_keys:
         raise ValueError("Anchored tie requires a clean rest tube without an active prior cache.")
     ctx=context or bpy.context;saved=(scene.frame_current,scene.frame_subframe); arms=[(m,m.show_viewport,m.show_render) for m in ob.modifiers if m.type=='ARMATURE']
-    old=[(m,m.show_viewport,m.show_render) for m in bmods];success=False;written=None;new_mod=None
+    use_session = (
+        session is not None
+        and session.body == body
+        and session.frame_start == frame_start
+        and session.frame_end == frame_end
+        and session.subsamples == subsamples
+        and session.has_kinematic_body
+    )
+    old=[] if use_session else [(m,m.show_viewport,m.show_render) for m in bmods]
+    success=False;written=None;new_mod=None
     shells={}
-    for row in refs:
-        for m in row['object'].modifiers:
-            if m.type in {'SOLIDIFY','WEIGHTED_NORMAL'}:
-                shells[m.as_pointer()]=(m,bool(m.show_viewport))
+    if not use_session:
+        for row in refs:
+            for m in row['object'].modifiers:
+                if m.type in {'SOLIDIFY','WEIGHTED_NORMAL'}:
+                    key = m.as_pointer() if hasattr(m, 'as_pointer') else id(m)
+                    shells[key]=(m,bool(m.show_viewport))
     arrays=[]; reports=[]; mids=[]; prev_gram=None
     def seek(t):
         scene.frame_set(int(np.floor(t)),subframe=float(t-np.floor(t)));ctx.view_layer.update()
         return ctx.evaluated_depsgraph_get()
     try:
-        for m,_ in shells.values():m.show_viewport=False
-        dg=seek(frame_start)
-        X,A=_world_points(ob),_world_points(body)
+        if use_session:
+            X = session.get_rest_points(ob)
+            A = session.rest_body
+        else:
+            for m,_ in shells.values():m.show_viewport=False
+            dg=seek(frame_start)
+            X,A=_world_points(ob),_world_points(body)
         rings,ed,iv=_ring_map(ob.data);paths=section_paths(iv,ed)
         # Verify that the terminal section really is a capped or open mesh boundary.
         ends={int(j) for p in paths for j in (p[0],p[-1])}
         caps={int(iv[p.vertices[0]]) for p in ob.data.polygons if len(p.vertices)>2 and len(set(iv[list(p.vertices)]))==1}
         if not ends:raise ValueError("No tube ends.")
         if caps and not ends.issubset(caps):raise ValueError("Incomplete or inconsistent tube caps.")
-        tri,sf=_triangles(ob.data),_triangles(body.data); unit=float(scene.unit_settings.scale_length)
+        tri = _triangles(ob.data)
+        if use_session:
+            sf = session.skin_faces
+            sf_list = session.skin_faces_list
+            rest_tree = session.get_rest_body_bvh()
+        else:
+            sf = _triangles(body.data)
+            sf_list = sf.tolist()
+            rest_tree = _skin_bvh(A, sf, faces_list=sf_list)
+        unit=float(scene.unit_settings.scale_length)
         st=_ring_qc_input(X,rings,ed,iv,tri,unit);C=X[rings].mean(1);geo=paths_setup(C,paths,unit)
         objects,pairs=bind_refs(refs,X,rings,geo,unit)
-        ids,w=_tri_anchor(A,sf,C)
-        rest_tree = _skin_bvh(A, sf)
+        ids,w=_tri_anchor(A,sf,C,tree=rest_tree)
         rest_gap = np.array([rest_tree.find_nearest(p)[3] for p in C])
         n=1+(frame_end-frame_start)*subsamples
-        def mesh_poses(dg):
-            out=[_world_points(o,True,dg) for o,_,_ in objects]
+        def mesh_poses(dg, step_ctx=None):
+            if step_ctx is not None:
+                out=[step_ctx.get_world_points(o) for o,_,_ in objects]
+            else:
+                out=[_world_points(o,True,dg) for o,_,_ in objects]
             if any(q.shape!=a.shape for q,(_,a,_) in zip(out,objects)):raise ValueError("Tie anchor topology changed.")
             return anchor_pose(objects,pairs,out)
-        for k in range(n):
-            t=frame_start+k/subsamples;dg=seek(t); S=_world_points(body,True,dg); armed=_world_points(ob,True,dg);anchors=mesh_poses(dg)
-            if S.shape!=A.shape or armed.shape!=X.shape:raise ValueError("Tie/body topology changed.")
+        kinematic_body = None
+        sample_skins = {}
+        sample_trees = {}
+        if not use_session:
+            # Hoist NeDO_SoftBody cache toggle out of the per-sample loop (2 toggles total).
             for m,_,_ in old:m.show_viewport=False
-            ctx.view_layer.update();BA=_world_points(body,True,ctx.evaluated_depsgraph_get())
+            kinematic_body = []
+            for k in range(n):
+                t = frame_start + k / subsamples
+                kinematic_body.append(_world_points(body, True, seek(t)))
             for m,vp,_ in old:m.show_viewport=vp
-            ctx.view_layer.update();dg=ctx.evaluated_depsgraph_get()
-            if BA.shape!=A.shape:raise ValueError("Body kinematic/soft correspondence changed.")
-            tree=_skin_bvh(S,sf);delta=np.einsum('ni,nij->nj',w,(S-BA)[ids])
+        for k in range(n):
+            t=frame_start+k/subsamples
+            if use_session:
+                S = session.soft_body[k]
+                BA = session.kinematic_body[k]
+                armed = session.get_armed_points(ob, k)
+                anchor_pts = [session.get_anchor_points(o, k) for o, _, _ in objects]
+                if any(q.shape != a.shape for q, (_, a, _) in zip(anchor_pts, objects)):
+                    raise ValueError("Tie anchor topology changed.")
+                anchors = anchor_pose(objects, pairs, anchor_pts)
+                if S.shape!=A.shape or armed.shape!=X.shape:raise ValueError("Tie/body topology changed.")
+                if BA.shape!=A.shape:raise ValueError("Body kinematic/soft correspondence changed.")
+                tree = session.get_sample_body_bvh(k)
+                M = session.get_matrix_world(ob, k)
+            else:
+                dg=seek(t); S=_world_points(body,True,dg); armed=_world_points(ob,True,dg);anchors=mesh_poses(dg)
+                if S.shape!=A.shape or armed.shape!=X.shape:raise ValueError("Tie/body topology changed.")
+                BA = kinematic_body[k]
+                if BA.shape!=A.shape:raise ValueError("Body kinematic/soft correspondence changed.")
+                if k == 0 and np.array_equal(S, A):
+                    tree = rest_tree
+                else:
+                    tree = _skin_bvh(S, sf, faces_list=sf_list)
+                sample_skins[k] = S
+                sample_trees[k] = tree
+                M = np.asarray(ob.evaluated_get(dg).matrix_world, dtype=float)
+            delta=np.einsum('ni,nij->nj',w,(S-BA)[ids])
             try:
                 def proximity(points):
                     hits = [tree.find_nearest(p) for p in points]
@@ -449,7 +511,7 @@ def bake_anchored(scene,body,ob,path,refs,*,context,frame_start,frame_end,mod_na
                 Y = solve(X, rings, geo, armed, delta, anchors, unit=unit,
                           skin_push=lambda y, c: skin_offset(y, c, rings, iv, tri, S, sf, tree, unit, pairs),
                           proximity=proximity, rest_gap=rest_gap)
-                M=np.asarray(ob.evaluated_get(dg).matrix_world,dtype=float);lin=M[:3,:3]; gram=lin.T@lin
+                lin=M[:3,:3]; gram=lin.T@lin
                 if prev_gram is not None and not np.allclose(prev_gram,gram,atol=1.e-12,rtol=1.e-7):raise ValueError("Changing tie object scale.")
                 local=((Y-M[:3,3])@np.linalg.inv(lin).T).astype(np.float32); actual=local.astype(float)@lin.T+M[:3,3]
                 rq=_check_tie(X,actual,rings,geo,st,anchors,S,sf,tree,unit,sample=True,frame=t)
@@ -464,36 +526,61 @@ def bake_anchored(scene,body,ob,path,refs,*,context,frame_start,frame_end,mod_na
                 reports.append(rq);arrays.append(local);prev_gram=gram
             except ValueError as ex:raise ValueError(f"Anchored tie sample {t:g}: {ex}") from ex
         written=_exclusive_pc2(path,np.stack(arrays),frame_start,1./subsamples)
+
+        def _verify_step(k, t, dg, step_ctx=None):
+            act = step_ctx.get_world_points(ob) if step_ctx is not None else _world_points(ob, True, dg)
+            M = step_ctx.get_matrix_world(ob) if step_ctx is not None else np.asarray(ob.evaluated_get(dg).matrix_world)
+            q=arrays[k//2].astype(float) if k%2==0 else (arrays[k//2].astype(float)+arrays[k//2+1])*.5
+            predicted=q@M[:3,:3].T+M[:3,3];err=float(_norm(act-predicted).max()*1000.*unit)
+            if err>.001:raise ValueError(f"Actual tie PC2 playback diverges at {t:g}: {err:g} mm.")
+            if k%2==0 and np.array_equal(act,predicted):
+                reports[k//2]['playback_error_mm']=err;return
+            if step_ctx is not None:
+                S, probe_tree = step_ctx.get_body_bvh()
+            else:
+                S = _world_points(body, True, dg)
+                if k % 2 == 0 and (k // 2) in sample_skins and np.array_equal(S, sample_skins[k // 2]):
+                    probe_tree = sample_trees[k // 2]
+                else:
+                    probe_tree = _skin_bvh(S, sf, faces_list=sf_list)
+            row=_check_tie(X,act,rings,geo,st,mesh_poses(dg, step_ctx=step_ctx),S,sf,probe_tree,unit,sample=k%2==0,frame=t)
+            row['playback_error_mm']=err
+            if k%2: mids.append(row)
+            else:reports[k//2].update(row)
+
         if attach:
             new_mod=attach_pc2_mesh_cache(ctx,ob,path,mod_name=mod_name,frame_start=float(frame_start*subsamples))
             new_mod.frame_scale=float(subsamples)
             for m,_,_ in arms:m.show_viewport=False;m.show_render=False
-            for k in range(2*n-1):
-                t=frame_start+k/(2.*subsamples);dg=seek(t);act=_world_points(ob,True,dg);M=np.asarray(ob.evaluated_get(dg).matrix_world)
-                q=arrays[k//2].astype(float) if k%2==0 else (arrays[k//2].astype(float)+arrays[k//2+1])*.5
-                predicted=q@M[:3,:3].T+M[:3,3];err=float(_norm(act-predicted).max()*1000.*unit)
-                if err>.001:raise ValueError(f"Actual tie PC2 playback diverges at {t:g}: {err:g} mm.")
-                if k%2==0 and np.array_equal(act,predicted):
-                    reports[k//2]['playback_error_mm']=err;continue
-                S=_world_points(body,True,dg);row=_check_tie(X,act,rings,geo,st,mesh_poses(dg),S,sf,_skin_bvh(S,sf),unit,sample=k%2==0,frame=t)
-                row['playback_error_mm']=err
-                if k%2: mids.append(row)
-                else:reports[k//2].update(row)
         result=dict(pc2_path=str(path),frame_start=frame_start,frame_end=frame_end,frames=frame_end-frame_start+1,
                     transport_version='ANCHORED_TUBE_V1',visual_samples=n,sample_rate=1./subsamples,
-                    modifier=new_mod.name if new_mod else None,playback_checked_times=n+len(mids) if attach else 0,points=len(X),rings=len(rings),paths=len(paths),
+                    modifier=new_mod.name if new_mod else None,playback_checked_times=0,points=len(X),rings=len(rings),paths=len(paths),
                     anchors=[dict(ring=int(j),object=objects[k][0].name,rest_distance_mm=float(d*unit*1000),
                                   rest_vertices=len(ids0)) for j,(d,k,ids0,_,_) in pairs.items()],
                     frame_quality=reports,interpolated_quality=mids)
+
+        def _finalize():
+            result['playback_checked_times'] = n + len(mids) if attach else 0
+
+        if attach:
+            if use_session:
+                session.register_playback_verifier(_verify_step, _finalize)
+            else:
+                for k in range(2*n-1):
+                    t=frame_start+k/(2.*subsamples);dg=seek(t)
+                    _verify_step(k, t, dg)
+                _finalize()
         success=True
         return result
     finally:
-        for m,flag in shells.values():m.show_viewport=flag
-        for m,vp,r in old:m.show_viewport=vp;m.show_render=r
+        if not use_session:
+            for m,flag in shells.values():m.show_viewport=flag
+            for m,vp,r in old:m.show_viewport=vp;m.show_render=r
         if not success:
             partial=ob.modifiers.get(mod_name) if attach and written else None
             if partial is not None:ob.modifiers.remove(partial)
             for m,vp,r in arms:m.show_viewport=vp;m.show_render=r
             if written and path.is_file() and not path.is_symlink() and _file_id(path)==written:path.unlink()
-        scene.frame_set(saved[0],subframe=saved[1]);ctx.view_layer.update()
+        if not use_session:
+            scene.frame_set(saved[0],subframe=saved[1]);ctx.view_layer.update()
 
