@@ -412,7 +412,8 @@ def _store_report_json(settings, payload: dict[str, object]) -> None:
             if isinstance(op_val, str) and "_OT_" in op_val:
                 prefix, suffix = op_val.split("_OT_", 1)
                 out["op"] = f"{prefix.lower()}.{suffix}"
-            settings.last_report_json = json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+            safe_out = _sanitize_env_payload(out)
+            settings.last_report_json = json.dumps(safe_out, ensure_ascii=False, separators=(",", ":"))
         except Exception:
             pass
 
@@ -1922,23 +1923,33 @@ class NEDO_OT_check_gpudock(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
-        info = check_gpudock_status(context)
+        raw_info = check_gpudock_status(context)
+        safe_info = _sanitize_env_payload(raw_info)
+        info = (
+            safe_info
+            if isinstance(safe_info, dict)
+            else {"ok": False, "error": _redact_secret_text(str(safe_info))}
+        )
         if info.get("ok"):
-            msg = str(info.get("message", "GPUDock ready"))
-            settings.gpudock_status_text = msg
+            safe_msg = _redact_secret_text(str(info.get("message", "GPUDock ready")))
+            settings.gpudock_status_text = safe_msg
             _store_report_json(
                 settings,
-                {"op": self.bl_idname, "ok": True, "message": msg, "info": info},
+                _sanitize_env_payload(
+                    {"op": self.bl_idname, "ok": True, "message": safe_msg, "info": info}
+                ),
             )
-            self.report({"INFO"}, f"GPUDock: {msg}")
+            self.report({"INFO"}, f"GPUDock: {safe_msg}")
             return {"FINISHED"}
-        err = str(info.get("error", "GPUDock check failed"))
-        settings.gpudock_status_text = f"Error: {err[:120]}"
+        safe_err = _redact_secret_text(str(info.get("error", "GPUDock check failed")))
+        settings.gpudock_status_text = f"Error: {safe_err[:120]}"
         _store_report_json(
             settings,
-            {"op": self.bl_idname, "ok": False, "error": err, "info": info},
+            _sanitize_env_payload(
+                {"op": self.bl_idname, "ok": False, "error": safe_err, "info": info}
+            ),
         )
-        self.report({"WARNING"}, f"GPUDock check failed: {err}")
+        self.report({"WARNING"}, f"GPUDock check failed: {safe_err}")
         return {"CANCELLED"}
 
 
@@ -1950,12 +1961,18 @@ class NEDO_OT_release_gpudock(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = context.scene.nedo_settings
-        info = release_gpudock_runtimes(context)
+        raw_info = release_gpudock_runtimes(context)
+        safe_info = _sanitize_env_payload(raw_info)
+        info = (
+            safe_info
+            if isinstance(safe_info, dict)
+            else {"ok": False, "error": _redact_secret_text(str(safe_info))}
+        )
         if info.get("ok"):
-            msg = str(info.get("message", "Released Colab runtimes"))
+            safe_msg = _redact_secret_text(str(info.get("message", "Released Colab runtimes")))
             prev_reuse = str(getattr(settings, "reuse_remote_runtime", "") or "").strip()
             settings.reuse_remote_runtime = ""
-            settings.gpudock_status_text = msg
+            settings.gpudock_status_text = safe_msg
             if (
                 prev_reuse
                 and not settings.is_running
@@ -1964,23 +1981,27 @@ class NEDO_OT_release_gpudock(bpy.types.Operator):
                 settings.status_text = "Colab GPU released; saved warm runtime cleared"
             _store_report_json(
                 settings,
-                {
-                    "op": self.bl_idname,
-                    "ok": True,
-                    "message": msg,
-                    "cleared_reuse_runtime": prev_reuse,
-                    "info": info,
-                },
+                _sanitize_env_payload(
+                    {
+                        "op": self.bl_idname,
+                        "ok": True,
+                        "message": safe_msg,
+                        "cleared_reuse_runtime": prev_reuse,
+                        "info": info,
+                    }
+                ),
             )
-            self.report({"INFO"}, f"GPUDock: {msg}")
+            self.report({"INFO"}, f"GPUDock: {safe_msg}")
             return {"FINISHED"}
-        err = str(info.get("error", "Release failed"))
-        settings.gpudock_status_text = f"Release failed: {err[:100]}"
+        safe_err = _redact_secret_text(str(info.get("error", "Release failed")))
+        settings.gpudock_status_text = f"Release failed: {safe_err[:100]}"
         _store_report_json(
             settings,
-            {"op": self.bl_idname, "ok": False, "error": err, "info": info},
+            _sanitize_env_payload(
+                {"op": self.bl_idname, "ok": False, "error": safe_err, "info": info}
+            ),
         )
-        self.report({"ERROR"}, f"GPUDock release failed: {err}")
+        self.report({"ERROR"}, f"GPUDock release failed: {safe_err}")
         return {"CANCELLED"}
 
 

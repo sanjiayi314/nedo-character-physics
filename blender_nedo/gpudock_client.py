@@ -976,7 +976,7 @@ def _run_bridge_json_command(
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": f"GPUDock bridge {flag} timed out after {timeout:.0f}s."}
     except Exception as exc:
-        return {"ok": False, "error": f"Failed to run GPUDock bridge: {exc}"}
+        return {"ok": False, "error": _redact_secret_text(f"Failed to run GPUDock bridge: {exc}")}
 
     raw_out = (proc.stdout or "").strip()
     if raw_out:
@@ -987,12 +987,15 @@ def _run_bridge_json_command(
                 try:
                     data = json.loads(line)
                     if isinstance(data, dict):
-                        return data
+                        sanitized = _sanitize_env_payload(data)
+                        if isinstance(sanitized, dict):
+                            return sanitized
+                        return {"ok": False, "error": _redact_secret_text(str(sanitized))}
                 except json.JSONDecodeError:
                     pass
 
     err_tail = (proc.stderr or raw_out or f"exit code {proc.returncode}").strip()
-    return {"ok": False, "error": err_tail[:400]}
+    return {"ok": False, "error": _redact_secret_text(err_tail)[:400]}
 
 
 def check_gpudock_status(
