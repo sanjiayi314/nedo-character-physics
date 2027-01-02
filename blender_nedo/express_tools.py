@@ -979,7 +979,16 @@ def prune_stabbing_auto_pins(
     if proxy is None or not cage_objs:
         return {"ok": True, "pruned": 0, "remaining": -1}
 
-    from .deep_preflight import _knn_idx, _min_dist, _sample_indices, kabsch, points_to_surface_distance, winding_inside  # noqa: PLC0415
+    from .deep_preflight import (  # noqa: PLC0415
+        _WINDING_BVH_MIN_TRIS,
+        WindingIndex,
+        _knn_idx,
+        _min_dist,
+        _sample_indices,
+        kabsch,
+        points_to_surface_distance,
+        winding_inside,
+    )
     from .exporter import _extract_vgroup_weights  # noqa: PLC0415
 
     w = _extract_vgroup_weights(cloth_obj, vgroup_name)
@@ -1021,6 +1030,7 @@ def prune_stabbing_auto_pins(
                 track = _knn_idx(cv_rest.mean(axis=0, keepdims=True), proxy_rest, min(16, len(proxy_rest)))[0]
             src = proxy_rest[track]
             lo, hi = cv_rest.min(axis=0) - 0.02, cv_rest.max(axis=0) + 0.02
+            w_index = None
 
             for p_fr, c_fr in zip(proxy_samples, cloth_samples):
                 if len(c_fr) != len(w):
@@ -1032,7 +1042,9 @@ def prune_stabbing_auto_pins(
                     continue
                 cand_idx = np.flatnonzero(cand)
                 pts = local[cand_idx]
-                inside = winding_inside(pts, cv_rest, cf_rest)
+                if w_index is None and len(cf_rest) > _WINDING_BVH_MIN_TRIS:
+                    w_index = WindingIndex(cv_rest, cf_rest)
+                inside = winding_inside(pts, cv_rest, cf_rest, index=w_index)
                 if not inside.any():
                     continue
                 in_idx = cand_idx[inside]

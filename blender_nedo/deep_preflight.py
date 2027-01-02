@@ -280,26 +280,439 @@ def points_to_surface_distance(points: np.ndarray, verts: np.ndarray, faces: np.
 
 
 
-def winding_inside(points: np.ndarray, verts: np.ndarray, faces: np.ndarray, *, chunk: int = 2_000_000) -> np.ndarray:
+_WINDING_BVH_PAIR_THRESHOLD = 50_000
+_WINDING_BVH_MIN_TRIS = 32
+_WINDING_EXACT_PAIR_CHUNK = 131_072
+
+
+def _solid_angle_exact_pairs(
+    q: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray
+) -> np.ndarray:
+    """Exact Van Oosterom & Strackee solid angle sum for (Q, 3) points vs (F, 3) triangles."""
+    q3 = q[:, None, :]
+    ra, rb, rc = a[None] - q3, b[None] - q3, c[None] - q3
+    la, lb, lc = (np.linalg.norm(r, axis=2) for r in (ra, rb, rc))
+    num = np.einsum("pfi,pfi->pf", ra, np.cross(rb, rc))
+    den = (
+        la * lb * lc
+        + np.einsum("pfi,pfi->pf", ra, rb) * lc
+        + np.einsum("pfi,pfi->pf", rb, rc) * la
+        + np.einsum("pfi,pfi->pf", rc, ra) * lb
+    )
+    return 2.0 * np.arctan2(num, den).sum(axis=1)
+
+
+def _winding_bruteforce(
+    p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray, *, chunk: int = 2_000_000
+) -> np.ndarray:
+    out = np.zeros(len(p), dtype=np.float64)
+    if len(p) == 0 or len(a) == 0:
+        return out
+    pair_budget = min(int(chunk), _WINDING_EXACT_PAIR_CHUNK) if chunk > 0 else _WINDING_EXACT_PAIR_CHUNK
+    step = max(1, pair_budget // len(a))
+    for s in range(0, len(p), step):
+        out[s : s + step] = _solid_angle_exact_pairs(p[s : s + step], a, b, c)
+    return out
+
+
+class WindingIndex:
+    """Standalone pure-NumPy hierarchical multipole AABB-BVH for O(Q log F) winding queries."""
+
+    __slots__ = (
+        "leaf_size",
+        "beta",
+        "n_tris",
+        "a",
+        "b",
+        "c",
+        "left",
+        "right",
+        "leaf_start",
+        "leaf_end",
+        "node_center",
+        "node_r2",
+        "node_dipole",
+        "node_quad_trace",
+        "node_q6",
+        "node_h_vec",
+        "node_h10",
+    )
+
+    def __init__(
+        self,
+        verts: np.ndarray,
+        faces: np.ndarray,
+        *,
+        leaf_size: int = 16,
+        beta: float = 3.0,
+    ) -> None:
+        v = np.asarray(verts, dtype=np.float64)
+        f = np.asarray(faces, dtype=np.int64)
+        self.leaf_size = max(1, int(leaf_size))
+        self.beta = float(beta)
+        n_tris = len(f)
+        self.n_tris = n_tris
+
+        if n_tris == 0 or len(v) == 0:
+            self.n_tris = 0
+            self.a = np.empty((0, 3), dtype=np.float64)
+            self.b = np.empty((0, 3), dtype=np.float64)
+            self.c = np.empty((0, 3), dtype=np.float64)
+            self.left = np.empty(0, dtype=np.int64)
+            self.right = np.empty(0, dtype=np.int64)
+            self.leaf_start = np.empty(0, dtype=np.int64)
+            self.leaf_end = np.empty(0, dtype=np.int64)
+            self.node_center = np.empty((0, 3), dtype=np.float64)
+            self.node_r2 = np.empty(0, dtype=np.float64)
+            self.node_dipole = np.empty((0, 3), dtype=np.float64)
+            self.node_quad_trace = np.empty(0, dtype=np.float64)
+            self.node_q6 = np.empty((0, 6), dtype=np.float64)
+            self.node_h_vec = np.empty((0, 3), dtype=np.float64)
+            self.node_h10 = np.empty((0, 10), dtype=np.float64)
+            return
+
+        a_arr, b_arr, c_arr = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+        centroids = (a_arr + b_arr + c_arr) * (1.0 / 3.0)
+        order = np.arange(n_tris, dtype=np.int64)
+        left_list: list[int] = []
+        right_list: list[int] = []
+        leaf_start_list: list[int] = []
+        leaf_end_list: list[int] = []
+
+        def build(start: int, end: int) -> int:
+            node_id = len(left_list)
+            left_list.append(-1)
+            right_list.append(-1)
+            leaf_start_list.append(start)
+            leaf_end_list.append(end)
+
+            count = end - start
+            if count <= self.leaf_size:
+                return node_id
+
+            idx = order[start:end]
+            c_sub = centroids[idx]
+            span = c_sub.max(axis=0) - c_sub.min(axis=0)
+            axis = int(np.argmax(span))
+            if span[axis] <= 1e-18:
+                return node_id
+
+            mid_offset = count // 2
+            part = np.argpartition(c_sub[:, axis], mid_offset)
+            order[start:end] = idx[part]
+            mid = start + mid_offset
+
+            left_list[node_id] = build(start, mid)
+            right_list[node_id] = build(mid, end)
+            leaf_start_list[node_id] = -1
+            leaf_end_list[node_id] = -1
+            return node_id
+
+        build(0, n_tris)
+        n_nodes = len(left_list)
+        self.left = np.asarray(left_list, dtype=np.int64)
+        self.right = np.asarray(right_list, dtype=np.int64)
+        self.leaf_start = np.asarray(leaf_start_list, dtype=np.int64)
+        self.leaf_end = np.asarray(leaf_end_list, dtype=np.int64)
+
+        ord_a = np.ascontiguousarray(a_arr[order], dtype=np.float64)
+        ord_b = np.ascontiguousarray(b_arr[order], dtype=np.float64)
+        ord_c = np.ascontiguousarray(c_arr[order], dtype=np.float64)
+        self.a = ord_a
+        self.b = ord_b
+        self.c = ord_c
+
+        tri_min = np.minimum(np.minimum(ord_a, ord_b), ord_c)
+        tri_max = np.maximum(np.maximum(ord_a, ord_b), ord_c)
+        tri_cent = (ord_a + ord_b + ord_c) * (1.0 / 3.0)
+        tri_dipole = 0.5 * np.cross(ord_b - ord_a, ord_c - ord_a)
+        tri_area = np.linalg.norm(tri_dipole, axis=1)
+
+        t_da = ord_a - tri_cent
+        t_db = ord_b - tri_cent
+        t_dc = ord_c - tri_cent
+        tri_cov = (
+            t_da[:, :, None] * t_da[:, None, :]
+            + t_db[:, :, None] * t_db[:, None, :]
+            + t_dc[:, :, None] * t_dc[:, None, :]
+        ) * (1.0 / 12.0)
+
+        node_min = np.empty((n_nodes, 3), dtype=np.float64)
+        node_max = np.empty((n_nodes, 3), dtype=np.float64)
+        node_center = np.empty((n_nodes, 3), dtype=np.float64)
+        node_radius = np.empty(n_nodes, dtype=np.float64)
+        node_area = np.empty(n_nodes, dtype=np.float64)
+        node_dipole = np.empty((n_nodes, 3), dtype=np.float64)
+        node_quad = np.empty((n_nodes, 3, 3), dtype=np.float64)
+        node_h = np.empty((n_nodes, 3, 3, 3), dtype=np.float64)
+
+        for node in range(n_nodes - 1, -1, -1):
+            s = int(self.leaf_start[node])
+            if s >= 0:
+                e = int(self.leaf_end[node])
+                bmin = tri_min[s:e].min(axis=0)
+                bmax = tri_max[s:e].max(axis=0)
+                node_min[node] = bmin
+                node_max[node] = bmax
+
+                areas = tri_area[s:e]
+                area_sum = float(areas.sum())
+                node_area[node] = area_sum
+                dip = tri_dipole[s:e]
+                node_dipole[node] = dip.sum(axis=0)
+
+                cents = tri_cent[s:e]
+                if area_sum > 1e-30:
+                    center = (areas[:, None] * cents).sum(axis=0) / area_sum
+                else:
+                    center = 0.5 * (bmin + bmax)
+                node_center[node] = center
+
+                dc = cents - center
+                node_quad[node] = dc.T @ dip
+                cov_shift = dc[:, :, None] * dc[:, None, :] + tri_cov[s:e]
+                node_h[node] = np.einsum("tij,tk->ijk", cov_shift, dip)
+
+                da = ord_a[s:e] - center
+                db = ord_b[s:e] - center
+                dcv = ord_c[s:e] - center
+                r2 = max(
+                    float(np.einsum("ij,ij->i", da, da).max()),
+                    float(np.einsum("ij,ij->i", db, db).max()),
+                    float(np.einsum("ij,ij->i", dcv, dcv).max()),
+                )
+                node_radius[node] = float(np.sqrt(max(r2, 0.0)))
+            else:
+                lc = int(self.left[node])
+                rc = int(self.right[node])
+                bmin = np.minimum(node_min[lc], node_min[rc])
+                bmax = np.maximum(node_max[lc], node_max[rc])
+                node_min[node] = bmin
+                node_max[node] = bmax
+
+                a_l = float(node_area[lc])
+                a_r = float(node_area[rc])
+                area_sum = a_l + a_r
+                node_area[node] = area_sum
+
+                m_l = node_dipole[lc]
+                m_r = node_dipole[rc]
+                node_dipole[node] = m_l + m_r
+
+                c_l = node_center[lc]
+                c_r = node_center[rc]
+                if area_sum > 1e-30:
+                    center = (a_l * c_l + a_r * c_r) / area_sum
+                else:
+                    center = 0.5 * (bmin + bmax)
+                node_center[node] = center
+
+                dl = c_l - center
+                dr = c_r - center
+                q_l = node_quad[lc]
+                q_r = node_quad[rc]
+                node_quad[node] = q_l + np.outer(dl, m_l) + q_r + np.outer(dr, m_r)
+                node_h[node] = (
+                    node_h[lc]
+                    + dl[:, None, None] * q_l[None, :, :]
+                    + dl[None, :, None] * q_l[:, None, :]
+                    + (dl[:, None] * dl[None, :])[:, :, None] * m_l[None, None, :]
+                    + node_h[rc]
+                    + dr[:, None, None] * q_r[None, :, :]
+                    + dr[None, :, None] * q_r[:, None, :]
+                    + (dr[:, None] * dr[None, :])[:, :, None] * m_r[None, None, :]
+                )
+
+                r_sphere = max(
+                    float(node_radius[lc]) + float(np.linalg.norm(dl)),
+                    float(node_radius[rc]) + float(np.linalg.norm(dr)),
+                )
+                box_ext = np.maximum(center - bmin, bmax - center)
+                r_box = float(np.linalg.norm(box_ext))
+                node_radius[node] = min(r_sphere, r_box)
+
+        self.node_center = node_center
+        self.node_r2 = node_radius * node_radius
+        self.node_dipole = node_dipole
+        self.node_quad_trace = np.trace(node_quad, axis1=1, axis2=2)
+
+        q6 = np.empty((n_nodes, 6), dtype=np.float64)
+        q6[:, 0] = node_quad[:, 0, 0]
+        q6[:, 1] = node_quad[:, 1, 1]
+        q6[:, 2] = node_quad[:, 2, 2]
+        q6[:, 3] = node_quad[:, 0, 1] + node_quad[:, 1, 0]
+        q6[:, 4] = node_quad[:, 0, 2] + node_quad[:, 2, 0]
+        q6[:, 5] = node_quad[:, 1, 2] + node_quad[:, 2, 1]
+        self.node_q6 = q6
+
+        self.node_h_vec = (
+            2.0 * np.einsum("nikk->ni", node_h) + np.einsum("niik->nk", node_h)
+        )
+
+        h10 = np.empty((n_nodes, 10), dtype=np.float64)
+        h10[:, 0] = node_h[:, 0, 0, 0]
+        h10[:, 1] = node_h[:, 1, 1, 1]
+        h10[:, 2] = node_h[:, 2, 2, 2]
+        h10[:, 3] = node_h[:, 0, 0, 1] + node_h[:, 0, 1, 0] + node_h[:, 1, 0, 0]
+        h10[:, 4] = node_h[:, 0, 0, 2] + node_h[:, 0, 2, 0] + node_h[:, 2, 0, 0]
+        h10[:, 5] = node_h[:, 0, 1, 1] + node_h[:, 1, 0, 1] + node_h[:, 1, 1, 0]
+        h10[:, 6] = node_h[:, 1, 1, 2] + node_h[:, 1, 2, 1] + node_h[:, 2, 1, 1]
+        h10[:, 7] = node_h[:, 0, 2, 2] + node_h[:, 2, 0, 2] + node_h[:, 2, 2, 0]
+        h10[:, 8] = node_h[:, 1, 2, 2] + node_h[:, 2, 1, 2] + node_h[:, 2, 2, 1]
+        h10[:, 9] = (
+            node_h[:, 0, 1, 2] + node_h[:, 0, 2, 1] + node_h[:, 1, 0, 2]
+            + node_h[:, 1, 2, 0] + node_h[:, 2, 0, 1] + node_h[:, 2, 1, 0]
+        )
+        self.node_h10 = h10
+
+    def winding(
+        self,
+        points: np.ndarray,
+        *,
+        chunk: int = 2_000_000,
+        beta: float | None = None,
+        batch_size: int = 4096,
+    ) -> np.ndarray:
+        """Compute generalized solid-angle winding numbers for ``points`` (shape ``(Q, 3)``)."""
+        pts = np.asarray(points, dtype=np.float64)
+        n_pts = len(pts)
+        out = np.zeros(n_pts, dtype=np.float64)
+        if n_pts == 0 or self.n_tris == 0:
+            return out
+
+        pair_budget = min(int(chunk), _WINDING_EXACT_PAIR_CHUNK) if chunk > 0 else _WINDING_EXACT_PAIR_CHUNK
+        use_beta = self.beta if beta is None else float(beta)
+        beta2 = use_beta * use_beta
+
+        node_center = self.node_center
+        node_r2 = self.node_r2
+        node_dipole = self.node_dipole
+        node_quad_trace = self.node_quad_trace
+        node_q6 = self.node_q6
+        node_h_vec = self.node_h_vec
+        node_h10 = self.node_h10
+        left = self.left
+        right = self.right
+        leaf_start = self.leaf_start
+        leaf_end = self.leaf_end
+        a = self.a
+        b = self.b
+        c = self.c
+
+        b_step = max(1, int(batch_size))
+        for b0 in range(0, n_pts, b_step):
+            b1 = min(n_pts, b0 + b_step)
+            q_batch = pts[b0:b1]
+            w_batch = out[b0:b1]
+            stack: list[tuple[int, np.ndarray]] = [
+                (0, np.arange(b1 - b0, dtype=np.int64))
+            ]
+
+            while stack:
+                node, q_ids = stack.pop()
+                if len(q_ids) == 0:
+                    continue
+
+                v = node_center[node] - q_batch[q_ids]
+                d2 = np.einsum("ij,ij->i", v, v)
+                thresh = max(beta2 * float(node_r2[node]), 1e-30)
+                far = d2 > thresh
+
+                if np.any(far):
+                    f_ids = q_ids[far]
+                    vf = v[far]
+                    d2f = d2[far]
+                    inv_d2 = 1.0 / d2f
+                    inv_d3 = np.sqrt(inv_d2) * inv_d2
+                    inv_d5 = inv_d3 * inv_d2
+                    inv_d7 = inv_d5 * inv_d2
+
+                    vx = vf[:, 0]
+                    vy = vf[:, 1]
+                    vz = vf[:, 2]
+                    vx2 = vx * vx
+                    vy2 = vy * vy
+                    vz2 = vz * vz
+
+                    m = node_dipole[node]
+                    q6 = node_q6[node]
+                    hv = node_h_vec[node]
+                    h10 = node_h10[node]
+
+                    v_dot_m = vx * m[0] + vy * m[1] + vz * m[2]
+                    v_q_v = (
+                        q6[0] * vx2 + q6[1] * vy2 + q6[2] * vz2
+                        + q6[3] * vx * vy + q6[4] * vx * vz + q6[5] * vy * vz
+                    )
+                    v_dot_h = vx * hv[0] + vy * hv[1] + vz * hv[2]
+                    h_cubic = (
+                        h10[0] * vx2 * vx + h10[1] * vy2 * vy + h10[2] * vz2 * vz
+                        + h10[3] * vx2 * vy + h10[4] * vx2 * vz
+                        + h10[5] * vx * vy2 + h10[6] * vy2 * vz
+                        + h10[7] * vx * vz2 + h10[8] * vy * vz2
+                        + h10[9] * vx * vy * vz
+                    )
+                    approx = (
+                        (v_dot_m + float(node_quad_trace[node])) * inv_d3
+                        - (3.0 * v_q_v + 1.5 * v_dot_h) * inv_d5
+                        + 7.5 * h_cubic * inv_d7
+                    )
+                    w_batch[f_ids] += approx
+
+                near_ids = q_ids[~far]
+                if len(near_ids) == 0:
+                    continue
+
+                s = int(leaf_start[node])
+                if s >= 0:
+                    e = int(leaf_end[node])
+                    n_tri = e - s
+                    la = a[s:e]
+                    lb = b[s:e]
+                    lc = c[s:e]
+                    step = max(1, pair_budget // max(n_tri, 1))
+                    if len(near_ids) <= step:
+                        w_batch[near_ids] += _solid_angle_exact_pairs(
+                            q_batch[near_ids], la, lb, lc
+                        )
+                    else:
+                        for st in range(0, len(near_ids), step):
+                            sub = near_ids[st : st + step]
+                            w_batch[sub] += _solid_angle_exact_pairs(
+                                q_batch[sub], la, lb, lc
+                            )
+                else:
+                    stack.append((int(right[node]), near_ids))
+                    stack.append((int(left[node]), near_ids))
+
+        return out
+
+    def inside(self, points: np.ndarray, *, chunk: int = 2_000_000) -> np.ndarray:
+        """Boolean inside test (> 0.5 normalized winding => inside)."""
+        return np.abs(self.winding(points, chunk=chunk)) > (2.0 * np.pi)
+
+
+def winding_inside(
+    points: np.ndarray,
+    verts: np.ndarray,
+    faces: np.ndarray,
+    *,
+    chunk: int = 2_000_000,
+    index: WindingIndex | None = None,
+) -> np.ndarray:
     """Inside test for a closed triangle mesh via the generalised winding number (> 0.5 => inside)."""
+    if index is not None:
+        return index.inside(points, chunk=chunk)
     p = np.asarray(points, dtype=np.float64)
     v = np.asarray(verts, dtype=np.float64)
     f = np.asarray(faces, dtype=np.int64)
     out = np.zeros(len(p), dtype=bool)
     if len(p) == 0 or len(f) == 0:
         return out
-    a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
-    step = max(1, chunk // len(f))
-    for s in range(0, len(p), step):
-        q = p[s : s + step, None, :]
-        ra, rb, rc = a[None] - q, b[None] - q, c[None] - q
-        la, lb, lc = (np.linalg.norm(r, axis=2) for r in (ra, rb, rc))
-        num = np.einsum("pfi,pfi->pf", ra, np.cross(rb, rc))
-        den = (la * lb * lc + np.einsum("pfi,pfi->pf", ra, rb) * lc
-               + np.einsum("pfi,pfi->pf", rb, rc) * la + np.einsum("pfi,pfi->pf", rc, ra) * lb)
-        omega = 2.0 * np.arctan2(num, den)
-        out[s : s + step] = np.abs(omega.sum(axis=1)) > 2.0 * np.pi
-    return out
+    if len(f) <= _WINDING_BVH_MIN_TRIS or len(p) * len(f) < _WINDING_BVH_PAIR_THRESHOLD:
+        a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+        return np.abs(_winding_bruteforce(p, a, b, c, chunk=chunk)) > (2.0 * np.pi)
+    return WindingIndex(v, f).inside(p, chunk=chunk)
 
 
 def kabsch(src: np.ndarray, dst: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -791,6 +1204,7 @@ def audit_cloth_pin_cage_clearance(
                 track = _knn_idx(verts.mean(axis=0, keepdims=True), body[0].astype(np.float64), 16)[0]
         src = body[0][track].astype(np.float64)
         lo, hi = verts.min(axis=0) - 0.02, verts.max(axis=0) + 0.02
+        w_index: WindingIndex | None = None
         for k, (cf, mk, rel) in enumerate(zip(cloths, masks, cloth_release_frames)):
             if not mk.any():
                 continue
@@ -806,7 +1220,9 @@ def audit_cloth_pin_cage_clearance(
                 if not cand.any():
                     continue
                 pts = local[cand]
-                inside = winding_inside(pts, verts, faces)
+                if w_index is None and len(faces) > _WINDING_BVH_MIN_TRIS:
+                    w_index = WindingIndex(verts, faces)
+                inside = winding_inside(pts, verts, faces, index=w_index)
                 if not inside.any():
                     continue
                 depth = points_to_surface_distance(pts[inside], verts, faces)
