@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from . import api, express_tools, operators, properties, runtime_panel, ui
+from . import api, express_tools, operators, private_paths, properties, runtime_panel, ui
 
 
 def register() -> None:
@@ -20,3 +20,4 @@ def unregister() -> None:
     runtime_panel.unregister()
     operators.unregister()
     properties.unregister()
+    private_paths.cleanup_session_fallback_dir()

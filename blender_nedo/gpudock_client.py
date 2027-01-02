@@ -17,11 +17,11 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tempfile
 
 import bpy
 
 from .amd_opencl_client import DEVICE as AMD_OPENCL_DEVICE, opencl_status, selected_local_device
+from .private_paths import resolve_private_subdir
 from .properties import get_addon_preferences
 
 
@@ -440,19 +440,18 @@ def resolve_local_python(context: bpy.types.Context | None = None) -> str:
 def resolve_local_work_dir(context: bpy.types.Context, settings, *, require_local: bool = False) -> str:
     """Resolve an isolated local work root (`inbox/` + `outbox/`) for `LOCAL_SOLVE` mode."""
     raw_cache = (getattr(settings, "cache_dir", "") or "").strip()
-    if raw_cache:
-        if raw_cache.startswith("//") and not bpy.data.filepath:
-            base = Path(tempfile.gettempdir()) / "nedo_local_work"
-        else:
-            root = Path(bpy.path.abspath(raw_cache))
-            if require_local and (not root.is_absolute() or str(root).startswith(("\\\\", "//"))):
-                raise ValueError("Choose a local AMD OpenCL Preview cache folder before submitting.")
-            base = root.resolve() / "_local_work"
-    else:
-        base = Path(tempfile.gettempdir()) / "nedo_local_work"
+    if raw_cache and not (raw_cache.startswith("//") and not bpy.data.filepath):
+        root = Path(bpy.path.abspath(raw_cache))
+        if require_local and (not root.is_absolute() or str(root).startswith(("\\\\", "//"))):
+            raise ValueError("Choose a local AMD OpenCL Preview cache folder before submitting.")
+        base = root.resolve() / "_local_work"
+        if require_local and str(base.resolve()).startswith(("\\\\", "//")):
+            raise ValueError("AMD OpenCL Preview work folders cannot be on a network path.")
+        base.mkdir(parents=True, exist_ok=True)
+        return str(base)
+    base = resolve_private_subdir("local_work")
     if require_local and str(base.resolve()).startswith(("\\\\", "//")):
         raise ValueError("AMD OpenCL Preview work folders cannot be on a network path.")
-    base.mkdir(parents=True, exist_ok=True)
     return str(base)
 
 
@@ -760,15 +759,11 @@ def resolve_gpudock_work_dir(context: bpy.types.Context, settings) -> str:
     monitored by a separate remote Notebook watcher).
     """
     raw_cache = (getattr(settings, "cache_dir", "") or "").strip()
-    if raw_cache:
-        if raw_cache.startswith("//") and not bpy.data.filepath:
-            base = Path(tempfile.gettempdir()) / "nedo_gpudock_work"
-        else:
-            base = Path(bpy.path.abspath(raw_cache)).resolve() / "_gpudock_work"
-    else:
-        base = Path(tempfile.gettempdir()) / "nedo_gpudock_work"
-    base.mkdir(parents=True, exist_ok=True)
-    return str(base)
+    if raw_cache and not (raw_cache.startswith("//") and not bpy.data.filepath):
+        base = Path(bpy.path.abspath(raw_cache)).resolve() / "_gpudock_work"
+        base.mkdir(parents=True, exist_ok=True)
+        return str(base)
+    return str(resolve_private_subdir("gpudock_work"))
 
 
 def normalize_saved_runtime(value: object) -> str:
