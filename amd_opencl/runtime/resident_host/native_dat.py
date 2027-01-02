@@ -52,43 +52,63 @@ def make_dat_source(*, overlap=False):
         if not is_vt: tail="__global float* diagnostics,float gamma) {";s=one(s,tail,"volatile __global uint* fault,"+common_args)
         else:s=one(s,tail,common_args)
         if is_vt:
-            s=one(s,"    const int2 pair=pairs[row];", """    int nc=counts[0];
+            s=one(s,"    const size_t row=get_global_id(0);\n    const int2 pair=pairs[row];", """    const size_t _lane=get_global_id(0), _stride=get_global_size(0);
+    int nc=counts[0];
     if(broad_fault[0] || *fault) return;
-    if(nc<0 || nc>max_pairs) { if(row==0) atomic_or(fault,2u); return; }
-    if(row>=(size_t)nc) return;
+    if(nc<0 || nc>max_pairs) { if(_lane==0) atomic_or(fault,2u); return; }
+    for(size_t row=_lane;row<(size_t)nc;row+=_stride) {
+    if(broad_fault[0] || *fault) return;
     const int2 pair=pairs[row];
-    if(pair.x<0 || pair.x>=nvertices || pair.y<0 || pair.y>=nprimitive) { atomic_or(fault,2u); return; }""")
+    if(pair.x<0 || pair.x>=nvertices || pair.y<0 || pair.y>=nprimitive) { atomic_or(fault,2u); continue; }""")
             s=one(s,"""    __global float* out=diagnostics+row*ROW;
     for (uint i=0;i<13u;++i) out[i]=0.0f;
     vstore4((float4)(1.0f),0,out+13);
 ""","")
+            s=one(s,"    if (separated(vload3(2*v,vb),vload3(2*v+1,vb),vload3(2*f,fb),vload3(2*f+1,fb))) return;",
+                  "    if (separated(vload3(2*v,vb),vload3(2*v+1,vb),vload3(2*f,fb),vload3(2*f+1,fb))) continue;")
+            s=one(s,"    if (lensq(dv)==0.0f && lensq(da)==0.0f && lensq(db)==0.0f && lensq(dc)==0.0f) return;",
+                  "    if (lensq(dv)==0.0f && lensq(da)==0.0f && lensq(db)==0.0f && lensq(dc)==0.0f) continue;")
             s=one(s,"    out[0]=1.0f; out[1]=s.gap; out[2]=eps;\n","")
+            s=one(s,"    if (s.gap<=0.0f) return;","    if (s.gap<=0.0f) continue;")
             s=one(s,"""    out[0]=2.0f;out[3]=ratio;
     vstore3(n,0,out+4);vstore3(s.support,0,out+7);vstore3(plane,0,out+10);vstore4(raw,0,out+13);
 ""","")
+            s=one(s,"    clip_min(fractions+q.y,raw.z,fault);clip_min(fractions+q.z,raw.w,fault);\n}",
+                  "    clip_min(fractions+q.y,raw.z,fault);clip_min(fractions+q.z,raw.w,fault);\n    }\n}")
         else:
-            s=one(s,"    const int2 ids=pairs[i];", """    int nc=counts[1];
+            s=one(s,"    const size_t i=get_global_id(0);\n    const int2 ids=pairs[i];", """    const size_t _lane=get_global_id(0), _stride=get_global_size(0);
+    int nc=counts[1];
     if(broad_fault[0] || *fault) return;
-    if(nc<0 || nc>max_pairs) { if(i==0) atomic_or(fault,2u); return; }
-    if(i>=(size_t)nc) return;
+    if(nc<0 || nc>max_pairs) { if(_lane==0) atomic_or(fault,2u); return; }
+    for(size_t i=_lane;i<(size_t)nc;i+=_stride) {
+    if(broad_fault[0] || *fault) return;
     const int2 ids=pairs[i];
-    if(ids.x<0 || ids.x>=nprimitive || ids.y<=ids.x || ids.y>=nprimitive) { atomic_or(fault,2u); return; }""")
+    if(ids.x<0 || ids.x>=nprimitive || ids.y<=ids.x || ids.y>=nprimitive) { atomic_or(fault,2u); continue; }""")
             s=one(s,"""    __global float* out=diagnostics+i*ROW_WORDS;
     for (uint k=0;k<13u;++k) out[k]=0.0f;
     vstore4((float4)(1.0f),0,out+13);
 ""","")
+            s=one(s,"""    if (aabbs_separated(vload3(2*ids.x,bounds),vload3(2*ids.x+1,bounds),
+                        vload3(2*ids.y,bounds),vload3(2*ids.y+1,bounds))) return;""",
+                  """    if (aabbs_separated(vload3(2*ids.x,bounds),vload3(2*ids.x+1,bounds),
+                        vload3(2*ids.y,bounds),vload3(2*ids.y+1,bounds))) continue;""")
+            s=one(s,"    if (len_sq(da0)==0.0f && len_sq(da1)==0.0f && len_sq(db0)==0.0f && len_sq(db1)==0.0f) return;",
+                  "    if (len_sq(da0)==0.0f && len_sq(da1)==0.0f && len_sq(db0)==0.0f && len_sq(db1)==0.0f) continue;")
             s=one(s,"""    out[0]=1.0f;
     out[1]=sep.gap;
     out[2]=eps;
 ""","")
+            s=one(s,"    if (sep.gap<=0.0f) return;","    if (sep.gap<=0.0f) continue;")
             s=one(s,"""    out[0]=2.0f; out[3]=ratio;
     vstore3(n,0,out+4);
     vstore3(sep.support,0,out+7);
     vstore3(plane,0,out+10);
     vstore4(t,0,out+13);
 ""","""    if(!all(isfinite(t)) || any(t<0.0f) || any(t>1.0f) ||
-        any((as_uint4(t)&0x80000000u)!=(uint4)(0u))) { atomic_or(fault,4u); return; }
+        any((as_uint4(t)&0x80000000u)!=(uint4)(0u))) { atomic_or(fault,4u); continue; }
 """)
+            s=one(s,"    clip_min(fractions,eb.x,t.z); clip_min(fractions,eb.y,t.w);\n}",
+                  "    clip_min(fractions,eb.x,t.z); clip_min(fractions,eb.y,t.w);\n    }\n}")
         if is_vt:v=s
         else:e=s
     if overlap:
@@ -109,7 +129,7 @@ def make_dat_source(*, overlap=False):
                 "    while(lo<hi){int mid=lo+(hi-lo)/2; "
                 "if(exclusions[mid]<key)lo=mid+1;else hi=mid;}\n"
                 "    if(lo<exclusion_count && exclusions[lo]==key){atomic_inc(skip_count+"+
-                ("0" if is_vt else "1")+");return;}\n")
+                ("0" if is_vt else "1")+");continue;}\n")
             src=one(src,anchor,code+anchor)
             if is_vt:v=src
             else:e=src
@@ -121,6 +141,8 @@ class NativeDAT:
             or radius<=0 or not 0<gamma<1):
             raise ValueError("Unsupported DAT domain")
         self.n,self.nf,self.ne,self.vc,self.ec=n,nf,ne,vc,ec
+        self._vt_hint=None
+        self._ee_hint=None
         self.a=arena;self.S=scalar
         if ground is not None and (ground.a is not arena or ground.n!=n):
             raise ValueError("GroundDAT must share the DAT queue and vertex order")
@@ -164,6 +186,16 @@ class NativeDAT:
     def exclusion_args(self,i):
         return (self.overlap_buffers[i],self.qi(self.overlap_counts[i]),self.overlap_skip_count) if self.overlap else ()
 
+    def set_dispatch_hint(self, vt_hint, ee_hint):
+        self._vt_hint=None if vt_hint is None else max(0,int(vt_hint))
+        self._ee_hint=None if ee_hint is None else max(0,int(ee_hint))
+    @staticmethod
+    def _pair_lanes(hint, capacity, *, min_lanes=256, align=256, initial_lanes=16384):
+        cap=int(capacity)
+        floor=min(min_lanes,cap)
+        raw=min(cap,initial_lanes) if hint is None else hint+max(hint//4,align)
+        aligned=((raw+align-1)//align)*align
+        return max(floor,min(cap,aligned))
     def qi(self,v):return self.S(C.c_int32,int(v))
     def qf(self,v):return self.S(C.c_float,float(v))
     def begin(self,*,clear_fault=True,clear_refresh=True):
@@ -201,9 +233,11 @@ class NativeDAT:
         L("init_vt_projection",self.n,current,proposed,self.d,self.vb,self.fraction)
         L("build_vt_face_bounds",self.nf,current,self.d,faces,self.fb)
         L("build_ee_bounds",self.ne,current,self.d,edges,self.eb)
-        L("resident_vt_clip",self.vc,current,self.d,faces,vt_pairs,self.vb,self.fb,self.fraction,self.fault,
+        vt_lanes=self._pair_lanes(self._vt_hint,self.vc)
+        ee_lanes=self._pair_lanes(self._ee_hint,self.ec)
+        L("resident_vt_clip",vt_lanes,current,self.d,faces,vt_pairs,self.vb,self.fb,self.fraction,self.fault,
           counts,broad_fault,self.qi(self.vc),self.qi(self.n),self.qi(self.nf),self.qf(self.gamma),*self.exclusion_args(0))
-        L("resident_ee_clip",self.ec,current,self.d,edges,ee_pairs,self.eb,self.fraction,self.fault,
+        L("resident_ee_clip",ee_lanes,current,self.d,edges,ee_pairs,self.eb,self.fraction,self.fault,
           counts,broad_fault,self.qi(self.ec),self.qi(self.n),self.qi(self.ne),self.qf(self.gamma),*self.exclusion_args(1))
         L("apply_dat_truncation",self.n,reference,current,self.d,self.fraction,self.qf(self.radius),
           after,self.qf(self.radius*(1.-1e-6)),self.qi(track),self.refresh,self.budget)

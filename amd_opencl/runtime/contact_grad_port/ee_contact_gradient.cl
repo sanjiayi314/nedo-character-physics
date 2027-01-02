@@ -157,17 +157,20 @@ __kernel void ee_grad_clear(__global const int *counts,int vt_capacity,int ee_ca
                             __global unsigned int *bits,__global unsigned int *groups,
                             volatile __global int *fault)
 {
-    const size_t i=get_global_id(0);
+    const size_t lane=get_global_id(0);
+    const size_t stride=get_global_size(0);
     const int vt=counts[0],ee=counts[1];
     if(!eg_valid_count(vt,vt_capacity)||!eg_valid_count(ee,ee_capacity)) {
-        if(i==0) atomic_or(fault,EG_COUNT);
+        if(lane==0) atomic_or(fault,EG_COUNT);
         return;
     }
-    if(32*i<(size_t)ee) bits[i]=0u;
-    if(1024*i<(size_t)ee) groups[i]=0u;
+    const size_t nb=((size_t)ee+31u)>>5;
+    const size_t ng=((size_t)ee+1023u)>>10;
+    for(size_t i=lane;i<nb;i+=stride) bits[i]=0u;
+    for(size_t i=lane;i<ng;i+=stride) groups[i]=0u;
 }
 
-/* One work item per original edge pair. NO compaction/remap; row retains
+/* Grid-stride over original edge pairs. NO compaction/remap; row retains
  * sorted broad-phase ID identity even when its contribution is inactive.
  * slots = 4*ee_capacity packed xyz FP32. bits=ceil(cap/32) group=ceil(cap/1024).
  */
@@ -181,29 +184,37 @@ __kernel void ee_grad_pair_terms(__global const float *x,__global const float *p
                                  volatile __global unsigned int *groups,
                                  volatile __global int *fault)
 {
-    const int row=(int)get_global_id(0),vt=counts[0],n=counts[1];
-    if(!eg_valid_count(vt,vt_capacity)||!eg_valid_count(n,ee_capacity)||row>=n) return;
-    const int p=edge_a[row],q=edge_b[row];
-    if(!eg_valid_id(p,edge_count)||!eg_valid_id(q,edge_count)) { atomic_or(fault,EG_INDEX); return; }
-    const size_t m=4*(size_t)p,j=4*(size_t)q;
-    const float dx=spheres[m]-spheres[j],dy=spheres[m+1]-spheres[j+1],dz=spheres[m+2]-spheres[j+2];
-    const float cut=spheres[m+3]+spheres[j+3]+radius;
-    if(!((dx*dx+dy*dy)+dz*dz<=cut*cut)) return;
-    const int ids[4]={edges[2*p],edges[2*p+1],edges[2*q],edges[2*q+1]};
-    for(int i=0;i<4;++i) if(!eg_valid_id(ids[i],vertex_count)) { atomic_or(fault,EG_INDEX); return; }
-    float3 sep=eg_zero(),force=eg_zero(); float s=0.0f,t=0.0f;
-    if(!eg_pair(eg_load(x,ids[0]),eg_load(x,ids[1]),eg_load(x,ids[2]),eg_load(x,ids[3]),
-                radius,edge_eps,&sep,&s,&t)) return;
-    const float weights[4]={1.0f-s,s,t-1.0f,-t};
-    if(!eg_force(x,previous,ids,weights,sep,radius,stiffness,mu,eps,&force)) return;
-    for(int i=0;i<4;++i) {
-        const float3 v=weights[i]*force;
-        if(!(isfinite(v.x)&&isfinite(v.y)&&isfinite(v.z))) { atomic_or(fault,EG_FORCE); return; }
-        eg_store(slots,4*row+i,v);
+    const int vt=counts[0],n=counts[1];
+    if(!eg_valid_count(vt,vt_capacity)||!eg_valid_count(n,ee_capacity)) return;
+    const size_t stride=get_global_size(0);
+    for(size_t r=get_global_id(0);r<(size_t)n;r+=stride) {
+        const int row=(int)r;
+        const int p=edge_a[row],q=edge_b[row];
+        if(!eg_valid_id(p,edge_count)||!eg_valid_id(q,edge_count)) { atomic_or(fault,EG_INDEX); continue; }
+        const size_t m=4*(size_t)p,j=4*(size_t)q;
+        const float dx=spheres[m]-spheres[j],dy=spheres[m+1]-spheres[j+1],dz=spheres[m+2]-spheres[j+2];
+        const float cut=spheres[m+3]+spheres[j+3]+radius;
+        if(!((dx*dx+dy*dy)+dz*dz<=cut*cut)) continue;
+        const int ids[4]={edges[2*p],edges[2*p+1],edges[2*q],edges[2*q+1]};
+        int bad_id=0;
+        for(int i=0;i<4;++i) if(!eg_valid_id(ids[i],vertex_count)) { atomic_or(fault,EG_INDEX); bad_id=1; break; }
+        if(bad_id) continue;
+        float3 sep=eg_zero(),force=eg_zero(); float s=0.0f,t=0.0f;
+        if(!eg_pair(eg_load(x,ids[0]),eg_load(x,ids[1]),eg_load(x,ids[2]),eg_load(x,ids[3]),
+                    radius,edge_eps,&sep,&s,&t)) continue;
+        const float weights[4]={1.0f-s,s,t-1.0f,-t};
+        if(!eg_force(x,previous,ids,weights,sep,radius,stiffness,mu,eps,&force)) continue;
+        int bad_f=0;
+        for(int i=0;i<4;++i) {
+            const float3 v=weights[i]*force;
+            if(!(isfinite(v.x)&&isfinite(v.y)&&isfinite(v.z))) { atomic_or(fault,EG_FORCE); bad_f=1; break; }
+            eg_store(slots,4*row+i,v);
+        }
+        if(bad_f) continue;
+        const unsigned int w=(unsigned int)row>>5;
+        atomic_or(bits+w,1u<<((unsigned int)row&31u));
+        atomic_or(groups+(w>>5),1u<<(w&31u));
     }
-    const unsigned int w=(unsigned int)row>>5;
-    atomic_or(bits+w,1u<<((unsigned int)row&31u));
-    atomic_or(groups+(w>>5),1u<<(w&31u));
 }
 
 static inline int eg_low(unsigned int x)
@@ -249,5 +260,36 @@ __kernel void ee_grad_reduce_ordered(__global const int *edges,
             gm&=gm-1u;
         }
     }
+}
+
+/* Parallel per-vertex ordered gather for EE, invoked after VT gather.
+ * csr_slots[csr_off[v]..csr_off[v+1]) holds incident (4*row + corner) indices
+ * in strictly ascending order, matching ee_grad_reduce_ordered addition order.
+ */
+__kernel void ee_grad_gather_ordered(
+                    __global const int *csr_off,__global const int *csr_slots,
+                    __global const int *counts,int vt_capacity,int ee_capacity,
+                    int vertex_count,__global const float *slots,
+                    __global const unsigned int *bits,
+                    volatile __global int *fault,__global float *grad)
+{
+    const int v=(int)get_global_id(0);
+    if(v>=vertex_count || (*fault&EG_FAULT)!=0) return;
+    const int vt=counts[0],n=counts[1];
+    if(!eg_valid_count(vt,vt_capacity)||!eg_valid_count(n,ee_capacity)||n==0) return;
+    const int start=csr_off[v],end=csr_off[v+1];
+    if(start>=end) return;
+    float3 acc=eg_load(grad,v);
+    int touched=0;
+    for(int j=start;j<end;++j) {
+        const int s=csr_slots[j];
+        const unsigned int row=(unsigned int)s>>2;
+        if((int)row>=n) break;
+        if((bits[row>>5]&(1u<<(row&31u)))!=0u) {
+            acc=acc+eg_load(slots,s);
+            touched=1;
+        }
+    }
+    if(touched) eg_store(grad,v,acc);
 }
 

@@ -263,6 +263,8 @@ class NativeForce:
         self.ar.write(self.sticky,bytes(4))
         self.begin_inputs(body,changed_metric=changed_metric,pin_boundary=pin_boundary,
                           attachment_targets=attachment_targets,surface_planes=surface_planes)
+    def set_contact_dispatch_hint(self, vt_hint, ee_hint):
+        self.ix.set_dispatch_hint(vt_hint, ee_hint)
     def evaluate(self,position,inertia,previous,cat,*,body_stiffness=None,cloth_stiffness=None):
         s=self.s;n=self.n;a=self.ar
         bk=float(s.body_stiffness if body_stiffness is None else body_stiffness)
@@ -277,8 +279,11 @@ class NativeForce:
             a.dispatch("ordered_elastic_gather",n,self.coff,self.cids,self.cs,out,tmp)
             out,tmp=tmp,out
         self.ix.dispatch(Inputs(position,previous,out,cat.counts,self.sticky,self.faces,self.edges,
-                                cat.v_ids,cat.f_ids,cat.e_a,cat.e_b),radius=s.contact_radius,
-                         stiffness=ck,friction=s.contact_friction,epsilon=s.epsilon,edge_epsilon=s.edge_epsilon)
+                                cat.v_ids,cat.f_ids,cat.e_a,cat.e_b,
+                                getattr(cat,"vt_csr_off",None),getattr(cat,"vt_csr_slots",None),
+                                getattr(cat,"ee_csr_off",None),getattr(cat,"ee_csr_slots",None)),
+                         radius=s.contact_radius,stiffness=ck,friction=s.contact_friction,
+                         epsilon=s.epsilon,edge_epsilon=s.edge_epsilon)
         if len(s.tets):
             a.dispatch("tet_terms",len(s.tets),position,self.tm,self.inv,self.vol,self.qf(s.tet_mu),self.qf(s.tet_lam),self.ts)
             a.dispatch("tet_gather",n,self.toff,self.tids,self.ts,out,tmp)
