@@ -12,7 +12,14 @@ from pathlib import Path
 
 import numpy as np
 
-from .sanitizer import _closest_point_on_triangles_single, _is_closed_mesh, _solid_angle_winding
+from .sanitizer import (
+    _WINDING_BVH_MIN_TRIS,
+    _WINDING_BVH_PAIR_THRESHOLD,
+    WindingBVH,
+    _closest_point_on_triangles_single,
+    _is_closed_mesh,
+    _solid_angle_winding,
+)
 from .tet_builder import evaluate_attachment_targets
 
 try:
@@ -21,11 +28,72 @@ except ImportError:  # optional acceleration
     cKDTree = None
 
 
-def _candidates(points, tri, upper):
+class ProxySurfaceIndex:
+    """Reusable per-substep spatial index for proxy triangles (cKDTree + lazy WindingBVH).
+
+    Encapsulates triangle AABBs, size-partitioned ``cKDTree`` buckets, and a lazily
+    built (or topology-preserving bottom-up refitted) ``WindingBVH`` so repeated
+    ``_surface`` calls within the same substep share a single index without rebuilding.
+    """
+
+    __slots__ = ("tri", "low", "high", "groups", "_winding_bvh", "_winding_dirty")
+
+    def __init__(self, tri: np.ndarray, *, winding_bvh: WindingBVH | None = None) -> None:
+        self.tri = tri
+        self.low = tri.min(1)
+        self.high = tri.max(1)
+        self.groups: list[tuple[np.ndarray, object, float]] | None = None
+        if cKDTree is not None and len(tri) >= 128:
+            center = (self.low + self.high) * .5
+            radius = np.linalg.norm(self.high - center, axis=1)
+            # Partition by size so a single highly stretched face cannot cause a
+            # full-mesh candidate set at every anchor.
+            small = radius <= 2 * np.median(radius)
+            groups: list[tuple[np.ndarray, object, float]] = []
+            for group in (small, ~small):
+                ids = np.flatnonzero(group)
+                if not len(ids):
+                    continue
+                groups.append((ids, cKDTree(center[ids]), float(radius[ids].max())))
+            self.groups = groups
+        if winding_bvh is not None and winding_bvh.n_tris == len(tri):
+            self._winding_bvh: WindingBVH | None = winding_bvh
+            self._winding_dirty = True
+        else:
+            self._winding_bvh = None
+            self._winding_dirty = False
+
+    @property
+    def winding_bvh(self) -> WindingBVH | None:
+        """Return the cached ``WindingBVH`` (if constructed) for cross-substep refitting."""
+        return self._winding_bvh
+
+    def query_winding(self, points: np.ndarray) -> np.ndarray:
+        """Compute solid-angle winding numbers using the cached/refitted ``WindingBVH``."""
+        n_pts = len(points)
+        n_tris = len(self.tri)
+        if n_pts == 0 or n_tris == 0:
+            return np.zeros(n_pts, dtype=np.float64)
+        if n_tris <= _WINDING_BVH_MIN_TRIS or (
+            self._winding_bvh is None and n_pts * n_tris < _WINDING_BVH_PAIR_THRESHOLD
+        ):
+            return _solid_angle_winding(points, *self.tri.transpose(1, 0, 2))
+        if self._winding_bvh is None:
+            self._winding_bvh = WindingBVH(self.tri[:, 0], self.tri[:, 1], self.tri[:, 2])
+            self._winding_dirty = False
+        elif self._winding_dirty:
+            self._winding_bvh.refit(self.tri[:, 0], self.tri[:, 1], self.tri[:, 2])
+            self._winding_dirty = False
+        return self._winding_bvh.query(points)
+
+
+def _candidates(points, tri, upper, *, index: ProxySurfaceIndex | None = None):
     """All faces capable of beating a known upper bound, including other folds."""
-    low = tri.min(1)
-    high = tri.max(1)
-    if cKDTree is None or len(tri) < 128:
+    if index is None:
+        index = ProxySurfaceIndex(tri)
+    low = index.low
+    high = index.high
+    if index.groups is None:
         for i in range(0, len(points), 64):
             p = points[i:i + 64, None]
             d = np.maximum(0., np.maximum(p - high, low - p))
@@ -33,17 +101,8 @@ def _candidates(points, tri, upper):
             yield pin + i, face
         return
 
-    center = (low + high) * .5
-    radius = np.linalg.norm(high - center, axis=1)
-    # Partition by size so a single highly stretched face cannot cause a
-    # full-mesh candidate set at every anchor.
-    small = radius <= 2 * np.median(radius)
-    for group in (small, ~small):
-        ids = np.flatnonzero(group)
-        if not len(ids):
-            continue
-        tree = cKDTree(center[ids])
-        hits = tree.query_ball_point(points, upper + radius[ids].max())
+    for ids, tree, max_radius in index.groups:
+        hits = tree.query_ball_point(points, upper + max_radius)
         counts = np.fromiter(map(len, hits), dtype=np.int64, count=len(hits))
         if counts.sum() == 0:
             continue
@@ -54,14 +113,15 @@ def _candidates(points, tri, upper):
         yield pin[keep], face[keep]
 
 
-def _surface(points, tri, normals, upper, *, closed=False, clearance=0.):
+def _surface(points, tri, normals, upper, *, closed=False, clearance=0.,
+             index: ProxySurfaceIndex | None = None):
     """Exact nearest feature, signed distance and pseudonormal for each pin.
 
     Equidistant incident triangles supply both sides of an edge or the
     angle-weighted normals around a vertex. Do not blend across disjoint
     surfaces merely because a point is at the center of a narrow gap.
     """
-    pairs = list(_candidates(points, tri, upper + 1e-7))
+    pairs = list(_candidates(points, tri, upper + 1e-7, index=index))
     pin, face = (np.concatenate(a) for a in zip(*pairs))
     a, b, c = tri[face].transpose(1, 0, 2)
     closest, bary, d2 = _closest_point_on_triangles_single(points[pin], a, b, c)
@@ -114,7 +174,11 @@ def _surface(points, tri, normals, upper, *, closed=False, clearance=0.):
         # close contact against the whole surface before trusting a sign.
         verify = (signed < clearance) | ambiguous
         if verify.any():
-            winding = np.abs(_solid_angle_winding(points[verify], *tri.transpose(1, 0, 2))) / (4. * np.pi)
+            if index is not None:
+                raw_winding = index.query_winding(points[verify])
+            else:
+                raw_winding = _solid_angle_winding(points[verify], *tri.transpose(1, 0, 2))
+            winding = np.abs(raw_winding) / (4. * np.pi)
             inside = winding > .5
             ambiguous[verify] |= (inside != (signed[verify] < 0.)) | (np.abs(winding - inside) > .01)
             signed[verify] = np.where(inside, -dist[verify], dist[verify])
@@ -297,6 +361,7 @@ def _prepare(config, softs, rigid, frames, faces, device, report, check_cancel):
             support[i] = lookup[tuple(sorted(ids[i]))]
     cage = np.repeat(np.arange(len(data)), counts)
     previous_normals = None
+    winding_bvh: WindingBVH | None = None
     correction = np.zeros((len(ids), 3), dtype=np.float64)
     samples = np.empty((1 + (len(frames) - 1) * steps, len(ids), 3), np.float32) if correct or tracks else None
     # Never jump across a surface to rescue an invalid attachment. Rate limit
@@ -368,8 +433,11 @@ def _prepare(config, softs, rigid, frames, faces, device, report, check_cancel):
             # is a guaranteed upper bound, even if the nearest face changed.
             base = (np.asarray(pose, dtype=np.float64)[ids] * bary.astype(np.float64)[:, :, None]).sum(1)
             upper = np.linalg.norm(raw - base, axis=1)
-            gap, direction, nearest, ambiguous = _surface(raw, tri, normals, upper,
-                                                         closed=closed, clearance=radius)
+            proxy_index = ProxySurfaceIndex(tri, winding_bvh=winding_bvh)
+            gap, direction, nearest, ambiguous = _surface(
+                raw, tri, normals, upper,
+                closed=closed, clearance=radius, index=proxy_index,
+            )
             conflict = gap < radius - eps
             adjusted = raw
             if correct and triangle.any():
@@ -397,7 +465,7 @@ def _prepare(config, softs, rigid, frames, faces, device, report, check_cancel):
                     revised, _, hit, uncertain = _surface(
                         adjusted[moved].astype(np.float64), tri, normals,
                         np.linalg.norm(adjusted[moved] - base[moved], axis=1),
-                        closed=closed, clearance=radius + eps,
+                        closed=closed, clearance=radius + eps, index=proxy_index,
                     )
                     unsafe = uncertain | invalid[hit] | flipped[hit] | (revised < radius - eps)
                     if unsafe.any():
@@ -406,6 +474,8 @@ def _prepare(config, softs, rigid, frames, faces, device, report, check_cancel):
                         nearest[moved] = hit
                         fail("No safe attachment clearance after correction", bad, nearest)
                 correction = step
+            if proxy_index.winding_bvh is not None:
+                winding_bvh = proxy_index.winding_bvh
             if samples is not None:
                 samples[(f-1) * steps + sub if f else 0] = adjusted
 

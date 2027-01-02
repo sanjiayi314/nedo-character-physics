@@ -22,7 +22,13 @@ from typing import Any
 
 import numpy as np
 
-from .sanitizer import _get_ckdtree, _query_closest_mesh_numpy, _solid_angle_winding
+from .sanitizer import (
+    _WINDING_BVH_MIN_TRIS,
+    WindingBVH,
+    _get_ckdtree,
+    _query_closest_mesh_numpy,
+    _solid_angle_winding,
+)
 
 
 @dataclass
@@ -382,6 +388,8 @@ def _sample_interior_steiner_points(
     cage_faces: np.ndarray,
     edge_length_r: float,
     max_interior_points: int,
+    *,
+    winding_bvh: WindingBVH | None = None,
 ) -> np.ndarray:
     """Sample BCC-lattice + deterministically jittered interior Steiner points inside a cage.
 
@@ -438,7 +446,7 @@ def _sample_interior_steiner_points(
     a = cage_verts[cage_faces[:, 0]]
     b = cage_verts[cage_faces[:, 1]]
     c = cage_verts[cage_faces[:, 2]]
-    winding = _solid_angle_winding(bcc_pts, a, b, c)
+    winding = _solid_angle_winding(bcc_pts, a, b, c, winding_bvh=winding_bvh)
     interior = bcc_pts[np.abs(winding) > (2.5 * np.pi)]
     if len(interior) == 0:
         return np.empty((0, 3), dtype=np.float64)
@@ -1225,6 +1233,7 @@ def _delaunay_filter_points(
     *,
     use_scipy: bool,
     delaunay_cls: Any,
+    winding_bvh: WindingBVH | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if use_scipy and delaunay_cls is not None:
         raw_tets = np.asarray(delaunay_cls(all_pts).simplices, dtype=np.int64)
@@ -1256,7 +1265,7 @@ def _delaunay_filter_points(
     a = cage_verts[cage_faces[:, 0]]
     b = cage_verts[cage_faces[:, 1]]
     c = cage_verts[cage_faces[:, 2]]
-    winding = _solid_angle_winding(centroids, a, b, c)
+    winding = _solid_angle_winding(centroids, a, b, c, winding_bvh=winding_bvh)
     interior_mask = np.abs(winding) > (2.5 * np.pi)
     if not np.any(interior_mask):
         # Relax threshold slightly for very thin shells where centroids sit near boundary.
@@ -1330,14 +1339,30 @@ def _tetrahedralize_delaunay_fallback(
 
     backend_name = "scipy" if use_scipy else "numpy"
     max_steiner = 1200 if use_scipy else 160
+    cage_winding_bvh: WindingBVH | None = None
+    if len(cage_faces) > _WINDING_BVH_MIN_TRIS:
+        cage_winding_bvh = WindingBVH(
+            cage_verts[cage_faces[:, 0]],
+            cage_verts[cage_faces[:, 1]],
+            cage_verts[cage_faces[:, 2]],
+        )
     interior_pts = _sample_interior_steiner_points(
-        cage_verts, cage_faces, edge_length_r, max_interior_points=max_steiner
+        cage_verts,
+        cage_faces,
+        edge_length_r,
+        max_interior_points=max_steiner,
+        winding_bvh=cage_winding_bvh,
     )
     all_pts = (
         np.vstack((cage_verts, interior_pts)) if len(interior_pts) > 0 else cage_verts.copy()
     )
     v_raw, t_raw, is_steiner = _delaunay_filter_points(
-        all_pts, cage_verts, cage_faces, use_scipy=use_scipy, delaunay_cls=delaunay_cls
+        all_pts,
+        cage_verts,
+        cage_faces,
+        use_scipy=use_scipy,
+        delaunay_cls=delaunay_cls,
+        winding_bvh=cage_winding_bvh,
     )
     v_tet, t_tet = _refine_delaunay_mesh(v_raw, t_raw, is_steiner)
 
@@ -1353,6 +1378,7 @@ def _tetrahedralize_delaunay_fallback(
                     cage_faces,
                     use_scipy=use_scipy,
                     delaunay_cls=delaunay_cls,
+                    winding_bvh=cage_winding_bvh,
                 )
                 v_bare, t_bare = _refine_delaunay_mesh(v_braw, t_braw, bare_steiner)
                 qa_bare = check_tet_quality(v_bare.astype(np.float32), t_bare)
