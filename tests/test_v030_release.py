@@ -521,3 +521,55 @@ def test_repo_hygiene_no_personal_paths() -> None:
                 hits.append(f"{rel} contains {tok!r}")
 
     assert not hits, "Personal paths leaked in release files:\n" + "\n".join(hits)
+
+
+def test_ci_workflow_actions_pinned_to_commit_sha() -> None:
+    workflows_dir = REPO_ROOT / ".github" / "workflows"
+    workflow_files = sorted(workflows_dir.glob("*.yml")) + sorted(workflows_dir.glob("*.yaml"))
+    assert workflow_files, "Expected at least one GitHub Actions workflow file"
+
+    sha_pin_re = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$")
+    uses_line_re = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)")
+
+    unpinned: list[str] = []
+    total_uses = 0
+    for wf in workflow_files:
+        text = wf.read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            m = uses_line_re.match(line)
+            if not m:
+                continue
+            ref = m.group(1).strip("\"'")
+            total_uses += 1
+            if not sha_pin_re.match(ref):
+                rel = wf.relative_to(REPO_ROOT).as_posix()
+                unpinned.append(f"{rel}:{lineno}: {ref}")
+
+    assert total_uses > 0, "Expected at least one `uses:` action reference in workflows"
+    assert not unpinned, "Unpinned GitHub Actions references found:\n" + "\n".join(unpinned)
+
+    ci_text = (workflows_dir / "ci.yml").read_text(encoding="utf-8")
+    release_section = ci_text.split("\n  release:\n", maxsplit=1)[1]
+    assert "persist-credentials: false" in release_section, (
+        "jobs.release checkout must set `persist-credentials: false`"
+    )
+
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        yaml = None
+    if yaml is not None:
+        ci_data = yaml.safe_load(ci_text)
+        assert isinstance(ci_data, dict) and "jobs" in ci_data
+        release_steps = ci_data["jobs"]["release"]["steps"]
+        checkout_steps = [
+            step for step in release_steps if str(step.get("uses", "")).startswith("actions/checkout@")
+        ]
+        assert checkout_steps, "Expected actions/checkout step in jobs.release"
+        for step in checkout_steps:
+            assert step.get("with", {}).get("persist-credentials") is False
+        dependabot_path = REPO_ROOT / ".github" / "dependabot.yml"
+        if dependabot_path.is_file():
+            dep_data = yaml.safe_load(dependabot_path.read_text(encoding="utf-8"))
+            assert isinstance(dep_data, dict) and dep_data.get("version") == 2
+
