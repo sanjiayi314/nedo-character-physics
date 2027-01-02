@@ -42,7 +42,7 @@ _HYBRID = """
 __init__.py baseline.py broadphase_budget.py cage_volume.py cloth_controls.py closeup_metrics.py coords.py cpu_reference.py dynamic_pins.py
 hybrid_model.py hybrid_solver.py initial_overlap.py lab_frame_state.py live_protocol.py manifest.py
 native_attachment_input.py native_checkpoint.py pc2.py pinch_recovery.py relative_damping.py runner.py
-safe_npz.py sanitizer.py skin_transfer.py soft_gravity.py sparse_transport.py stability.py tet_builder.py tissue_field.py
+safe_npz.py sanitizer.py secret_redaction.py skin_transfer.py soft_gravity.py sparse_transport.py stability.py tet_builder.py tissue_field.py
 live_assets/NOTICE live_assets/physics_grad.wgsl live_assets/planar_dat.wgsl
 live_assets/relative_damping.wgsl live_assets/tet_grad.wgsl live_assets/tiny_nedo_v2.wgsl
 live_assets/volume_guard.wgsl

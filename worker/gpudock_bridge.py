@@ -31,6 +31,7 @@ from concurrent.futures import Future, wait
 from contextlib import suppress
 import hashlib
 import hmac
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -51,6 +52,26 @@ import zipfile
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
+
+
+def _load_secret_redaction() -> Any:
+    """Load pure-stdlib nedo_hybrid/secret_redaction.py without importing numpy/nedo_hybrid."""
+    cached = sys.modules.get("_nedo_secret_redaction")
+    if cached is not None:
+        return cached
+    candidate = _REPO_ROOT / "nedo_hybrid" / "secret_redaction.py"
+    spec = importlib.util.spec_from_file_location("_nedo_secret_redaction", candidate)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not locate {candidate}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["_nedo_secret_redaction"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_REDACTION = _load_secret_redaction()
+_redact_secret_text = _REDACTION._redact_secret_text
+_sanitize_json_structure = _REDACTION._sanitize_json_structure
 
 
 _SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -235,15 +256,37 @@ class _InvalidReuseRuntimeError(RuntimeError):
         )
 
 
+def _open_private_write(path: Path):
+    """Open `path` for writing with owner-only 0o600 permissions on POSIX."""
+    if os.name == "nt":
+        return open(path, "w", encoding="utf-8")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            with suppress(OSError):
+                os.fchmod(fd, 0o600)
+        else:
+            with suppress(OSError):
+                os.chmod(path, 0o600)
+        return os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        with suppress(OSError):
+            os.close(fd)
+        raise
+
+
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
     tmp = path.parent / f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp"
     try:
-        with open(tmp, "w", encoding="utf-8") as handle:
+        with _open_private_write(tmp) as handle:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
+        if os.name != "nt":
+            with suppress(OSError):
+                os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     except OSError:
         try:
@@ -251,7 +294,8 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
                 tmp.unlink()
         except OSError:
             pass
-        path.write_text(text, encoding="utf-8")
+        with _open_private_write(path) as handle:
+            handle.write(text)
 
 
 def write_bridge_status(
@@ -274,16 +318,16 @@ def write_bridge_status(
         "job_id": job_id,
         "state": state,
         "progress": round(max(0.0, min(1.0, float(progress))), 4),
-        "message": str(message),
+        "message": _redact_secret_text(str(message)),
         "frame": int(frame),
         "total_frames": int(total_frames),
         "updated_at": round(time.time(), 3),
         "reconnect_count": reconnect_count,
     }
     if error is not None:
-        payload["error"] = str(error)
+        payload["error"] = _redact_secret_text(str(error))
     if state == "failed" and type(pinch_recovery_receipt) is dict:
-        payload["pinch_recovery_receipt"] = pinch_recovery_receipt
+        payload["pinch_recovery_receipt"] = _sanitize_json_structure(pinch_recovery_receipt)
     if error_code is not None:
         payload["error_code"] = str(error_code)
     if invalid_reuse_runtime is not None:
@@ -431,7 +475,7 @@ def _write_runtime_record(
     if released:
         payload["released_at"] = round(time.time(), 3)
     if release_error is not None:
-        payload["release_error"] = str(release_error)
+        payload["release_error"] = _redact_secret_text(str(release_error))
     if kept_for_reuse:
         payload["kept_for_reuse"] = True
     target = outbox_dir / "runtime.json"
@@ -671,7 +715,7 @@ PY
                 if not stop.is_set():
                     _save_failure_reports(archive, hashes[0], outbox, stop)
         except Exception as exc:
-            print(f"[gpudock-bridge] Could not recover diagnostics: {exc}", file=sys.stderr)
+            print(f"[gpudock-bridge] Could not recover diagnostics: {_redact_secret_text(str(exc))}", file=sys.stderr)
 
     worker = threading.Thread(target=fetch, name="nedo-failure-recovery", daemon=True)
     worker.start()
@@ -713,7 +757,7 @@ def cmd_check() -> int:
                     "authenticated": False,
                     "active_runtimes": [],
                     "eligible_gpus": [],
-                    "error": str(exc),
+                    "error": _redact_secret_text(str(exc)),
                 },
                 ensure_ascii=False,
             ),
@@ -772,7 +816,10 @@ def cmd_release_all() -> int:
             api.close()
     except Exception as exc:
         print(
-            json.dumps({"ok": False, "deleted": [], "count": 0, "error": str(exc)}, ensure_ascii=False),
+            json.dumps(
+                {"ok": False, "deleted": [], "count": 0, "error": _redact_secret_text(str(exc))},
+                ensure_ascii=False,
+            ),
             flush=True,
         )
         return 1
@@ -990,10 +1037,10 @@ def cmd_release_runtime(runtime_name_or_id: str, *, sweep_seconds: float = 0.0) 
             json.dumps(
                 {
                     "ok": False,
-                    "runtime_name": str(runtime_name_or_id or ""),
+                    "runtime_name": _redact_secret_text(str(runtime_name_or_id or "")),
                     "deleted": [],
                     "count": 0,
-                    "error": str(exc),
+                    "error": _redact_secret_text(str(exc)),
                 },
                 ensure_ascii=False,
             ),
@@ -1058,7 +1105,7 @@ def cmd_release_runtime(runtime_name_or_id: str, *, sweep_seconds: float = 0.0) 
                     "delete_calls": delete_calls,
                     "sweep_seconds": sweep_s,
                     "caught_late": caught_late,
-                    "error": str(exc),
+                    "error": _redact_secret_text(str(exc)),
                 },
                 ensure_ascii=False,
             ),
@@ -1102,14 +1149,15 @@ def _safe_delete_runtime(api: Any, runtime_name: str) -> tuple[bool, str | None]
             return True, None
         except Exception as exc:
             last_exc = exc
+            safe_exc = _redact_secret_text(str(exc))
             print(
-                f"[gpudock-bridge] WARNING: delete_runtime({runtime_name}) attempt {attempt + 1} failed: {exc}",
+                f"[gpudock-bridge] WARNING: delete_runtime({runtime_name}) attempt {attempt + 1} failed: {safe_exc}",
                 file=sys.stderr,
                 flush=True,
             )
             if attempt == 0:
                 time.sleep(1.0)
-    return False, str(last_exc) if last_exc is not None else "unknown delete_runtime failure"
+    return False, _redact_secret_text(str(last_exc)) if last_exc is not None else "unknown delete_runtime failure"
 
 
 def _run_remote_shell(
@@ -1725,7 +1773,7 @@ def run_solve_bridge(
                     break
 
                 exc = create_box["err"] or RuntimeError(f"create_runtime returned None for {gpu_name}")
-                print(f"[gpudock-bridge] {gpu_name} unavailable: {exc}", flush=True)
+                print(f"[gpudock-bridge] {gpu_name} unavailable: {_redact_secret_text(str(exc))}", flush=True)
                 last_err = exc
 
                 # If cancelled right as create_runtime raised, arm finally: sweep so any server-side VM is cleaned up
@@ -2190,10 +2238,11 @@ PY
         should_commit_done = True
         exit_code = 0
     except BridgeCancelled as exc:
+        cancel_str = _redact_secret_text(str(exc))
         pre_msg = (
-            f"Cancelled ({exc}); releasing Colab GPU..."
+            f"Cancelled ({cancel_str}); releasing Colab GPU..."
             if runtime_name is not None
-            else f"Cancelled ({exc})"
+            else f"Cancelled ({cancel_str})"
         )
         write_bridge_status(
             outbox_dir,
@@ -2205,11 +2254,14 @@ PY
         )
         final_state = "cancelled"
         final_progress = 0.0
-        final_message = f"Cancelled ({exc})"
+        final_message = f"Cancelled ({cancel_str})"
         exit_code = 0
     except Exception as exc:
-        traceback.print_exc(file=sys.stderr)
-        err_str = str(exc)
+        tb_text = _redact_secret_text(traceback.format_exc())
+        if tb_text:
+            sys.stderr.write(tb_text if tb_text.endswith("\n") else tb_text + "\n")
+            sys.stderr.flush()
+        err_str = _redact_secret_text(str(exc))
         if isinstance(exc, _InvalidReuseRuntimeError):
             final_error_code = "REUSE_RUNTIME_UNAVAILABLE"
             invalid_reuse_runtime = exc.runtime_name
@@ -2235,7 +2287,10 @@ PY
             try:
                 _recover_failure_reports(gd, conn, kernel_id, job_id, outbox_dir, cancel_flag)
             except Exception as report_exc:
-                print(f"[gpudock-bridge] Could not recover diagnostics: {report_exc}", file=sys.stderr)
+                print(
+                    f"[gpudock-bridge] Could not recover diagnostics: {_redact_secret_text(str(report_exc))}",
+                    file=sys.stderr,
+                )
     finally:
         kept_for_reuse = False
         if keep_runtime and final_state == "done" and exit_code == 0 and runtime_name is not None:
@@ -2264,12 +2319,12 @@ PY
             except BridgeCancelled as exc:
                 final_state = "cancelled"
                 final_progress = 0.0
-                final_message = f"Cancelled ({exc})"
+                final_message = f"Cancelled ({_redact_secret_text(str(exc))})"
                 should_commit_done = False
             except Exception as exc:
                 final_state = "failed"
                 final_progress = 0.0
-                final_message = final_error = f"Failed to finalize warm runtime: {exc}"
+                final_message = final_error = f"Failed to finalize warm runtime: {_redact_secret_text(str(exc))}"
                 should_commit_done = False
                 exit_code = 1
 
@@ -2323,15 +2378,18 @@ PY
                 flush=True,
             )
         elif runtime_name is not None:
+            safe_release_error = (
+                _redact_secret_text(str(release_error)) if release_error is not None else None
+            )
             if release_ok and not still_pending:
                 teardown_note = "Colab GPU released"
             elif still_pending:
                 teardown_note = (
-                    f"WARNING: Colab GPU creation still pending ({release_error}) — run Release GPUs!"
+                    f"WARNING: Colab GPU creation still pending ({safe_release_error}) — run Release GPUs!"
                 )
             else:
                 teardown_note = (
-                    f"WARNING: Colab GPU release failed ({release_error}) — run Release GPUs!"
+                    f"WARNING: Colab GPU release failed ({safe_release_error}) — run Release GPUs!"
                 )
             if final_state == "failed":
                 post_message = f"{final_message} ({teardown_note})"
@@ -2360,7 +2418,7 @@ PY
                     try:
                         _write_done_flag(outbox_dir, job_id)
                     except Exception as exc:
-                        error = f"Failed to write done.flag: {exc}"
+                        error = f"Failed to write done.flag: {_redact_secret_text(str(exc))}"
                         write_bridge_status(
                             outbox_dir, job_id, "failed", progress=0.0,
                             message=f"{error} ({teardown_note})" if teardown_note else error,
@@ -2370,7 +2428,7 @@ PY
                         exit_code = 0
             except Exception as status_exc:
                 print(
-                    f"[gpudock-bridge] WARNING: failed to finalize outbox status: {status_exc}",
+                    f"[gpudock-bridge] WARNING: failed to finalize outbox status: {_redact_secret_text(str(status_exc))}",
                     file=sys.stderr,
                     flush=True,
                 )
