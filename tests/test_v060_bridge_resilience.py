@@ -546,3 +546,52 @@ def test_draft_staging_rejects_changed_manifest_without_marking_ready(tmp_path, 
     stage = tmp_path / "stage" / "draft" / colab.inbox.name
     assert not (stage / "ready.flag").exists() and not (stage / "job.npz").exists()
     assert source.read_bytes() == expected
+
+
+def test_bootstrap_script_pins_upstream_commit_and_verifies_micromamba_sha256():
+    script = bridge._BOOTSTRAP_SH
+    assert re.fullmatch(r"[0-9a-f]{40}", bridge._NEDO_UPSTREAM_COMMIT)
+    assert re.fullmatch(r"[0-9a-f]{64}", bridge._MICROMAMBA_LINUX64_SHA256)
+    assert "/latest" not in bridge._MICROMAMBA_LINUX64_URL
+
+    # Pinned upstream commit fetch + detached checkout + HEAD verification
+    assert bridge._NEDO_UPSTREAM_COMMIT in script
+    assert "git fetch --depth 1 origin" in script or "fetch --depth 1 origin" in script
+    assert "checkout --detach FETCH_HEAD" in script
+    assert "rev-parse HEAD" in script
+    assert "git clone --depth 1 https://github.com/zhojyu/nedo.git" not in script
+
+    # Pinned micromamba download with curl -fsSL + sha256sum -c + temp cleanup, no curl | tar
+    assert bridge._MICROMAMBA_LINUX64_URL in script
+    assert bridge._MICROMAMBA_LINUX64_SHA256 in script
+    assert "curl -fsSL" in script
+    assert "sha256sum -c" in script
+    assert "tar -xjf" in script
+    assert 'rm -f "$_MICROMAMBA_TMP"' in script
+    assert "/micromamba/linux-64/latest" not in script
+    assert not re.search(r"curl\b[^\n]*\|\s*tar\b", script)
+
+
+def test_colab_notebook_pins_upstream_commit_and_micromamba_sha256():
+    nb_path = Path(__file__).resolve().parent.parent / "notebooks" / "nedo_colab_worker.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    code_cells = ["".join(c.get("source", [])) for c in nb["cells"] if c.get("cell_type") == "code"]
+    assert len(code_cells) >= 2
+    for src in code_cells:
+        ast.parse(src)
+
+    cell1, cell2 = code_cells[0], code_cells[1]
+    assert bridge._MICROMAMBA_VERSION in cell1
+    assert bridge._MICROMAMBA_LINUX64_SHA256 in cell1
+    assert '"-fsSL"' in cell1
+    assert "hashlib.sha256" in cell1
+    assert '"-xjf"' in cell1
+    assert "/micromamba/linux-64/latest" not in cell1
+    assert not re.search(r"curl\b[^\n]*\|\s*tar\b", cell1)
+
+    assert bridge._NEDO_UPSTREAM_COMMIT in cell2
+    assert '"fetch", "--depth", "1", "origin", NEDO_UPSTREAM_COMMIT' in cell2
+    assert '"checkout", "--detach", "FETCH_HEAD"' in cell2
+    assert '"rev-parse", "HEAD"' in cell2
+    assert '"clone", "--depth", "1", NEDO_UPSTREAM_URL' not in cell2
+
