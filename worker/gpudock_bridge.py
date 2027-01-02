@@ -33,11 +33,12 @@ import hashlib
 import hmac
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import runpy
 import shutil
 import signal
+import stat
 import sys
 import tempfile
 import threading
@@ -555,35 +556,144 @@ def _stage_draft_inbox(
     return staged, verify_manifest(staged)
 
 
-def _safe_extract_outbox_zip(src_zip: Path, outbox_dir: Path) -> list[str]:
-    """Safely extract outbox bundle EXCEPT `done.flag` (enforces two-phase commit + zip-slip guard)."""
-    root = outbox_dir.resolve()
-    extracted: list[str] = []
+MAX_OUTBOX_ENTRIES: int = 1024
+MAX_OUTBOX_UNCOMPRESSED_BYTES: int = 8 * 1024 * 1024 * 1024  # 8 GiB (multiple large float32 .pc2 caches)
+
+
+def _safe_extract_outbox_zip(
+    src_zip: Path,
+    outbox_dir: Path,
+    *,
+    max_entries: int = MAX_OUTBOX_ENTRIES,
+    max_total_bytes: int = MAX_OUTBOX_UNCOMPRESSED_BYTES,
+) -> list[str]:
+    """Safely extract uncompressed outbox bundle EXCEPT `done.flag` (enforces two-phase commit, zip-slip, and CWE-409 guards)."""
+    if not isinstance(max_entries, int) or isinstance(max_entries, bool) or max_entries <= 0:
+        raise ValueError(f"max_entries must be a positive integer, got {max_entries!r}")
+    if not isinstance(max_total_bytes, int) or isinstance(max_total_bytes, bool) or max_total_bytes <= 0:
+        raise ValueError(f"max_total_bytes must be a positive integer, got {max_total_bytes!r}")
+
+    root = Path(outbox_dir).resolve()
+    entries_to_extract: list[tuple[zipfile.ZipInfo, str, Path]] = []
+    seen_names: set[str] = set()
+    declared_total = 0
+
     with zipfile.ZipFile(src_zip, "r") as zf:
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
+        infos = zf.infolist()
+        if len(infos) > max_entries:
+            raise ValueError(
+                f"Remote outbox archive has {len(infos)} entries, exceeding max_entries={max_entries}"
+            )
+
+        for info in infos:
+            if info.orig_filename != info.filename:
+                raise ValueError(f"Noncanonical path in remote outbox archive: {info.orig_filename!r}")
+            if info.flag_bits & 1:
+                raise ValueError(f"Encrypted entry not permitted in remote outbox archive: {info.filename!r}")
+            if info.compress_type != zipfile.ZIP_STORED:
+                raise ValueError(
+                    f"Compressed entry not permitted in remote outbox archive (expected ZIP_STORED): {info.filename!r}"
+                )
+            if info.file_size < 0 or info.compress_size < 0 or info.file_size != info.compress_size:
+                raise ValueError(
+                    f"Invalid stored entry size in remote outbox archive: {info.filename!r} "
+                    f"(file_size={info.file_size}, compress_size={info.compress_size})"
+                )
+
+            mode = stat.S_IFMT(info.external_attr >> 16)
+            if stat.S_ISLNK(info.external_attr >> 16):
+                raise ValueError(f"Symlink entry not permitted in remote outbox archive: {info.filename!r}")
+
             raw_name = info.filename.replace("\\", "/")
-            if raw_name.startswith("/") or ":" in raw_name or ".." in raw_name.split("/"):
+            if "\x00" in raw_name or raw_name.startswith("/") or ":" in raw_name or ".." in raw_name.split("/"):
                 raise ValueError(f"Unsafe path in remote outbox archive: {info.filename!r}")
-            # Never extract done.flag before local SHA-256 verification succeeds!
-            if Path(raw_name).name == "done.flag":
+
+            if info.is_dir():
+                if mode not in (0, stat.S_IFDIR):
+                    raise ValueError(f"Non-directory mode on directory entry in remote outbox archive: {info.filename!r}")
+                if info.file_size != 0:
+                    raise ValueError(f"Directory entry has non-zero size in remote outbox archive: {info.filename!r}")
                 continue
-            target = (root / raw_name).resolve()
+
+            if mode not in (0, stat.S_IFREG):
+                raise ValueError(f"Non-regular file entry not permitted in remote outbox archive: {info.filename!r}")
+
+            norm_name = PurePosixPath(raw_name).as_posix()
+            if norm_name in ("", ".") or norm_name.startswith("/") or ".." in norm_name.split("/"):
+                raise ValueError(f"Unsafe path in remote outbox archive: {info.filename!r}")
+            if norm_name in seen_names:
+                raise ValueError(f"Duplicate entry in remote outbox archive: {norm_name!r}")
+            seen_names.add(norm_name)
+
+            target = (root / norm_name).resolve()
             try:
                 target.relative_to(root)
             except ValueError as exc:
                 raise ValueError(f"Archive path escapes outbox_dir: {info.filename!r}") from exc
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info, "r") as src_f, open(target, "wb") as dst_f:
-                while True:
-                    chunk = src_f.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    dst_f.write(chunk)
-                dst_f.flush()
-                os.fsync(dst_f.fileno())
-            extracted.append(raw_name)
+
+            declared_total += info.file_size
+            if declared_total > max_total_bytes:
+                raise ValueError(
+                    f"Remote outbox archive declared size ({declared_total} bytes) exceeds "
+                    f"max_total_bytes={max_total_bytes}"
+                )
+
+            # Never extract done.flag before local SHA-256 verification succeeds!
+            if Path(norm_name).name == "done.flag":
+                continue
+
+            entries_to_extract.append((info, norm_name, target))
+
+        if not entries_to_extract:
+            return []
+
+        root.mkdir(parents=True, exist_ok=True)
+        extracted: list[str] = []
+        total_written = 0
+
+        with tempfile.TemporaryDirectory(dir=root, prefix=".staging_outbox_") as tmp_dir:
+            stage_root = Path(tmp_dir).resolve()
+            staged_files: list[tuple[Path, Path, str]] = []
+
+            for info, norm_name, final_target in entries_to_extract:
+                staged_target = (stage_root / norm_name).resolve()
+                try:
+                    staged_target.relative_to(stage_root)
+                except ValueError as exc:
+                    raise ValueError(f"Archive path escapes staging dir: {info.filename!r}") from exc
+                staged_target.parent.mkdir(parents=True, exist_ok=True)
+
+                entry_written = 0
+                with zf.open(info, "r") as src_f, open(staged_target, "wb") as dst_f:
+                    while True:
+                        chunk = src_f.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        entry_written += len(chunk)
+                        total_written += len(chunk)
+                        if entry_written > info.file_size:
+                            raise ValueError(
+                                f"Remote outbox entry {info.filename!r} exceeded declared size ({info.file_size} bytes)"
+                            )
+                        if total_written > max_total_bytes:
+                            raise ValueError(
+                                f"Remote outbox archive exceeded max_total_bytes={max_total_bytes}"
+                            )
+                        dst_f.write(chunk)
+                    if entry_written != info.file_size:
+                        raise ValueError(
+                            f"Remote outbox entry {info.filename!r} size mismatch "
+                            f"(expected {info.file_size} bytes, read {entry_written} bytes)"
+                        )
+                    dst_f.flush()
+                    os.fsync(dst_f.fileno())
+                staged_files.append((staged_target, final_target, norm_name))
+
+            for staged_target, final_target, norm_name in staged_files:
+                final_target.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(staged_target, final_target)
+                extracted.append(norm_name)
+
     return extracted
 
 

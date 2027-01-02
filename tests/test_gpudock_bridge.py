@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import ast
+import io
 import json
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import threading
@@ -159,6 +161,104 @@ def test_safe_extract_outbox_zip_blocks_zip_slip_and_skips_done_flag(tmp_path: P
         zf.writestr("../escape.txt", b"evil")
     with pytest.raises(ValueError, match="Unsafe path"):
         bridge._safe_extract_outbox_zip(bad_zip, tmp_path / "out_bad")
+
+
+def test_safe_extract_outbox_zip_rejects_deflated_decompression_bomb(tmp_path: Path) -> None:
+    bomb_zip = tmp_path / "bomb.zip"
+    payload_size = 16 * 1024 * 1024
+    with zipfile.ZipFile(bomb_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        zf.writestr("blob.bin", b"\x00" * payload_size)
+
+    out_dir = tmp_path / "out_bomb"
+    with pytest.raises(ValueError, match="ZIP_STORED"):
+        bridge._safe_extract_outbox_zip(bomb_zip, out_dir)
+    assert not out_dir.exists()
+
+
+def test_safe_extract_outbox_zip_enforces_entry_limit_including_dirs_and_done_flag(tmp_path: Path) -> None:
+    many_zip = tmp_path / "many.zip"
+    with zipfile.ZipFile(many_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("sub/", b"")
+        zf.writestr("sub/a.pc2", b"123")
+        zf.writestr("done.flag", b"ok")
+
+    out_dir = tmp_path / "out_many"
+    with pytest.raises(ValueError, match="max_entries"):
+        bridge._safe_extract_outbox_zip(many_zip, out_dir, max_entries=2)
+    assert not out_dir.exists()
+
+    extracted = bridge._safe_extract_outbox_zip(many_zip, out_dir, max_entries=3)
+    assert extracted == ["sub/a.pc2"]
+    assert (out_dir / "sub" / "a.pc2").read_bytes() == b"123"
+    assert not (out_dir / "done.flag").exists()
+
+
+def test_safe_extract_outbox_zip_rejects_duplicate_and_symlink_entries(tmp_path: Path) -> None:
+    dup_zip = tmp_path / "dup.zip"
+    with zipfile.ZipFile(dup_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("sub/cloth.pc2", b"first")
+        zf.writestr("sub\\cloth.pc2", b"second")
+    with pytest.raises(ValueError, match="Duplicate entry"):
+        bridge._safe_extract_outbox_zip(dup_zip, tmp_path / "out_dup")
+
+    norm_dup_zip = tmp_path / "norm_dup.zip"
+    with zipfile.ZipFile(norm_dup_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("cloth.pc2", b"first")
+        zf.writestr("./cloth.pc2", b"second")
+    with pytest.raises(ValueError, match="Duplicate entry"):
+        bridge._safe_extract_outbox_zip(norm_dup_zip, tmp_path / "out_norm_dup")
+
+    symlink_zip = tmp_path / "symlink.zip"
+    with zipfile.ZipFile(symlink_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+        info = zipfile.ZipInfo("link.pc2")
+        info.compress_type = zipfile.ZIP_STORED
+        info.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(info, b"/etc/passwd")
+    with pytest.raises(ValueError, match="Symlink entry"):
+        bridge._safe_extract_outbox_zip(symlink_zip, tmp_path / "out_symlink")
+
+
+def test_safe_extract_outbox_zip_enforces_max_total_bytes_and_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    big_zip = tmp_path / "big.zip"
+    with zipfile.ZipFile(big_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("a.pc2", b"123456")
+        zf.writestr("b.pc2", b"789012")
+        zf.writestr("manifest.json", b"{}")
+
+    out_over = tmp_path / "out_over"
+    with pytest.raises(ValueError, match="max_total_bytes"):
+        bridge._safe_extract_outbox_zip(big_zip, out_over, max_total_bytes=10)
+    assert not out_over.exists()
+
+    # Exact byte budget succeeds for multi-file ZIP_STORED outbox
+    out_ok = tmp_path / "out_ok"
+    extracted = bridge._safe_extract_outbox_zip(big_zip, out_ok, max_total_bytes=14)
+    assert extracted == ["a.pc2", "b.pc2", "manifest.json"]
+    assert (out_ok / "a.pc2").read_bytes() == b"123456"
+    assert (out_ok / "b.pc2").read_bytes() == b"789012"
+    assert (out_ok / "manifest.json").read_bytes() == b"{}"
+
+    # Simulate forged header / stream overrun on the second file: must abort and leave no staged leftovers
+    out_stream = tmp_path / "out_stream"
+    out_stream.mkdir()
+    preexisting = out_stream / "runtime.json"
+    preexisting.write_text('{"id":"keep"}', encoding="utf-8")
+
+    orig_open = zipfile.ZipFile.open
+
+    def _forged_open(self: zipfile.ZipFile, name: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if isinstance(name, zipfile.ZipInfo) and name.filename == "b.pc2":
+            return io.BytesIO(b"X" * 32)
+        return orig_open(self, name, mode, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", _forged_open)
+    with pytest.raises(ValueError, match="exceeded declared size"):
+        bridge._safe_extract_outbox_zip(big_zip, out_stream, max_total_bytes=1024)
+
+    # Pre-existing runtime.json is untouched; no partial files or staging dirs remain
+    assert sorted(p.name for p in out_stream.iterdir()) == ["runtime.json"]
 
 
 def test_pack_repo_zip_strict_whitelist(tmp_path: Path) -> None:
