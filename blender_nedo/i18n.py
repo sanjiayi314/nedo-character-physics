@@ -113,6 +113,10 @@ _ENUMS_ZH: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("UNIFIED", "统一归一化 (对比用)", "所有顶点共用单组统计量（仅用于 A/B 测试）"),
         ("PER_CAGE", "逐笼归一化", "布料共享一域，每个软体笼独立计算梯度统计与步长"),
     ),
+    "closeup_volume_mode": (
+        ("CAGE", "全局笼体积", "每个软体笼只约束总体积（v0.9.0 行为）"),
+        ("NODAL", "局部节点体积 (ANP)", "按节点对偶体积约束，让被勒走的软组织留在勒带附近鼓起"),
+    ),
     "pin_mode": (
         ("OFF", "关闭", "沿用原附着目标"),
         ("AUDIT", "仅检查", "记录附着冲突，沿用原目标"),
@@ -236,6 +240,10 @@ _ENUMS_EN: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("DUAL_DOMAIN", "Dual-Domain (Rec.)", "Independent cloth & soft-body normalization sharing one 110K checkpoint"),
         ("UNIFIED", "Unified (A/B Only)", "Single global normalization across all vertices"),
         ("PER_CAGE", "Per cage", "One optimizer domain for cloth and one per soft cage"),
+    ),
+    "closeup_volume_mode": (
+        ("CAGE", "Whole cage", "Constrain only the total volume of each soft cage (v0.9.0 behavior)"),
+        ("NODAL", "Local nodal (ANP)", "Constrain per-node dual volumes so displaced tissue bulges next to the band"),
     ),
     "pin_mode": (
         ("OFF", "Off", "Use original attachment targets"),
@@ -500,6 +508,8 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "friction": ("全局摩擦力", "Global Friction"),
     "closeup_volume_bulk_pa": ("离线体积保真系数 (Pa)", "Offline Volume Bulk (Pa)"),
     "closeup_volume_bulk_hint": ("仅离线特写；0 禁用，需实际收敛与碰撞审计。", "Offline close-up only; 0 disables. Convergence/contact audit required."),
+    "closeup_volume_mode": ("体积约束范围", "Volume Scope"),
+    "body_contact_surface_samples": ("布面采样身体接触", "Cloth Face Body Contact"),
     "poisson": ("软体泊松比", "Soft Poisson"),
     "global_damping": ("全局速度阻尼", "Global Damping"),
     "shrink_ratio": ("收缩后长度比例", "Final length ratio"),

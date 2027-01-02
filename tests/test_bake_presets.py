@@ -84,6 +84,8 @@ def test_closeup_respects_existing_dat_floor(env):
     assert env.settings.closeup_volume_bulk_pa == 0.
     r = apply(env, "CLOSEUP_HIGH_PRECISION")
     assert env.settings.global_poisson == .47
+    assert env.settings.closeup_volume_mode == "NODAL"
+    assert env.settings.body_contact_surface_samples is True
     assert env.settings.preroll_frames == 0
     assert not env.settings.draft_mode
     assert env.cloth.target_tris == 9000
@@ -172,7 +174,7 @@ def test_old_presets_disable_offline_volume_and_restore_authored_value(env, pres
     env.settings.closeup_volume_bulk_pa = 250000.
     before = env.p._snapshot(env.settings)
     receipt = json.loads(json.dumps(apply(env, preset)))
-    assert receipt["version"] == 2
+    assert receipt["version"] == 3
     assert env.settings.closeup_volume_bulk_pa == 0.
     assert receipt["changes"]["closeup_volume_bulk_pa"] == {"before": 250000., "after": 0.}
     from importlib import import_module
@@ -188,7 +190,8 @@ def test_version_one_receipt_migration_is_checked_not_a_stale_bulk_reset(env):
     receipt = apply(env, "LONG_DANCE")
     receipt["version"] = 1
     for snapshot in (receipt["before"], receipt["after"]):
-        del snapshot["scene"]["closeup_volume_bulk_pa"]
+        for key in ("closeup_volume_bulk_pa", "closeup_volume_mode", "body_contact_surface_samples"):
+            del snapshot["scene"][key]
     env.settings.closeup_volume_bulk_pa = 200000.
     with pytest.raises(ValueError, match="stale"):
         restore(env, receipt)
@@ -320,3 +323,128 @@ def test_measure_closeup_missing_path_returns_cancelled_and_stores_receipt(addon
     assert receipt["ok"] is False
     assert receipt["error"]
     assert reported == [({"ERROR"}, receipt["error"])]
+
+
+def _export(env, settings=None):
+    module = importlib.import_module(env.p.__package__ + ".cloth_controls")
+    return module.export_solver_controls(env.settings if settings is None else settings)
+
+
+NEW_KEYS = ("closeup_volume_mode", "body_contact_surface_samples")
+
+
+@pytest.mark.parametrize("preset,substeps,extra", [
+    ("STANDARD", 5, {}),
+    ("LONG_DANCE", 5, {"preroll_frames": 15, "deep_preflight": True, "use_strict_rest_clearance": True,
+                       "broadphase_pair_capacity": 1048576, "initial_overlap_exemption": True,
+                       "soft_pinch_recovery": True}),
+])
+def test_legacy_presets_keep_every_field_and_export_no_new_keys(env, preset, substeps, extra):
+    env.settings.closeup_volume_mode = "NODAL"
+    env.settings.body_contact_surface_samples = True
+    apply(env, preset)
+    assert env.p._snapshot(env.settings)["scene"] == dict(
+        substeps=substeps, iterations=30, global_poisson=0.42, global_soft_damping=6.0,
+        closeup_volume_bulk_pa=0.0, closeup_volume_mode="CAGE", body_contact_surface_samples=False,
+        preroll_frames=0, draft_mode=False, deep_preflight=False, use_strict_rest_clearance=False,
+        minimum_rest_clearance_mm=2.5, broadphase_pair_capacity=524288, initial_overlap_exemption=False,
+        soft_pinch_recovery=False) | extra
+    assert not set(NEW_KEYS) & set(_export(env))
+
+
+@pytest.mark.parametrize("bulk,mode,surface,expected", [
+    (0.0, "CAGE", False, {}),
+    (0.0, "NODAL", False, {}),
+    (250000.0, "CAGE", False, {}),
+    (250000.0, "NODAL", False, {"closeup_volume_mode": "nodal"}),
+    (0.0, "CAGE", True, {"body_contact_surface_samples": True}),
+    (250000.0, "NODAL", True, {"closeup_volume_mode": "nodal", "body_contact_surface_samples": True}),
+])
+def test_new_closeup_keys_are_exported_only_when_active(env, bulk, mode, surface, expected):
+    env.settings.closeup_volume_bulk_pa = bulk
+    env.settings.closeup_volume_mode = mode
+    env.settings.body_contact_surface_samples = surface
+    result = _export(env)
+    assert {key: result[key] for key in NEW_KEYS if key in result} == expected
+
+
+def test_export_of_settings_without_new_attributes_is_unchanged(env):
+    legacy = NS(**{k: v for k, v in vars(env.settings).items() if k not in NEW_KEYS})
+    assert _export(env, legacy) == {}
+
+
+@pytest.mark.parametrize("key,value", [
+    ("closeup_volume_mode", "nodal"), ("closeup_volume_mode", "ANP"), ("closeup_volume_mode", 1),
+    ("body_contact_surface_samples", 1), ("body_contact_surface_samples", "True"),
+])
+def test_new_closeup_controls_reject_invalid_authoring_state(env, key, value):
+    setattr(env.settings, key, value)
+    with pytest.raises(ValueError, match=key):
+        _export(env)
+
+
+def test_closeup_receipt_round_trips_as_version_three(env):
+    before = env.p._snapshot(env.settings)
+    receipt = json.loads(json.dumps(apply(env, "CLOSEUP_HIGH_PRECISION")))
+    assert receipt["version"] == 3
+    assert receipt["changes"]["closeup_volume_mode"] == {"before": "CAGE", "after": "NODAL"}
+    assert receipt["changes"]["body_contact_surface_samples"] == {"before": False, "after": True}
+    assert _export(env) == {"broadphase_pair_capacity": 1048576, "closeup_volume_bulk_pa": 250000.0,
+                            "closeup_volume_mode": "nodal", "body_contact_surface_samples": True}
+    assert restore(env, receipt)["restored"]
+    assert env.p._snapshot(env.settings) == before
+    assert _export(env) == {}
+
+
+def _as_version_two(receipt):
+    """The exact schema written by the previous release: no mode or face-contact fields."""
+    old = json.loads(json.dumps(receipt))
+    old["version"] = 2
+    for snapshot in (old["before"], old["after"]):
+        for key in NEW_KEYS:
+            del snapshot["scene"][key]
+    return old
+
+
+def test_version_two_closeup_receipt_migrates_with_newer_controls_disabled(env):
+    before = env.p._snapshot(env.settings)
+    applied = apply(env, "CLOSEUP_HIGH_PRECISION")
+    # The state a version 2 CLOSEUP apply left behind: poisson 0.47, newer controls at their defaults.
+    env.settings.global_poisson = 0.47
+    applied["after"]["scene"]["global_poisson"] = 0.47
+    env.settings.closeup_volume_mode, env.settings.body_contact_surface_samples = "CAGE", False
+    old = _as_version_two(applied)
+    env.settings.body_contact_surface_samples = True
+    with pytest.raises(ValueError, match="stale"):
+        restore(env, old)
+    assert env.settings.global_poisson == 0.47
+    env.settings.body_contact_surface_samples = False
+    assert restore(env, old)["restored"]
+    assert env.p._snapshot(env.settings) == before
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_old_receipt_versions_reject_newer_schema_fields(env, version):
+    receipt = apply(env, "LONG_DANCE")
+    receipt["version"] = version  # a version 3 body labelled as older
+    with pytest.raises(ValueError, match=f"version {version}"):
+        restore(env, receipt)
+    assert env.settings.preroll_frames == 15
+
+
+@pytest.mark.parametrize("key,value", [
+    ("closeup_volume_mode", "ANP"), ("closeup_volume_mode", None), ("body_contact_surface_samples", 0),
+])
+def test_receipt_cannot_write_invalid_closeup_controls(env, key, value):
+    receipt = apply(env, "CLOSEUP_HIGH_PRECISION")
+    receipt["before"]["scene"][key] = value
+    with pytest.raises(ValueError, match=key):
+        restore(env, receipt)
+    assert env.settings.closeup_volume_mode == "NODAL"
+
+
+def test_unknown_receipt_version_is_rejected(env):
+    receipt = apply(env, "LONG_DANCE")
+    receipt["version"] = 4
+    with pytest.raises(ValueError, match="Invalid bake preset restore receipt"):
+        restore(env, receipt)

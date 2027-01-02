@@ -46,7 +46,8 @@ class _Incidence:
 class SkinPatch:
     """Local indices are ordered by ascending active vertex, then fixed rim."""
 
-    def __init__(self, triangles, weights, rest, outward):
+    def __init__(self, triangles, weights, rest, outward, *, preserve_plateau: bool = False):
+        self.preserve_plateau = bool(preserve_plateau)
         self.weights = np.asarray(weights, dtype=np.float64)
         self.faces = np.asarray(triangles)
         self.axis = np.asarray(outward, dtype=np.float64)
@@ -89,8 +90,13 @@ class SkinPatch:
             np.bincount(indices, v, minlength=self.n) for v in vectors.T
         ])
 
-    def transfer(self, pose, blended_delta):
-        """Return active displacements, in the same frame and units as pose."""
+    def transfer(self, pose, blended_delta, *, preserve_plateau: bool = False):
+        """Return active displacements, in the same frame and units as pose.
+
+        ``preserve_plateau`` (here or at construction) limits diffusion to the
+        attachment ramp so a deep crease on the free plateau is not flattened.
+        The strain, chain and projected-area guards are unchanged.
+        """
         x = np.asarray(pose, dtype=np.float64)
         count = len(self.weights)
         if x.shape != (self.n, 3) or np.shape(blended_delta) != (count, 3):
@@ -113,15 +119,17 @@ class SkinPatch:
         c = np.concatenate([c, c])
         mobility = self.mobility
         factor = 0.60 * mobility / np.maximum(np.bincount(a, c, minlength=self.n), 1e-12)
-        for _ in range(5):
-            q += factor[:, None] * self._scatter(a, c[:, None] * (q[b] - q[a]))
+        preserve = preserve_plateau or self.preserve_plateau
+        if not preserve:
+            for _ in range(5):
+                q += factor[:, None] * self._scatter(a, c[:, None] * (q[b] - q[a]))
 
         # A steep attachment ramp feeds alternating corrections into the
         # strain projections. Extend diffusion across the transition and its
         # first neighbour only. Preserve the response on the free plateau.
         if self._has_ramp:
             relax = factor * self._ramp
-            for _ in range(4):
+            for _ in range(5 if preserve else 4):
                 q += relax[:, None] * self._scatter(a, c[:, None] * (q[b] - q[a]))
 
         # Local strain projections. Bound compression along the attachment

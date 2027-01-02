@@ -80,8 +80,12 @@ try:
         assert cfg["solver"]["substeps"] == steps and cfg["solver"]["iterations"] == expected_iters
         if name == "CLOSEUP_HIGH_PRECISION":
             assert cfg["solver"]["closeup_volume_bulk_pa"] == 250000.0
+            assert cfg["solver"]["closeup_volume_mode"] == "nodal"
+            assert cfg["solver"]["body_contact_surface_samples"] is True
+            assert abs(cfg["solver"]["global_poisson"] - 0.47) < 1e-6
         else:
-            assert "closeup_volume_bulk_pa" not in cfg["solver"]
+            assert not {"closeup_volume_bulk_pa", "closeup_volume_mode", "body_contact_surface_samples"} & set(cfg["solver"])
+            assert abs(cfg["solver"]["global_poisson"] - 0.42) < 1e-6
         assert cfg.get("preroll_frames", 0) == pre
         assert cfg["solver"].get("broadphase_pair_capacity",524288) == capacity
         assert api.restore_bake_preset(applied, context=ctx)["ok"]

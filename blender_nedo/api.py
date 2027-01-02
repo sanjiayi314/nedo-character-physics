@@ -119,6 +119,7 @@ _TISSUE_PRESETS = ("UNIFORM", "NATURAL_SOFT", "ANATOMICAL_LAYERED", "ATHLETIC_FI
 _EXECUTION_MODES = ("GPUDOCK_DIRECT", "FOLDER_SYNC", "LOCAL_SOLVE")
 _NORMALIZATION_MODES = ("DUAL_DOMAIN", "UNIFIED", "PER_CAGE")
 _RECESS_MODES = ("MONOTONIC_REMESH", "RADIAL_NORMAL", "FOOTPRINT_REMESH")
+_CLOSEUP_VOLUME_MODES = ("CAGE", "NODAL")
 _MANUAL_SELECTION_PURPOSES = ("SOFT_REFINE", "SOFT_NEW", "COLLIDER")
 _BODY_EDIT_PURPOSES = ("NONE", "SOFT_REFINE", "SOFT_NEW", "COLLIDER")
 _BRUSH_MODES = ("ADD", "SUB")
@@ -1058,6 +1059,7 @@ _API_FUNCTION_CATALOG: dict[str, dict[str, object]] = {
         "purpose": "Strictly validate and atomically update scene-level solver, frame range, damping, friction, ground, clearance, contact, and advanced solver flags.",
         "key_args": [
             "execution_mode", "frame_start", "frame_end", "global_soft_damping", "global_poisson", "closeup_volume_bulk_pa",
+            "closeup_volume_mode", "body_contact_surface_samples",
             "substeps", "iterations", "normalization_mode", "recess_mode", "soft_cache_influence",
             "draft_mode", "body_contact_radius", "cloth_contact_radius", "ground_enabled", "ground_z",
             "ground_friction", "stitch_stiffness", "pre_roll_seconds", "preroll_frames", "initial_overlap_exemption", "broadphase_pair_capacity", "broadphase_component_filter", "soft_pinch_recovery", "global_friction",
@@ -1214,6 +1216,7 @@ def describe_capabilities(*, context: bpy.types.Context | None = None) -> dict[s
                 ("BUST_AUTO", "AUTO_ALL", "GLUTES_AUTO", "ABDOMEN_AUTO", "THIGHS_AUTO", "ARMS_AUTO", "FROM_SELECTION", "CUSTOM"),
             ),
             "recess_mode": _enum_keys_from_i18n("recess_mode", _RECESS_MODES),
+            "closeup_volume_mode": _enum_keys_from_i18n("closeup_volume_mode", _CLOSEUP_VOLUME_MODES),
             "soft_preset": _enum_keys_from_i18n(
                 "soft_preset",
                 ("FIRM_13KPA", "MEDIUM_8KPA", "SOFT_4KPA", "FIRM_15KPA", "CUSTOM", "SOFT_2KPA"),
@@ -1263,6 +1266,7 @@ def describe_capabilities(*, context: bpy.types.Context | None = None) -> dict[s
             "poisson": [float(_SOLVER_POISSON_MIN), float(_SOLVER_POISSON_MAX)],
             "global_poisson": [float(_SOLVER_POISSON_MIN), float(_SOLVER_POISSON_MAX)],
             "closeup_volume_bulk_pa": [0.0, 1000000.0],
+            "body_contact_surface_samples": [False, True],
             "density": [100.0, 5000.0],
             "cloth_density": [float(_CLOTH_DENSITY_MIN), float(_CLOTH_DENSITY_MAX)],
             "stretch_scale": [float(_CLOTH_STRETCH_SCALE_MIN), float(_CLOTH_STRETCH_SCALE_MAX)],
@@ -2086,6 +2090,9 @@ def _inspect_scene_impl(ctx: bpy.types.Context, scene, settings) -> dict[str, ob
     result: dict[str, object] = {
         "frame_range": [int(settings.frame_start), int(settings.frame_end)],
         "execution_mode": str(settings.execution_mode),
+        "closeup_volume_bulk_pa": float(getattr(settings, "closeup_volume_bulk_pa", 0.0)),
+        "closeup_volume_mode": str(getattr(settings, "closeup_volume_mode", "CAGE")),
+        "body_contact_surface_samples": bool(getattr(settings, "body_contact_surface_samples", False)),
         "active_body": active_body.name if active_body else None,
         "detected_soft_regions": detected_soft_regions,
         "proxy": proxy_info,
@@ -4453,6 +4460,8 @@ def configure_solver(
     global_soft_damping: float | None = None,
     global_poisson: float | None = None,
     closeup_volume_bulk_pa: float | None = None,
+    closeup_volume_mode: str | None = None,
+    body_contact_surface_samples: bool | None = None,
     substeps: int | None = None,
     iterations: int | None = None,
     normalization_mode: str | None = None,
@@ -4501,6 +4510,7 @@ def configure_solver(
             ("normalization_mode", normalization_mode, _NORMALIZATION_MODES),
             ("recess_mode", recess_mode, _RECESS_MODES),
             ("pin_mode", pin_mode, _PIN_MODES),
+            ("closeup_volume_mode", closeup_volume_mode, _CLOSEUP_VOLUME_MODES),
         ):
             if val is not None:
                 validated[name] = _validated_enum(val, name, choices)
@@ -4543,6 +4553,7 @@ def configure_solver(
             ("initial_overlap_exemption", initial_overlap_exemption),
             ("broadphase_component_filter", broadphase_component_filter),
             ("soft_pinch_recovery", soft_pinch_recovery),
+            ("body_contact_surface_samples", body_contact_surface_samples),
             ("use_post_release_friction", use_post_release_friction),
             ("relative_damping", relative_damping),
             ("short_tet_contact_filter", short_tet_contact_filter),
@@ -4556,7 +4567,8 @@ def configure_solver(
                 validated[name] = _validated_bool(val, name)
         if getattr(settings, "is_running", False) and any(
                 k in validated and validated[k] != getattr(settings, k)
-                for k in ("broadphase_pair_capacity", "broadphase_component_filter", "soft_pinch_recovery", "closeup_volume_bulk_pa")):
+                for k in ("broadphase_pair_capacity", "broadphase_component_filter", "soft_pinch_recovery",
+                          "closeup_volume_bulk_pa", "closeup_volume_mode", "body_contact_surface_samples")):
             raise ValueError("Cannot change offline safety controls during a solve.")
         # Warm runtime configuration only updates local scene preferences. It must
         # never create/release a GPU or change the handle of an in-flight job.
@@ -4614,6 +4626,8 @@ def configure_solver(
                 "global_soft_damping": round(float(settings.global_soft_damping), 4),
                 "global_poisson": round(float(settings.global_poisson), 4),
                 "closeup_volume_bulk_pa": float(getattr(settings, "closeup_volume_bulk_pa", 0.0)),
+                "closeup_volume_mode": str(getattr(settings, "closeup_volume_mode", "CAGE")),
+                "body_contact_surface_samples": bool(getattr(settings, "body_contact_surface_samples", False)),
                 "substeps": int(settings.substeps),
                 "iterations": int(settings.iterations),
                 "normalization_mode": str(settings.normalization_mode),

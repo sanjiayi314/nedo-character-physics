@@ -75,6 +75,8 @@ def _make_settings(**overrides):
         global_soft_damping=6.0,
         global_poisson=0.42,
         closeup_volume_bulk_pa=0.0,
+        closeup_volume_mode="CAGE",
+        body_contact_surface_samples=False,
         substeps=5,
         iterations=30,
         normalization_mode="DUAL_DOMAIN",
@@ -5024,7 +5026,7 @@ def test_ast_cloth_and_solver_property_parity(addon):
     }
     scene_all_props = _class_ann_props(props_tree, "NedoSceneSettings")
     scene_solver_props = scene_all_props - scene_non_solver_props
-    assert len(scene_solver_props) == 40
+    assert len(scene_solver_props) == 42
 
     solver_pos, solver_kw = _fn_all_args(api_tree, "configure_solver")
     solver_api_props = solver_kw - {"context"}
@@ -5425,3 +5427,57 @@ def test_offline_volume_control_is_validated_cold_and_locked(addon, monkeypatch)
     assert stop.call_count == 1 and not report["live_preview_stopped"]
     report = api.configure_solver(closeup_volume_bulk_pa=0., context=ctx)
     assert report["closeup_volume_bulk_pa"] == 0. and stop.call_count == 2
+
+
+def test_closeup_mode_and_face_contact_controls_are_validated_locked_and_reported(addon, monkeypatch):
+    api = addon.api
+    ctx = _make_ctx(_make_settings(), objects=[])
+    st = ctx.scene.nedo_settings
+    stop = MagicMock(return_value={"ok": True, "was_active": True})
+    monkeypatch.setattr(api, "ensure_live_preview_stopped", stop)
+    caps = api.describe_capabilities(context=ctx)
+    assert caps["enums"]["closeup_volume_mode"] == ["CAGE", "NODAL"]
+    assert caps["bounds"]["body_contact_surface_samples"] == [False, True]
+    assert {"closeup_volume_mode", "body_contact_surface_samples"} <= set(
+        caps["functions"]["configure_solver"]["key_args"])
+    inventory = api.inspect_scene(ctx)
+    assert inventory["closeup_volume_mode"] == "CAGE" and inventory["body_contact_surface_samples"] is False
+    for kwargs, match in (({"closeup_volume_mode": "ANP"}, "closeup_volume_mode"),
+                          ({"closeup_volume_mode": True}, "closeup_volume_mode"),
+                          ({"body_contact_surface_samples": 1}, "body_contact_surface_samples"),
+                          ({"body_contact_surface_samples": "True"}, "body_contact_surface_samples")):
+        with pytest.raises(ValueError, match=match):
+            api.configure_solver(iterations=90, context=ctx, **kwargs)
+        assert (st.iterations, st.closeup_volume_mode, st.body_contact_surface_samples) == (30, "CAGE", False)
+    st.is_running = True
+    for kwargs in ({"closeup_volume_mode": "NODAL"}, {"body_contact_surface_samples": True}):
+        with pytest.raises(ValueError, match="offline safety"):
+            api.configure_solver(context=ctx, **kwargs)
+    st.is_running = False
+    assert stop.call_count == 0 and st.closeup_volume_mode == "CAGE"
+    report = api.configure_solver(closeup_volume_mode="nodal", body_contact_surface_samples=True, context=ctx)
+    assert report["closeup_volume_mode"] == st.closeup_volume_mode == "NODAL"
+    assert report["body_contact_surface_samples"] is st.body_contact_surface_samples is True
+    assert report["live_preview_stopped"] and stop.call_count == 1
+    inventory = api.inspect_scene(ctx)
+    assert inventory["closeup_volume_mode"] == "NODAL" and inventory["body_contact_surface_samples"] is True
+
+
+def test_closeup_controls_roll_back_atomically(addon, monkeypatch):
+    api = addon.api
+    ctx = _make_ctx()
+    original = ctx.scene.nedo_settings
+
+    class RejectsFaceContact(type(original)):
+        def __setattr__(self, key, value):
+            if key == "body_contact_surface_samples" and value is True:
+                raise RuntimeError("RNA write refused")
+            super().__setattr__(key, value)
+
+    st = RejectsFaceContact(**vars(original))
+    ctx.scene.nedo_settings = st
+    monkeypatch.setattr(api, "ensure_live_preview_stopped", lambda *a, **k: {"ok": True, "was_active": False})
+    with pytest.raises(RuntimeError, match="refused"):
+        api.configure_solver(closeup_volume_mode="NODAL", body_contact_surface_samples=True,
+                             iterations=90, context=ctx)
+    assert (st.iterations, st.closeup_volume_mode, st.body_contact_surface_samples) == (30, "CAGE", False)
