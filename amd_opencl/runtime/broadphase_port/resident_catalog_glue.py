@@ -25,14 +25,16 @@ MAX_STAGE_BYTES = 512 << 20
 I32_MAX = (1 << 31) - 1
 UNZIP_LANES = 8192
 KERNEL_NAMES = ("bp_gate", "bp_bounds", "bp_count_rows", "bp_prefix_guard", "bp_scatter", "bp_unzip_checked",
+                "bp_csr_zero_deg", "bp_csr_count_deg", "bp_csr_prefix", "bp_csr_scatter", "bp_csr_sort",
                 "bp_component_bounds", "bp_count_rows_component")
 _CORE_SHA = "42424ce7b77aa2f4b3146f510bfda8a7388c8dbbb6d95bab5ce7cfeec313080d"
-_UNZIP_SHA = "56bf117b4166339c63397de2249115f3b0ffa5ea6dd57ea44b78dc9bb2a9e945"
+_UNZIP_SHA = "494b9258a2ceca812320f6becaead0e14df2835f2091320f13c272f12fe40704"
 HERE = Path(__file__).resolve().parent
 I32, U32 = np.dtype("<i4"), np.dtype("<u4")
 _STATIC = ("faces", "edges", "surface", "excluded_vt", "excluded_ee")
 _PUBLIC = ("reference", "face_boxes", "edge_boxes", "vt_pairs", "ee_pairs",
-           "v_ids", "f_ids", "e_a", "e_b", "counts", "fault")
+           "v_ids", "f_ids", "e_a", "e_b", "counts", "fault",
+           "vt_csr_off", "vt_csr_slots", "ee_csr_off", "ee_csr_slots")
 
 
 _COMP_STATIC=("component_offsets","component_members","vertex_group","face_group","edge_group",
@@ -69,6 +71,8 @@ def _layout(n, nf, ne, ns, cv, ce) -> dict[str, int]:
         reference=n * 3, face_boxes=nf * 6, edge_boxes=ne * 6, face_tiles=ft * 6, edge_tiles=et * 6,
         mask_vt=ns * ft, mask_ee=ne * et, row_vt=ns, row_ee=ne, offset_vt=ns + 1, offset_ee=ne + 1,
         vt_pairs=cv * 2, ee_pairs=ce * 2, v_ids=cv, f_ids=cv, e_a=ce, e_b=ce,
+        vt_csr_deg=n, ee_csr_deg=n, vt_csr_off=n + 1, ee_csr_off=n + 1,
+        vt_csr_slots=cv * 4, ee_csr_slots=ce * 4,
         init_request=1, gate=1, candidate_counts=2, counts=2, fault=3,
     )
     # OpenCL disallows zero-byte cl_mem. A dummy word is never dereferenced by
@@ -456,6 +460,17 @@ class BroadStage:
               b["offset_vt"], b["offset_ee"], i(cv), i(ce), b["vt_pairs"], b["ee_pairs"], b["gate"], b["fault"])
             d("bp_unzip_checked", unzip, b["gate"], b["candidate_counts"], b["fault"], i(cv), i(ce),
               b["vt_pairs"], b["ee_pairs"], b["v_ids"], b["f_ids"], b["e_a"], b["e_b"], b["counts"])
+            d("bp_csr_zero_deg", n, b["gate"], b["fault"], i(n), b["vt_csr_deg"], b["ee_csr_deg"])
+            d("bp_csr_count_deg", unzip, b["gate"], b["fault"], b["counts"], i(n), i(nf), i(ne),
+              b["faces"], b["edges"], b["v_ids"], b["f_ids"], b["e_a"], b["e_b"],
+              b["vt_csr_deg"], b["ee_csr_deg"])
+            d("bp_csr_prefix", 2, b["gate"], b["fault"], i(n),
+              b["vt_csr_deg"], b["ee_csr_deg"], b["vt_csr_off"], b["ee_csr_off"])
+            d("bp_csr_scatter", unzip, b["gate"], b["fault"], b["counts"], i(n), i(nf), i(ne),
+              b["faces"], b["edges"], b["v_ids"], b["f_ids"], b["e_a"], b["e_b"],
+              b["vt_csr_deg"], b["ee_csr_deg"], b["vt_csr_slots"], b["ee_csr_slots"])
+            d("bp_csr_sort", n, b["gate"], b["fault"], i(n),
+              b["vt_csr_off"], b["vt_csr_slots"], b["ee_csr_off"], b["ee_csr_slots"])
         except BaseException:
             # Distinct from a device sticky fault, this is a broken enqueue.
             raise

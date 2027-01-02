@@ -14,9 +14,28 @@ import math
 HERE=Path(__file__).resolve().parent
 LEGACY_CAP=524288
 CAP=2097152
-EE_SHA="641c428b7dcfd2f71ed4a972a27f78fd64a306dcdd0d9002e4a1da4eec58bd15"
-VT_SHA="beb3aafc21c77fa00933ac8a8a674673f102d52941893fad57c9feedb2036e0e"
-KERNELS=tuple(f"{k}_grad_{s}" for k in ("vt","ee") for s in ("clear","spheres","pair_terms","reduce_ordered"))
+MIN_PAIR_LANES=256
+INITIAL_PAIR_LANES=16384
+PAIR_LANE_ALIGN=256
+EE_SHA="89604fdee71319ae6846f6400d3b43aa5e18384c74a89f06dde0710f11b2f7d8"
+VT_SHA="37663848cc653bc9e33c49efa4ef5524806ab9ed4e94676b225b899c11f19473"
+KERNELS=tuple(f"{k}_grad_{s}" for k in ("vt","ee") for s in ("clear","spheres","pair_terms","reduce_ordered","gather_ordered"))
+
+
+def bounded_pair_lanes(hint, capacity, *, min_lanes=MIN_PAIR_LANES,
+                       align=PAIR_LANE_ALIGN, initial_lanes=INITIAL_PAIR_LANES):
+    """Compute workgroup-aligned grid-stride dispatch size clamped to [min(min_lanes, capacity), capacity]."""
+    cap=int(capacity)
+    if cap<=0:
+        return 0
+    floor=min(int(min_lanes),cap)
+    if hint is None:
+        raw=min(cap,int(initial_lanes))
+    else:
+        h=max(0,int(hint))
+        raw=h+max(h//4,int(align))
+    aligned=((raw+int(align)-1)//int(align))*int(align)
+    return max(floor,min(cap,aligned))
 
 
 def require(ok,why):
@@ -46,6 +65,10 @@ class Inputs:
     vt_face: object | None
     ee_first: object | None
     ee_second: object | None
+    vt_csr_off: object | None = None
+    vt_csr_slots: object | None = None
+    ee_csr_off: object | None = None
+    ee_csr_slots: object | None = None
 
 
 @dataclass(frozen=True)
@@ -69,6 +92,8 @@ class Stage:
                 (not ee_capacity or edge_count>0),"Candidate capacity requires primitive topology")
         self.a,self.S,self.n=arena,scalar_type,n
         self.vc,self.ec=vt_capacity,ee_capacity
+        self._vt_hint=None
+        self._ee_hint=None
         def reserve(label,k,m):
             if not k:
                 return None
@@ -94,6 +119,15 @@ class Stage:
         if compile_kernels and (self.vt or self.ee):
             self.a.compile(program_source(),KERNELS)
 
+    def set_dispatch_hint(self, vt_hint, ee_hint):
+        """Update cached boundary-observed pair count hints for next substep's grid-stride dispatch."""
+        self._vt_hint=None if vt_hint is None else max(0,int(vt_hint))
+        self._ee_hint=None if ee_hint is None else max(0,int(ee_hint))
+
+    def _pair_lanes(self, kind, capacity):
+        hint=self._vt_hint if kind=="vt" else self._ee_hint
+        return bounded_pair_lanes(hint, capacity)
+
     def dispatch(self,x,*,radius,stiffness,friction,epsilon,edge_epsilon):
         """Enqueue all scratch producers, then VT/EE additions to x.gradient.
 
@@ -113,14 +147,18 @@ class Stage:
             need.append(value)
         bind(x.position,12*self.n);bind(x.previous,12*self.n);bind(x.gradient,12*self.n)
         bind(x.counts,8);bind(x.fault,4)
-        lanes=((self.vt,"vt",x.faces,x.vt_vertex,x.vt_face,12),
-               (self.ee,"ee",x.edges,x.ee_first,x.ee_second,8))
-        for l,kind,prim,p,q,step in lanes:
+        lanes=((self.vt,"vt",x.faces,x.vt_vertex,x.vt_face,12,x.vt_csr_off,x.vt_csr_slots),
+               (self.ee,"ee",x.edges,x.ee_first,x.ee_second,8,x.ee_csr_off,x.ee_csr_slots))
+        for l,kind,prim,p,q,step,csr_off,csr_slots in lanes:
             if l:
                 for b,s in ((prim,step*l.prim_count),(p,4*l.capacity),(q,4*l.capacity),
                             (l.spheres,16*l.prim_count),(l.slots,48*l.capacity),
                             (l.bits,4*((l.capacity+31)//32)),(l.groups,4*((l.capacity+1023)//1024))):
                     bind(b,s)
+                require((csr_off is None)==(csr_slots is None),"Partial contact CSR role binding")
+                if csr_off is not None:
+                    bind(csr_off,4*(self.n+1))
+                    bind(csr_slots,16*l.capacity)
         # Positions may coincide at undefined time but this API never allows
         # backing buffer alias with any generated gradient or scratch role.
         names=[b.name for b in need]
@@ -131,16 +169,25 @@ class Stage:
         F=lambda v:self.S(C.c_float,v)
         counts=x.counts;vc=I(self.vc);ec=I(self.ec);fault=x.fault
         d=self.a.dispatch
-        for l,kind,prim,p,q,_ in lanes:
+        lane_sizes={}
+        for l,kind,prim,p,q,_,csr_off,csr_slots in lanes:
             if l:
-                d(kind+"_grad_clear",(l.capacity+31)//32,counts,vc,ec,l.bits,l.groups,fault)
-        for l,kind,prim,p,q,_ in lanes:
+                pl=self._pair_lanes(kind,l.capacity)
+                lane_sizes[kind]=pl
+                clear_lanes=max(1,min((l.capacity+31)//32,(pl+31)//32))
+                d(kind+"_grad_clear",clear_lanes,counts,vc,ec,l.bits,l.groups,fault)
+        for l,kind,prim,p,q,_,csr_off,csr_slots in lanes:
             if not l: continue
             d(kind+"_grad_spheres",l.prim_count,x.position,prim,I(l.prim_count),I(self.n),l.spheres,fault)
             params=tuple(map(F,a if kind=="ee" else a[:4]))
-            d(kind+"_grad_pair_terms",l.capacity,x.position,x.previous,prim,l.spheres,p,q,
+            d(kind+"_grad_pair_terms",lane_sizes[kind],x.position,x.previous,prim,l.spheres,p,q,
               counts,vc,ec,I(l.prim_count),I(self.n),*params,l.slots,l.bits,l.groups,fault)
         # This order matters for both numerical identity and transaction safety.
-        for l,kind,prim,p,q,_ in lanes:
-            if l: d(kind+"_grad_reduce_ordered",1,prim,p,q,counts,vc,ec,l.slots,l.bits,l.groups,fault,x.gradient)
+        for l,kind,prim,p,q,_,csr_off,csr_slots in lanes:
+            if not l: continue
+            if csr_off is not None:
+                d(kind+"_grad_gather_ordered",self.n,csr_off,csr_slots,counts,vc,ec,I(self.n),
+                  l.slots,l.bits,fault,x.gradient)
+            else:
+                d(kind+"_grad_reduce_ordered",1,prim,p,q,counts,vc,ec,l.slots,l.bits,l.groups,fault,x.gradient)
 

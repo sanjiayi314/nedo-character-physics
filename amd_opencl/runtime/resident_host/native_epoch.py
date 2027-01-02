@@ -401,7 +401,7 @@ class Epoch:
                 _STATUS_FMT,a.read(self._status_pack))
             self.dat.check_status(dat_f,ground_f)
             self.force.check_status(force_f)
-            self.broad.check_boundary_status(bf_flags,bf_vt,bf_ee)
+            broad_status=self.broad.check_boundary_status(bf_flags,bf_vt,bf_ee)
             self.opt.finish_status(opt_err,read_history=False)
             if hist_reqs is not None:
                 last_g=hist_reqs[0].as_array(F,(n,3))
@@ -422,7 +422,7 @@ class Epoch:
             reference=ref_req.as_array("<f4",(n,3)) if ref_req is not None else None
         else:
             self.dat.check();self.force.check()
-            self.broad.check_boundary()
+            broad_status=self.broad.check_boundary()
             last_g,last_u,scale=self.opt.finish() if read_history else self.opt.finish(read_history=False)
             out=np.frombuffer(a.read(cur),dtype="<f4").copy().reshape(n,3)
             if not np.isfinite(out).all():raise FloatingPointError("Finite positions required")
@@ -435,6 +435,14 @@ class Epoch:
             reference=None
             if want_reference:
                 reference=np.frombuffer(a.read(self.broad.reference),dtype="<f4").copy().reshape(n,3)
+        peak_vt=getattr(broad_status,"peak_vt",0) if broad_status is not None else 0
+        peak_ee=getattr(broad_status,"peak_ee",0) if broad_status is not None else 0
+        vt_hint=max(counts[0],peak_vt)
+        ee_hint=max(counts[1],peak_ee)
+        if hasattr(self.force,"set_contact_dispatch_hint"):
+            self.force.set_contact_dispatch_hint(vt_hint,ee_hint)
+        if hasattr(self.dat,"set_dispatch_hint"):
+            self.dat.set_dispatch_hint(vt_hint,ee_hint)
         if self.overlap_guard is not None:
             observed=struct.unpack("<II",a.read(self.dat.overlap_skip_count))
             if any(v>r-p for v,r,p in zip(observed,self.overlap_excluded,prior_overlap)):
