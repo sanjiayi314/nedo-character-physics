@@ -163,7 +163,19 @@ _DEFINITE_NO_RUNTIME_STATUSES = frozenset(
     }
 )
 
-_BOOTSTRAP_SH = r"""set -euo pipefail
+_NEDO_UPSTREAM_REPO_URL = "https://github.com/zhojyu/nedo.git"
+_NEDO_UPSTREAM_COMMIT = "50b39c715a5ccbe2599a58eaea6a425e58de780c"
+_MICROMAMBA_VERSION = "2.10.0-1"
+_MICROMAMBA_LINUX64_URL = (
+    f"https://github.com/mamba-org/micromamba-releases/releases/download/"
+    f"{_MICROMAMBA_VERSION}/micromamba-linux-64.tar.bz2"
+)
+_MICROMAMBA_LINUX64_SHA256 = (
+    "ac4e93e4e20c41525042e7c789efc6a3a615a954dfed52afebe83ddafe4199ad"
+)
+
+_BOOTSTRAP_SH = (
+    r"""set -euo pipefail
 _BOOTSTRAP_START=$(date +%s)
 (
     _SLP_PID=""
@@ -177,19 +189,43 @@ _BOOTSTRAP_START=$(date +%s)
     done
 ) &
 _BOOTSTRAP_HB_PID=$!
-trap 'kill "$_BOOTSTRAP_HB_PID" 2>/dev/null || true' EXIT
+_MICROMAMBA_TMP=""
+trap '[ -n "${_MICROMAMBA_TMP:-}" ] && rm -f "$_MICROMAMBA_TMP" 2>/dev/null || true; kill "$_BOOTSTRAP_HB_PID" 2>/dev/null || true' EXIT
 
 echo "[bootstrap] GPU check..."
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
 
+_NEDO_UPSTREAM_COMMIT="__NEDO_UPSTREAM_COMMIT__"
 if [ ! -d /content/nedo/.git ]; then
-    echo "[bootstrap] Cloning upstream zhojyu/nedo..."
-    git clone --depth 1 https://github.com/zhojyu/nedo.git /content/nedo
+    echo "[bootstrap] Fetching pinned upstream zhojyu/nedo (${_NEDO_UPSTREAM_COMMIT})..."
+    rm -rf /content/nedo
+    mkdir -p /content/nedo
+    git init -q /content/nedo
+    git -C /content/nedo remote add origin "__NEDO_UPSTREAM_REPO_URL__"
+    git -C /content/nedo fetch --depth 1 origin "$_NEDO_UPSTREAM_COMMIT"
+    git -C /content/nedo checkout --detach FETCH_HEAD
+fi
+_NEDO_ACTUAL_COMMIT=$(git -C /content/nedo rev-parse HEAD)
+if [ "$_NEDO_ACTUAL_COMMIT" != "$_NEDO_UPSTREAM_COMMIT" ]; then
+    echo "[bootstrap] ERROR: /content/nedo HEAD mismatch: expected $_NEDO_UPSTREAM_COMMIT, got $_NEDO_ACTUAL_COMMIT" >&2
+    exit 1
 fi
 
 if [ ! -x /usr/local/bin/micromamba ]; then
-    echo "[bootstrap] Installing micromamba..."
-    curl -Ls https://micro.mamba.pm/api/micromamba/linux-64/latest | tar -xvj -C /usr/local/bin --strip-components=1 bin/micromamba
+    echo "[bootstrap] Installing pinned micromamba (__MICROMAMBA_VERSION__)..."
+    _MICROMAMBA_TMP=$(mktemp /tmp/micromamba.XXXXXX.tar.bz2)
+    if ! curl -fsSL -o "$_MICROMAMBA_TMP" "__MICROMAMBA_LINUX64_URL__"; then
+        echo "[bootstrap] ERROR: Failed to download pinned micromamba archive." >&2
+        exit 1
+    fi
+    if ! printf '%s  %s\n' "__MICROMAMBA_LINUX64_SHA256__" "$_MICROMAMBA_TMP" | sha256sum -c -; then
+        echo "[bootstrap] ERROR: micromamba SHA-256 verification failed." >&2
+        exit 1
+    fi
+    tar -xjf "$_MICROMAMBA_TMP" -C /usr/local/bin --strip-components=1 bin/micromamba
+    chmod 0755 /usr/local/bin/micromamba
+    rm -f "$_MICROMAMBA_TMP"
+    _MICROMAMBA_TMP=""
 fi
 
 export MAMBA_ROOT_PREFIX=/content/micromamba
@@ -210,6 +246,12 @@ assert torch.cuda.is_available(), 'CUDA unavailable'
 print('BOOTSTRAP_OK', torch.cuda.get_device_name(0))
 "
 """
+    .replace("__NEDO_UPSTREAM_REPO_URL__", _NEDO_UPSTREAM_REPO_URL)
+    .replace("__NEDO_UPSTREAM_COMMIT__", _NEDO_UPSTREAM_COMMIT)
+    .replace("__MICROMAMBA_VERSION__", _MICROMAMBA_VERSION)
+    .replace("__MICROMAMBA_LINUX64_URL__", _MICROMAMBA_LINUX64_URL)
+    .replace("__MICROMAMBA_LINUX64_SHA256__", _MICROMAMBA_LINUX64_SHA256)
+)
 
 
 class BridgeCancelled(Exception):
