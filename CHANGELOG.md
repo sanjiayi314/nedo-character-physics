@@ -4,6 +4,26 @@ All notable changes to `nedo-character-physics` (Blender extension `blender_nedo
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1] - 2027-01-02
+
+Close-up soft-tissue bulge & deep-pinch contact upgrade plus consolidated bugfixes (`#29`–`#31`, `#38`, `#40`–`#42`, `#47`, `#49`, `#50`, `#52`, `#53`) on top of `v0.9.0`. Preserves `0.000000 mm` zero-regression on `STANDARD`, `LONG_DANCE`, and legacy jobs (all existing certified `.cl` kernels remain 0-byte unchanged).
+
+### Added
+- **Local Averaged Nodal Pressure (`ANP`) Volume Preservation (`nedo_hybrid/cage_volume.py`, `amd_opencl/runtime/resident_host/nodal_volume_221.cl`, `native_volume.py`)**:
+  - Added opt-in `closeup_volume_mode = "nodal"` (Bonet–Burton conservative $C^1$ per-node dual-volume penalty) alongside legacy `"cage"` mode across CPU, CUDA, and native AMD OpenCL (FP64 ordered reduction with bit-exact CPU <-> RX 6650 XT parity).
+  - Localizes displaced flesh immediately beside tight bands/garters instead of leaking volume to far boundaries: on RX 6650 XT 360° thigh-garter verification, dual-shoulder adjacent bulge improves from `+0.54 mm` to `+0.95 mm` (at `ν=0.47`) / `+1.32 mm` (at `ν=0.25`), and on real textured Xiaoyu right-thigh garter bakes achieves `6.11 mm` (max `9.36 mm`) groove depth with `+1.61 / +2.93 mm` (max `+4.09 mm`) adjacent bulge, `0` intersections across all 36 frames (down from `791` / max `818` in `v0.9.0`), and `100%` elastic rebound.
+- **Cloth Triangle Surface-Sample Rigid Contact (`nedo_hybrid/body_surface_contact.py`, `amd_opencl/runtime/resident_host/body_surface_contact_221.cl`)**:
+  - Added opt-in `body_contact_surface_samples` evaluating exact cubic normal barriers at each cloth triangle's 3 edge midpoints and centroid per substep (with `body_surface_max_depth_mm` diagnostics), preventing coarse cloth triangle chords from slicing through curved rigid proxies while vertex depth reports `0.0 mm`.
+  - Upgraded `CLOSEUP_HIGH_PRECISION` preset (`_RECEIPT_VERSION = 3` with full v1/v2 restore-receipt migration) to enable `closeup_volume_mode="NODAL"` + `body_contact_surface_samples=True` while keeping `global_poisson=0.47` for real-character gravity inversion safety.
+- **SkinPatch Plateau Protection & Close-Up Signed Proxy Preflight (`nedo_hybrid/skin_transfer.py`, `blender_nedo/deep_preflight.py`, `nedo_hybrid/closeup_metrics.py`)**:
+  - Added opt-in `SkinPatch(preserve_plateau=True)` (enabled when `closeup_volume_bulk_pa > 0`) restricting Laplacian smoothing to the attachment transition ramp so deep `w == 1` pinch grooves are not smeared outward through tight straps.
+  - Added `audit_closeup_proxy_signed_gap` rejecting non-soft render skin protruding `> 2.0 mm` outside a recessed/coarse rigid proxy under cloth coverage in close-up mode, plus Kabsch `decompose_rigid_motion` helper in `closeup_metrics.py`.
+
+### Fixed
+- **CUDA Multi-Cage History Initialization (`nedo_hybrid/hybrid_solver.py`)**: Overrode `ensure_history()` for multi-domain hybrid models so multi-cage Colab CUDA solves no longer fail with `history.log_scale` component count mismatches (verified on Colab Tesla T4 330/330 frames).
+- **Detector Rebuild, Pre-Roll Export & Backend Preflight (`#47`, `#49`, `#50`, `#52`, `#53`)**: Restored `broadphase_component_filter` on seam/native-attachment detector rebuilds; fixed `bake_exporter` regex for AMD locked `preroll_playback` directories; added preflight error/quick-fix/UI hints/runner fast-fail for unsupported CUDA/Colab `broadphase_component_filter`; unified non-negative frame `0` semantics for `pin_release_frame`, `break_frame`, and `post_release_frame`; resolved Blender `//` relative paths in `NEDO_OT_measure_closeup`.
+- **Auto-Clearance, Pre-Roll Alignment & Runtime Hygiene (`#29`–`#31`, `#38`, `#40`–`#42`)**: Enforced strict auto-clearance checks, aligned Pre-Roll preflight coordinates, resolved Blender `//` runtime paths, propagated `pinch_recovery_receipt`, fixed `SKIP_SAVE` operator props, UTF-8 subprocess decoding, and anti-poke smooth reset.
+
 ## [0.9.0] - 2026-12-29
 
 Major **Animation & Close-Up Baking** release built on top of `v0.8.3`, delivering a complete messy-garment preprocessing pipeline, dynamic broadphase & long-dance pinch recovery, 1-click managed runtime bootstrapping, anatomical thigh-capsule fixes, reversible offline bake presets, and conservative closed-cage volume conservation for close-up squeeze-bulge-rebound bakes.

@@ -1,4 +1,4 @@
-# NeDO Character Physics (`nedo-character-physics` v0.9.0)
+# NeDO Character Physics (`nedo-character-physics` v0.9.1)
 
 **English** | [简体中文](README_CN.md)
 
@@ -47,21 +47,21 @@ Press **`N`** in the 3D Viewport and open the **`NeDO Physics`** tab. It opens i
 
 No Git checkout is needed. Works on **Blender 4.2 LTS – 5.x** across Windows, macOS, and Linux.
 
-1. Download `blender_nedo-0.9.0.zip` from [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases).
-2. In Blender, open **`Edit > Preferences > Get Extensions`**, click the top-right dropdown menu, select **`Install from Disk...`**, and choose `blender_nedo-0.9.0.zip`.
+1. Download `blender_nedo-0.9.1.zip` from [GitHub Releases](https://github.com/sanjiayi314/nedo-character-physics/releases).
+2. In Blender, open **`Edit > Preferences > Get Extensions`**, click the top-right dropdown menu, select **`Install from Disk...`**, and choose `blender_nedo-0.9.1.zip`.
 3. Alternatively, install from the command line:
 
    - **Linux**:
      ```bash
-     blender --command extension install-file -r user_default --enable blender_nedo-0.9.0.zip
+     blender --command extension install-file -r user_default --enable blender_nedo-0.9.1.zip
      ```
    - **macOS**:
      ```bash
-     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.9.0.zip
+     /Applications/Blender.app/Contents/MacOS/Blender --command extension install-file -r user_default --enable blender_nedo-0.9.1.zip
      ```
    - **Windows (PowerShell)**:
      ```powershell
-     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.9.0.zip
+     & "C:\Program Files\Blender Foundation\Blender 4.2\blender.exe" --command extension install-file -r user_default --enable .\blender_nedo-0.9.1.zip
      ```
 
 ---
@@ -314,7 +314,7 @@ python scripts/build_release.py --output-dir dist
 python scripts/build_release.py --output-dir dist --blender /path/to/blender
 ```
 
-Then install `dist/blender_nedo-0.9.0.zip` via Preferences or `--command extension install-file`.
+Then install `dist/blender_nedo-0.9.1.zip` via Preferences or `--command extension install-file`.
 
 ---
 
@@ -323,7 +323,7 @@ Then install `dist/blender_nedo-0.9.0.zip` via Preferences or `--command extensi
 ```text
 nedo-character-physics/
 ├── blender_nedo/                  # Zero-dependency Blender 4.2–5.x extension (internal id: blender_nedo)
-│   ├── blender_manifest.toml      # Extension metadata (v0.9.0, blender_version_min = "4.2.0")
+│   ├── blender_manifest.toml      # Extension metadata (v0.9.1, blender_version_min = "4.2.0")
 │   ├── properties.py              # Scene/item properties (Easy/Pro, kPa, tissue layering, Live Preview state)
 │   ├── ui.py / i18n.py            # Express Easy Mode, Edit-Mode brush toolbar & 4-step Pro bilingual N-Panel
 │   ├── express_tools.py           # Auto-detect triage, purple helper overlay, Auto-Pin, split islands, motions, MP4
