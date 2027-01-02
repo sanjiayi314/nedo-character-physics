@@ -492,6 +492,12 @@ def test_exported_static_ring_job(runtime, tmp_path):
         assert saved["frame_index"] == stop
         assert saved["metadata"]["cloth_gap_samples"] == (stop - 1) * steps
         assert saved["metadata"]["cloth_gap_bound_m"] > .003
+        if saved["metadata"].get("frames_format") == "chunked_v1":
+            chunks_dir = ck / "coupled_frames_chunks"
+            return np.concatenate(
+                [np.load(chunks_dir / c["filename"], allow_pickle=False) for c in saved["metadata"]["frames_chunks"]],
+                axis=0,
+            )[:stop]
         return np.load(ck / "coupled_frames.npy", allow_pickle=False)[:stop]
 
     first = advance("resume", 2)
