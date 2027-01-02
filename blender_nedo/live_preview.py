@@ -27,7 +27,6 @@ Architecture invariants:
 from __future__ import annotations
 
 from dataclasses import dataclass
-import getpass
 import hashlib
 import importlib
 import json
@@ -61,6 +60,7 @@ from .exporter import (
 )
 from .capsule_anatomy import CAPSULE_SPECS, CapsuleAnatomy, fit_interior_segment
 from .gpudock_client import resolve_nedo_repo_dir
+from .private_paths import resolve_private_subdir
 from .properties import get_addon_preferences
 from .proxy_collider import disable_export_modifiers, ensure_object_mode, restore_modifiers
 
@@ -1262,21 +1262,7 @@ def _resolve_live_cache_dir(context: bpy.types.Context, settings) -> Path:
             return root
         except OSError:
             pass
-    try:
-        user_raw = getpass.getuser()
-    except Exception:
-        user_raw = "user"
-    user_hash = hashlib.sha256(user_raw.encode("utf-8", errors="replace")).hexdigest()[:12]
-    root = Path(tempfile.gettempdir()) / f"nedo_live_preview_cache_{user_hash}"
-    if root.exists() and root.is_symlink():
-        raise RuntimeError(f"Refusing to use symlinked Live Preview cache directory: {root}")
-    root.mkdir(parents=True, exist_ok=True)
-    if os.name != "nt":
-        try:
-            os.chmod(root, 0o700)
-        except OSError:
-            pass
-    return root
+    return resolve_private_subdir("live_preview_cache")
 
 
 def _hash_rest_inputs(

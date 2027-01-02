@@ -22,6 +22,7 @@ from .exporter import (
     validate_safe_relpath,
     verify_manifest,
 )
+from .private_paths import resolve_private_subdir
 from .proxy_collider import ensure_object_mode
 from .safe_npz import (
     DEFAULT_JOB_MAX_BYTES,
@@ -101,10 +102,10 @@ def _local_cache_candidate(settings, outbox_job_dir: Path) -> Path:
     raw = (getattr(settings, "cache_dir", "") or "//nedo_cache").strip()
     if raw.startswith("//") and not bpy.data.filepath:
         rel_suffix = raw[2:].lstrip("/\\") or "nedo_cache"
-        # Place adjacent to sync root if outbox_job_dir lives inside <sync>/outbox/<id>, else temp
+        # Place adjacent to sync root if outbox_job_dir lives inside <sync>/outbox/<id>, else private cache
         if outbox_job_dir.parent.name == "outbox":
             return outbox_job_dir.parent.parent / rel_suffix
-        return Path(tempfile.gettempdir()) / rel_suffix
+        return resolve_private_subdir(rel_suffix)
     return Path(bpy.path.abspath(raw))
 
 
