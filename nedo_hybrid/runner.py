@@ -32,6 +32,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import time
 import warnings
@@ -185,6 +186,113 @@ def _atomic_save_npy(path: Path, array: np.ndarray) -> None:
                 tmp_path.unlink()
             except OSError:
                 pass
+
+
+_FRAMES_FORMAT_CHUNKED_V1 = "chunked_v1"
+
+
+def _save_frames_chunk(
+    chunks_dir: Path,
+    out_frames: np.ndarray,
+    start: int,
+    end: int,
+) -> dict[str, Any]:
+    """Atomically write an immutable frame slice ``out_frames[start:end]`` and return its manifest entry."""
+    if not (0 <= start < end <= out_frames.shape[0]):
+        raise ValueError(
+            f"Invalid checkpoint chunk range [{start}, {end}) for num_frames={out_frames.shape[0]}"
+        )
+    chunk_slice = np.ascontiguousarray(out_frames[start:end])
+    filename = f"chunk_{start:06d}_{end:06d}.npy"
+    _atomic_save_npy(chunks_dir / filename, chunk_slice)
+    return {
+        "start": int(start),
+        "end": int(end),
+        "filename": filename,
+        "sha256": baseline.array_digest(chunk_slice),
+    }
+
+
+def _load_chunked_frames(
+    chunks_dir: Path,
+    metadata: dict[str, Any],
+    out_frames: np.ndarray,
+    resume_frame: int,
+) -> list[dict[str, Any]]:
+    """Validate chunk manifest and copy verified chunk files into ``out_frames[:resume_frame]``."""
+    frames_shape = metadata.get("frames_shape")
+    if (
+        not isinstance(frames_shape, (list, tuple))
+        or len(frames_shape) != out_frames.ndim
+        or not all(type(dim) is int for dim in frames_shape)
+        or tuple(frames_shape) != tuple(out_frames.shape)
+    ):
+        raise ValueError(
+            f"Checkpoint frames_shape mismatch: shape={frames_shape!r}, expected={list(out_frames.shape)!r}"
+        )
+
+    raw_chunks = metadata.get("frames_chunks")
+    if not isinstance(raw_chunks, (list, tuple)):
+        raise ValueError("Checkpoint frames_chunks must be a list")
+
+    resolved_chunks_dir = chunks_dir.resolve()
+    restored_manifest: list[dict[str, Any]] = []
+    expected_start = 0
+
+    for entry in raw_chunks:
+        if not isinstance(entry, dict):
+            raise ValueError("Checkpoint chunk manifest entry must be a dict")
+        start = entry.get("start")
+        end = entry.get("end")
+        filename = entry.get("filename")
+        expected_sha256 = entry.get("sha256")
+        if type(start) is not int or type(end) is not int:
+            raise ValueError(f"Checkpoint chunk start/end must be ints: {entry!r}")
+        if start != expected_start or end <= start or end > resume_frame:
+            raise ValueError(
+                f"Checkpoint chunk range [{start}, {end}) is not contiguous within [0, {resume_frame}) "
+                f"(expected start={expected_start})"
+            )
+        if (
+            not isinstance(filename, str)
+            or not filename
+            or filename in {".", ".."}
+            or Path(filename).name != filename
+        ):
+            raise ValueError(f"Invalid checkpoint chunk filename: {filename!r}")
+        if not isinstance(expected_sha256, str) or not expected_sha256:
+            raise ValueError(f"Invalid checkpoint chunk sha256 for {filename!r}")
+
+        chunk_path = (resolved_chunks_dir / filename).resolve()
+        if chunk_path.parent != resolved_chunks_dir or not chunk_path.is_file():
+            raise ValueError(f"Missing checkpoint chunk file: {filename!r}")
+
+        chunk = np.load(chunk_path, allow_pickle=False)
+        expected_chunk_shape = (end - start, *out_frames.shape[1:])
+        if chunk.shape != expected_chunk_shape or chunk.dtype != out_frames.dtype:
+            raise ValueError(
+                f"Checkpoint chunk {filename!r} shape/dtype mismatch: "
+                f"got ({chunk.shape}, {chunk.dtype}), expected ({expected_chunk_shape}, {out_frames.dtype})"
+            )
+        if not np.isfinite(chunk).all():
+            raise ValueError(f"Checkpoint chunk {filename!r} contains non-finite values")
+        if baseline.array_digest(chunk) != expected_sha256:
+            raise ValueError(f"Checkpoint chunk {filename!r} SHA-256 digest mismatch")
+
+        out_frames[start:end] = chunk
+        restored_manifest.append({
+            "start": start,
+            "end": end,
+            "filename": filename,
+            "sha256": expected_sha256,
+        })
+        expected_start = end
+
+    if expected_start != resume_frame:
+        raise ValueError(
+            f"Checkpoint chunks cover [0, {expected_start}) instead of [0, {resume_frame})"
+        )
+    return restored_manifest
 
 
 def _load_cached_soft_tets(
@@ -364,6 +472,12 @@ def _cleanup_job_checkpoints(checkpoint_dir: Path | None, job_id: str) -> None:
                 target.unlink()
             except OSError:
                 pass
+    chunks_dir = ckpt_dir / f"{job_id}_frames_chunks"
+    if chunks_dir.exists():
+        try:
+            shutil.rmtree(chunks_dir)
+        except OSError:
+            pass
 
 
 @dataclass
@@ -1540,12 +1654,13 @@ def _run_neural_solve(
                                     check_cancel=lambda: _check_cancelled(cancel_flag))
     release_schedule = _pin_release_schedule(cloths, hard_only=True)
     # frame_index counts completed frames. Build the previous epoch *before* loading its history.
-    ckpt_path = frames_ckpt_path = None
+    ckpt_path = frames_ckpt_path = frames_chunks_dir = None
     if checkpoint_dir is not None:
         ckpt_dir = Path(checkpoint_dir)
         ckpt_dir.mkdir(parents=True, exist_ok=True)
         ckpt_path = ckpt_dir / f"{job_id}_state.pt"
         frames_ckpt_path = ckpt_dir / f"{job_id}_frames.npy"
+        frames_chunks_dir = ckpt_dir / f"{job_id}_frames_chunks"
     resume_hint = native_checkpoint.start if native_checkpoint is not None else (_peek_checkpoint_frame_index(ckpt_path) or 0)
     released_now = _released_cloths_at(release_schedule, max(0, resume_hint - 1))
 
@@ -1872,6 +1987,8 @@ def _run_neural_solve(
 
     state = None
     start_frame = 0
+    last_ckpt_frame = 0
+    frames_chunks: list[dict[str, Any]] = []
     pre_roll_done = False
     pre_roll_stats: dict[str, Any] = {"pre_roll_steps": 0, "pre_roll_seconds": 0.0}
     monitor = CageMonitor(config, softs, nc, device, diagnostics_dir,
@@ -1910,31 +2027,49 @@ def _run_neural_solve(
                 expected_metadata=expected_ckpt_meta,
                 validate=True,
             )
-            saved_frames = np.load(frames_ckpt_path, allow_pickle=False)
             resume_frame = int(loaded_ckpt["frame_index"])
-            if saved_frames.shape != out_frames.shape or not (0 <= resume_frame <= num_frames):
+            if not (0 <= resume_frame <= num_frames):
                 raise ValueError(
-                    f"Checkpoint frames shape/index mismatch: shape={saved_frames.shape}, "
-                    f"expected={out_frames.shape}, frame_index={resume_frame}"
+                    f"Checkpoint frame_index out of range: frame_index={resume_frame}, "
+                    f"num_frames={num_frames}"
                 )
-            if (resume_frame != resume_hint or not np.isfinite(saved_frames[:resume_frame]).all()
-                    or loaded_ckpt["metadata"].get("frames_sha256") != baseline.array_digest(saved_frames[:resume_frame])):
+            if resume_frame != resume_hint:
                 raise ValueError("Checkpoint frames or event epoch mismatch")
+            saved_meta = loaded_ckpt["metadata"]
+            if "frames_format" not in saved_meta:
+                saved_frames = np.load(frames_ckpt_path, allow_pickle=False)
+                if saved_frames.shape != out_frames.shape:
+                    raise ValueError(
+                        f"Checkpoint frames shape/index mismatch: shape={saved_frames.shape}, "
+                        f"expected={out_frames.shape}, frame_index={resume_frame}"
+                    )
+                if (not np.isfinite(saved_frames[:resume_frame]).all()
+                        or saved_meta.get("frames_sha256") != baseline.array_digest(saved_frames[:resume_frame])):
+                    raise ValueError("Checkpoint frames or event epoch mismatch")
+                out_frames[:resume_frame] = saved_frames[:resume_frame]
+                frames_chunks = []
+                last_ckpt_frame = 0
+            elif saved_meta["frames_format"] == _FRAMES_FORMAT_CHUNKED_V1:
+                assert frames_chunks_dir is not None
+                frames_chunks = _load_chunked_frames(
+                    frames_chunks_dir, saved_meta, out_frames, resume_frame
+                )
+                last_ckpt_frame = resume_frame
+            else:
+                raise ValueError(f"Unsupported checkpoint frames_format: {saved_meta['frames_format']!r}")
             state = loaded_ckpt["state"]
             if resume_frame > 0:
                 restored_np = state.positions[inv_perm].detach().cpu().numpy()
-                if not np.allclose(restored_np, saved_frames[resume_frame - 1], rtol=0.0, atol=1e-6):
+                if not np.allclose(restored_np, out_frames[resume_frame - 1], rtol=0.0, atol=1e-6):
                     raise ValueError("Checkpoint state.positions does not match saved_frames")
                 cloth_controls.validate_ground_positions(state.positions, label="resumes")
             start_frame = resume_frame
-            saved_meta = loaded_ckpt["metadata"]
             cloth_controls.restore(saved_meta, resume_frame, substeps)
             if monitor:
                 monitor_data = saved_meta["monitor"]
             diagnostics_log = saved_meta["diagnostics"]
             pre_roll_stats = saved_meta["pre_roll"]
             pre_roll_done = bool(loaded_ckpt["pre_roll_done"])
-            out_frames[:start_frame] = saved_frames[:start_frame]
         except Exception as exc:
             raise ValueError(f"Incompatible checkpoint for {job_id}. Keep it and use a separate "
                              f"checkpoint directory for a fresh solve: {exc}") from exc
@@ -2159,17 +2294,23 @@ def _run_neural_solve(
                 )
                 raise _JobPaused(f"Native checkpoint saved after {f+1} completed frames.")
 
-            if ckpt_path is not None and frames_ckpt_path is not None and (
+            if ckpt_path is not None and frames_chunks_dir is not None and (
                 (f + 1) % ckpt_stride == 0 or (f + 1) == num_frames or (f + 1) == pause_after
             ):
-                _atomic_save_npy(frames_ckpt_path, out_frames)
+                chunk_entry = _save_frames_chunk(
+                    frames_chunks_dir, out_frames, last_ckpt_frame, f + 1
+                )
+                frames_chunks.append(chunk_entry)
+                last_ckpt_frame = f + 1
                 solver.save_checkpoint(
                     ckpt_path,
                     state,
                     frame_index=f + 1,
                     pre_roll_done=pre_roll_done,
                     metadata={**expected_ckpt_meta, **cloth_controls.checkpoint(),
-                              "frames_sha256": baseline.array_digest(out_frames[:f+1]),
+                              "frames_format": _FRAMES_FORMAT_CHUNKED_V1,
+                              "frames_shape": [int(dim) for dim in out_frames.shape],
+                              "frames_chunks": [dict(c) for c in frames_chunks],
                               "diagnostics": diagnostics_log, "pre_roll": pre_roll_stats,
                               "monitor": monitor.data if monitor else None},
                 )
